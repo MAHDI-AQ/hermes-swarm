@@ -784,6 +784,29 @@ const EN = {
     recipePalette: 'Recipe palette (Ctrl+K or ?)',
     roomOn: 'Room composer is on',
     roomOff: 'Room composer is tucked in Pyramid mode'
+  },
+  placement: {
+    label: 'Cockpit placement',
+    hint: 'Choose where the Swarm Cockpit lives. Switches live without dropping WebSocket connections.',
+    sidecar: 'Sidecar (Right Panel)',
+    sidecarShort: 'Sidecar',
+    sidecarDesc: 'Full-height tab beside Overview. Auto-follows the focused chat without stealing focus.',
+    composer: 'Composer',
+    composerShort: 'Composer',
+    composerDesc: 'Compact band and upward drawer above each chat composer (best for split screens).',
+    chat: 'In-Chat Overlay',
+    chatShort: 'In-Chat',
+    chatDesc: 'Floating non-blocking pill and card inside the chat viewport.',
+    openInSidecar: 'Open in Sidecar ↗',
+    emptyTitle: 'No active swarm in this chat',
+    emptyDesc: 'Start one with /swarm or focus a chat that has an active swarm.',
+    cmdSidecar: 'Swarm: Move to Sidecar',
+    cmdComposer: 'Swarm: Move to Composer',
+    cmdChat: 'Swarm: Move to In-Chat Overlay',
+    cmdCycle: 'Swarm: Cycle Cockpit Placement',
+    cmdToggleSidecar: 'Swarm: Toggle Sidecar Panel',
+    activeTag: 'Active',
+    fallbackNote: 'In-chat overlay unavailable on this host — showing in Composer.'
   }
 }
 
@@ -1570,6 +1593,29 @@ const AR = {
     recipePalette: 'لوحة الوصفات (Ctrl+K أو ؟)',
     roomOn: 'محرر الغرفة مُفعّل',
     roomOff: 'محرر الغرفة مخفي في وضع الهرم'
+  },
+  placement: {
+    label: 'موضع لوحة السرب',
+    hint: 'اختر مكان عرض لوحة السرب. يتم التبديل فورًا دون قطع اتصال WebSocket.',
+    sidecar: 'الشريط الجانبي (اللوحة اليمنى)',
+    sidecarShort: 'جانبي',
+    sidecarDesc: 'تبويب بارتفاع كامل بجانب نظرة عامة. يتبع المحادثة النشطة تلقائيًا دون سحب التركيز.',
+    composer: 'فوق المحرّر',
+    composerShort: 'المحرّر',
+    composerDesc: 'شريط مدمج ودرج يفتح لأعلى فوق محرّر كل محادثة (مناسب للشاشات المقسّمة).',
+    chat: 'داخل المحادثة (طبقة عائمة)',
+    chatShort: 'داخل الدردشة',
+    chatDesc: 'شارة وبطاقة عائمة غير معطِّلة داخل مساحة المحادثة.',
+    openInSidecar: 'فتح في الشريط الجانبي ↗',
+    emptyTitle: 'لا يوجد سرب نشط في هذه المحادثة',
+    emptyDesc: 'ابدأ سربًا بالأمر ‎/swarm أو ركّز على محادثة تحتوي على سرب نشط.',
+    cmdSidecar: 'السرب: نقل إلى الشريط الجانبي',
+    cmdComposer: 'السرب: نقل إلى فوق المحرّر',
+    cmdChat: 'السرب: نقل إلى داخل المحادثة',
+    cmdCycle: 'السرب: تبديل موضع لوحة السرب',
+    cmdToggleSidecar: 'السرب: إظهار أو إخفاء الشريط الجانبي',
+    activeTag: 'نشط',
+    fallbackNote: 'الطبقة العائمة غير متاحة على هذا المضيف — يتم العرض فوق المحرّر.'
   }
 }
 

@@ -134,14 +134,13 @@ def _project_root(event: Mapping[str, Any], project_root: Any) -> str:
 
 
 def read_memory(project_root: Any, role: Any = "coder") -> str:
-    root = str(Path(os.fspath(project_root)).expanduser().resolve()) if project_root else ""
-    if not root:
+    if not project_root:
         return ""
-    path = Path(root) / role_memory_target(role)
     try:
-        return path.read_text(encoding="utf-8") if path.is_file() else ""
-    except OSError:
+        root = str(Path(os.fspath(project_root)).expanduser().resolve())
+    except (OSError, TypeError, ValueError):
         return ""
+    return canary_ledger.read_steward_text(root, role_memory_target(role))
 
 
 def render_memory(existing: Any, lesson: str, *, role: Any = "coder") -> tuple[str, bool]:
@@ -232,21 +231,79 @@ def lesson_proposal(project_root: Any, delta: Mapping[str, Any], *, role: Any = 
     }
 
 
+def _extract_deltas(event: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Pull all fail→fix deltas out of a trigger event (supports single or batch)."""
+    out: list[dict[str, Any]] = []
+    batch = event.get("fail_fix_deltas")
+    default_role = event.get("role") or event.get("role_profile") or "coder"
+    if isinstance(batch, (list, tuple)):
+        for item in batch:
+            if isinstance(item, Mapping):
+                sub = dict(item)
+                sub.setdefault("role", sub.get("role") or default_role)
+                if sub.get("lesson"):
+                    sub.setdefault("ok", True)
+                    sub["role"] = role_slug(sub.get("role"))
+                    out.append(sub)
+                else:
+                    d = _extract_delta(sub)
+                    if d:
+                        out.append(d)
+    if out:
+        return out
+    single = _extract_delta(event)
+    return [single] if single else []
+
+
 def run(event: Mapping[str, Any] | None = None, project_root: Any = None, *, ctx: Any = None, config: Mapping[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
-    """Steward handler: distill the fail→fix delta into a memory proposal."""
+    """Steward handler: distill fail→fix delta(s) into role memory proposal(s)."""
     ev = event if isinstance(event, Mapping) else {}
     try:
         root = _project_root(ev, project_root)
-        delta = _extract_delta(ev)
-        if not delta:
+        deltas = _extract_deltas(ev)
+        if not deltas:
             return {"ok": True, "steward": "coach", "proposal": None, "proposals": [], "delta": None}
-        proposal = lesson_proposal(root, delta, role=ev.get("role") or ev.get("role_profile"))
+        # Group deltas by role so multiple lessons for one role compose into one clean edit.
+        proposals: list[dict[str, Any]] = []
+        by_role: dict[str, list[dict[str, Any]]] = {}
+        for d in deltas:
+            r = role_slug(d.get("role") or ev.get("role") or ev.get("role_profile") or "coder")
+            by_role.setdefault(r, []).append(d)
+        for role_name, role_deltas in by_role.items():
+            current = read_memory(root, role_name)
+            changed_any = False
+            last_delta = role_deltas[-1]
+            for d in role_deltas:
+                lesson = str(d.get("lesson") or "").strip()
+                if not lesson:
+                    continue
+                next_text, changed = render_memory(current, lesson, role=role_name)
+                if changed:
+                    current = next_text
+                    changed_any = True
+                    last_delta = d
+            if changed_any:
+                prop = lesson_proposal(root, last_delta, role=role_name, existing_memory=read_memory(root, role_name))
+                if len(role_deltas) > 1:
+                    prop = {
+                        **(prop or {}),
+                        "content": current,
+                        "summary": f"distill {len(role_deltas)} {LESSON_MARKER} lessons for {role_name}",
+                    }
+                    if isinstance(prop.get("metadata"), dict):
+                        prop["metadata"] = {
+                            **prop["metadata"],
+                            "lessons": [str(d.get("lesson") or "") for d in role_deltas if d.get("lesson")],
+                        }
+                if prop:
+                    proposals.append(prop)
         return {
             "ok": True,
             "steward": "coach",
-            "proposal": proposal,
-            "proposals": [proposal] if proposal else [],
-            "delta": delta,
+            "proposal": proposals[0] if proposals else None,
+            "proposals": proposals,
+            "delta": deltas[0],
+            "deltas": deltas,
         }
     except Exception as exc:  # pragma: no cover - fail-safe
         return {"ok": False, "steward": "coach", "proposal": None, "error": str(exc)}
@@ -375,6 +432,91 @@ def record_lesson(
         if cand and not gate.get("tainted"):
             playbook = record_playbook_candidate(str(cand.get("guidance") or ""), role=str(cand.get("domain") or "coder"))
     return {"ok": bool(res.get("ok")), "allowed": True, "changed": bool(res.get("applied")), "gate": gate, "proposal": canon, "ledger": res, "playbook": playbook}
+
+
+def _sanitize_lesson_line(line: str) -> str:
+    """Strip control chars and drop any line carrying ASI06 untrusted-taint markers."""
+    cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", str(line or "")).strip().lstrip("-").strip()
+    if not cleaned:
+        return ""
+    if warden.is_tainted({"content": cleaned}):
+        return ""
+    return cleaned
+
+
+def load_coach_lessons_for_packet(
+    project_root: Any,
+    role: Any = "coder",
+    *,
+    error: Any = "",
+    task: Any = "",
+    max_lessons: int = 3,
+    max_chars: int = 450,
+    config: Mapping[str, Any] | None = None,
+    rsi_mode: Any = None,
+    blinded: bool = False,
+) -> dict[str, Any]:
+    """Return bounded, sanitized ``@coach`` lessons for injection into ``work_packet.py``.
+
+    * Returns empty when *blinded* is True (never leaks role memory to blinded judges).
+    * Gated strictly on ``rsi_mode == 'active'`` (``'canary_auto'``): returns empty
+      in ``'off'`` and ``'shadow'`` (``'propose_only'``) modes.
+    * Ranks lessons matching *error*/*task* tokens ahead of recency, sanitizes
+      against ASI06 taint, and caps at *max_lessons* (default 3) and *max_chars*
+      (default 450). Never raises.
+    """
+    slug = role_slug(role)
+    empty = {"ok": True, "role": slug, "lessons": [], "text": "", "mode": "off", "skipped": ""}
+    try:
+        if blinded:
+            return {**empty, "skipped": "blinded_worker"}
+        resolved_mode = warden.resolve_rsi_mode(rsi_mode, config=config)
+        empty["mode"] = resolved_mode
+        if resolved_mode != "canary_auto":
+            return {**empty, "skipped": f"rsi_mode_{warden.rsi_tier_of(resolved_mode)}"}
+        raw_lines = [ln for ln in guidance_for(project_root, slug).splitlines() if ln.strip()]
+        sanitized = [_sanitize_lesson_line(ln) for ln in raw_lines]
+        sanitized = [ln for ln in sanitized if ln]
+        if not sanitized:
+            return {**empty, "skipped": "no_lessons"}
+        query_tokens = _tokens(f"{error or ''} {task or ''}")
+        scored: list[tuple[int, int, str]] = []
+        for idx, lesson in enumerate(sanitized):
+            fail_part = lesson.replace(LESSON_MARKER, "", 1).split("=>", 1)[0]
+            score = len(_tokens(fail_part) & query_tokens) if query_tokens else 0
+            # Newer lessons win ties (higher idx).
+            scored.append((score, idx, lesson))
+        scored.sort(key=lambda t: (-t[0], -t[1]))
+        limit_n = max(1, min(10, int(max_lessons or 3)))
+        limit_c = max(60, min(2000, int(max_chars or 450)))
+        selected: list[str] = []
+        out_lines: list[str] = []
+        used = 0
+        for _score, _idx, lesson in scored:
+            if len(selected) >= limit_n:
+                break
+            bullet = f"- {lesson}"
+            if len(bullet) > limit_c:
+                bullet = bullet[: limit_c - 1].rstrip() + "…"
+            extra = len(bullet) + (1 if out_lines else 0)
+            if used + extra > limit_c:
+                if not out_lines:
+                    out_lines.append(bullet[: limit_c - 1].rstrip() + "…")
+                    selected.append(lesson)
+                break
+            out_lines.append(bullet)
+            selected.append(lesson)
+            used += extra
+        return {
+            "ok": True,
+            "role": slug,
+            "lessons": selected,
+            "text": "\n".join(out_lines),
+            "mode": resolved_mode,
+            "skipped": "",
+        }
+    except Exception as exc:  # pragma: no cover - fail-safe
+        return {**empty, "ok": False, "skipped": f"error:{exc}"}
 
 
 def propose(event: Mapping[str, Any] | None, project_root: Any = None, **kwargs: Any) -> dict[str, Any] | None:

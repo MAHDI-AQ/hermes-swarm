@@ -310,7 +310,7 @@ def test_import_pack_quarantines_tools_and_refuses_malicious_pack(env, tmp_path)
     res = packs.import_pack(good_path, project_root=project)
     assert res["ok"] is True, res
     assert res["trust_origin"] == "verified_local_tool"
-    sdir = project / ".swarm"
+    sdir = Path(res["swarm_dir"])
     assert (sdir / "tools" / "helper.py").is_file()
     assert res["tools_quarantined"] == ["tools/helper.py"]
     assert res["manifest"]["kind"] == "swarmpack_permission_manifest"
@@ -330,18 +330,20 @@ def test_import_pack_quarantines_tools_and_refuses_malicious_pack(env, tmp_path)
     untrusted = packs.import_pack(good_path, project_root=project2, trust_origin="untrusted_external")
     assert untrusted["ok"] is True and untrusted["trust_origin"] == "untrusted_external"
     assert "PINNED.md" in untrusted["blocked_files"]
-    pinned2 = project2 / ".swarm" / "PINNED.md"
+    sdir2 = Path(untrusted["swarm_dir"])
+    pinned2 = sdir2 / "PINNED.md"
     assert (not pinned2.exists()) or "Be concise." not in pinned2.read_text(encoding="utf-8")
-    assert (project2 / ".swarm" / "wiki" / "MAP.md").is_file()
-    assert "<untrusted_external_fact>" in (project2 / ".swarm" / "wiki" / "MAP.md").read_text(encoding="utf-8")
+    assert (sdir2 / "wiki" / "MAP.md").is_file()
+    assert "<untrusted_external_fact>" in (sdir2 / "wiki" / "MAP.md").read_text(encoding="utf-8")
 
     project3 = tmp_path / "proj3"
     project3.mkdir()
     signed = packs.import_pack(
         good_path, project_root=project3, trust_origin="untrusted_external", human_diff_signoff=True
     )
-    assert signed["ok"] is True and (project3 / ".swarm" / "PINNED.md").is_file()
-    pinned_txt = (project3 / ".swarm" / "PINNED.md").read_text(encoding="utf-8")
+    sdir3 = Path(signed["swarm_dir"])
+    assert signed["ok"] is True and (sdir3 / "PINNED.md").is_file()
+    pinned_txt = (sdir3 / "PINNED.md").read_text(encoding="utf-8")
     assert "<untrusted_external_fact>" in pinned_txt and "trust_origin: untrusted_external" in pinned_txt
 
     # Malicious pack is refused before any file lands, with a quarantine report.

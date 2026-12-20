@@ -94,10 +94,14 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
             "and edge case without padding."
         )
     else:
+        check_phrase = (
+            f"run `{_flat(acceptance_cmd, 120)}` in consolidated passes"
+            if acceptance_cmd
+            else "run the project's test/verification checks in consolidated passes"
+        )
         lines.append(
             "- Craft: write coherent files in batches (whole modules, not micro-patches); write proportional, "
-            "high-signal tests covering every explicit requirement and edge case without padding; run pytest "
-            "in consolidated passes."
+            f"high-signal tests covering every explicit requirement and edge case without padding; {check_phrase}."
         )
     ev_part = ", evidence=[...]" if (acceptance_cmd or requires_evidence) and not non_code_scope else ""
     files_part = "" if non_code_scope else ", files=[...]"

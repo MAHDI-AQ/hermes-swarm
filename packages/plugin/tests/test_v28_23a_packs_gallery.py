@@ -534,7 +534,7 @@ def test_pack_import_command_surface_imports_gallery_pack(gallery_env, monkeypat
     out = commands._pack_text(None, "sess-gallery-283", f"import {src_path}")
     assert "Swarm pack imported" in out, out
     assert "strict-tdd-engineering" in out, out
-    matches = list(home.glob("plugin-data/hermes-swarm/spaces/**/workflows/strict-tdd.yaml"))
+    matches = list(home.glob("swarm-spaces/**/workflows/strict-tdd.yaml"))
     assert matches, "import command did not land the workflow in the resolved Topic Space"
     assert (matches[0].parent.parent / "rubrics" / "anti-slop.md").is_file()
 

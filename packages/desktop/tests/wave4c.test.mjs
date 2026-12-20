@@ -296,7 +296,9 @@ const makeCtx = (locale, opts = {}) => {
       get: (key, fallback) =>
         key === 'ui.v3'
           ? { expanded: { 'stored-viewer': true }, scopeId: {}, tab: { 'stored-viewer': opts.tab || 'overview' } }
-          : fallback,
+          : key === 'hsw:uiPlacement'
+            ? 'composer'
+            : fallback,
       set: () => {}
     }
   }
@@ -304,6 +306,28 @@ const makeCtx = (locale, opts = {}) => {
 }
 
 globalThis.__W4C_STATE = stateFixture()
+// First verify default 'sidecar' placement renders the companion pill in composer.top when sidecar isn't mounted.
+const sidecarDefaultCtx = {
+  ...makeCtx('en').ctx,
+  storage: {
+    get: (key, fallback) =>
+      key === 'ui.v3'
+        ? { expanded: { 'stored-viewer': true }, scopeId: {}, tab: { 'stored-viewer': 'overview' } }
+        : fallback,
+    set: () => {}
+  }
+}
+const sidecarDefaultReg = []
+sidecarDefaultCtx.register = c => { sidecarDefaultReg.push(c); return () => {} }
+sidecarDefaultCtx.registerMany = cs => { sidecarDefaultReg.push(...cs); return () => {} }
+mod.default.register(sidecarDefaultCtx)
+const sidecarDefaultRender = renderToStaticMarkup(h(sidecarDefaultReg.find(c => c.area === 'composer.top').render, { ctx: sidecarDefaultCtx }))
+check(
+  'Pillar 5 default sidecar placement opens right pane and hides duplicate composer.top surface',
+  sidecarDefaultReg.some(c => c.area === 'panes') && sidecarDefaultRender === '',
+  JSON.stringify({ panes: sidecarDefaultReg.filter(c => c.area === 'panes').length, top: sidecarDefaultRender.slice(0, 80) })
+)
+
 const arRun = makeCtx('ar')
 mod.default.register(arRun.ctx)
 const arRender = renderToStaticMarkup(h(arRun.registered.find(c => c.area === 'composer.top').render, { ctx: arRun.ctx }))

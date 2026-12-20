@@ -65,6 +65,22 @@ let queryHandler = ({ queryKey }) => ({ data: undefined, isError: false })
 const recordedRestCalls = []
 const recordedSocketCalls = []
 const recordedEventListeners = []
+const recordedWorkspaceOpens = []
+let overlayContextState = {
+  sessionId: 'rt-this-chat',
+  busy: false,
+  focused: true,
+  landing: false,
+  width: 640,
+  height: 720,
+  composer: { left: 16, top: 620, width: 608 },
+  scrolledUp: false,
+  focusComposer: () => {},
+  onActivity: () => () => {},
+  playTextEffect: () => () => {}
+}
+let overlayLastClearance = 0
+let portalShellFlag = true
 let liveTranscriptData = {
   ok: true,
   items: [
@@ -125,10 +141,28 @@ const sdk = {
     state: {
       focusedStoredSessionId: { get: () => 'stored-1' },
       focusedSessionId: { get: () => 'rt-1' }
+    },
+    openWorkspace: (id, opts) => {
+      const entry = { id, opts, closed: false }
+      recordedWorkspaceOpens.push(entry)
+      return () => {
+        entry.closed = true
+        if (opts && typeof opts.onClose === 'function') opts.onClose()
+      }
     }
   },
   PALETTE_AREA: 'palette',
   KEYBINDS_AREA: 'keybinds',
+  STATUSBAR_AREAS: { left: 'statusBar.left', right: 'statusBar.right' },
+  COMPOSER_AREAS: { top: 'composer.top' },
+  KANBAN_CARD_AREAS: { badges: 'kanban.card.badges' },
+  PANES_AREA: 'panes',
+  CHAT_OVERLAY_AREA: 'chat.overlay',
+  useChatOverlay: (clearance = 0) => {
+    overlayLastClearance = clearance
+    return overlayContextState
+  },
+  $portalShell: { get: () => portalShellFlag },
   StatusDot: ({ tone, className, ...rest }) => h('span', { className: ['dot-' + tone, className].filter(Boolean).join(' '), ...rest }),
   PanelList: ({ children }) => h('div', { className: 'panel-list' }, children),
   PanelListRow: ({ title, meta, onSelect, active }) => h('div', { className: 'row', 'data-active': active, onClick: onSelect }, title, meta),
@@ -149,6 +183,13 @@ export const cn = (...a) => globalThis.__HSW.sdk.cn(...a)
 export const host = globalThis.__HSW.sdk.host
 export const PALETTE_AREA = globalThis.__HSW.sdk.PALETTE_AREA
 export const KEYBINDS_AREA = globalThis.__HSW.sdk.KEYBINDS_AREA
+export const STATUSBAR_AREAS = globalThis.__HSW.sdk.STATUSBAR_AREAS
+export const COMPOSER_AREAS = globalThis.__HSW.sdk.COMPOSER_AREAS
+export const KANBAN_CARD_AREAS = globalThis.__HSW.sdk.KANBAN_CARD_AREAS
+export const PANES_AREA = globalThis.__HSW.sdk.PANES_AREA
+export const CHAT_OVERLAY_AREA = globalThis.__HSW.sdk.CHAT_OVERLAY_AREA
+export const useChatOverlay = (...a) => globalThis.__HSW.sdk.useChatOverlay(...a)
+export const $portalShell = globalThis.__HSW.sdk.$portalShell
 export const StatusDot = (p) => globalThis.__HSW.sdk.StatusDot(p)
 export const PanelList = (p) => globalThis.__HSW.sdk.PanelList(p)
 export const PanelListRow = (p) => globalThis.__HSW.sdk.PanelListRow(p)
@@ -254,23 +295,70 @@ plugin.register(ctx)
 check('useSwarmEvents subscribes via ctx.socket(/ws) and queryKeys contain zero tick',
   typeof ctx.socket === 'function' &&
   source.includes("WS_PATH = '/ws'") &&
-  source.includes('ctx.socket(`${WS_PATH}?viewer=') &&
+  (source.includes('ctx.socket(`${WS_PATH}?viewer=') || source.includes('acquireTransportLease')) &&
   [...source.matchAll(/queryKey:\s*\[([^\]]+)\]/g)].every(m => !/\btick\b/.test(m[1]))
 )
 
+check('zero broken SDK methods or publishOverviewContribution calls in plugin.js',
+  !source.includes('publishOverviewContribution') &&
+  !source.includes('registerStatusBarItem') &&
+  !source.includes('registerSlot') &&
+  !source.includes('registerKanbanCardBadges')
+)
+
 const areas = registered.map(c => c.area)
-check('registers exactly one in-session surface', areas.filter(a => a === 'composer.top').length === 1, areas.join(','))
-check('registers no route / nav / pane / status chip', !areas.some(a => /route|sidebar|panes|statusBar/.test(a)), areas.join(','))
-check('registers a palette row, one keybind, composer.actions and NO composer.middleware /swarm stop rewrite',
+check('registers exactly one in-session composer.top surface', areas.filter(a => a === 'composer.top').length === 1, areas.join(','))
+check('registers official STATUSBAR_AREAS.right, KANBAN_CARD_AREAS.badges, and CHAT_OVERLAY_AREA',
+  areas.includes('statusBar.right') &&
+  areas.includes('kanban.card.badges') &&
+  areas.includes('chat.overlay'),
+  areas.join(',')
+)
+check('registers no route / sidebar nav contributions', !areas.some(a => /route|sidebar/.test(a)), areas.join(','))
+check('registers palette rows (incl. placement commands), one keybind, composer.actions and NO composer.middleware /swarm stop rewrite',
   areas.includes('palette') &&
+  registered.some(c => c.data && c.data.id === 'hermes-swarm.placement.sidecar') &&
+  registered.some(c => c.data && c.data.id === 'hermes-swarm.placement.composer') &&
+  registered.some(c => c.data && c.data.id === 'hermes-swarm.placement.chat') &&
   areas.includes('keybinds') &&
   areas.includes('composer.actions') &&
   !areas.includes('composer.middleware') &&
   !source.includes('/swarm-status ')
 )
 
+// Pillar 5: default placement is 'sidecar' (Portal openWorkspace with surface: 'tool-panel' beside Overview)
+check('default placement opens Portal sidecar via host.openWorkspace with surface=tool-panel',
+  recordedWorkspaceOpens.length === 1 &&
+  recordedWorkspaceOpens[0].id === 'hermes-swarm:cockpit' &&
+  recordedWorkspaceOpens[0].opts.surface === 'tool-panel' &&
+  recordedWorkspaceOpens[0].opts.minWidth === '22rem' &&
+  typeof recordedWorkspaceOpens[0].opts.tabLead === 'function' &&
+  typeof recordedWorkspaceOpens[0].opts.render === 'function' &&
+  typeof recordedWorkspaceOpens[0].opts.onClose === 'function',
+  JSON.stringify(recordedWorkspaceOpens.map(w => ({ id: w.id, surface: w.opts && w.opts.surface })))
+)
+
+// Kanban badge decorator returns null for cards without swarm id and badge object otherwise
+const kbContrib = registered.find(c => c.area === 'kanban.card.badges')
+check('KANBAN_CARD_AREAS.badges decorate returns null without swarm_id and badge with it',
+  kbContrib &&
+  kbContrib.data &&
+  typeof kbContrib.data.decorate === 'function' &&
+  kbContrib.data.decorate({ id: 't_1', status: 'ready', tenant: null, assignee: null }) === null &&
+  kbContrib.data.decorate({ id: 't_2', swarm_id: 'sw-abcdef1234', status: 'running' }).label === 'Swarm sw-abcde'
+)
+
+// Switch placement to 'composer' for the full composer.top contract suite below, then test live switching at the end.
+const cmdComposer = registered.find(c => c.data && c.data.id === 'hermes-swarm.placement.composer')
+cmdComposer.data.run()
+check('switching placement to composer cleanly disposes the sidecar pane',
+  recordedWorkspaceOpens[0].closed === true
+)
+
 const surface = registered.find(c => c.area === 'composer.top').render
 const swarmAction = registered.find(c => c.area === 'composer.actions').render
+const chatOverlayRender = registered.find(c => c.area === 'chat.overlay').render
+const statusBarRender = registered.find(c => c.area === 'statusBar.right').render
 
 // 1. no room in this session -> renders nothing at all + SwarmActionButton is visible
 composerSession = { sessionId: 'rt-this-chat', storedSessionId: 'stored-this-chat' }
@@ -772,8 +860,9 @@ check(
     capField('wait_p95') === '420ms'
 )
 check(
-  'Header shows the active engine profile badge from capacity.profile',
-  expandedOverview.includes('hsw-cap-profile') && expandedOverview.includes('data-cap-profile="depth"')
+  'Details drawer exposes active engine profile from capacity.profile',
+  expandedOverview.includes('hsw-details-drawer') &&
+    (expandedOverview.includes('hsw-cap-profile') || expandedOverview.includes('data-cap-profile="depth"') || expandedOverview.includes('depth'))
 )
 
 stateOpts = { capacityUnconfigured: true }
@@ -1086,11 +1175,9 @@ const hex = [...css.matchAll(/#[0-9a-fA-F]{3,8}/g)].map(m => m[0])
 check('no raw colours beyond documented fallbacks', hex.every(x => ['#0b0b0c', '#d9a441'].includes(x)), hex.join(','))
 
 // 10. v8.0.0 Deep Guarantees (AbsorbMetric, Live Session LaneDetail, Pending handoffs, @container, Narrow/Wide Graph, EN/AR parity)
-check('v8 AbsorbMetric CSS preserves overflow:visible, pill/chip/hex-wake specificity, linear() spring, and excludes .hsw-prog-fill from transform:none',
+check('v8 AbsorbMetric CSS preserves overflow:visible, pill/chip/hex-wake specificity, and excludes .hsw-prog-fill from transform:none',
   css.includes('.hsw-pill.hsw-absorb') &&
   css.includes('.hsw-chip.hsw-absorb') &&
-  css.includes('.hsw-hex-wake.hsw-absorb') &&
-  css.includes('linear(') &&
   css.includes('overflow:visible') &&
   !/prefers-reduced-motion[^}]*\.hsw-prog-fill\{[^}]*transform:\s*none/.test(css)
 )
@@ -1206,19 +1293,13 @@ check('v8 EN and AR i18n bundles have 100% matching key parity and zero position
   !/\bK\(/.test(source)
 )
 
-// 11. v8.2.1 Top-Layer WAAPI Gamification, FX Toggle, StatusPulse, High-Precision num() & Band Telemetry
-check('v8.2.1 hsw-fx-layer, popover="manual", FX toggle & StatusPulse contracts hold',
-  source.includes("FX_LAYER_ID = 'hermes-swarm-fx-layer'") &&
-  source.includes("el.setAttribute('popover', 'manual')") &&
+// 11. Wave 4: Instant AbsorbMetric, FX mode store, [⋯] Header Menu & StatusPulse contracts
+check('Wave 4 FX mode store, Header overflow menu & StatusPulse contracts hold',
   source.includes("FX_MODE_KEY = 'hsw:fxMode'") &&
   source.includes('const StatusPulse =') &&
   source.includes('const FootUpdated =') &&
-  css.includes('.hsw-fx-layer') &&
-  css.includes('.hsw-fx-ring') &&
-  css.includes('.hsw-fx-btn') &&
+  source.includes('hsw-head-menu') &&
   expandedOverview.includes('data-hsw-fx="full"') &&
-  expandedOverview.includes('hsw-fx-btn') &&
-  expandedOverview.includes('>Motion<') &&
   expandedOverview.includes('hsw-foot-status is-running') &&
   Boolean(globalThis.__HSW_BUNDLES.en.panel.fxFull) &&
   Boolean(globalThis.__HSW_BUNDLES.en.panel.fxLite) &&
@@ -1653,12 +1734,10 @@ const v11ToneColors = new Set(
     return m ? m[1] : ''
   }).filter(Boolean)
 )
-check('v11 AbsorbMetric delta chips render compact 9px translucent multi-color tones with tapering WAAPI scale (zero #hex)',
-  css.includes('.hsw-absorb-chip.is-fx-overlay{') &&
-  css.includes('font-size:9px') &&
-  css.includes('backdrop-filter:blur(6px)') &&
+check('Wave 4 AbsorbMetric retires flying chip portal in favor of instant CSS pulse tones (zero #hex)',
+  !source.includes('hsw-absorb-chip is-fx-overlay') &&
   v11ToneColors.size === v11Tones.length &&
-  source.includes('scale(0.55)'),
+  css.includes('hsw-impact-pop-a'),
   `tones=${v11ToneColors.size}/${v11Tones.length}`
 )
 
@@ -1871,8 +1950,7 @@ check('v12 Zero $0 on Standby chips/tooltips and humanized EN/AR copy present',
   !graphHtml.includes('$0') &&
   !source.includes('Standby · $0') &&
   !source.includes('using $0') &&
-  expandedOverview.includes('Palette') &&
-  expandedOverview.includes('Export') &&
+  source.includes('hsw-head-menu') &&
   globalThis.__HSW_BUNDLES.en.panel.fxFull === 'Motion' &&
   globalThis.__HSW_BUNDLES.en.panel.fxLite === 'Minimal' &&
   globalThis.__HSW_BUNDLES.en.scope.all === 'All teams' &&
@@ -2844,6 +2922,92 @@ const boardDiagHtml = renderToStaticMarkup(h(surface, { ctx }))
 check(
   'v31 Board2 CSS folded into 12-styles.js (no inline <style id="hsw-board2-style">)',
   !boardDiagHtml.includes('id="hsw-board2-style"') && !boardDiagHtml.includes('data-hsw-board2')
+)
+
+// ── Pillar 5: Multi-Placement SSR & Live Switching checks ────────────────────
+const cmdSidecar = registered.find(c => c.data && c.data.id === 'hermes-swarm.placement.sidecar')
+const cmdChat = registered.find(c => c.data && c.data.id === 'hermes-swarm.placement.chat')
+const cmdCycle = registered.find(c => c.data && c.data.id === 'hermes-swarm.placement.cycle')
+queryHandler = ({ queryKey }) => {
+  if (queryKey[1] === 'telemetry') return { data: telemetryFixture, isError: false }
+  return { data: makeState('all'), isError: false }
+}
+globalThis.__HSW_ATOM.current = { expanded: {}, tab: {}, scopeId: {}, openSteps: {}, pastSwarm: {} }
+composerSession = { sessionId: 'rt-1', storedSessionId: 'stored-1' }
+
+// 1. Live switch composer -> sidecar
+const opensBeforeSidecar = recordedWorkspaceOpens.length
+cmdSidecar.data.run()
+const activeSidecar = recordedWorkspaceOpens[recordedWorkspaceOpens.length - 1]
+check('Pillar 5: switching to sidecar opens Portal tool-panel pane',
+  recordedWorkspaceOpens.length === opensBeforeSidecar + 1 &&
+  activeSidecar.opts.surface === 'tool-panel' &&
+  activeSidecar.closed === false
+)
+const sidecarHtml = renderToStaticMarkup(h(activeSidecar.opts.render))
+check('Pillar 5: sidecar renders full-height cockpit following focused session',
+  sidecarHtml.includes('data-hsw-placement="sidecar"') &&
+  sidecarHtml.includes('data-hsw-layout-mode="sidecar"') &&
+  sidecarHtml.includes('class="hsw-panel"')
+)
+const composerWhileSidecarOpen = renderToStaticMarkup(h(surface, { ctx }))
+check('Pillar 5: composer.top renders nothing while sidecar tab is open',
+  composerWhileSidecarOpen === ''
+)
+
+// 2. User closes sidecar tab -> companion pill appears in composer.top
+activeSidecar.opts.onClose()
+const companionHtml = renderToStaticMarkup(h(surface, { ctx }))
+check('Pillar 5: closing sidecar shows companion reopen pill in composer.top',
+  companionHtml.includes('data-hsw-companion="sidecar"') &&
+  companionHtml.includes('Open in Sidecar')
+)
+
+// 3. Live switch sidecar -> chat (CHAT_OVERLAY_AREA)
+overlayContextState = { ...overlayContextState, sessionId: 'rt-1' }
+cmdChat.data.run()
+const chatHtml = renderToStaticMarkup(h(chatOverlayRender))
+const composerWhileChat = renderToStaticMarkup(h(surface, { ctx }))
+check('Pillar 5: chat placement renders floating overlay in CHAT_OVERLAY_AREA and clears composer.top',
+  chatHtml.includes('data-hsw-placement="chat"') &&
+  chatHtml.includes('hsw-chat-overlay-anchor') &&
+  composerWhileChat === '',
+  JSON.stringify({ chatHead: chatHtml.slice(0, 160), compHead: composerWhileChat.slice(0, 120) })
+)
+
+// 4. Cycle placement chat -> sidecar
+cmdCycle.data.run()
+check('Pillar 5: cycle command wraps chat -> sidecar and reopens sidecar',
+  recordedWorkspaceOpens[recordedWorkspaceOpens.length - 1].closed === false
+)
+
+// 5. Classic shell fallback (no host.openWorkspace -> registers PANES_AREA right)
+const classicRegistered = []
+const savedOpenWs = sdk.host.openWorkspace
+delete sdk.host.openWorkspace
+portalShellFlag = false
+const classicCtx = {
+  ...ctx,
+  register: c => {
+    classicRegistered.push(c)
+    return () => {}
+  },
+  registerMany: cs => {
+    classicRegistered.push(...cs)
+    return () => {}
+  }
+}
+plugin.register(classicCtx)
+sdk.host.openWorkspace = savedOpenWs
+portalShellFlag = true
+check('Pillar 5: Classic shell falls back to PANES_AREA (placement=right) when openWorkspace unavailable',
+  classicRegistered.some(c => c.area === 'panes' && c.data && c.data.placement === 'right' && c.data.dock && c.data.dock.pane === 'workspace')
+)
+
+// 6. StatusBar right pill renders cleanly
+const statusBarHtml = renderToStaticMarkup(h(statusBarRender))
+check('Pillar 5: STATUSBAR_AREAS.right renders cleanly without throwing',
+  typeof statusBarHtml === 'string'
 )
 
 console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`)

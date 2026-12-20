@@ -270,15 +270,12 @@ def test_launch_prints_progressive_phase_lines(tmp_path):
     out = commands._launch_swarm(ctx, "add a settings page with tests", inject_key="k1", owner_id="s1")
     assert "launch queued" in out.lower(), out
     lines = out.splitlines()
-    assert lines[0].startswith("hermes-swarm: swarm launch queued — Primary is deciding topology"), out
+    assert lines[0] == "hermes-swarm: swarm launch queued", out
     joined = "\n".join(lines)
     for expected in (
-        "✓ Goal understood",
-        "✓ Workspace facts",
-        "files",
-        "● Delivered to Primary",
-        "hive_scope(action='launch'",
-        "/swarm status",
+        "✓ Goal —",
+        "✓ Workspace —",
+        "● Handed to Primary",
     ):
         assert expected in joined, f"missing {expected!r}:\n{out}"
     # Primary receives the goal + factual workspace snapshot and initiates the structured launch.

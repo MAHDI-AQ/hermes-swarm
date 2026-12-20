@@ -184,6 +184,9 @@ def _validate_for_write(
             raise LedgerIntegrityError(
                 f"refusing to rewrite requirement for {item_id}: requirement text is immutable"
             )
+        if prev is None and layout.is_placeholder_text(requirement):
+            raise LedgerError(f"refusing placeholder requirement for {item_id}: {requirement!r}")
+        prev_v = prev.get("verified_by") if prev is not None else None
         norm = _normalize_item(raw, existing=prev, now=stamp)
         was_pass = bool(prev.get("passes")) if prev is not None else False
         now_pass = bool(norm.get("passes"))
@@ -191,9 +194,19 @@ def _validate_for_write(
             raise LedgerIntegrityError(
                 f"refusing to reset verified item {item_id} (passes true -> false)"
             )
-        if now_pass and not was_pass and not norm.get("verified_by"):
+        if now_pass and not was_pass:
+            v_by = norm.get("verified_by")
+            if not v_by:
+                raise LedgerIntegrityError(
+                    f"refusing to mark {item_id} passes=true without a non-empty 'verified_by'"
+                )
+            if layout.is_placeholder_text(v_by):
+                raise LedgerIntegrityError(
+                    f"refusing to mark {item_id} passes=true with placeholder verified_by: {v_by!r}"
+                )
+        elif now_pass and norm.get("verified_by") != _opt_str(prev_v) and layout.is_placeholder_text(norm.get("verified_by")):
             raise LedgerIntegrityError(
-                f"refusing to mark {item_id} passes=true without a non-empty 'verified_by'"
+                f"refusing placeholder verified_by for {item_id}: {norm.get('verified_by')!r}"
             )
         incoming_by_id[item_id] = norm
         normalized.append(norm)
@@ -244,6 +257,8 @@ def upsert_ledger_items(target: str | os.PathLike[str], items: Any) -> list[dict
                 requirement = raw.get("requirement")
                 if not isinstance(requirement, str) or not requirement.strip():
                     raise LedgerError(f"new ledger item {item_id} requires a non-empty 'requirement'")
+                if layout.is_placeholder_text(requirement):
+                    raise LedgerError(f"refusing placeholder requirement for {item_id}: {requirement!r}")
                 merged = dict(raw)
                 merged["id"] = item_id
                 merged.setdefault("domain", "")
@@ -254,6 +269,10 @@ def upsert_ledger_items(target: str | os.PathLike[str], items: Any) -> list[dict
                 if merged["passes"] and not merged["verified_by"]:
                     raise LedgerIntegrityError(
                         f"refusing to add {item_id} with passes=true without a non-empty 'verified_by'"
+                    )
+                if merged["passes"] and layout.is_placeholder_text(merged["verified_by"]):
+                    raise LedgerIntegrityError(
+                        f"refusing to add {item_id} with placeholder verified_by: {merged['verified_by']!r}"
                     )
                 by_id[item_id] = _normalize_item(merged, existing=None, now=now)
                 continue
@@ -310,8 +329,8 @@ def flip_ledger_items(
         ids = [str(i) for i in (item_ids or [])]
     ids = [i.strip() for i in ids if str(i or "").strip()]
     verifier = str(verified_by or "").strip()
-    if passes and not verifier:
-        raise LedgerError("flipping passes=true requires a non-empty verified_by")
+    if passes and (not verifier or layout.is_placeholder_text(verifier)):
+        raise LedgerError("flipping passes=true requires a non-empty, non-placeholder verified_by")
     path = ledger_path(target)
     with layout.file_lock(path):
         existing = _read_unlocked(path)
@@ -394,3 +413,265 @@ def pending_items(target: str | os.PathLike[str], *, domain: str | None = None) 
 # Keep a tiny helper exported for callers that only need the resolved file path.
 def ledger_file(brain_dir_or_project: str | os.PathLike[str]) -> Path:
     return ledger_path(brain_dir_or_project)
+
+
+def upsert(target: str | os.PathLike[str], items: Any) -> list[dict[str, Any]]:
+    """Ergonomic alias for :func:`upsert_ledger_items`."""
+    return upsert_ledger_items(target, items)
+
+
+def flip(
+    target: str | os.PathLike[str],
+    item_ids: Any,
+    *,
+    verified_by: str = "",
+    evidence_ref: str | None = None,
+    passes: bool = True,
+    strict: bool = True,
+) -> list[dict[str, Any]]:
+    """Ergonomic alias for :func:`flip_ledger_items`."""
+    return flip_ledger_items(
+        target,
+        item_ids,
+        verified_by=verified_by,
+        evidence_ref=evidence_ref,
+        passes=passes,
+        strict=strict,
+    )
+
+
+def _step_ledger_id(scope_id: str, step_id: Any) -> str:
+    sid = layout.scope_segment(scope_id) if not layout.is_invalid_scope_id(scope_id) else "scope"
+    st = layout.step_slug(step_id)
+    return f"{sid}:{st}"
+
+
+def _extract_step_requirement(step: dict[str, Any]) -> tuple[str, str, str]:
+    """Return ``(requirement, acceptance_check, domain)`` from a step dict (empty if placeholder)."""
+    pkt = step.get("work_packet") if isinstance(step.get("work_packet"), dict) else {}
+    raw_pkt = step.get("work_packet_json")
+    if not pkt and isinstance(raw_pkt, str) and raw_pkt.strip().startswith("{"):
+        try:
+            import json
+
+            parsed = json.loads(raw_pkt)
+            if isinstance(parsed, dict):
+                pkt = parsed
+        except ValueError:
+            pkt = {}
+    req = ""
+    for candidate in (
+        step.get("requirement"),
+        pkt.get("requirement"),
+        step.get("objective"),
+        pkt.get("objective"),
+        step.get("title"),
+        step.get("name"),
+        pkt.get("lane_key"),
+    ):
+        text = str(candidate or "").strip()
+        if text and not layout.is_placeholder_text(text):
+            req = text
+            break
+    acc = ""
+    for candidate in (
+        step.get("acceptance_check"),
+        pkt.get("acceptance_check"),
+        pkt.get("verify_cmd"),
+        step.get("verify_cmd"),
+    ):
+        text = str(candidate or "").strip()
+        if text and not layout.is_placeholder_text(text):
+            acc = text
+            break
+    dom = ""
+    for candidate in (
+        step.get("domain"),
+        pkt.get("domain"),
+        step.get("workstream"),
+        pkt.get("workstream"),
+    ):
+        text = str(candidate or "").strip()
+        if text and not layout.is_placeholder_text(text):
+            dom = layout.domain_slug(text)
+            break
+    return req, acc, dom
+
+
+def record_scope_plan(
+    target: str | os.PathLike[str],
+    *,
+    scope_id: Any,
+    steps: Iterable[dict[str, Any]] | None = None,
+    goal: str = "",
+    domain: str = "",
+    requirements: Iterable[dict[str, Any] | str] | None = None,
+) -> dict[str, Any]:
+    """Upsert real, non-placeholder ledger requirements from scope/step facts (zero stubs)."""
+    sid = str(scope_id or "").strip()
+    if layout.is_invalid_scope_id(sid):
+        return {"ok": False, "error": f"invalid scope_id: {sid!r}", "upserted": [], "skipped": 0}
+    dom_default = layout.domain_slug(domain) if domain and not layout.is_placeholder_text(domain) else ""
+    existing_by_id = {str(it.get("id")): it for it in read_ledger(target)}
+    to_upsert: list[dict[str, Any]] = []
+    skipped = 0
+    for idx, raw in enumerate(requirements or [], start=1):
+        if isinstance(raw, dict):
+            item_id = str(raw.get("id") or "").strip() or f"{_step_ledger_id(sid, f'req-{idx}')}"
+            req = str(raw.get("requirement") or raw.get("objective") or "").strip()
+            if not req or layout.is_placeholder_text(req):
+                skipped += 1
+                continue
+            if item_id in existing_by_id:
+                req = str(existing_by_id[item_id].get("requirement") or req)
+            raw_dom = str(raw.get("domain") or dom_default).strip()
+            dom = layout.domain_slug(raw_dom) if raw_dom and not layout.is_placeholder_text(raw_dom) else ""
+            raw_acc = str(raw.get("acceptance_check") or "").strip()
+            acc = "" if layout.is_placeholder_text(raw_acc) else raw_acc
+            to_upsert.append(
+                {
+                    "id": item_id,
+                    "domain": dom,
+                    "requirement": req,
+                    "acceptance_check": acc,
+                    "passes": False,
+                }
+            )
+        else:
+            req = str(raw or "").strip()
+            if not req or layout.is_placeholder_text(req):
+                skipped += 1
+                continue
+            item_id = f"{_step_ledger_id(sid, f'req-{idx}')}"
+            if item_id in existing_by_id:
+                req = str(existing_by_id[item_id].get("requirement") or req)
+            to_upsert.append(
+                {
+                    "id": item_id,
+                    "domain": dom_default,
+                    "requirement": req,
+                    "acceptance_check": "",
+                    "passes": False,
+                }
+            )
+    for step in steps or []:
+        if not isinstance(step, dict):
+            skipped += 1
+            continue
+        step_id = step.get("step_id")
+        if step_id is None or not str(step_id).strip():
+            skipped += 1
+            continue
+        req, acc, dom = _extract_step_requirement(step)
+        if not req:
+            skipped += 1
+            continue
+        item_id = str(step.get("ledger_id") or "").strip() or _step_ledger_id(sid, step_id)
+        if item_id in existing_by_id:
+            req = str(existing_by_id[item_id].get("requirement") or req)
+        to_upsert.append(
+            {
+                "id": item_id,
+                "domain": dom or dom_default,
+                "requirement": req,
+                "acceptance_check": acc,
+                "passes": False,
+            }
+        )
+    if not to_upsert and goal and not layout.is_placeholder_text(goal):
+        item_id = _step_ledger_id(sid, "goal")
+        req_txt = str(existing_by_id[item_id].get("requirement") or goal.strip()) if item_id in existing_by_id else goal.strip()
+        to_upsert.append(
+            {
+                "id": item_id,
+                "domain": dom_default,
+                "requirement": req_txt,
+                "acceptance_check": "",
+                "passes": False,
+            }
+        )
+    if not to_upsert:
+        return {"ok": True, "skipped_empty": True, "scope_id": sid, "upserted": [], "skipped": skipped}
+    written = upsert_ledger_items(target, to_upsert)
+    return {
+        "ok": True,
+        "scope_id": sid,
+        "upserted": [it["id"] for it in to_upsert],
+        "skipped": skipped,
+        "total": len(written),
+    }
+
+
+def record_step_verified(
+    target: str | os.PathLike[str],
+    *,
+    scope_id: Any,
+    step_id: Any = None,
+    step: dict[str, Any] | None = None,
+    item_ids: Iterable[str] | None = None,
+    verified_by: str = "",
+    evidence_ref: str | None = None,
+    domain: str = "",
+) -> dict[str, Any]:
+    """Record a verified step transition (``upsert`` if needed, then ``flip`` with verifier)."""
+    sid = str(scope_id or "").strip()
+    if layout.is_invalid_scope_id(sid):
+        return {"ok": False, "error": f"invalid scope_id: {sid!r}", "flipped": []}
+    verifier = str(verified_by or "").strip()
+    if not verifier or layout.is_placeholder_text(verifier):
+        return {"ok": False, "error": "verified_by must be non-empty and non-placeholder", "flipped": []}
+    ev_clean = _opt_str(evidence_ref)
+    if ev_clean and layout.is_placeholder_text(ev_clean):
+        ev_clean = None
+    existing_by_id = {str(it.get("id")): it for it in read_ledger(target)}
+    target_ids: list[str] = []
+    for raw_id in item_ids or []:
+        cid = str(raw_id or "").strip()
+        if cid and cid not in target_ids:
+            target_ids.append(cid)
+    if not target_ids and isinstance(step, dict):
+        lid = str(step.get("ledger_id") or "").strip()
+        if lid:
+            target_ids.append(lid)
+    if not target_ids and step_id is not None and str(step_id).strip():
+        target_ids.append(_step_ledger_id(sid, step_id))
+    if not target_ids:
+        return {"ok": False, "error": "no ledger item_id or step_id provided", "flipped": []}
+
+    upserted: list[str] = []
+    if isinstance(step, dict):
+        missing_ids = [cid for cid in target_ids if cid not in existing_by_id]
+        if missing_ids:
+            req, acc, step_dom = _extract_step_requirement(step)
+            dom = step_dom or (
+                layout.domain_slug(domain) if domain and not layout.is_placeholder_text(domain) else ""
+            )
+            if req:
+                to_add = [
+                    {
+                        "id": cid,
+                        "domain": dom,
+                        "requirement": req,
+                        "acceptance_check": acc,
+                        "passes": False,
+                    }
+                    for cid in missing_ids
+                ]
+                upsert_ledger_items(target, to_add)
+                upserted = [it["id"] for it in to_add]
+    flipped = flip_ledger_items(
+        target,
+        target_ids,
+        verified_by=verifier,
+        evidence_ref=ev_clean,
+        passes=True,
+        strict=False,
+    )
+    return {
+        "ok": True,
+        "scope_id": sid,
+        "upserted": upserted,
+        "flipped": [it["id"] for it in flipped],
+        "verified_by": verifier,
+        "evidence_ref": ev_clean,
+    }

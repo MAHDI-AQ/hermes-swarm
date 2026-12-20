@@ -157,16 +157,15 @@ def test_two_concurrent_folderless_chats_get_isolated_topic_spaces(home_env):
     assert a["ok"] and b["ok"]
     assert a["kind"] == b["kind"] == "topic"
     assert a["space_path"] != b["space_path"], "folderless chats must never share a Topic Space"
-    spaces_root = home / "plugin-data" / "hermes-swarm" / "spaces"
+    spaces_root = home / "swarm-spaces"
     for rec in (a, b):
         path = Path(rec["space_path"])
         assert path.parent.resolve() == spaces_root.resolve()
         assert (path.name.count("-") >= 2)
         assert (path / "deliverables").is_dir()
         assert (path / "sources").is_dir()
-        for sub in cascade.SWARM_SUBDIRS:
-            assert (path / ".swarm" / sub).is_dir()
-        assert (path / ".swarm" / "project.yaml").is_file()
+        # v0.31 Pillar 1C: .swarm/* subdirs are created lazily on write, not eagerly stamped.
+        assert not (path / ".swarm").exists()
     # Bindings persist in session_lineage.db, one per conversation.
     ba = bus.space_binding_get("conv-alpha-283")
     bb = bus.space_binding_get("conv-beta-283")
@@ -190,9 +189,9 @@ def test_named_space_save_attach_detach_and_commands(home_env):
     topic_path = Path(rec1["space_path"])
     saved = resolver.save_space(conv1, "client-roadmap", topic="Client roadmap")
     assert saved["ok"], saved
-    named_path = home / "plugin-data" / "hermes-swarm" / "spaces" / "client-roadmap"
+    named_path = home / "swarm-spaces" / "client-roadmap"
     assert Path(saved["space_path"]) == named_path
-    assert named_path.is_dir() and (named_path / ".swarm").is_dir()
+    assert named_path.is_dir()
     assert not topic_path.exists(), "promoted Topic Space folder must move into the Named Space"
     binding = bus.space_binding_get(conv1)
     assert binding and binding["kind"] == "named" and binding["pinned"] is True
@@ -213,7 +212,7 @@ def test_named_space_save_attach_detach_and_commands(home_env):
     # /swarm space command surface.
     out_save = commands._space_text(None, "sess-cmd-283", "save cmdspace")
     assert "Named Space saved" in out_save, out_save
-    assert (home / "plugin-data" / "hermes-swarm" / "spaces" / "cmdspace").is_dir()
+    assert (home / "swarm-spaces" / "cmdspace").is_dir()
     out_list = commands._space_text(None, "sess-cmd-283", "list")
     assert "Topic Spaces & Named Spaces" in out_list and "cmdspace" in out_list, out_list
     out_attach = commands._space_text(None, "sess-other-283", "attach cmdspace")
@@ -349,7 +348,7 @@ def test_on_session_delete_purges_unpinned_topic_spaces(home_env):
     named_rec = resolver.resolve_space(cwd=str(default_dir), conversation_id=conv_named, topic="Permanent")
     saved = resolver.save_space(conv_named, "survivor-283")
     assert saved["ok"]
-    named_path = home / "plugin-data" / "hermes-swarm" / "spaces" / "survivor-283"
+    named_path = home / "swarm-spaces" / "survivor-283"
     assert named_path.is_dir()
 
     runtime_state._on_session_delete(session_id="sess-delete-283", conversation_id=conv_ephemeral)
@@ -401,7 +400,7 @@ def test_pack_round_trip_and_excludes_personal_data(home_env):
 
     imported = packs.import_pack(pack_file, project_root=dst)
     assert imported["ok"], imported
-    dst_swarm = dst / ".swarm"
+    dst_swarm = Path(imported["swarm_dir"])
     assert (dst_swarm / "project.yaml").read_text(encoding="utf-8") == (src_swarm / "project.yaml").read_text(encoding="utf-8")
     assert (dst_swarm / "PINNED.md").read_text(encoding="utf-8") == (src_swarm / "PINNED.md").read_text(encoding="utf-8")
     assert (dst_swarm / "roles" / "coder.md").read_text(encoding="utf-8") == "coder role\n"
@@ -431,7 +430,8 @@ def test_pack_round_trip_and_excludes_personal_data(home_env):
     assert "roles/ok.md" in res_bad["files"]
     assert "local.yaml" not in res_bad["files"]
 
-    # Command surface export/import (folderless chat space).
+    # Command surface export/import (folderless chat space — lazy .swarm/ initialized via /swarm init before export).
+    commands._init_text(None, "sess-pack-283", "")
     out = commands._pack_text(None, "sess-pack-283", f"export {home_env['tmp'] / 'cmd.swarm.yaml'}")
     assert "Swarm pack exported" in out, out
     out2 = commands._pack_text(None, "sess-pack-283", f"import {home_env['tmp'] / 'cmd.swarm.yaml'}")

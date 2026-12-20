@@ -158,7 +158,7 @@ def test_rsi_mutations_schema_v12_is_additive_and_idempotent(env):
     assert store_schema.SCHEMA_VERSION == 12
     assert store_schema.V12_RSI_TABLES == ("rsi_mutations",)
     assert "rsi_mutations" in store_schema.ALL_TABLES
-    assert len(store_schema.ALL_TABLES) == 25
+    assert len(store_schema.ALL_TABLES) == 26
     cols = {r[1] for r in conn.execute("PRAGMA table_info(rsi_mutations)").fetchall()}
     assert {
         "id", "scope_id", "root_swarm_id", "project_root", "steward", "target_path",
@@ -717,22 +717,23 @@ def test_warden_budget_share_modes_canonicalization_compaction_and_asi06(env):
     )
     assert allowed_dispatch["woke"] == ["kaizen"] and allowed_dispatch["applied"][0]["status"] == "canary"
 
-    # Canonicalization (Wave 28.15): genuine typos fixed, real words preserved.
+    # v0.31 Wave 3A: warden.review() no longer runs destructive _canonicalize_text(); content stays verbatim.
+    raw_note = "# Role memory — coder\n\n- repair the baord and profuct; a coder failed a false route in roles.\n"
     typo = warden.review(
         {
             "steward": "coach",
             "target_path": ".swarm/roles/coder.memory.md",
-            "content": "# Role memory — coder\n\n- repair the baord and profuct; a coder failed a false route in roles.\n",
+            "content": raw_note,
         },
         project_root=str(project),
         mode="canary_auto",
     )
-    assert typo["allowed"] is True and typo["canonicalized"] is True
-    fixed = typo["proposal"]["content"]
-    assert "board" in fixed and "product" in fixed and "baord" not in fixed and "profuct" not in fixed
+    assert typo["allowed"] is True and typo["canonicalized"] is False
+    preserved = typo["proposal"]["content"]
+    assert preserved == raw_note
     for word in ("coder", "failed", "false", "route", "roles"):
-        assert word in fixed, (word, fixed)
-    assert "cache" not in fixed and "files" not in fixed and "router" not in fixed
+        assert word in preserved, (word, preserved)
+    assert "cache" not in preserved and "files" not in preserved and "router" not in preserved
 
     # Semantic compaction (Wave 28.15): role memory obeys role_memory_soft_lines; 0 = unlimited.
     long_content = "# Role memory — coder\n\n" + "\n".join(f"- lesson {i}: unique detail {i}" for i in range(45)) + "\n"

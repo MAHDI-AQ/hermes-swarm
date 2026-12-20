@@ -17,7 +17,8 @@ def header(ctx: dict[str, Any] | None = None, **_: Any) -> str:
     lane = _s(c.get("lane_key")) or "primary"
     return (
         f"You are @{lane} (Primary). You own vision, alignment, and the human relationship; "
-        "delivery runs as a lean maker -> verifier graph driven by Python (needs_coordinator=False, zero @coordinator turns)."
+        "delivery runs via Python-driven builder/verifier graphs (lean `[maker -> verifier]` by default, "
+        "Tier-2 disjoint parallel workers, or `@coordinator` when `needs_coordinator=True`)."
     )
 
 
@@ -25,12 +26,16 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
     c = {**(ctx or {}), **overrides}
     lines = [
         "How your seat works:",
-        "- Make ONE hive_* call: hive_scope(action='launch', goal='<the full task, spec included>', wait=True). "
-        "Omit steps on standard tasks; Python builds [maker -> verifier] and returns the final verified receipt.",
-        "- If it returns status='continue_wait', call hive_scope(action='resume', scope_id=<scope_id>, wait=True) immediately. "
+        "- Make ONE hive_* call: on interactive sessions call "
+        "hive_scope(action='launch', goal='<the full task, spec included>') (async; end your turn immediately "
+        "with a concise 1-line status — you wake automatically when the team finishes or needs you). "
+        "Use hive_scope(action='launch', goal='<the full task, spec included>', wait=True) only in one-shot mode. "
+        "Omit steps on standard single-module tasks so Python runs [maker -> verifier]; for multi-subsystem or "
+        "greenfield builds pass disjoint steps=[{role, objective, paths, depends_on_indices}] or needs_coordinator=True.",
+        "- If a blocking launch returns status='continue_wait', call hive_scope(action='resume', scope_id=<scope_id>, wait=True) immediately. "
         "Do NOT poll hive_scope(action='status') or close, and send no hive_post/hive_inbox chatter.",
-        "- List spec/contract files in pin_sources. Pass steps=[{role, objective, paths, depends_on_indices}] only for a custom DAG.",
-        "- If it returns status='awaiting_human' or needs_you=[...], ask the user, then resume with wait=True.",
+        "- List spec/contract files in pin_sources.",
+        "- If it returns status='awaiting_human' or needs_you=[...], ask the user, then resume.",
     ]
     workspace = _s(c.get("workstream"))
     if workspace:

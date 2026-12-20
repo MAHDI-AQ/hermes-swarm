@@ -267,7 +267,34 @@ export function normalizeAvatarRole(explicit, roleProfile, name) {
   return 'coder'
 }
 
+const _PERSONA_INPUT_CACHE_CAP = 512
+const _PAL_CACHE_CAP = 256
+const _personaByVariant = new Map()
+const _personaByInput = new Map()
+
+const _lruGet = (map, key) => {
+  if (!map.has(key)) return undefined
+  const val = map.get(key)
+  map.delete(key)
+  map.set(key, val)
+  return val
+}
+
+const _lruSet = (map, key, val, cap) => {
+  if (map.has(key)) map.delete(key)
+  else if (map.size >= cap) {
+    const oldest = map.keys().next().value
+    if (oldest !== undefined) map.delete(oldest)
+  }
+  map.set(key, val)
+  return val
+}
+
 export function getMemberPersona(role = 'coder', memberName = '', sessionId = '') {
+  const inputKey = `${role == null ? '' : String(role)}\u0000${memberName == null ? '' : String(memberName)}\u0000${sessionId == null ? '' : String(sessionId)}`
+  const cachedInput = _lruGet(_personaByInput, inputKey)
+  if (cachedInput) return cachedInput
+
   const norm = normalizeAvatarRole(role)
   const cleanName = String(memberName || '').toLowerCase().replace(/^@+/, '').trim()
   const seedKey = cleanName || String(sessionId || '').trim()
@@ -281,44 +308,50 @@ export function getMemberPersona(role = 'coder', memberName = '', sessionId = ''
     variantId = spec.id
   }
 
-  const skin = SKIN_TONES[spec.skinTone] || SKIN_TONES.porcelain
-  const hair = HAIR_RAMPS[spec.hairRamp] || HAIR_RAMPS.electric_cyan
-  const wardrobe = spec.wardrobe
-  const outfit = rgb(spec.outfitRgb)
-  const outfitHi = hi(spec.outfitRgb, 0.30)
-  const outfitLo = lo(spec.outfitRgb, 0.34)
-  const outfitDeep = lo(spec.outfitRgb, 0.54)
-  const sleeve =
-    wardrobe === 'lab_turtleneck' || wardrobe === 'rolled_vest_shirt'
-      ? WORKSTATION_SURFACE.shirtWhite
-      : wardrobe === 'ops_tech_vest'
-      ? rgb(spec.accentRgb)
-      : wardrobe === 'street_bomber'
-      ? outfitDeep
-      : outfit
-  const cuff =
-    wardrobe === 'lab_turtleneck' || wardrobe === 'rolled_vest_shirt'
-      ? WORKSTATION_SURFACE.shirtShade
-      : wardrobe === 'ops_tech_vest'
-      ? hi(spec.accentRgb, 0.35)
-      : outfitHi
+  let persona = _personaByVariant.get(variantId)
+  if (!persona) {
+    const skin = SKIN_TONES[spec.skinTone] || SKIN_TONES.porcelain
+    const hair = HAIR_RAMPS[spec.hairRamp] || HAIR_RAMPS.electric_cyan
+    const wardrobe = spec.wardrobe
+    const outfit = rgb(spec.outfitRgb)
+    const outfitHi = hi(spec.outfitRgb, 0.30)
+    const outfitLo = lo(spec.outfitRgb, 0.34)
+    const outfitDeep = lo(spec.outfitRgb, 0.54)
+    const sleeve =
+      wardrobe === 'lab_turtleneck' || wardrobe === 'rolled_vest_shirt'
+        ? WORKSTATION_SURFACE.shirtWhite
+        : wardrobe === 'ops_tech_vest'
+        ? rgb(spec.accentRgb)
+        : wardrobe === 'street_bomber'
+        ? outfitDeep
+        : outfit
+    const cuff =
+      wardrobe === 'lab_turtleneck' || wardrobe === 'rolled_vest_shirt'
+        ? WORKSTATION_SURFACE.shirtShade
+        : wardrobe === 'ops_tech_vest'
+        ? hi(spec.accentRgb, 0.35)
+        : outfitHi
 
-  return {
-    role: norm,
-    variantId,
-    hairstyle: spec.hairstyle,
-    hairRamp: spec.hairRamp,
-    wardrobe,
-    accessory: spec.accessory,
-    skinTone: spec.skinTone,
-    faceStyle: spec.faceStyle,
-    skin,
-    hair,
-    wardrobeRamp: { base: outfit, hi: outfitHi, lo: outfitLo, deep: outfitDeep, sleeve, cuff },
-    outfitRgb: spec.outfitRgb,
-    accentRgb: spec.accentRgb,
-    jewelRgb: spec.jewelRgb
+    persona = Object.freeze({
+      role: norm,
+      variantId,
+      hairstyle: spec.hairstyle,
+      hairRamp: spec.hairRamp,
+      wardrobe,
+      accessory: spec.accessory,
+      skinTone: spec.skinTone,
+      faceStyle: spec.faceStyle,
+      skin,
+      hair,
+      wardrobeRamp: Object.freeze({ base: outfit, hi: outfitHi, lo: outfitLo, deep: outfitDeep, sleeve, cuff }),
+      outfitRgb: spec.outfitRgb,
+      accentRgb: spec.accentRgb,
+      jewelRgb: spec.jewelRgb
+    })
+    _personaByVariant.set(variantId, persona)
   }
+
+  return _lruSet(_personaByInput, inputKey, persona, _PERSONA_INPUT_CACHE_CAP)
 }
 
 export function getPersonaMeta(role = 'coder', memberName = '', sessionId = '') {
@@ -342,10 +375,15 @@ export function getAvatarPalette(role = 'coder', memberNameOrPersona = '', sessi
     memberNameOrPersona && typeof memberNameOrPersona === 'object' && memberNameOrPersona.skin && memberNameOrPersona.hair
       ? memberNameOrPersona
       : getMemberPersona(role, typeof memberNameOrPersona === 'string' ? memberNameOrPersona : '', sessionId)
-  const key = persona.variantId || persona.role || 'coder'
-  if (_palCache.has(key)) return _palCache.get(key)
+  const variantKey = persona.variantId || persona.role || 'coder'
+  const isCanonical = _personaByVariant.get(variantKey) === persona
+  const key = isCanonical
+    ? variantKey
+    : `${variantKey}|${(persona.outfitRgb || []).join(',')}|${(persona.accentRgb || []).join(',')}|${(persona.jewelRgb || []).join(',')}|${persona.skin && persona.skin.base}|${persona.hair && persona.hair.base}`
+  const cached = _lruGet(_palCache, key)
+  if (cached) return cached
   const { outfitRgb, accentRgb, jewelRgb, skin, hair, wardrobeRamp } = persona
-  const pal = {
+  const pal = Object.freeze({
     bg: rgb(accentRgb, 0.15),
     bd: rgb(accentRgb, 0.42),
     aura: rgb(accentRgb, 0.30),
@@ -377,9 +415,8 @@ export function getAvatarPalette(role = 'coder', memberNameOrPersona = '', sessi
     tileBot: rgb(mix([11, 13, 24], outfitRgb, 0.16)),
     surface: WORKSTATION_SURFACE,
     ink: CORE_INK
-  }
-  _palCache.set(key, pal)
-  return pal
+  })
+  return _lruSet(_palCache, key, pal, _PAL_CACHE_CAP)
 }
 
 export function resolveIdleVariant(seed = '', role = 'coder', explicit = '') {

@@ -163,7 +163,8 @@ function statusPillDiff(data) {
  */
 function StatusPillBand({ t, data, expanded, onToggle }) {
   const swarmInfo = data.root_swarm || data.swarm || {}
-  const short = swarmInfo.short || ''
+  const fullId = String(swarmInfo.id || swarmInfo.scope_id || swarmInfo.short || '').trim()
+  const short = fullId || swarmInfo.short || ''
   const counts = data.tree_counts || data.counts || {}
   const active = Number(counts.active) || 0
   const total = Number(counts.members) || 0
@@ -270,7 +271,7 @@ function Band({ t, data, telemetry, expanded, onToggle, offline }) {
   const total = Number(counts.members) || 0
   const unread = Number((data.viewer || {}).unread) || 0
   const swarmInfo = data.root_swarm || data.swarm || {}
-  const short = swarmInfo.short || ''
+  const short = String(swarmInfo.id || swarmInfo.scope_id || swarmInfo.short || '').trim()
   const closed = Boolean((data.status || {}).closed)
   const scopeCancelled = isSwarmCancelled(data)
   const needsYou = !closed && Boolean((data.awaiting || {}).needs_you ?? (data.overview || {}).needs_you)
@@ -681,7 +682,10 @@ function DiagnosticsBanner({ t, data }) {
 }
 
 // ── panel chrome & scope selector ──────────────────────────────────────────
-const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = null, onExportBundle = null, onOpenPast = null, dir = 'ltr', locale = 'en', onToggleLocale = null }) {
+const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = null, onExportBundle = null, onOpenPast = null, dir = 'ltr', locale = 'en', onToggleLocale = null, onSetPlacement = null }) {
+  void onOpenPast
+  void locale
+  void onToggleLocale
   const counts = data.counts || {}
   const headerCounts = data.tree_counts || counts
   const closed = Boolean((data.status || {}).closed)
@@ -691,12 +695,44 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
   const swarmInfo = data.root_swarm || data.swarm || {}
   const activeScope = data.active_scope || {}
   const goalTitle = overview.goal_title || splitGoalFallback(overview.goal).title
-  const panelHeading = goalTitle || `${t('panel.title')} ${swarmInfo.short || ''}`.trim()
+  const panelHeading = goalTitle || `${t('panel.title')} ${swarmInfo.id || swarmInfo.short || ''}`.trim()
   const activeMembers = Number(headerCounts.active) || 0
-  const capacity = capacityModel(data)
   const fxMode = useFxMode()
   const isLite = fxMode === 'lite'
   const transport = useSyncExternalStore($transport.subscribe, $transport.get, $transport.get)
+  const placement = useUiPlacement()
+  const [menuOpen, setMenuOpen] = useState(false)
+  const menuWrapRef = useRef(null)
+
+  useEffect(() => {
+    if (!menuOpen || typeof document === 'undefined') return undefined
+    const onDocDown = ev => {
+      if (menuWrapRef.current && ev && ev.target && !menuWrapRef.current.contains(ev.target)) {
+        setMenuOpen(false)
+      }
+    }
+    const onKey = ev => {
+      if (ev && ev.key === 'Escape') setMenuOpen(false)
+    }
+    document.addEventListener('mousedown', onDocDown)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('mousedown', onDocDown)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [menuOpen])
+
+  const choosePlacement = next => {
+    const mode = typeof onSetPlacement === 'function' ? onSetPlacement(next) : setUiPlacement(next)
+    setMenuOpen(false)
+    return mode
+  }
+
+  const placementOptions = [
+    { id: 'sidecar', label: 'Sidecar (Right Panel)' },
+    { id: 'composer', label: 'Composer' },
+    { id: 'chat', label: 'In-Chat Overlay' }
+  ]
 
   const boardCnt = Number(counts.messages) || (data.messages || []).length || 0
   const membersCnt = Number(counts.members) || (data.members || []).length || 0
@@ -730,9 +766,7 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
             activeScope.scope_id && activeScope.scope_id !== 'all' && activeScope.label
               ? jsx('span', { className: 'hsw-head-scope', children: activeScope.label }, 'scope')
               : null,
-            jsx(TopologyTelemetryBadge, { data }, 'topology'),
             jsx('span', { className: 'hsw-spacer' }, 'sp'),
-            jsx(CapacityProfileBadge, { t, capacity }, 'cap'),
             jsxs(
               'span',
               {
@@ -740,6 +774,7 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
                   'hsw-live-badge',
                   closed ? (scopeCancelled ? 'is-cancelled' : 'is-closed') : activeMembers > 0 ? 'is-live' : 'is-idle'
                 ),
+                title: `${t(`transport.${transport}Title`)}`,
                 children: [
                   jsx('span', { className: 'hsw-live-dot', 'aria-hidden': 'true' }, 'dot'),
                   jsx(
@@ -754,30 +789,6 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
               },
               'live'
             ),
-            jsx(
-              'span',
-              {
-                className: cn('hsw-transport-pill', `is-${transport}`),
-                'data-transport': transport,
-                title: t(`transport.${transport}Title`),
-                children: t(`transport.${transport}`)
-              },
-              'transport'
-            ),
-            onOpenPast
-              ? jsx(
-                  'button',
-                  {
-                    type: 'button',
-                    className: 'hsw-head-btn hsw-head-tool-btn hsw-past-head-btn',
-                    onClick: onOpenPast,
-                    title: t('past.openTitle'),
-                    'aria-label': t('past.openTitle'),
-                    children: t('past.open')
-                  },
-                  'past'
-                )
-              : null,
             onOpenPalette
               ? jsxs(
                   'button',
@@ -788,55 +799,151 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
                     title: t('panel.paletteHint'),
                     'aria-label': t('panel.paletteHint'),
                     children: [
-                      jsx('span', { className: 'hsw-head-tool-lbl', children: t('panel.paletteBtn') }, 'lbl'),
                       jsx('kbd', { className: 'hsw-kbd', children: '⌘K' }, 'kbd')
                     ]
                   },
                   'palette'
                 )
               : null,
-            onExportBundle
-              ? jsx(
-                  'button',
-                  {
-                    type: 'button',
-                    className: 'hsw-head-btn hsw-head-tool-btn hsw-export-btn',
-                    onClick: onExportBundle,
-                    title: t('panel.exportHint'),
-                    'aria-label': t('panel.exportHint'),
-                    children: t('panel.exportBtn')
-                  },
-                  'export'
-                )
-              : null,
-            onToggleLocale
-              ? jsx(
-                  'button',
-                  {
-                    type: 'button',
-                    className: 'hsw-head-btn hsw-lang-btn',
-                    onClick: onToggleLocale,
-                    title: t('a11y.localeSwitch'),
-                    'aria-label': t('a11y.localeSwitch'),
-                    'aria-pressed': dir === 'rtl',
-                    'data-hsw-locale-toggle': locale || 'en',
-                    children: dir === 'rtl' ? 'EN' : 'ع'
-                  },
-                  'lang'
-                )
-              : null,
-            jsx(
-              'button',
+            jsxs(
+              'div',
               {
-                type: 'button',
-                className: cn('hsw-fx-btn', !isLite && 'is-on'),
-                onClick: () => setFxMode(isLite ? 'full' : 'lite'),
-                'aria-pressed': !isLite,
-                title: t('panel.fxTitle'),
-                'aria-label': t('panel.fxTitle'),
-                children: t(isLite ? 'panel.fxLite' : 'panel.fxFull')
+                ref: menuWrapRef,
+                className: 'hsw-head-menu-wrap',
+                children: [
+                  jsx(
+                    'button',
+                    {
+                      type: 'button',
+                      className: cn('hsw-icon-btn hsw-head-more-btn', menuOpen && 'is-open'),
+                      'aria-haspopup': 'menu',
+                      'aria-expanded': menuOpen,
+                      'aria-label': 'More cockpit options',
+                      title: 'More cockpit options',
+                      'data-hsw-head-more': '1',
+                      onClick: () => setMenuOpen(v => !v),
+                      children: '⋯'
+                    },
+                    'more'
+                  ),
+                  menuOpen
+                    ? jsxs(
+                        'div',
+                        {
+                          className: 'hsw-head-menu',
+                          role: 'menu',
+                          'data-hsw-head-menu': '1',
+                          children: [
+                            jsxs(
+                              'div',
+                              {
+                                className: 'hsw-head-menu-group',
+                                role: 'group',
+                                'aria-label': 'Cockpit placement',
+                                children: [
+                                  jsx('div', { className: 'hsw-head-menu-label', children: 'Placement' }, 'lbl'),
+                                  ...placementOptions.map(opt =>
+                                    jsxs(
+                                      'button',
+                                      {
+                                        type: 'button',
+                                        role: 'menuitemradio',
+                                        'aria-checked': placement === opt.id,
+                                        'data-hsw-placement-opt': opt.id,
+                                        className: cn('hsw-head-menu-item', placement === opt.id && 'is-active'),
+                                        onClick: () => choosePlacement(opt.id),
+                                        children: [
+                                          jsx('span', { className: 'hsw-head-menu-check', 'aria-hidden': 'true', children: placement === opt.id ? '✓' : '' }, 'chk'),
+                                          jsx('span', { children: opt.label }, 'txt')
+                                        ]
+                                      },
+                                      opt.id
+                                    )
+                                  )
+                                ]
+                              },
+                              'placement-grp'
+                            ),
+                            jsx('div', { className: 'hsw-head-menu-sep', role: 'separator' }, 'sep1'),
+                            onExportBundle
+                              ? jsx(
+                                  'button',
+                                  {
+                                    type: 'button',
+                                    role: 'menuitem',
+                                    className: 'hsw-head-menu-item',
+                                    'data-hsw-menu-export': '1',
+                                    onClick: () => {
+                                      setMenuOpen(false)
+                                      onExportBundle()
+                                    },
+                                    children: t('panel.exportBtn')
+                                  },
+                                  'export'
+                                )
+                              : null,
+                            jsxs(
+                              'button',
+                              {
+                                type: 'button',
+                                role: 'menuitem',
+                                className: 'hsw-head-menu-item',
+                                'data-hsw-menu-fx': '1',
+                                onClick: () => setFxMode(isLite ? 'full' : 'lite'),
+                                children: [
+                                  jsx('span', { className: 'hsw-head-menu-check', 'aria-hidden': 'true', children: !isLite ? '✓' : '' }, 'chk'),
+                                  jsx('span', { children: `${t('panel.fxTitle')}: ${t(isLite ? 'panel.fxLite' : 'panel.fxFull')}` }, 'txt')
+                                ]
+                              },
+                              'fx'
+                            ),
+                            onOpenPalette
+                              ? jsxs(
+                                  'button',
+                                  {
+                                    type: 'button',
+                                    role: 'menuitem',
+                                    className: 'hsw-head-menu-item',
+                                    onClick: () => {
+                                      setMenuOpen(false)
+                                      onOpenPalette()
+                                    },
+                                    children: [
+                                      jsx('span', { children: t('panel.paletteBtn') }, 'txt'),
+                                      jsx('kbd', { className: 'hsw-kbd', children: '⌘K' }, 'kbd')
+                                    ]
+                                  },
+                                  'pal'
+                                )
+                              : null,
+                            jsxs(
+                              'div',
+                              {
+                                className: 'hsw-head-menu-meta',
+                                children: [
+                                  jsx('span', { className: 'hsw-dim', children: 'Transport' }, 'tl'),
+                                  jsx(
+                                    'span',
+                                    {
+                                      className: cn('hsw-transport-pill', `is-${transport}`),
+                                      'data-transport': transport,
+                                      title: t(`transport.${transport}Title`),
+                                      children: t(`transport.${transport}`)
+                                    },
+                                    'tp'
+                                  )
+                                ]
+                              },
+                              'meta'
+                            )
+                          ]
+                        },
+                        'menu'
+                      )
+                    : null
+                ]
               },
-              'fx'
+              'menu-wrap'
             ),
             jsx(
               'button',
@@ -854,7 +961,6 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
         },
         'top'
       ),
-      jsx(CapacityStrip, { t, capacity }, 'cap-strip'),
       jsx(VersionBanner, { t, data }, 'version'),
       jsx(DiagnosticsBanner, { t, data }, 'diagnostics'),
       jsx(

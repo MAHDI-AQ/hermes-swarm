@@ -144,7 +144,7 @@ def test_schema_v11_workstreams_additive_idempotent(tmp_path, monkeypatch):
         assert "workstreams" in tables
         assert set(store_schema.V11_TABLES) <= tables
         assert set(store_schema.V11_TABLES) <= set(store_schema.ALL_TABLES)
-        assert len(store_schema.ALL_TABLES) == 25
+        assert len(store_schema.ALL_TABLES) == 26
         cols = {str(r[1]) for r in upgraded.execute("PRAGMA table_info(workstreams)").fetchall()}
         assert {
             "ws_id", "scope_id", "slug", "title", "lead_session", "owned_globs_json", "integrate_branch",

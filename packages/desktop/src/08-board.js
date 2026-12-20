@@ -90,18 +90,9 @@ const RoomComposer = memo(function RoomComposer({ t, ctx, viewer = '', scopeId, 
     'data-hsw-room-composer': '1',
     'data-hsw-room-mode': 'room',
     dir: dir === 'rtl' ? 'rtl' : 'ltr',
-    style: {
-      display: 'flex',
-      flexDirection: 'column',
-      gap: '6px',
-      padding: '8px 14px',
-      borderTop: '1px solid var(--ui-stroke-tertiary)',
-      background: 'var(--ui-bg-secondary)'
-    },
     children: [
       jsxs('div', {
         className: 'hsw-room-composer-head',
-        style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' },
         children: [
           jsx('span', { className: 'hsw-chip is-kind-woke', children: copy.mode }, 'mode'),
           jsx('span', { className: 'hsw-dim', children: copy.hint }, 'hint')
@@ -111,7 +102,6 @@ const RoomComposer = memo(function RoomComposer({ t, ctx, viewer = '', scopeId, 
         className: 'hsw-room-targets',
         role: 'group',
         'aria-label': copy.mode,
-        style: { display: 'flex', gap: '4px', flexWrap: 'wrap' },
         children: targets.map(item =>
           jsx('button', {
             type: 'button',
@@ -448,7 +438,7 @@ const BoardCard = memo(function BoardCard({
     ),
     onClick: isHighlighted && onClearHighlight ? onClearHighlight : undefined,
     children: [
-      jsx(RoleAvatar, { role: avatarRole, memberName: senderLabel, seed: m.from_session || senderLabel, size: 32, retired, animated: false }, 'av'),
+      jsx(RoleAvatar, { role: avatarRole, memberName: senderLabel, seed: m.sender_session || m.from_session || senderLabel, size: 32, retired, animated: false }, 'av'),
       jsxs(
         'div',
         {
@@ -913,7 +903,11 @@ const Board = memo(function Board({
         return false
       }
       if (effChannelFilter !== 'all' && boardChannelOf(m) !== effChannelFilter) return false
-      if (kindFilter !== 'all' && String(m.kind || 'info') !== kindFilter) return false
+      if (kindFilter !== 'all') {
+        const mk = String(m.kind || 'info')
+        const match = kindFilter === 'verdict' ? (mk === 'verdict' || mk === 'verdict_pass' || mk === 'verdict_fail') : mk === kindFilter
+        if (!match) return false
+      }
       const sLabel = resolveSenderLabel(m, memberBySession)
       const sKey = String(m.sender_session || sLabel)
       if (senderFilter !== 'all' && sKey !== senderFilter) return false

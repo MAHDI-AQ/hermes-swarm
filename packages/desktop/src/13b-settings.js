@@ -309,6 +309,9 @@ export function applySwarmSettingsChanged(payload) {
     if (motion === 'off' || motion === 'minimal' || motion === 'lite') setFxMode('lite')
     else if (motion === 'smooth' || motion === 'full' || motion === 'on') setFxMode('full')
   }
+  if (values.ui_placement !== undefined && typeof setUiPlacement === 'function') {
+    setUiPlacement(values.ui_placement, { persist: true })
+  }
   for (const fn of swarmSettingsChangedListeners) {
     try {
       fn(detail, swarmSettingsRevision)
@@ -443,6 +446,18 @@ export function SwarmSettingsPage({ ctx }) {
   const [status, setStatus] = useState({ kind: 'idle', text: '' })
   const [reloadTick, setReloadTick] = useState(0)
   const [delegation, setDelegation] = useState(() => ({ ...SWARM_DELEGATION_VIEW_EMPTY(), loaded: false }))
+  const activePlacement = typeof useUiPlacement === 'function' ? useUiPlacement() : 'sidecar'
+
+  const onSelectPlacement = useCallback(
+    choice => {
+      const next = typeof setUiPlacement === 'function'
+        ? setUiPlacement(choice, { persist: true, storage: ctx && ctx.storage ? ctx.storage : null })
+        : choice
+      // Best-effort gateway sync; local switch already took effect immediately.
+      saveSwarmSettingsValues({ ui_placement: next }).catch(() => {})
+    },
+    [ctx]
+  )
 
   const groups = useMemo(() => resolveSwarmSettingsFields(fields.length ? fields : null), [fields])
   const allFields = useMemo(() => [...groups.quick, ...groups.advanced], [groups])
@@ -569,6 +584,53 @@ export function SwarmSettingsPage({ ctx }) {
       notice
         ? jsx('div', { className: 'hsw-settings-notice', role: 'status', 'data-hsw-settings-notice': schemaStatus, children: notice }, 'notice')
         : null,
+      jsxs(
+        'section',
+        {
+          className: 'hsw-settings-group',
+          'aria-labelledby': 'hsw-settings-placement',
+          'data-hsw-setting-row': 'ui_placement',
+          children: [
+            jsx('h3', { id: 'hsw-settings-placement', className: 'hsw-section-label', children: t('placement.label') }, 'h'),
+            jsx('div', { className: 'hsw-dim hsw-settings-hint', children: t('placement.hint') }, 'hint'),
+            jsx(
+              'div',
+              {
+                className: 'hsw-settings-choices',
+                role: 'radiogroup',
+                'aria-label': t('placement.label'),
+                'data-hsw-setting': 'ui_placement',
+                children: (typeof UI_PLACEMENTS !== 'undefined' && Array.isArray(UI_PLACEMENTS) ? UI_PLACEMENTS : ['sidecar', 'composer', 'chat']).map(choice => {
+                  const selected = activePlacement === choice
+                  const labelText = t(`placement.${choice}`)
+                  const descText = t(`placement.${choice}Desc`)
+                  return jsxs(
+                    'button',
+                    {
+                      type: 'button',
+                      id: `hsw-placement-${choice}`,
+                      role: 'radio',
+                      'aria-checked': selected,
+                      title: descText,
+                      className: cn('hsw-settings-pill', selected && 'is-on'),
+                      'data-hsw-placement-option': choice,
+                      onClick: () => onSelectPlacement(choice),
+                      children: [
+                        jsx('span', { children: labelText }, 'lbl'),
+                        selected ? jsx('span', { className: 'hsw-dim', 'aria-hidden': 'true', children: ' ✓' }, 'chk') : null
+                      ]
+                    },
+                    choice
+                  )
+                })
+              },
+              'choices'
+            ),
+            jsx('div', { className: 'hsw-settings-desc hsw-dim', children: t(`placement.${activePlacement}Desc`) }, 'desc')
+          ]
+        },
+        'placement'
+      ),
       jsxs(
         'section',
         {

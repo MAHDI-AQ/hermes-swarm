@@ -1111,7 +1111,7 @@ def test_v13_1_windows_write_lockout_shield_primary_guard_and_junk_evidence_filt
 
     assert ctx.hooks["pre_tool_call"](tool_name="read_file", args={"path": str(ws_dir / "main.py")}, session_id=sid) is None
     blk_pre_coord = ctx.hooks["pre_tool_call"](tool_name="write_file", args={"path": str(ws_dir / "main.py"), "content": "x=1\n"}, session_id=sid)
-    assert isinstance(blk_pre_coord, dict) and blk_pre_coord.get("action") == "block" and "Spawn @coordinator" in blk_pre_coord["message"]
+    assert isinstance(blk_pre_coord, dict) and blk_pre_coord.get("action") == "block" and "hive_scope(action='launch'" in blk_pre_coord["message"]
     blk_pre_exec = ctx.hooks["pre_tool_call"](tool_name="execute_code", args={"code": "print('solo')"}, session_id=sid)
     assert isinstance(blk_pre_exec, dict) and blk_pre_exec.get("action") == "block"
     blk_pre_qa = ctx.hooks["pre_tool_call"](tool_name="terminal", args={"command": "python -m pytest -q"}, session_id=sid)
@@ -1124,7 +1124,7 @@ def test_v13_1_windows_write_lockout_shield_primary_guard_and_junk_evidence_filt
     finally:
         bus.close_pooled(bus.db_path_for_owner(sid))
     blk_coord = ctx.hooks["pre_tool_call"](tool_name="write_file", args={"path": str(ws_dir / "main.py"), "content": "x=2\n"}, session_id=sid)
-    assert isinstance(blk_coord, dict) and blk_coord.get("action") == "block" and "@coordinator" in blk_coord["message"]
+    assert isinstance(blk_coord, dict) and blk_coord.get("action") == "block" and "hive_post" in blk_coord["message"]
 
     # 2. Windows write_file partial-read lockout shield: failure #1 -> patch hint, and error signature folds both phrasings
     lock_err_1 = "Error (stale_write_blocked): Refusing to overwrite 'docs/DESIGN.md' — file exists but this task has not seen its full current content."

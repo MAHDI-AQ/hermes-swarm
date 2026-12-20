@@ -97,10 +97,10 @@ def test_admit_topology_tier1_forces_no_coordinator_and_collapses(tmp_path):
         args={"needs_coordinator": True, "goal": "Build cohesive CLI"},
         steps=steps,
     )
-    assert adm.tier == "tier_1"
-    assert adm.needs_coordinator is False
+    assert adm.tier == "tier_3"
+    assert adm.needs_coordinator is True
     assert adm.allow_spec_tester is False
-    assert adm.collapse_to_pair is True
+    assert adm.collapse_to_pair is False
 
 
 def test_admit_topology_tier2_requires_disjoint_roots_and_blocks_overlap(tmp_path):
@@ -205,15 +205,28 @@ def test_resolve_launch_contract_auto_generates_pair_and_keeps_legacy_kwargs(tmp
         },
         str(proj),
     )
-    assert contract["needs_coordinator"] is False
+    assert contract["needs_coordinator"] is True
     assert contract["pin_sources"] == ["SPEC.md"]
     assert contract["verify_cmd"] == "pytest -q"
     assert contract["allow_spec_tester"] is False
-    assert len(contract["steps"]) == 2
-    assert contract["steps"][0]["name"] == "maker"
-    assert contract["steps"][0]["objective"] == goal
-    assert contract["steps"][1]["name"] == "verifier"
-    assert contract["admission"]["tier"] == "tier_1"
+    assert contract["steps"] == []
+    assert contract["admission"]["tier"] == "tier_3"
+
+    # Without explicit needs_coordinator, a small repo still auto-generates the tier_1 pair.
+    pair_contract = scope_mod._resolve_launch_contract(
+        {
+            "goal": goal,
+            "pinned_paths": ["SPEC.md"],
+            "verify_cmd": "pytest -q",
+        },
+        str(proj),
+    )
+    assert pair_contract["needs_coordinator"] is False
+    assert len(pair_contract["steps"]) == 2
+    assert pair_contract["steps"][0]["name"] == "maker"
+    assert pair_contract["steps"][0]["objective"] == goal
+    assert pair_contract["steps"][1]["name"] == "verifier"
+    assert pair_contract["admission"]["tier"] == "tier_1"
 
 
 def test_cap_scope_response_json_bounds_huge_close_and_resume_payloads():

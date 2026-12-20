@@ -442,91 +442,317 @@ const FlamegraphCanvas = memo(function FlamegraphCanvas({
   onSelectMember,
   t
 }) {
-  const rows = useMemo(() => {
+  const [metric, setMetric] = useState('time')
+
+  const memberNameBySession = useMemo(() => {
+    const map = new Map()
+    const list = state && Array.isArray(state.members) ? state.members : []
+    for (const m of list) {
+      if (!m) continue
+      const nm = label(m)
+      if (m.session) map.set(String(m.session), nm)
+      if (m.tip_session_id) map.set(String(m.tip_session_id), nm)
+    }
+    return map
+  }, [state && state.members])
+
+  const rawRows = useMemo(() => {
     const rawSpans = flameData && Array.isArray(flameData.spans) ? flameData.spans : null
     if (rawSpans && rawSpans.length) {
-      return rawSpans.map((sp, idx) => ({
-        key: String(sp.span_id || sp.id || sp.session || idx),
-        session: String(sp.session || sp.member_session || ''),
-        label: String(sp.label || sp.member || sp.name || sp.role || `span-${idx + 1}`),
-        tokens: Number(sp.tokens || sp.total_tokens || 0) || 0,
-        latencyMs: Number(sp.dur_ms || sp.latency_ms || sp.duration_ms || 0) || 0,
-        critical: Boolean(sp.is_critical_path || sp.critical || sp.on_critical_path)
-      }))
+      return rawSpans.map((sp, idx) => {
+        const spanId = String(sp.span_id || sp.id || `span:${idx}`)
+        const rawParent = sp.parent_id != null && String(sp.parent_id).trim() ? String(sp.parent_id).trim() : null
+        const rawMember = String(sp.session || sp.member_session || sp.member || '').trim()
+        const session = rawMember && rawMember !== 'unassigned' && rawMember !== 'system' ? rawMember : ''
+        const memberHandle = session && memberNameBySession.has(session) ? memberNameBySession.get(session) : rawMember
+        const title = String(sp.title || sp.label || memberHandle || sp.name || sp.role || `span-${idx + 1}`)
+        return {
+          key: spanId,
+          spanId,
+          parentId: rawParent && rawParent !== spanId ? rawParent : null,
+          session,
+          memberHandle: memberHandle && memberHandle !== 'unassigned' ? memberHandle : '',
+          title,
+          kind: String(sp.kind || 'step'),
+          status: String(sp.status || '').toLowerCase(),
+          startMs: Math.max(0, Number(sp.start_ms ?? sp.offset_ms ?? 0) || 0),
+          durMs: Math.max(0, Number(sp.dur_ms ?? sp.latency_ms ?? sp.duration_ms ?? 0) || 0),
+          tokens: Math.max(0, Number(sp.tokens ?? sp.total_tokens ?? 0) || 0),
+          costUsd: Math.max(0, Number(sp.cost_usd || 0) || 0),
+          critical: Boolean(sp.is_critical_path || sp.critical || sp.on_critical_path)
+        }
+      })
     }
     const members = (state && Array.isArray(state.members) ? state.members : []).filter(Boolean)
     const maxTok = Math.max(1, ...members.map(m => Number((m.telemetry && (m.telemetry.tokens || m.telemetry.proc)) || 0) || 0))
     return members.map((m, idx) => {
-      const tok = Number((m.telemetry && (m.telemetry.tokens || m.telemetry.proc)) || 0) || 0
-      const calls = Number((m.telemetry && (m.telemetry.tool_calls || m.telemetry.calls)) || 0) || 0
+      const tok = Math.max(0, Number((m.telemetry && (m.telemetry.tokens || m.telemetry.proc)) || 0) || 0)
+      const dur = Math.max(0, Number((m.telemetry && (m.telemetry.dur_ms || m.telemetry.duration_ms)) || 0) || 0)
+      const sid = String(m.session || `member:${idx}`)
+      const nm = label(m)
       return {
-        key: String(m.session || idx),
+        key: sid,
+        spanId: sid,
+        parentId: null,
         session: String(m.session || ''),
-        label: String(m.name || m.role || `agent-${idx + 1}`),
+        memberHandle: nm,
+        title: String(m.objective || nm || m.role || `agent-${idx + 1}`),
+        kind: String(m.role_profile || m.kind || 'member'),
+        status: String(m.display_state || m.state || '').toLowerCase(),
+        startMs: 0,
+        durMs: dur,
         tokens: tok,
-        latencyMs: Number((m.telemetry && m.telemetry.duration_ms) || calls * 420) || 0,
+        costUsd: Math.max(0, Number((m.telemetry && m.telemetry.cost_usd) || 0) || 0),
         critical: tok >= maxTok * 0.55 || Boolean(m.is_coordinator)
       }
     })
-  }, [flameData, state])
+  }, [flameData, state, memberNameBySession])
 
-  const shown = useMemo(
-    () => (criticalOnly ? rows.filter(r => r.critical) : rows).slice().sort((a, b) => (b.tokens + b.latencyMs) - (a.tokens + a.latencyMs)),
-    [rows, criticalOnly]
-  )
-  const maxWeight = Math.max(1, ...shown.map(r => Math.max(r.tokens, r.latencyMs, 1)))
+  const { ordered, totalDurMs, maxTokens } = useMemo(() => {
+    const byId = new Map()
+    for (const r of rawRows) byId.set(r.spanId, r)
 
-  if (!shown.length) {
+    // Keep ancestors of critical spans visible so the hierarchy remains intact under Critical Only.
+    let keptIds = null
+    if (criticalOnly) {
+      keptIds = new Set()
+      for (const r of rawRows) {
+        if (!r.critical) continue
+        let cur = r
+        const guard = new Set()
+        while (cur && !guard.has(cur.spanId)) {
+          guard.add(cur.spanId)
+          keptIds.add(cur.spanId)
+          cur = cur.parentId ? byId.get(cur.parentId) || null : null
+        }
+      }
+    }
+
+    const activeRows = keptIds ? rawRows.filter(r => keptIds.has(r.spanId)) : rawRows
+    const activeById = new Map()
+    for (const r of activeRows) activeById.set(r.spanId, r)
+
+    const childrenMap = new Map()
+    const roots = []
+    for (const r of activeRows) {
+      const hasParent = r.parentId && activeById.has(r.parentId)
+      if (hasParent) {
+        let list = childrenMap.get(r.parentId)
+        if (!list) {
+          list = []
+          childrenMap.set(r.parentId, list)
+        }
+        list.push(r)
+      } else {
+        roots.push(r)
+      }
+    }
+
+    const cmp = (a, b) => {
+      if (metric === 'tokens') {
+        const diff = b.tokens - a.tokens
+        if (diff !== 0) return diff
+      }
+      const startDiff = a.startMs - b.startMs
+      if (startDiff !== 0) return startDiff
+      return b.durMs - a.durMs
+    }
+
+    roots.sort(cmp)
+    for (const list of childrenMap.values()) list.sort(cmp)
+
+    const flat = []
+    const visited = new Set()
+    const visit = (node, depth) => {
+      if (!node || visited.has(node.spanId)) return
+      visited.add(node.spanId)
+      const kids = childrenMap.get(node.spanId) || []
+      flat.push({
+        ...node,
+        depth,
+        hasChildren: kids.length > 0,
+        isAncestorOnly: Boolean(criticalOnly && !node.critical)
+      })
+      for (const k of kids) visit(k, Math.min(8, depth + 1))
+    }
+
+    for (const root of roots) visit(root, 0)
+    // Cycle fallback: ensure no span is silently dropped if parent pointers form a cycle.
+    for (const r of activeRows) {
+      if (!visited.has(r.spanId)) visit(r, 0)
+    }
+
+    const reportedTotalDur = Number(flameData && flameData.total_dur_ms) || 0
+    const computedEnd = Math.max(0, ...activeRows.map(r => r.startMs + r.durMs))
+    const totDur = Math.max(1, reportedTotalDur, computedEnd)
+    const maxTok = Math.max(1, ...activeRows.map(r => r.tokens))
+
+    return { ordered: flat, totalDurMs: totDur, maxTokens: maxTok }
+  }, [rawRows, criticalOnly, metric, flameData])
+
+  if (!ordered.length) {
     return jsx('div', { className: 'hsw-flame-empty hsw-dim', children: t('v20.flameEmpty') })
   }
 
-  return jsx('div', {
+  return jsxs('div', {
     className: 'hsw-flame-wrap',
-    role: 'list',
-    'aria-label': t('v20.flamegraph'),
-    children: shown.map(row => {
-      const pct = Math.max(6, Math.min(100, Math.round((Math.max(row.tokens, row.latencyMs) / maxWeight) * 100)))
-      const latSec = row.latencyMs >= 1000 ? `${(row.latencyMs / 1000).toFixed(1)}s` : `${Math.round(row.latencyMs)}ms`
-      return jsxs(
-        'button',
+    'data-flame-metric': metric,
+    children: [
+      jsxs(
+        'div',
         {
-          type: 'button',
-          role: 'listitem',
-          className: cn('hsw-flame-row', row.critical && 'is-critical'),
-          onClick: () => row.session && typeof onSelectMember === 'function' && onSelectMember(row.session),
+          className: 'hsw-flame-toolbar',
+          role: 'group',
+          'aria-label': t('v20.flamegraph'),
           children: [
             jsxs(
               'div',
               {
-                className: 'hsw-flame-meta',
+                className: 'hsw-seg hsw-flame-mode-toggle',
                 children: [
-                  jsx('span', { className: 'hsw-flame-name hsw-ellipsis', children: row.label }, 'nm'),
-                  row.critical ? jsx('span', { className: 'hsw-flame-crit-tag', children: t('v20.criticalTag') }, 'cr') : null,
                   jsx(
-                    'span',
+                    'button',
                     {
-                      className: 'hsw-flame-nums hsw-mono hsw-tabular',
-                      children: `${t('panel.tokensCompact', num(row.tokens))} · ${latSec}`
+                      type: 'button',
+                      className: cn('hsw-seg-btn', metric === 'time' && 'is-on'),
+                      'aria-pressed': metric === 'time',
+                      'data-flame-mode': 'time',
+                      onClick: () => setMetric('time'),
+                      children: 'Time'
                     },
-                    'nu'
+                    'time'
+                  ),
+                  jsx(
+                    'button',
+                    {
+                      type: 'button',
+                      className: cn('hsw-seg-btn', metric === 'tokens' && 'is-on'),
+                      'aria-pressed': metric === 'tokens',
+                      'data-flame-mode': 'tokens',
+                      onClick: () => setMetric('tokens'),
+                      children: 'Tokens'
+                    },
+                    'tokens'
                   )
                 ]
               },
-              'meta'
+              'toggle'
             ),
             jsx(
-              'div',
+              'span',
               {
-                className: 'hsw-flame-track',
-                children: jsx('div', { className: 'hsw-flame-fill', style: { width: `${pct}%` } }, 'fill')
+                className: 'hsw-dim hsw-mono hsw-tabular hsw-flame-summary',
+                children:
+                  metric === 'time'
+                    ? `${totalDurMs >= 1000 ? `${(totalDurMs / 1000).toFixed(1)}s` : `${Math.round(totalDurMs)}ms`} · ${ordered.length} spans`
+                    : `${num(Number(flameData && flameData.total_tokens) || ordered.reduce((s, r) => s + r.tokens, 0))} tok · ${ordered.length} spans`
               },
-              'trk'
+              'sum'
             )
           ]
         },
-        row.key
+        'tb'
+      ),
+      jsx(
+        'div',
+        {
+          className: 'hsw-flame-list',
+          role: 'list',
+          'aria-label': t('v20.flamegraph'),
+          children: ordered.map(row => {
+            const leftPct =
+              metric === 'time'
+                ? Math.max(0, Math.min(98, (row.startMs / totalDurMs) * 100))
+                : 0
+            const rawWidthPct =
+              metric === 'time'
+                ? (row.durMs / totalDurMs) * 100
+                : row.tokens > 0
+                  ? (row.tokens / maxTokens) * 100
+                  : 0
+            const widthPct =
+              metric === 'time'
+                ? Math.max(2, Math.min(100 - leftPct, rawWidthPct))
+                : row.tokens > 0
+                  ? Math.max(2, Math.min(100, rawWidthPct))
+                  : 0
+            const latLabel = row.durMs >= 1000 ? `${(row.durMs / 1000).toFixed(1)}s` : `${Math.round(row.durMs)}ms`
+            const numLabel =
+              metric === 'time'
+                ? `${latLabel}${row.tokens > 0 ? ` · ${t('panel.tokensCompact', num(row.tokens))}` : ''}`
+                : `${t('panel.tokensCompact', num(row.tokens))} · ${latLabel}`
+            const costLabel = row.costUsd > 0 ? ` · $${row.costUsd < 0.01 ? row.costUsd.toFixed(4) : row.costUsd.toFixed(2)}` : ''
+            const indentPx = Math.min(8, row.depth) * 14
+            const isErr = row.status === 'error' || row.status === 'failed'
+            return jsxs(
+              'button',
+              {
+                type: 'button',
+                role: 'listitem',
+                'data-span-id': row.spanId,
+                'data-span-depth': String(row.depth),
+                className: cn(
+                  'hsw-flame-row',
+                  row.critical && 'is-critical',
+                  row.isAncestorOnly && 'is-ancestor',
+                  isErr && 'is-error',
+                  row.depth > 0 && 'is-child'
+                ),
+                style: indentPx > 0 ? { paddingInlineStart: `${8 + indentPx}px` } : undefined,
+                onClick: () => row.session && typeof onSelectMember === 'function' && onSelectMember(row.session),
+                children: [
+                  jsxs(
+                    'div',
+                    {
+                      className: 'hsw-flame-meta',
+                      children: [
+                        row.depth > 0
+                          ? jsx('span', { className: 'hsw-dim hsw-mono', 'aria-hidden': 'true', children: '└' }, 'br')
+                          : null,
+                        jsx('span', { className: 'hsw-flame-name hsw-ellipsis', title: row.title, children: row.title }, 'nm'),
+                        row.memberHandle && row.memberHandle !== row.title
+                          ? jsx('span', { className: 'hsw-dim hsw-mono hsw-ellipsis', children: `@${row.memberHandle}` }, 'mh')
+                          : null,
+                        row.critical ? jsx('span', { className: 'hsw-flame-crit-tag', children: t('v20.criticalTag') }, 'cr') : null,
+                        jsx(
+                          'span',
+                          {
+                            className: 'hsw-flame-nums hsw-mono hsw-tabular',
+                            children: `${numLabel}${costLabel}`
+                          },
+                          'nu'
+                        )
+                      ]
+                    },
+                    'meta'
+                  ),
+                  jsx(
+                    'div',
+                    {
+                      className: 'hsw-flame-track',
+                      children: jsx(
+                        'div',
+                        {
+                          className: 'hsw-flame-fill',
+                          style: {
+                            marginInlineStart: metric === 'time' ? `${leftPct}%` : '0%',
+                            width: `${widthPct}%`
+                          }
+                        },
+                        'fill'
+                      )
+                    },
+                    'trk'
+                  )
+                ]
+              },
+              row.key
+            )
+          })
+        },
+        'list'
       )
-    })
+    ]
   })
 })
 
@@ -584,6 +810,7 @@ export const GraphTab = memo(function GraphTab({
   const [forkNote, setForkNote] = useState('')
   const [forkBusy, setForkBusy] = useState(false)
   const [forkStatus, setForkStatus] = useState('')
+  const [forkError, setForkError] = useState(false)
   const [flameData, setFlameData] = useState(null)
   const prevGraphClosedRef = useRef(graphClosed)
 
@@ -625,6 +852,8 @@ export const GraphTab = memo(function GraphTab({
     const qs = new URLSearchParams()
     if (viewer) qs.set('viewer', viewer)
     if (scopeId) qs.set('scope_id', scopeId)
+    const storedSid = resolveStoredSessionForViewer(viewer)
+    if (storedSid && storedSid !== String(viewer || '').trim()) qs.set('stored_session', storedSid)
     qs.set('seq', String(activeReplaySeq))
     ctx
       .rest(`/replay?${qs.toString()}`)
@@ -645,6 +874,8 @@ export const GraphTab = memo(function GraphTab({
     const qs = new URLSearchParams()
     if (viewer) qs.set('viewer', viewer)
     if (scopeId) qs.set('scope_id', scopeId)
+    const storedSid = resolveStoredSessionForViewer(viewer)
+    if (storedSid && storedSid !== String(viewer || '').trim()) qs.set('stored_session', storedSid)
     ctx
       .rest(`/flamegraph?${qs.toString()}`)
       .then(res => {
@@ -661,26 +892,35 @@ export const GraphTab = memo(function GraphTab({
     if (!activeReplaySeq || !ctx || typeof ctx.rest !== 'function' || forkBusy) return
     setForkBusy(true)
     setForkStatus('')
+    setForkError(false)
     try {
       const res = await ctx.rest('/fork', {
         method: 'POST',
-        body: {
+        body: withStoredSessionBody(viewer, {
           viewer,
           scope_id: scopeId,
           at_seq: activeReplaySeq,
           steer_note: forkNote.trim()
-        }
+        })
       })
+      if (!res || res.ok === false) {
+        setForkError(true)
+        setForkStatus(String((res && (res.error || res.message)) || t('v20.actionFailed')))
+        return
+      }
+      const forkedId = String(res.forked_scope_id || res.fork_scope_id || res.scope_id || '').trim()
       setForkOpen(false)
       setForkNote('')
+      setForkError(false)
       setForkStatus(
-        res && res.fork_scope_id
-          ? t('v20.forkCreated', String(res.fork_scope_id))
+        forkedId
+          ? t('v20.forkCreated', forkedId)
           : t('v20.forkSuccess', activeReplaySeq)
       )
       if (typeof onMutate === 'function') onMutate()
-    } catch {
-      setForkStatus(t('v20.actionFailed'))
+    } catch (err) {
+      setForkError(true)
+      setForkStatus(String((err && err.message) || t('v20.actionFailed')))
     } finally {
       setForkBusy(false)
     }
@@ -1092,6 +1332,7 @@ export const GraphTab = memo(function GraphTab({
                     onClick: () => {
                       setForkOpen(v => !v)
                       setForkStatus('')
+                      setForkError(false)
                     },
                     children: t('v20.forkFromSeq', activeReplaySeq)
                   },
@@ -1155,7 +1396,17 @@ export const GraphTab = memo(function GraphTab({
                       'ff'
                     )
                   : null,
-                forkStatus ? jsx('span', { className: 'hsw-dim', children: forkStatus }, 'fs') : null
+                forkStatus
+                  ? jsx(
+                      'span',
+                      {
+                        role: forkError ? 'alert' : 'status',
+                        className: cn('hsw-fork-status', forkError ? 'is-err' : 'hsw-dim'),
+                        children: forkStatus
+                      },
+                      'fs'
+                    )
+                  : null
               ]
             },
             'replay-strip'

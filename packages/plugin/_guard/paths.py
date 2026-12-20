@@ -24,7 +24,9 @@ _PROTECTED_SWARM_SKILLS = _rs._PROTECTED_SWARM_SKILLS
 _DISCOVERY_TOOL_NAMES = _rs._DISCOVERY_TOOL_NAMES
 _HIVE_TOOL_NAMES = _rs._HIVE_TOOL_NAMES
 _BUS_STORE_REF_RE = re.compile(
-    r"(?:swarm-bus|swarm_bus\.db|session_lineage|playbooks\.db|plugin-data|audit\.log|sqlite3|hermes_home)",
+    r"(?:swarm-bus|swarm_bus\.db|session_lineage|playbooks\.db|plugin-data|audit\.log|sqlite3"
+    r"|hermes_home(?![}%]?[\\/]swarm-spaces[\\/][A-Za-z0-9][A-Za-z0-9._-]*"
+    r"(?:[\\/](?!\.\.(?:[\\/]|$|[\s'\"`;&|)>]))[^\s'\"`;&|)>\\/]+)*[\\/]?(?:$|[\s'\"`;&|)>])))",
     re.IGNORECASE,
 )
 # Read-only search heads: their operands are patterns and paths, so a bus-writer *name* among them
@@ -92,6 +94,8 @@ def _is_readonly_bus_name_search(text: str) -> bool:
     if not src or "$(" in src or "`" in src:
         return False
     if _BUS_STORE_REF_RE.search(src):
+        return False
+    if "swarm-spaces" in src.lower() and re.search(r"(?:^|[\\/\s'\"`])\.{2}(?:[\\/\s'\"`]|$)", src):
         return False
     try:
         sl = _shell_lex_module()

@@ -19,6 +19,11 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
+try:
+    from . import canary_ledger
+except ImportError:  # pragma: no cover - flat fallback
+    import canary_ledger  # type: ignore
+
 SWEEP_INTERVAL = 5
 DEFAULT_MIN_OCCURRENCES = 2
 DEFAULT_MIN_RUNS = 2
@@ -323,6 +328,24 @@ def run(event: Mapping[str, Any] | None = None, project_root: Any = None, *, ctx
         }
     except Exception as exc:  # pragma: no cover - fail-safe
         return {"ok": False, "steward": "alchemist", "proposal": None, "proposals": [], "error": str(exc)}
+
+
+def list_staged_candidates(project_root: Any) -> list[dict[str, str]]:
+    """List staged ``@alchemist`` candidates via the unified Steward path resolver."""
+    if not project_root:
+        return []
+    out: list[dict[str, str]] = []
+    for kind, rel_dir in (("workflow", ".swarm/staging/alchemist/workflows"), ("tool", ".swarm/staging/alchemist/tools")):
+        directory = canary_ledger.resolve_steward_path(project_root, rel_dir)
+        if directory is None or not directory.is_dir():
+            continue
+        try:
+            for entry in sorted(directory.iterdir()):
+                if entry.is_file():
+                    out.append({"kind": kind, "name": entry.name, "target_path": f"{rel_dir}/{entry.name}", "path": str(entry)})
+        except OSError:
+            continue
+    return out
 
 
 stage_candidates = propose

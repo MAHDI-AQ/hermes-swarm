@@ -18,6 +18,7 @@ export function LaneDetail({
   onOpenSession,
   onMutate
 }) {
+  const { mountId } = useContext(PaneContext)
   const [unitBusy, setUnitBusy] = useState('')
   const [unitHint, setUnitHint] = useState('')
   const [tasksExpanded, setTasksExpanded] = useState(false)
@@ -353,13 +354,8 @@ export function LaneDetail({
                 activityKind: actInfo.activityKind || (liveAct && liveAct.kind) || '',
                 seed: member.session || name,
                 animated: true,
-                inspectLabel: t('mascot.inspectHint', name),
-                inspectData: {
-                  session: member.session || '',
-                  name,
-                  member,
-                  tel
-                }
+                inspectLabel: t('lane.liveSession'),
+                onInspect: () => setViewMode('session')
               },
               'av'
             ),
@@ -531,6 +527,30 @@ export function LaneDetail({
                         'u-ctrl'
                       )
                     : null,
+                  jsx(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'hsw-icon-btn hsw-mascot-studio-btn',
+                      onClick: () =>
+                        openMascotInspector(
+                          {
+                            session: member.session || '',
+                            name,
+                            member,
+                            tel,
+                            role: avatarRole,
+                            seed: member.session || name,
+                            animState: actInfo.animState
+                          },
+                          mountId
+                        ),
+                      title: t('mascot.inspectHint', name),
+                      'aria-label': t('mascot.inspectHint', name),
+                      children: '✦'
+                    },
+                    'studio'
+                  ),
                   jsx(
                     'button',
                     {
@@ -897,20 +917,22 @@ export function LaneDetail({
         },
         'scroll'
       ),
-      jsx(
-        LaneSay,
-        {
-          t,
-          ctx,
-          viewer,
-          scopeId: effectiveScopeId,
-          member,
-          closed,
-          onMutate,
-          onTranscriptMutate: () => typeof q.refetch === 'function' && q.refetch()
-        },
-        'say'
-      )
+      !isRootOwner
+        ? jsx(
+            LaneSay,
+            {
+              t,
+              ctx,
+              viewer,
+              scopeId: effectiveScopeId,
+              member,
+              closed,
+              onMutate,
+              onTranscriptMutate: () => typeof q.refetch === 'function' && q.refetch()
+            },
+            'say'
+          )
+        : null
     ]
   })
 }

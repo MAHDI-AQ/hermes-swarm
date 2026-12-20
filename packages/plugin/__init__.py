@@ -50,6 +50,8 @@ else:
     from _hooks import middleware as _middleware  # type: ignore[no-redef]
 
 _rs = _runtime_state
+SYSTEM_PROMPT_SECTION_MAX_CHARS = _rs.SYSTEM_PROMPT_SECTION_MAX_CHARS
+DEFERRED_HIVE_SECTION_MAX_CHARS = _rs.DEFERRED_HIVE_SECTION_MAX_CHARS
 
 
 def _register_lane_session_env(ctx: Any) -> dict[str, Any]:
@@ -648,10 +650,14 @@ def register(ctx: Any) -> None:
 
     if hasattr(ctx, "register_system_prompt_section"):
         section_reg = ctx.register_system_prompt_section
-        sections: list[tuple[str, Any, int]] = [("hermes-swarm", _hooks._system_prompt_section, 1200)]
+        sections: list[tuple[str, Any, int]] = [
+            ("hermes-swarm", _hooks._system_prompt_section, SYSTEM_PROMPT_SECTION_MAX_CHARS)
+        ]
         if not supports_defer:
             # Stock hosts defer plugin tools by default; tell Primary to reach hive_* in one direct hop.
-            sections.append(("hermes-swarm-host-defer", _hooks._deferred_hive_tool_section, 400))
+            sections.append(
+                ("hermes-swarm-host-defer", _hooks._deferred_hive_tool_section, DEFERRED_HIVE_SECTION_MAX_CHARS)
+            )
         for section_id, section_fn, section_chars in sections:
             section_kw = _supported_kwargs(section_reg, {"position": "after_memory", "max_chars": section_chars})
             try:
@@ -749,7 +755,12 @@ def register(ctx: Any) -> None:
 
 _ROOT_SUBMODULES = (_runtime_state, _intent_guard, _hooks, _commands)
 __all__ = sorted(
-    {"register", *(name for sub in _ROOT_SUBMODULES for name in getattr(sub, "__all__", ()) if not name.startswith("_"))}
+    {
+        "DEFERRED_HIVE_SECTION_MAX_CHARS",
+        "SYSTEM_PROMPT_SECTION_MAX_CHARS",
+        "register",
+        *(name for sub in _ROOT_SUBMODULES for name in getattr(sub, "__all__", ()) if not name.startswith("_")),
+    }
 )
 _facade.install_facade(__name__, _ROOT_SUBMODULES, runtime_state=_runtime_state._rt)
 

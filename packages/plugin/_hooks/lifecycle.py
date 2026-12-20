@@ -32,6 +32,255 @@ from .post_tool import _flush_pending_evidence, _step_has_open_escalation
 _capacity_sentinel = object()
 _capacity_cache: Any = _capacity_sentinel
 
+# ── v0.31 Wave 1A: thread-safe user-STOP fence ─────────────────────────────
+_USER_STOPPED_LOCK = threading.Lock()
+_USER_STOPPED_SCOPES: set[str] = set()
+_USER_STOP_EXIT_REASONS = frozenset(
+    {"interrupted", "interrupted_during_api_call", "aborted", "cancelled", "canceled"}
+)
+
+
+def mark_scope_user_stopped(scope_id: str) -> None:
+    """Mark *scope_id* stopped by an explicit user STOP / interrupt action."""
+    sid = str(scope_id or "").strip()
+    if not sid:
+        return
+    with _USER_STOPPED_LOCK:
+        _USER_STOPPED_SCOPES.add(sid)
+
+
+def clear_scope_user_stopped(scope_id: str) -> None:
+    """Clear the in-RAM user-STOP fence on explicit user resume/reopen."""
+    sid = str(scope_id or "").strip()
+    if not sid:
+        return
+    with _USER_STOPPED_LOCK:
+        _USER_STOPPED_SCOPES.discard(sid)
+
+
+def is_scope_user_stopped(scope_id: str) -> bool:
+    """True while *scope_id* is fenced by an explicit user STOP."""
+    sid = str(scope_id or "").strip()
+    if not sid:
+        return False
+    with _USER_STOPPED_LOCK:
+        return sid in _USER_STOPPED_SCOPES
+
+
+def _scope_is_user_stopped_row(scope: Any) -> bool:
+    """True when the persisted scope row records ``user_stopped=True``."""
+    if not isinstance(scope, Mapping):
+        return False
+    raw = scope.get("loop_spec_json")
+    spec: Any = raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            spec = json.loads(raw)
+        except Exception:
+            spec = {}
+    return bool(isinstance(spec, Mapping) and spec.get("user_stopped"))
+
+
+def _sync_baton_mod() -> Any:
+    """Import ``_runner.sync_baton`` fail-safe (package / test-kit / flat)."""
+    try:
+        mod = _import_plugin_module(__package__, "_runner.sync_baton")
+        if mod is not None:
+            return mod
+    except Exception:
+        pass
+    for name, loaded in list(sys.modules.items()):
+        if name.endswith("._runner.sync_baton") and loaded is not None:
+            return loaded
+    return None
+
+
+def halt_owner_scopes_on_user_stop(owner_session_id: str, reason: str = "user_stop") -> list[str]:
+    """Halt every open scope owned by *owner_session_id* cleanly without crash escalation.
+
+    1. Finds all open root/active scopes owned by *owner_session_id* (and their open descendants).
+    2. Marks each scope user-stopped in RAM + suspended + persists ``suspended=True, user_stopped=True``.
+    3. Marks every non-retired member ``intentional_cancel(..., "cancel")`` BEFORE cancelling runners
+       so ``_on_subagent_stop`` sees ``cancel_kind="cancel"`` (never ``crashed=True`` / ``worker_crashed``).
+    4. Cancels active runners, cancels pending resumption retries, and parks any ``sync_baton`` waiter.
+    """
+    owner_sid = str(owner_session_id or "").strip()
+    if not owner_sid:
+        return []
+    why = str(reason or "user_stop").strip() or "user_stop"
+    canon_owner = _rs._tip_alias_get(owner_sid) or owner_sid
+    owner_candidates = tuple(dict.fromkeys(x for x in (owner_sid, canon_owner) if x))
+
+    db_file = _rs._resolve_hook_db_path(owner_sid) or _rs._resolve_hook_db_path(canon_owner) or ""
+    if _rs._is_default_open() and (not db_file or _rs._db_missing_for_default_open(db_file)):
+        return []
+    conn, must_close = _rs._open_hook_conn(owner_sid)
+    if conn is None:
+        return []
+
+    halted: list[str] = []
+    try:
+        ph = ",".join("?" * len(owner_candidates))
+        rows = conn.execute(
+            f"SELECT scope_id, root_swarm_id, loop_spec_json FROM scopes "
+            f"WHERE owner_session IN ({ph}) "
+            f"  AND COALESCE(state, 'open') NOT IN ('closed', 'cancelled', 'canceled', 'retired') "
+            f"  AND closed_ts IS NULL "
+            f"ORDER BY created_ts DESC",
+            owner_candidates,
+        ).fetchall()
+        matched: list[tuple[str, str]] = []
+        seen_sids: set[str] = set()
+        seen_roots: set[str] = set()
+        for r in rows or []:
+            sc_id = str(r["scope_id"] or "").strip()
+            rt_id = str(r["root_swarm_id"] or sc_id).strip()
+            if sc_id and sc_id not in seen_sids:
+                seen_sids.add(sc_id)
+                matched.append((sc_id, rt_id))
+            if rt_id:
+                seen_roots.add(rt_id)
+
+        # Fallback for messaging /stop or /new where only owner_route_key (session_key) is known.
+        if not matched:
+            with contextlib.suppress(Exception):
+                open_rows = conn.execute(
+                    "SELECT scope_id, root_swarm_id, loop_spec_json FROM scopes "
+                    "WHERE COALESCE(state, 'open') NOT IN ('closed', 'cancelled', 'canceled', 'retired') "
+                    "  AND closed_ts IS NULL ORDER BY created_ts DESC LIMIT 32"
+                ).fetchall()
+                for r in open_rows or []:
+                    raw_lp = r["loop_spec_json"]
+                    lp = json.loads(raw_lp) if isinstance(raw_lp, str) and raw_lp.strip() else {}
+                    if isinstance(lp, Mapping) and str(lp.get("owner_route_key") or "").strip() in owner_candidates:
+                        sc_id = str(r["scope_id"] or "").strip()
+                        rt_id = str(r["root_swarm_id"] or sc_id).strip()
+                        if sc_id and sc_id not in seen_sids:
+                            seen_sids.add(sc_id)
+                            matched.append((sc_id, rt_id))
+                        if rt_id:
+                            seen_roots.add(rt_id)
+
+        # Include open descendant scopes in the same root_swarm_id tree so nested sub-swarms halt too.
+        for rt_id in list(seen_roots):
+            with contextlib.suppress(Exception):
+                desc_rows = conn.execute(
+                    "SELECT scope_id, root_swarm_id FROM scopes "
+                    "WHERE root_swarm_id = ? "
+                    "  AND COALESCE(state, 'open') NOT IN ('closed', 'cancelled', 'canceled', 'retired') "
+                    "  AND closed_ts IS NULL",
+                    (rt_id,),
+                ).fetchall()
+                for dr in desc_rows or []:
+                    d_sid = str(dr["scope_id"] or "").strip()
+                    d_rt = str(dr["root_swarm_id"] or rt_id).strip()
+                    if d_sid and d_sid not in seen_sids:
+                        seen_sids.add(d_sid)
+                        matched.append((d_sid, d_rt))
+
+        if not matched:
+            return []
+
+        bus_m = _rs._bus_mod()
+        ld = _rs._loop_driver()
+        sb = _sync_baton_mod()
+        patch_fn = getattr(bus_m, "scope_patch_loop_spec", None)
+        set_susp_fn = getattr(_rs, "set_scope_suspended", None)
+        mark_cancel_fn = getattr(ld, "mark_intentional_cancel", None) if ld is not None else None
+        cancel_runners_fn = getattr(ld, "cancel_scope_runners", None) if ld is not None else None
+        cancel_retries_fn = getattr(ld, "cancel_resumption_retries", None) if ld is not None else None
+        park_fn = getattr(sb, "notify_scope_park", None) if sb is not None else None
+        sig_board_fn = getattr(ld, "signal_board_event", None) if ld is not None else None
+        now_ts = time.time()
+
+        for sc_id, rt_id in matched:
+            mark_scope_user_stopped(sc_id)
+            if callable(set_susp_fn):
+                with contextlib.suppress(Exception):
+                    set_susp_fn(sc_id, True)
+            patch = {
+                "suspended": True,
+                "user_stopped": True,
+                "user_stopped_reason": why,
+                "user_stopped_ts": now_ts,
+                "primary_unlocked": True,
+            }
+            try:
+                if callable(patch_fn):
+                    patch_fn(conn, sc_id, patch)
+                else:
+                    sc_row = _rs._scope_get(conn, sc_id) or {}
+                    raw_lp = sc_row.get("loop_spec_json")
+                    lp_cur = json.loads(raw_lp) if isinstance(raw_lp, str) and raw_lp.strip() else {}
+                    if not isinstance(lp_cur, dict):
+                        lp_cur = {}
+                    lp_cur.update(patch)
+                    _rs._run_write(
+                        conn,
+                        lambda _lp=dict(lp_cur), _sid=sc_id: conn.execute(
+                            "UPDATE scopes SET loop_spec_json = ? WHERE scope_id = ?",
+                            (json.dumps(_lp, ensure_ascii=False), _sid),
+                        ),
+                    )
+            except Exception as exc:
+                logger.debug("halt_owner_scopes_on_user_stop loop_spec patch skipped (%s): %s", sc_id, exc)
+
+            # Mark every non-retired member intentional_cancel BEFORE cancelling runners so
+            # subagent_stop always observes cancel_kind='cancel' (never worker_crashed).
+            member_sids: list[str] = []
+            with contextlib.suppress(Exception):
+                m_rows = conn.execute(
+                    "SELECT child_session, tip_session_id, state FROM roster "
+                    "WHERE scope_id = ? AND state != 'retired'",
+                    (sc_id,),
+                ).fetchall()
+                for mr in m_rows or []:
+                    cs = str(mr["child_session"] or "").strip()
+                    tip = str(mr["tip_session_id"] or "").strip()
+                    if cs:
+                        member_sids.append(cs)
+                        if tip and tip != cs:
+                            member_sids.append(tip)
+                        if callable(mark_cancel_fn):
+                            try:
+                                mark_cancel_fn(sc_id, cs, "cancel", tip_session_id=tip)
+                            except TypeError:
+                                mark_cancel_fn(sc_id, cs, "cancel")
+
+            if callable(cancel_runners_fn):
+                with contextlib.suppress(Exception):
+                    # Signal every active runner immediately without blocking STOP behind a
+                    # multi-second OS process-tree scan; reap detached subprocesses async below.
+                    try:
+                        cancel_runners_fn(sc_id, reason=why, mark_intentional="cancel", kill_tree=False)
+                    except TypeError:
+                        cancel_runners_fn(sc_id, reason=why, mark_intentional="cancel")
+            if member_sids and ld is not None and callable(getattr(ld, "sweep_lane_processes", None)):
+                threading.Thread(
+                    target=_sweep_lane_orphans,
+                    args=(ld, sc_id, tuple(member_sids)),
+                    kwargs={"reason": why},
+                    name=f"swarm-stop-sweep-{sc_id}"[:48],
+                    daemon=True,
+                ).start()
+            if callable(cancel_retries_fn):
+                with contextlib.suppress(Exception):
+                    cancel_retries_fn(scope_id=sc_id, root_swarm_id=rt_id)
+            if callable(park_fn):
+                with contextlib.suppress(Exception):
+                    park_fn(sc_id, reason="stop")
+            halted.append(sc_id)
+
+        if callable(sig_board_fn):
+            with contextlib.suppress(Exception):
+                sig_board_fn()
+        return halted
+    except Exception as exc:
+        logger.debug("halt_owner_scopes_on_user_stop failed (%s): %s", owner_sid, exc)
+        return halted
+    finally:
+        _rs._close_conn(conn, force_close=must_close)
+
 
 def _capacity_module() -> Any:
     """Import the logical capacity governor (``_bus/capacity.py``) fail-safe."""
@@ -778,6 +1027,11 @@ def _on_subagent_stop(
             scope is not None and (scope_state in ("closing", "closed") or scope.get("closed_ts"))
         )
         scope_open = not scope_closing_or_closed
+        scope_stopped_or_suspended = bool(
+            is_scope_user_stopped(scope_id)
+            or _scope_is_user_stopped_row(scope)
+            or _rs.is_scope_suspended(scope)
+        )
 
         step = _rs._step_for_session(conn, scope_id, canon_sid)
         step_st = str(step.get("status") or "") if step is not None else ""
@@ -790,7 +1044,12 @@ def _on_subagent_stop(
         )
         crashed = (
             False
-            if (scope_closing_or_closed or cancel_kind or (is_coord_or_lead_hint and clean_depart))
+            if (
+                scope_closing_or_closed
+                or cancel_kind
+                or scope_stopped_or_suspended
+                or (is_coord_or_lead_hint and clean_depart)
+            )
             else bool(
                 depart_low in _CRASH_DEPART_STATUSES
                 or step_st == "active"
@@ -803,7 +1062,13 @@ def _on_subagent_stop(
             # Wave 29.2 (Silent Craftsman): before failing an unsubmitted active step, try an
             # implicit turn-end harvest when the leaf modified deliverables with valid current-tree
             # evidence (or a passing auto-oracle) — never burn an extra nag turn, never lose work.
-            if step_st == "active" and clean_depart and not cancel_kind and not is_coord_or_lead_hint:
+            if (
+                step_st == "active"
+                and clean_depart
+                and not cancel_kind
+                and not scope_stopped_or_suspended
+                and not is_coord_or_lead_hint
+            ):
                 try:
                     submit_mod = _import_plugin_module(__package__, "_tools.submit")
                     ah_fn = getattr(submit_mod, "auto_harvest_turn_end", None)
@@ -832,7 +1097,7 @@ def _on_subagent_stop(
                             (time.time(), scope_id, step_id),
                         ),
                     )
-            elif cancel_kind == "park_close":
+            elif cancel_kind == "park_close" or scope_stopped_or_suspended:
                 pass
             elif is_coord_or_lead_hint and clean_depart:
                 pass
@@ -960,6 +1225,7 @@ def _on_subagent_stop(
         if (
             scope_open
             and not cancel_kind
+            and not scope_stopped_or_suspended
             and not is_ephemeral
             and not is_retired
             and seat_row_now
@@ -985,7 +1251,13 @@ def _on_subagent_stop(
                 except Exception as exc:
                     logger.debug("coordinator resume after seat stop skipped: %s", exc)
 
-        if not cancel_kind and scope_open and step is not None and not (is_coord_or_lead_hint and clean_depart and step_st == "active"):
+        if (
+            not cancel_kind
+            and not scope_stopped_or_suspended
+            and scope_open
+            and step is not None
+            and not (is_coord_or_lead_hint and clean_depart and step_st == "active")
+        ):
             on_done = getattr(ld, "on_step_completed", None) if ld is not None else None
             if callable(on_done):
                 with _bind_scope_owner_ctx(ld, root_swarm_id), _suppress_post_tool_call_ctx(False):
@@ -997,6 +1269,8 @@ def _on_subagent_stop(
 
         if scope_closing_or_closed or cancel_kind in ("cancel", "retire") or is_ephemeral:
             capacity_mode = "retire"
+        elif scope_stopped_or_suspended:
+            capacity_mode = "park"
         elif depart_low in _CRASH_DEPART_STATUSES:
             # The session itself died (error/timeout/interrupt): the lease is lost.
             capacity_mode = "expire"
@@ -1024,7 +1298,15 @@ def _on_subagent_stop(
             mode=capacity_mode,
         )
 
-        if not cancel_kind and row_after and not is_ephemeral and not is_retired and scope_open and state_after != "retired":
+        if (
+            not cancel_kind
+            and not scope_stopped_or_suspended
+            and row_after
+            and not is_ephemeral
+            and not is_retired
+            and scope_open
+            and state_after != "retired"
+        ):
             if crashed and state_after == "error" and not _step_has_open_escalation(step):
                 role_prof = str((row_after or {}).get("role_profile") or child_role or "").strip().lower()
                 is_coord_or_lead = role_prof in ("coordinator", "lead") or (
@@ -1214,9 +1496,13 @@ def _on_session_end(
         canon = _rs._tip_alias_get(sid) or sid
         coords = _rs._session_coords_get(canon) or _rs._session_coords_get(sid)
         exit_low = str(turn_exit_reason or "").strip().lower()
+        is_user_stop = bool(interrupted) or exit_low in _USER_STOP_EXIT_REASONS
+        if is_user_stop:
+            with contextlib.suppress(Exception):
+                halt_owner_scopes_on_user_stop(sid, reason=exit_low or "interrupted")
         is_abort_or_fail = (
             bool(interrupted) or bool(failed) or (completed is False)
-            or exit_low in {"interrupted", "aborted", "cancelled", "canceled", "failed", "error"}
+            or exit_low in {"interrupted", "interrupted_during_api_call", "aborted", "cancelled", "canceled", "failed", "error"}
         )
         reason = exit_low or ("interrupted" if interrupted else ("failed" if failed else "session_end"))
         _rs._clear_live_activity(canon, sid, reason=reason)
@@ -1251,17 +1537,25 @@ def _on_session_end(
 
 def _on_agent_loop_stopped(*, session_key: str = "", session_id: str = "", reason: str = "", **_: Any) -> None:
     try:
-        for sid in _rs._sessions_for_key_or_id(session_key, session_id):
+        why = str(reason or "loop_stopped")
+        sids = _rs._sessions_for_key_or_id(session_key, session_id)
+        for sid in sids:
+            with contextlib.suppress(Exception):
+                halt_owner_scopes_on_user_stop(sid, reason=why)
             canon = _rs._tip_alias_get(sid) or sid
             coords = _rs._session_coords_get(canon) or _rs._session_coords_get(sid)
-            _rs._clear_live_activity(canon, sid, reason=str(reason or "loop_stopped"))
+            _rs._clear_live_activity(canon, sid, reason=why)
             if coords or canon in _event_hub.LIVE_MEMBER_STREAM or sid in _event_hub.LIVE_MEMBER_STREAM:
                 r_id = coords[0] if coords else ""
                 sc_id = coords[1] if coords else ""
                 clear_targets = [canon]
                 if sid != canon and sid in _event_hub.LIVE_MEMBER_STREAM:
                     clear_targets.append(sid)
-                _rs._clear_member_stream_immediate(*clear_targets, root_swarm_id=r_id, scope_id=sc_id, reason=str(reason or "loop_stopped"))
+                _rs._clear_member_stream_immediate(*clear_targets, root_swarm_id=r_id, scope_id=sc_id, reason=why)
+        skey = str(session_key or "").strip()
+        if skey and skey not in sids:
+            with contextlib.suppress(Exception):
+                halt_owner_scopes_on_user_stop(skey, reason=why)
     except Exception as exc:
         logger.debug("agent_loop_stopped live activity clear skipped: %s", exc)
 
@@ -2315,3 +2609,45 @@ try:
     _install_live_v295_scope_hooks()
 except Exception as exc:  # pragma: no cover - hooks must never fail plugin load
     logger.debug("live v29.5 scope hook install skipped: %s", exc)
+
+
+def _install_user_stop_clear_hooks() -> bool:
+    """Wrap ``bus.scope_resume`` / ``bus.scope_reopen`` so explicit user resume clears STOP fence."""
+    try:
+        bus_mod = _rs._bus_mod()
+    except Exception:
+        return False
+    if bus_mod is None or getattr(bus_mod, "_user_stop_clear_hooks_installed", False):
+        return bool(bus_mod is not None)
+    try:
+        for fn_name in ("scope_resume", "scope_reopen"):
+            orig = getattr(bus_mod, fn_name, None)
+            if not callable(orig):
+                continue
+
+            @functools.wraps(orig)
+            def _wrapped_resume_or_reopen(conn: Any, *args: Any, _orig=orig, **kwargs: Any) -> Any:
+                result = _orig(conn, *args, **kwargs)
+                with contextlib.suppress(Exception):
+                    sid = str(args[0] if args else kwargs.get("scope_id") or "").strip()
+                    if sid and not (isinstance(result, Mapping) and result.get("ok") is False):
+                        clear_scope_user_stopped(sid)
+                        patch_fn = getattr(bus_mod, "scope_patch_loop_spec", None)
+                        if callable(patch_fn) and conn is not None:
+                            sc_row = _rs._scope_get(conn, sid)
+                            if _scope_is_user_stopped_row(sc_row):
+                                patch_fn(conn, sid, {"user_stopped": False, "suspended": False})
+                return result
+
+            setattr(bus_mod, fn_name, _wrapped_resume_or_reopen)
+        setattr(bus_mod, "_user_stop_clear_hooks_installed", True)
+        return True
+    except Exception as exc:
+        logger.debug("user-stop clear hook install skipped: %s", exc)
+        return False
+
+
+try:
+    _install_user_stop_clear_hooks()
+except Exception as exc:  # pragma: no cover - hooks must never fail plugin load
+    logger.debug("user-stop clear hook install skipped: %s", exc)

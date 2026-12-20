@@ -44,6 +44,8 @@ CONFIG_CHOICES: dict[str, tuple[str, ...]] = {
     "profile": ("auto", "P3", "P5", "P7", "P9", "P12", "P16", "P24", "P32", "P48", "P64", "P128"),
     # Wave 28.6: human interaction mode and Primary concierge suggestion policy.
     "interaction_mode": ("pyramid", "room"),
+    "ui_placement": ("sidecar", "composer", "chat"),
+    "rsi_mode": ("off", "shadow", "active"),
     "proactive_suggestions": ("smart", "frequent", "off"),
 }
 
@@ -81,6 +83,9 @@ CONFIG_DEFAULTS: dict[str, Any] = {
     "swarm_model_tiers": {},
     "interaction_mode": "pyramid",
     "proactive_suggestions": "smart",
+    "ui_placement": "sidecar",
+    "rsi_mode": "off",
+    "rsi_max_budget_share": 0.03,
 }
 
 # The Desktop cockpit's `ui_prefs` slice: derived from the config policy above so

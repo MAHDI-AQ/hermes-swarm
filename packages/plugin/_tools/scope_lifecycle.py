@@ -2376,6 +2376,13 @@ def undo_scope_git(
         meta={"method": method, "base_sha": base, "landed_sha": landed},
     )
     _kv_set(conn, facts["root_swarm_id"], "last_undo", receipt)
+    # Wave 3A: atomically revert any active RSI canary mutations on /swarm undo.
+    with contextlib.suppress(Exception):
+        try:
+            from .._stewards.canary_ledger import rollback_on_undo as _rollback_canaries
+        except ImportError:
+            from _stewards.canary_ledger import rollback_on_undo as _rollback_canaries  # type: ignore
+        _rollback_canaries(conn, project_root=proj, scope_id=scope_id)
     _t._driver.signal_board_event()
     return {
         **result,

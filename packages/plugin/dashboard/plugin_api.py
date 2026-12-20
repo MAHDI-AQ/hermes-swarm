@@ -130,9 +130,86 @@ router.api_route("/brief", methods=_READ_METHODS)(_routes_read.brief)
 router.post("/campaign/control")(_routes_write.campaign_control)
 router.api_route("/audit/verify", methods=_READ_METHODS)(_routes_read.audit_verify_endpoint)
 router.post("/approvals/resolve")(_routes_write.approvals_resolve)
+def _normalize_flamegraph_payload(res: Any) -> Any:
+    """Guarantee structured hierarchical span fields (title, parent_id, start_ms, duration_ms, tokens)."""
+    if not isinstance(res, dict) or not res.get("ok"):
+        return res
+    raw_spans = res.get("spans")
+    if not isinstance(raw_spans, list):
+        return res
+    norm_spans: list[Any] = []
+    for sp in raw_spans:
+        if not isinstance(sp, dict):
+            norm_spans.append(sp)
+            continue
+        dur_raw = sp.get("duration_ms")
+        if dur_raw is None:
+            dur_raw = sp.get("dur_ms")
+        try:
+            dur_int = max(0, int(round(float(dur_raw or 0))))
+        except (TypeError, ValueError):
+            dur_int = 0
+        try:
+            start_int = max(0, int(round(float(sp.get("start_ms") or 0))))
+        except (TypeError, ValueError):
+            start_int = 0
+        try:
+            tok_int = max(0, int(sp.get("tokens") or 0))
+        except (TypeError, ValueError):
+            tok_int = 0
+        norm_spans.append(
+            {
+                **sp,
+                "title": str(sp.get("title") or sp.get("name") or sp.get("span_id") or "span"),
+                "parent_id": str(sp["parent_id"]) if sp.get("parent_id") else None,
+                "start_ms": start_int,
+                "dur_ms": dur_int,
+                "duration_ms": dur_int,
+                "tokens": tok_int,
+            }
+        )
+    return {**res, "spans": norm_spans}
+
+
+def _normalize_fork_payload(res: Any) -> Any:
+    """Guarantee consistent ``forked_scope_id`` and ``fork_scope_id`` alias on successful ``/fork``."""
+    if not isinstance(res, dict) or not res.get("ok"):
+        return res
+    fid = str(res.get("forked_scope_id") or res.get("fork_scope_id") or res.get("scope_id") or "").strip()
+    if not fid:
+        return res
+    return {**res, "forked_scope_id": fid, "fork_scope_id": fid}
+
+
+def flamegraph_endpoint(
+    viewer: str = "",
+    swarm: str = "",
+    scope_id: str = "",
+    stored_session: str = "",
+    request: Request = None,
+    response: Response = None,
+) -> dict[str, Any]:
+    """Router wrapper guaranteeing canonical hierarchical flamegraph span fields."""
+    res = _routes_read.flamegraph_endpoint(
+        viewer=viewer,
+        swarm=swarm,
+        scope_id=scope_id,
+        stored_session=stored_session,
+        request=request,
+        response=response,
+    )
+    return _normalize_flamegraph_payload(res)
+
+
+async def fork_endpoint(request: Request, response: Response = None) -> dict[str, Any]:
+    """Router wrapper guaranteeing ``forked_scope_id`` and ``fork_scope_id`` alias parity."""
+    res = await _routes_write.fork_endpoint(request, response=response)
+    return _normalize_fork_payload(res)
+
+
 router.api_route("/replay", methods=_READ_METHODS)(_routes_read.replay_endpoint)
-router.post("/fork")(_routes_write.fork_endpoint)
-router.api_route("/flamegraph", methods=_READ_METHODS)(_routes_read.flamegraph_endpoint)
+router.post("/fork")(fork_endpoint)
+router.api_route("/flamegraph", methods=_READ_METHODS)(flamegraph_endpoint)
 router.api_route("/transcript", methods=_READ_METHODS)(_routes_read.transcript)
 # Wave 2.1: cross-session history (Past Swarms). Read-only, owner-scoped; additive to API v3.
 router.api_route("/swarms", methods=_READ_METHODS)(_routes_read.swarms)

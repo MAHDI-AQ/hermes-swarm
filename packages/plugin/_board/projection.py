@@ -164,6 +164,99 @@ def _brain_scope_root(row: Any, fallback: Any = None) -> str:
     return ""
 
 
+_UI_PLACEMENT_CHOICES: tuple[str, ...] = ("sidecar", "composer", "chat")
+_UI_PLACEMENT_DEFAULT = "sidecar"
+
+
+def _resolve_ui_placement_pref() -> str:
+    """Resolve ``ui_placement`` from loaded plugin config or ``config.yaml`` (default ``'sidecar'``)."""
+    try:
+        from . import room_auth as _ra
+        for mod in _ra._plugin_modules():
+            fn = getattr(mod, "get_ui_prefs", None)
+            if callable(fn):
+                try:
+                    res = fn()
+                    if isinstance(res, dict):
+                        val = str(res.get("ui_placement") or "").strip().lower()
+                        if val in _UI_PLACEMENT_CHOICES:
+                            return val
+                except Exception:
+                    pass
+            ctx = getattr(mod, "_PLUGIN_CTX", None)
+            get_cfg = getattr(ctx, "get_config", None) if ctx is not None else None
+            if callable(get_cfg):
+                try:
+                    sub = get_cfg("ui_prefs", None)
+                    if isinstance(sub, dict):
+                        val = str(sub.get("ui_placement") or "").strip().lower()
+                        if val in _UI_PLACEMENT_CHOICES:
+                            return val
+                except Exception:
+                    pass
+                try:
+                    val = str(get_cfg("ui_placement", "") or "").strip().lower()
+                    if val in _UI_PLACEMENT_CHOICES:
+                        return val
+                except Exception:
+                    pass
+        cfg_path = _ra._hermes_home() / "config.yaml"
+        if cfg_path.exists():
+            import yaml  # type: ignore
+
+            loaded = yaml.safe_load(cfg_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(loaded, dict):
+                plugins_sec = loaded.get("plugins") if isinstance(loaded.get("plugins"), dict) else {}
+                sw_sec = (
+                    plugins_sec.get("hermes-swarm")
+                    or plugins_sec.get("hermes_swarm")
+                    or loaded.get("hermes-swarm")
+                    or loaded.get("hermes_swarm")
+                    or {}
+                )
+                if isinstance(sw_sec, dict):
+                    raw_val = sw_sec.get("ui_placement")
+                    if raw_val is None and isinstance(sw_sec.get("ui_prefs"), dict):
+                        raw_val = sw_sec["ui_prefs"].get("ui_placement")
+                    val = str(raw_val or "").strip().lower()
+                    if val in _UI_PLACEMENT_CHOICES:
+                        return val
+    except Exception:
+        pass
+    return _UI_PLACEMENT_DEFAULT
+
+
+def _ensure_ui_placement_pref(ui_prefs: Any) -> dict[str, Any]:
+    """Return a copy of ``ui_prefs`` guaranteed to carry a valid ``ui_placement`` key."""
+    out = dict(ui_prefs) if isinstance(ui_prefs, dict) else {}
+    cur = str(out.get("ui_placement") or "").strip().lower()
+    out["ui_placement"] = cur if cur in _UI_PLACEMENT_CHOICES else _resolve_ui_placement_pref()
+    return out
+
+
+def _sidecar_dir_stat_sig(bus_dir: Path | None) -> tuple[Any, ...]:
+    """Stat signature covering legacy ``live_state.json`` and per-writer ``live_state.*.*.json`` shards."""
+    if bus_dir is None:
+        return ()
+    entries: list[tuple[str, Any]] = []
+    try:
+        legacy = bus_dir / "live_state.json"
+        if legacy.exists():
+            entries.append(("live_state.json", _file_stat_sig(legacy)))
+        shard_paths: list[Path] = []
+        with os.scandir(bus_dir) as it:
+            for entry in it:
+                name = entry.name
+                if name.startswith("live_state.") and name.endswith(".json") and name != "live_state.json":
+                    shard_paths.append(Path(entry.path))
+        shard_paths.sort(key=lambda p: p.name)
+        for sp in shard_paths[:64]:
+            entries.append((sp.name, _file_stat_sig(sp)))
+    except OSError:
+        return ()
+    return tuple(entries)
+
+
 def _resolve_interaction_mode(active_row: Any, root_scope: Any = None) -> str:
     """Resolve ``pyramid`` vs ``room`` matching ``dashboard/routes_write._interaction_mode``."""
     for src in (active_row, root_scope):
@@ -448,12 +541,13 @@ def _build_brain_slice(
                         ],
                     }
                 )
-        if scope_id:
+        concrete_scope_id = str(scope_id or "").strip()
+        if concrete_scope_id and concrete_scope_id.lower() != "all":
             mission_fn = getattr(brain, "mission_root", None) if brain is not None else None
             mission = ""
             if callable(mission_fn):
                 with _suppress():
-                    mission = _brain_path_of(mission_fn(None, scope_id), ("mission_root", "mission_dir", "path", "dir"))
+                    mission = _brain_path_of(mission_fn(None, concrete_scope_id), ("mission_root", "mission_dir", "path", "dir"))
             if not mission:
                 home = str(os.environ.get("HERMES_HOME") or "").strip()
                 if not home and os.name == "nt":
@@ -461,7 +555,7 @@ def _build_brain_slice(
                     if local_app:
                         home = os.path.join(local_app, "hermes")
                 if home:
-                    mission = os.path.join(home, "plugin-data", "hermes-swarm", "missions", str(scope_id))
+                    mission = os.path.join(home, "plugin-data", "hermes-swarm", "missions", concrete_scope_id)
             out["mission_root"] = mission
             out["mission_dir"] = mission
             if mission:
@@ -741,10 +835,10 @@ def state_payload(
     live_rev, raw_live_activity = _live_activity_snapshot()
     hub_rev = _event_hub_rev(root_swarm_id)
     rt_liveness = _runtime_liveness_snapshot()
-    ui_prefs = _resolve_ui_prefs()
+    ui_prefs = _ensure_ui_placement_pref(_resolve_ui_prefs())
     state_db_sig = _file_stat_sig(_state_db_path())
-    sidecar_path = (Path(db_key).parent / "live_state.json") if (db_key and db_key != ":memory:") else None
-    sidecar_sig = _file_stat_sig(sidecar_path)
+    bus_dir_path = Path(db_key).parent if (db_key and db_key != ":memory:") else None
+    sidecar_sig = _sidecar_dir_stat_sig(bus_dir_path)
     viewer_key = (str(viewer or "").strip(), tuple(normalize_viewer_aliases(*(viewer_aliases or ()))))
 
     # Fast-path full payload cache hit (0 rebuild SQL queries when watermarks & live state unchanged!)
@@ -1260,7 +1354,7 @@ def state_payload(
     plugin_ver = _resolve_plugin_version()
     orphaned_sessions = [m["session"] for m in members if m.get("orphaned")]
     stalled_sessions = [m["session"] for m in members if m.get("stalled")]
-    eff_pending_approvals = pending_approvals_early if not (closed or root_closed) else list(v19_meta.get("pending_approvals") or [])
+    eff_pending_approvals = [] if (closed or root_closed) else list(pending_approvals_early)
 
     watermark, eff_live_rev, slice_revs, rev = _compute_slice_revs(
         wm=wm,
@@ -1322,11 +1416,16 @@ def state_payload(
         closed=bool(closed or root_closed),
         cancelled=bool(scope_cancelled or root_cancelled),
     )
-    scope_metrics_payload = _scope_metrics_payload(conn, active_scope_id)
+    concrete_scope_id = (
+        str(root_swarm_id or "").strip()
+        if (not active_scope_id or str(active_scope_id).strip().lower() == "all")
+        else str(active_scope_id).strip()
+    )
+    scope_metrics_payload = _scope_metrics_payload(conn, concrete_scope_id)
     config_warnings = _config_warning_payload()
     brain_payload = _build_brain_slice(
         conn,
-        active_scope_id,
+        concrete_scope_id,
         active_row,
         root_scope,
         all_steps_dicts or steps,
@@ -1378,7 +1477,7 @@ def state_payload(
         "campaign": campaign_summary,
         "domain_pack": v19_meta["domain_pack"],
         "audit_chain_status": v19_meta["audit_chain_status"],
-        "pending_approvals": v19_meta["pending_approvals"],
+        "pending_approvals": eff_pending_approvals,
         "merge_queue": v19_meta["merge_queue"],
         "race_groups": v19_meta["race_groups"],
         "paused_pods": v20_meta["paused_pods"],

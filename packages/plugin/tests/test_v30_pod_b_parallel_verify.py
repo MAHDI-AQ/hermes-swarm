@@ -545,7 +545,7 @@ def test_render_verify_bundle_contains_compact_directive_and_transcripts():
     assert "Do NOT re-read unchanged files" in text
     assert "do NOT re-run already-green test suites unless testing one uncovered edge hypothesis" in text
     assert "do NOT build massive secondary fuzzers when obligations are proven" in text
-    assert "1-3 tool calls max" in text and "hive_submit(verdict=...)" in text
+    assert "1-3 tool calls max" in text and "hive_submit(outcome=" in text
     assert "src/app.py | 4 ++--" in text and "+new" in text
     assert "3 passed in 0.10s" in text and "GREEN (rc=0)" in text
     assert "all 3 obligations hold" in text and "Obligation probe" in text
@@ -616,7 +616,7 @@ def test_judge_prompt_prepopulates_bundle_after_static_gates_and_is_compact():
     assert "GREEN (rc=0)" in bundle_section
     assert "Do NOT re-read unchanged files" in bundle_section
     assert "1-3 tool calls max" in bundle_section
-    assert "hive_submit(verdict=...)" in bundle_section
+    assert "hive_submit(outcome=" in bundle_section
     assert len(bundle_section) < 3500
 
     # Alias key 'verify_bundle' and JSON field dict work too; full compose carries everything.

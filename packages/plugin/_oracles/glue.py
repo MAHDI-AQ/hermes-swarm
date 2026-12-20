@@ -14,6 +14,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import tempfile
+from pathlib import Path
 from typing import Any
 
 try:  # normal plugin package import
@@ -234,13 +237,192 @@ def _auto_run_count(conn: Any, bus: Any, scope_id: str, step_id: int, attempt: i
     return sum(1 for r in rows if bus._parse_meta(r["meta_json"]).get("auto_run"))
 
 
+_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+_MIME_BY_SUFFIX = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+}
+
+
+def _file_sha256_and_size(path: Path) -> tuple[str, int]:
+    """Bounded streaming SHA-256 and byte count for a captured image file."""
+    digest = hashlib.sha256()
+    size = 0
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            size += len(chunk)
+            digest.update(chunk)
+    return digest.hexdigest(), size
+
+
+def _allowed_visual_roots() -> list[Path]:
+    """Sanctioned screenshot storage roots (never arbitrary host paths)."""
+    roots: list[Path] = []
+    explicit = str(os.environ.get("HERMES_SWARM_VISUAL_DIR") or "").strip()
+    if explicit:
+        roots.append(Path(explicit))
+    home = str(os.environ.get("HERMES_HOME") or "").strip()
+    if home:
+        roots.append(Path(home) / "plugin-data" / "swarm-visual")
+    try:
+        roots.append(Path.home() / ".cache" / "hermes-swarm" / "visual-qa")
+    except Exception:
+        pass
+    try:
+        roots.append(Path(tempfile.gettempdir()))
+    except Exception:
+        pass
+    resolved: list[Path] = []
+    for root in roots:
+        try:
+            resolved.append(root.resolve())
+        except OSError:
+            continue
+    return resolved
+
+
+def _is_confined_image(raw_path: Any, allowed_roots: list[Path]) -> Path | None:
+    text = str(raw_path or "").strip()
+    if not text:
+        return None
+    try:
+        cand = Path(text)
+        if cand.suffix.lower() not in _IMAGE_SUFFIXES:
+            return None
+        resolved = cand.resolve()
+        if not resolved.is_file():
+            return None
+        if resolved.stat().st_size <= 0:
+            return None
+        if allowed_roots and not any(
+            resolved == root or root in resolved.parents for root in allowed_roots
+        ):
+            return None
+        return resolved
+    except OSError:
+        return None
+
+
+def _persist_visual_artifacts(
+    conn: Any,
+    bus: Any,
+    scope_id: str,
+    step_id: int,
+    attempt: int,
+    producer: str,
+    visual_meta: dict[str, Any],
+    tree_sha: str,
+) -> list[int]:
+    """Persist captured Visual QA screenshots as real ``screenshot``/``visual_diff`` artifacts.
+
+    Desktop Lightbox and ``vision_analyze`` consume these rows directly. Never raises.
+    """
+    if not isinstance(visual_meta, dict) or visual_meta.get("skipped"):
+        return []
+    shots = visual_meta.get("screenshots") if isinstance(visual_meta.get("screenshots"), dict) else {}
+    att = visual_meta.get("attachment") if isinstance(visual_meta.get("attachment"), dict) else {}
+    allowed_roots = _allowed_visual_roots()
+    after_path = _is_confined_image(shots.get("after") or att.get("after_path") or att.get("path"), allowed_roots)
+    if after_path is None:
+        return []
+    before_path = _is_confined_image(shots.get("before") or att.get("before_path"), allowed_roots)
+    art_type = "visual_diff" if before_path is not None else "screenshot"
+    try:
+        sha_hex, byte_size = _file_sha256_and_size(after_path)
+    except OSError:
+        return []
+    mime = _MIME_BY_SUFFIX.get(after_path.suffix.lower(), "image/png")
+    after_uri = str(visual_meta.get("after_url") or att.get("after_url") or visual_meta.get("url") or after_path.as_uri()).strip()
+    base_url = str(visual_meta.get("base_url") or att.get("base_url") or (before_path.as_uri() if before_path else "")).strip()
+    prev_url = str(visual_meta.get("prev_url") or att.get("prev_url") or base_url).strip()
+    backend = str(visual_meta.get("backend") or att.get("backend") or "").strip()
+    errs = list(visual_meta.get("errors") or [])[:5]
+    caption = (
+        f"Visual diff ({backend or 'browser'}): {len(errs)} error(s)"
+        if art_type == "visual_diff"
+        else f"Screenshot ({backend or 'browser'}): {len(errs)} error(s)"
+    )
+    meta = {
+        "name": after_path.name,
+        "kind": "image",
+        "type": art_type,
+        "mime": mime,
+        "path": str(after_path),
+        "after_path": str(after_path),
+        "before_path": str(before_path) if before_path else "",
+        "url": str(visual_meta.get("url") or att.get("url") or ""),
+        "after_url": after_uri,
+        "base_url": base_url,
+        "prev_url": prev_url,
+        "backend": backend,
+        "errors": len(errs),
+        "error_samples": errs,
+        "resource_errors": list(visual_meta.get("resource_errors") or [])[:5],
+        "bytes": byte_size,
+        "sha256": sha_hex,
+        "caption": caption,
+        "auto_run": True,
+    }
+    slug = f"{art_type}:{after_path.name}"
+    body = caption + (f"\nerrors: {'; '.join(errs[:3])}" if errs else "")
+    try:
+        art = bus.artifact_add(
+            conn,
+            scope_id,
+            producer or "oracle",
+            slug,
+            type_value=art_type,
+            body=body[: getattr(bus, "MAX_ARTIFACT_BODY", 65536)],
+            meta=meta,
+            step_id=int(step_id),
+            attempt=max(1, int(attempt)),
+            git_tree_sha=(tree_sha or "").strip(),
+            mime_type=mime,
+            byte_size=byte_size,
+            sha256=sha_hex,
+            uri=after_path.as_uri(),
+        )
+        aid = int((art or {}).get("id") or 0)
+        return [aid] if aid > 0 else []
+    except Exception:
+        return []
+
+
+def _compact_visual_meta(visual_meta: Any, artifact_ids: list[int]) -> dict[str, Any]:
+    if not isinstance(visual_meta, dict) or not visual_meta:
+        return {}
+    return {
+        "required": bool(visual_meta.get("required")),
+        "ok": bool(visual_meta.get("ok", True)),
+        "skipped": bool(visual_meta.get("skipped")),
+        "degraded": bool(visual_meta.get("degraded")),
+        "backend": str(visual_meta.get("backend") or ""),
+        "reason": str(visual_meta.get("reason") or ""),
+        "screenshots": dict(visual_meta.get("screenshots") or {}),
+        "base_url": str(visual_meta.get("base_url") or ""),
+        "prev_url": str(visual_meta.get("prev_url") or ""),
+        "after_url": str(visual_meta.get("after_url") or ""),
+        "errors": list(visual_meta.get("errors") or [])[:5],
+        "attachment": dict(visual_meta.get("attachment") or {}),
+        "artifact_ids": list(artifact_ids),
+    }
+
+
 def _record(conn: Any, bus: Any, scope_id: str, step_id: int, attempt: int, producer: str,
-            result: dict[str, Any], tree_sha: str) -> dict[str, Any]:
+            result: dict[str, Any], tree_sha: str,
+            *, visual_artifact_ids: list[int] | None = None) -> dict[str, Any]:
     """Persist one auto-run as tree-SHA-bound evidence (exit code kept in meta)."""
     command = str(result.get("command") or "oracle")
     rc = int(result.get("returncode") or 0)
     tail = str(result.get("stderr_tail") or "")
     body = f"$ {command}\nexit={rc}" + (f"\n{tail}" if tail else "")
+    vis_ids = list(visual_artifact_ids or [])
+    vis_compact = _compact_visual_meta(result.get("visual"), vis_ids)
     meta = {
         "command": command,
         "returncode": rc,
@@ -257,6 +439,10 @@ def _record(conn: Any, bus: Any, scope_id: str, step_id: int, attempt: int, prod
         "stdout_tail": str(result.get("stdout_tail") or "")[:1000],
         "files_fingerprint": str(result.get("files_fingerprint") or ""),
     }
+    if vis_compact:
+        meta["visual"] = vis_compact
+    if vis_ids:
+        meta["visual_artifact_ids"] = vis_ids
     slug = "evidence:oracle-" + hashlib.sha1(command.encode("utf-8")).hexdigest()[:8]
     return bus.artifact_add(conn, scope_id, producer or "oracle", slug, type_value="evidence",
                             body=body[: bus.MAX_ARTIFACT_BODY], meta=meta, step_id=int(step_id),
@@ -355,14 +541,26 @@ def run_evidence(conn: Any, bus: Any, scope_id: str, step: dict[str, Any], *,
             return {"ok": False, "error_code": "verification_error", "error": "fallback oracles unavailable",
                     "command": "", "returncode": -1, "stderr_tail": "", "tree_sha": sha}
         manifest = scope_manifest(conn, bus, scope_id, project_root=work_root)
-        raw = _builtins.run_plan(plan, root=work_root, manifest=manifest,
-                                 timeout_s=min(120.0, max(10.0, timeout)))
+        raw = _builtins.run_plan(
+            plan,
+            root=work_root,
+            manifest=manifest,
+            timeout_s=min(120.0, max(10.0, timeout)),
+            visual_options={"scope_id": scope_id} if scope_id else None,
+        )
         result = {**raw, "oracle_type": "builtin", "oracle_label": str(plan.get("label") or ""),
                   "command": str(plan.get("label") or "oracle:builtin"),
                   "returncode": 0 if raw.get("ok") else 1}
     result["files_fingerprint"] = fingerprint
+    visual_artifact_ids = _persist_visual_artifacts(
+        conn, bus, scope_id, step_id, attempt_i, producer_session,
+        result.get("visual") if isinstance(result.get("visual"), dict) else {}, sha,
+    )
     try:
-        art = _record(conn, bus, scope_id, step_id, attempt_i, producer_session, result, sha)
+        art = _record(
+            conn, bus, scope_id, step_id, attempt_i, producer_session, result, sha,
+            visual_artifact_ids=visual_artifact_ids,
+        )
         artifact_id = int(art.get("id") or 0)
     except Exception:
         artifact_id = 0
@@ -384,6 +582,10 @@ def run_evidence(conn: Any, bus: Any, scope_id: str, step: dict[str, Any], *,
         "tree_sha": sha,
         "attempt": attempt_i,
     }
+    if result.get("visual"):
+        payload["visual"] = _compact_visual_meta(result.get("visual"), visual_artifact_ids)
+    if visual_artifact_ids:
+        payload["visual_artifact_ids"] = visual_artifact_ids
     if not ok:
         payload["error_code"] = "verification_failed"
     try:

@@ -681,6 +681,21 @@ def _steward_event(
     steps: list[dict[str, Any]] | None = None,
     closed_runs: int = 0,
 ) -> dict[str, Any]:
+    disp = _mod("_stewards.dispatcher")
+    if disp is not None and callable(getattr(disp, "hydrate_steward_event", None)):
+        with contextlib.suppress(Exception):
+            return dict(
+                disp.hydrate_steward_event(
+                    conn,
+                    scope,
+                    scope_id,
+                    project_root,
+                    verified=verified,
+                    cancelled=cancelled,
+                    steps=steps,
+                    closed_runs=closed_runs,
+                )
+            )
     rows: list[dict[str, Any]] = []
     for step in steps or []:
         if isinstance(step, Mapping):
@@ -763,11 +778,26 @@ def steward_post_close_dispatch(
     db_file = _conn_db_file(conn)
 
     def _run_dispatch_fresh() -> Any:
-        """Run the dispatch on its own bus connection (the close-time conn is already closed)."""
+        """Run canary observation + post-close dispatch on a fresh bus connection."""
         fresh, path = _open_bus_conn(db_file)
+        active_conn = fresh if fresh is not None else conn
         try:
+            with contextlib.suppress(Exception):
+                warden_mod = _mod("_stewards.warden")
+                ledger_mod = _mod("_stewards.canary_ledger")
+                if (
+                    warden_mod is not None
+                    and ledger_mod is not None
+                    and warden_mod.resolve_rsi_mode(config=cfg) == "canary_auto"
+                ):
+                    ledger_mod.observe_run_outcome(
+                        active_conn,
+                        project_root=project_root,
+                        scope_id=scope_id,
+                        metrics=event.get("baseline_metrics") if isinstance(event.get("baseline_metrics"), Mapping) else {},
+                    )
             return disp.dispatch(
-                ctx_eff, event, project_root=project_root, conn=fresh if fresh is not None else conn, config=cfg, defer=False
+                ctx_eff, event, project_root=project_root, conn=active_conn, config=cfg, defer=False
             )
         finally:
             if fresh is not None:

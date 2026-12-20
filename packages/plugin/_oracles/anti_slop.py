@@ -15,8 +15,11 @@ from pathlib import Path
 from typing import Any, Iterable
 
 _FENCE_RE = re.compile(r"(^```.*?^```\s*$|^~~~.*?^~~~\s*$)", re.MULTILINE | re.DOTALL)
+_INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)", re.DOTALL)
 
 #: (rule_id, pattern, replacement, note)
+#: Common everyday technical words (``utilize``, ``in order to``) live in
+#: ``STRICT_EXTRA_RULES`` so default prose scans avoid false positives on docs.
 DEFAULT_RULES: tuple[tuple[str, str, str, str], ...] = (
     ("important_to_note", r"(?i)\bit(?:'s| is) important to note that\s+", "", "filler opener"),
     ("worth_noting", r"(?i)\bit is worth noting that\s+", "", "filler opener"),
@@ -30,8 +33,6 @@ DEFAULT_RULES: tuple[tuple[str, str, str, str], ...] = (
     ("cutting_edge", r"(?i)\bcutting[- ]edge\b", "modern", "hype word"),
     ("seamlessly", r"(?i)\bseamlessly\b", "cleanly", "hype adverb"),
     ("leverage_verb", r"(?i)\bleverag(?:e|es|ed|ing)\b", "use", "corporate filler"),
-    ("utilize", r"(?i)\butiliz(?:e|es|ed|ing)\b", "use", "wordy filler"),
-    ("in_order_to", r"(?i)\bin order to\b", "to", "wordy filler"),
     ("needless_to_say", r"(?i)\bneedless to say,?\s*", "", "filler opener"),
     ("at_the_end_of_the_day", r"(?i)\bat the end of the day,?\s*", "", "cliché"),
     ("in_conclusion", r"(?i)\bin conclusion,?\s*", "", "filler transition"),
@@ -40,6 +41,13 @@ DEFAULT_RULES: tuple[tuple[str, str, str, str], ...] = (
     ("testament_to", r"(?i)\bis a testament to\b", "shows", "hype phrase"),
     ("embark_journey", r"(?i)\bembark(?:ing)? on a journey\b", "start", "cliché"),
     ("plethora", r"(?i)\ba plethora of\b", "many", "wordy filler"),
+)
+
+#: Optional editorial rules trimmed from ``DEFAULT_RULES`` to prevent false
+#: positives on technical docs; callers can opt in explicitly.
+STRICT_EXTRA_RULES: tuple[tuple[str, str, str, str], ...] = (
+    ("utilize", r"(?i)\butiliz(?:e|es|ed|ing)\b", "use", "wordy filler"),
+    ("in_order_to", r"(?i)\bin order to\b", "to", "wordy filler"),
 )
 
 _SENTENCE_START_RE = re.compile(r"(^|[.!?]\s+|\n\s*(?:[-*+]\s+)?)([a-z])")
@@ -119,16 +127,32 @@ def load_rules(project_root: Any = "", *, custom_text: str | None = None) -> lis
 
 
 def _segments(text: str) -> list[tuple[bool, str]]:
-    """Split text into ``(is_code_fence, chunk)`` pairs."""
+    """Split text into ``(is_code, chunk)`` pairs protecting fenced and inline code."""
     out: list[tuple[bool, str]] = []
     pos = 0
     for match in _FENCE_RE.finditer(text):
         if match.start() > pos:
-            out.append((False, text[pos:match.start()]))
+            prose = text[pos:match.start()]
+            ipos = 0
+            for imatch in _INLINE_CODE_RE.finditer(prose):
+                if imatch.start() > ipos:
+                    out.append((False, prose[ipos:imatch.start()]))
+                out.append((True, imatch.group(0)))
+                ipos = imatch.end()
+            if ipos < len(prose):
+                out.append((False, prose[ipos:]))
         out.append((True, match.group(0)))
         pos = match.end()
     if pos < len(text):
-        out.append((False, text[pos:]))
+        prose = text[pos:]
+        ipos = 0
+        for imatch in _INLINE_CODE_RE.finditer(prose):
+            if imatch.start() > ipos:
+                out.append((False, prose[ipos:imatch.start()]))
+            out.append((True, imatch.group(0)))
+            ipos = imatch.end()
+        if ipos < len(prose):
+            out.append((False, prose[ipos:]))
     return out or [(False, text)]
 
 
@@ -217,8 +241,10 @@ def strip_slop(
                 cleaned = regex.sub(lambda m, r=rule, rep=replacement: _sub(m, r, rep), cleaned)
             pieces.append(cleaned)
         cleaned_text = "".join(pieces)
-        # Preserve code fence chunks verbatim; tidy/capitalize only around prose.
-        if tidy:
+        # Preserve code fence and inline code chunks verbatim; tidy/capitalize
+        # only prose segments that were actually modified so untouched technical
+        # lines like ``- fps: 60`` are never mangled.
+        if tidy and findings:
             rebuilt: list[str] = []
             for is_code, chunk in _segments(cleaned_text):
                 if is_code:
@@ -251,6 +277,7 @@ def strip_slop(
 
 __all__ = [
     "DEFAULT_RULES",
+    "STRICT_EXTRA_RULES",
     "default_rules",
     "load_rules",
     "scan",

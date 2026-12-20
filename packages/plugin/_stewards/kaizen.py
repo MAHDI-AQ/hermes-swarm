@@ -17,9 +17,11 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from . import fault_locator
+    from . import canary_ledger, fault_locator, warden
 except ImportError:  # pragma: no cover - flat fallback
+    import canary_ledger  # type: ignore
     import fault_locator  # type: ignore
+    import warden  # type: ignore
 
 TARGET_PATH = ".swarm/project.yaml"
 TARGET_PATHS = (".swarm/project.yaml", ".swarm/project.yml")
@@ -162,8 +164,8 @@ def propose(event: Mapping[str, Any] | None, project_root: Any = None, *, config
     existing = ""
     if root:
         for cand in TARGET_PATHS:
-            path = Path(root) / cand
-            if path.is_file():
+            path = canary_ledger.resolve_steward_path(root, cand)
+            if path is not None and path.is_file():
                 try:
                     existing = path.read_text(encoding="utf-8")
                     target_rel = cand
@@ -230,3 +232,136 @@ def diagnose(event: Mapping[str, Any] | None, project_root: Any = None) -> dict[
         dropped_constraint=ev.get("dropped_constraint"),
         required_facts=ev.get("required_facts"),
     )
+
+
+def _unquote_yaml_scalar(raw: str) -> Any:
+    text = raw.strip()
+    if not text:
+        return ""
+    if text.lower() == "true":
+        return True
+    if text.lower() == "false":
+        return False
+    if text.startswith('"') and text.endswith('"'):
+        try:
+            return json.loads(text)
+        except ValueError:
+            return text[1:-1]
+    if text.startswith("'") and text.endswith("'") and len(text) >= 2:
+        return text[1:-1]
+    try:
+        if "." in text:
+            return float(text)
+        return int(text)
+    except ValueError:
+        return text
+
+
+def parse_hints_block(text: Any) -> dict[str, Any]:
+    """Parse the top-level ``rsi_hints:`` YAML block without third-party dependencies."""
+    raw = str(text or "")
+    if not raw.strip():
+        return {}
+    lines = raw.splitlines()
+    start = None
+    for idx, line in enumerate(lines):
+        if line.strip() == "rsi_hints:" and not line[:1].isspace():
+            start = idx
+            break
+    if start is None:
+        return {}
+    hints: dict[str, Any] = {}
+    current_sub: str | None = None
+    sub_indent: int = 0
+    for line in lines[start + 1 :]:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if indent == 0:
+            break
+        if ":" not in stripped:
+            continue
+        key, _, val = stripped.partition(":")
+        key = key.strip()
+        val = val.strip()
+        if current_sub is not None and indent > sub_indent:
+            sub_map = hints.setdefault(current_sub, {})
+            if isinstance(sub_map, dict):
+                sub_map[key] = str(_unquote_yaml_scalar(val))
+            continue
+        current_sub = None
+        if not val:
+            hints[key] = {}
+            current_sub = key
+            sub_indent = indent
+        else:
+            hints[key] = _unquote_yaml_scalar(val)
+    return {k: v for k, v in hints.items() if v != {} and v != ""}
+
+
+def load_hints(project_root: Any) -> dict[str, Any]:
+    """Read and parse persisted ``rsi_hints`` from unified Steward state storage."""
+    if not project_root:
+        return {}
+    try:
+        root = str(Path(os.fspath(project_root)).expanduser().resolve())
+    except (OSError, TypeError, ValueError):
+        return {}
+    for cand in TARGET_PATHS:
+        content = canary_ledger.read_steward_text(root, cand)
+        if content:
+            parsed = parse_hints_block(content)
+            if parsed:
+                return parsed
+    return {}
+
+
+_ALLOWED_LAUNCH_HINT_KEYS = ("coupling", "mode", "routes")
+
+
+def load_kaizen_hints_for_launch(
+    project_root: Any,
+    *,
+    config: Mapping[str, Any] | None = None,
+    rsi_mode: Any = None,
+    explicit_overrides: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return bounded ``@kaizen`` soft-default hints for ``hive_scope(action='launch')``.
+
+    Gated strictly on ``rsi_mode == 'active'`` (``'canary_auto'``): returns ``{}``
+    in ``'off'`` and ``'shadow'`` (``'propose_only'``) modes. Never overrides any
+    key explicitly supplied by the user/CLI in *explicit_overrides*. Never raises.
+    """
+    try:
+        resolved_mode = warden.resolve_rsi_mode(rsi_mode, config=config)
+        if resolved_mode != "canary_auto":
+            return {}
+        raw = load_hints(project_root)
+        if not raw:
+            return {}
+        overrides = explicit_overrides if isinstance(explicit_overrides, Mapping) else {}
+        out: dict[str, Any] = {}
+        for key in _ALLOWED_LAUNCH_HINT_KEYS:
+            if key not in raw:
+                continue
+            ov = overrides.get(key)
+            if ov not in (None, "", {}):
+                continue
+            val = raw[key]
+            if key == "routes":
+                if isinstance(val, Mapping):
+                    clean_routes = {
+                        str(r).strip(): str(t).strip()[:48]
+                        for r, t in list(val.items())[:16]
+                        if str(r).strip() and str(t).strip()
+                    }
+                    if clean_routes:
+                        out["routes"] = clean_routes
+            else:
+                text = str(val or "").strip()[:64]
+                if text:
+                    out[key] = text
+        return out
+    except Exception:  # pragma: no cover - fail-safe
+        return {}

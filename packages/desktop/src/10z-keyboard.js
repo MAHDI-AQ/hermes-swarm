@@ -7,14 +7,15 @@
 //   2. Tabs hydrate lazily: only the active view mounts, first activation is recorded in the
 //      hydration ledger, and the initial standalone boot budget stays below 400 KB compressed.
 
-export const COCKPIT_SHORTCUT_KEYS = ['j', 'k', 'r', 'a', 'u', '1', '2', '3', '4', '5', 'Escape']
+export const COCKPIT_SHORTCUT_KEYS = ['j', 'k', 'r', 'a', 'u', '1', '2', '3', '4', '5', '6', 'Escape']
 
 export const TAB_NUMBER_KEYS = Object.freeze({
   1: 'overview',
   2: 'board',
   3: 'members',
   4: 'files',
-  5: 'graph'
+  5: 'graph',
+  6: 'past'
 })
 
 export const LAZY_TAB_BOOT_BUDGET_BYTES = 400 * 1024
@@ -40,6 +41,13 @@ export function isEditableTarget(target) {
     const role = String(target.getAttribute('role') || '').toLowerCase()
     if (role === 'textbox' || role === 'combobox') return true
   }
+  if (typeof target.closest === 'function') {
+    try {
+      if (target.closest('input, textarea, select, [contenteditable="true"], [contenteditable=""], [role="textbox"]')) return true
+    } catch {
+      /* ignore selector failures on stub targets */
+    }
+  }
   return false
 }
 
@@ -56,12 +64,12 @@ export function resolveCockpitShortcut(event, options = {}) {
   const key = String(event.key || '')
   if (key === 'Escape') return { key, type: 'escape' }
   const lower = key.toLowerCase()
-  if (lower === 'j') return { delta: 1, key, type: 'tab.step' }
-  if (lower === 'k') return { delta: -1, key, type: 'tab.step' }
+  if (lower === 'j') return options.skipTabStep ? null : { delta: 1, key, type: 'tab.step' }
+  if (lower === 'k') return options.skipTabStep ? null : { delta: -1, key, type: 'tab.step' }
   if (lower === 'r') return { key, type: 'refresh' }
   if (lower === 'a') return { key, type: 'palette' }
   if (lower === 'u') return { key, type: 'scope.up' }
-  if (/^[1-5]$/.test(key)) return { key, tab: TAB_NUMBER_KEYS[key], type: 'tab.select' }
+  if (/^[1-6]$/.test(key)) return { key, tab: TAB_NUMBER_KEYS[key], type: 'tab.select' }
   return null
 }
 

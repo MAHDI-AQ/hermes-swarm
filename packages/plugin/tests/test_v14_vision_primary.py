@@ -407,7 +407,7 @@ def test_v14_stage0_vs_stage1_anti_solo_hero_discovery_lock(v14_env):
     ):
         blk = ctx.hooks["pre_tool_call"](tool_name=bad_tool, args=bad_args, session_id=locked_sid)
         assert isinstance(blk, dict) and blk.get("action") == "block", (bad_tool, bad_args, blk)
-        assert "Vision-Only Primary" in blk["message"] and "hive_spawn(name='coordinator'" in blk["message"]
+        assert "Vision-Only Primary" in blk["message"] and "hive_scope(action='launch'" in blk["message"]
 
     for ok_tool, ok_args in (
         ("read_file", {"path": str(ws_dir / "README.md")}),
@@ -465,7 +465,7 @@ def test_v14_end_to_end_vision_primary_qa_gate_restart_reopen_and_cancel(v14_env
         ("browser_exec", {"action": "navigate", "url": "http://localhost:3000"}),
     ):
         blk = ctx.hooks["pre_tool_call"](tool_name=pre_tool, args=pre_args, session_id=owner)
-        assert isinstance(blk, dict) and blk.get("action") == "block" and "Spawn @coordinator" in blk["message"]
+        assert isinstance(blk, dict) and blk.get("action") == "block" and "hive_scope(action='launch'" in blk["message"]
 
     # Spawn & promote @coordinator, coder, and verifier
     sp_coord = json.loads(tools.hive_spawn({"scope_id": scope_id, "name": "coordinator", "role": "coordinator", "brief": "Lead build & QA"}, session_id=owner))

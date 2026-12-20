@@ -679,8 +679,8 @@ _NEXT_HINTS: dict[str, str] = {
     "unauthorized": "Post the request to your @coordinator via hive_post(to='coordinator', message=...).",
     "missing_param": "Resend the call with every required field filled in (see the tool schema).",
     "invalid_param": "Correct the named field and resend the same call.",
-    "not_found": "List the current ids with hive_inbox() or hive_task(action='list'), then retry with a valid id.",
-    "conflict": "Pick a distinct name or release the claim via hive_task(action='claim_release'), then retry.",
+    "not_found": "List the current ids with hive_inbox() or hive_task(action='dag'), then retry with a valid id.",
+    "conflict": "Pick a distinct name or release the claim via hive_task(action='lease', op='release'), then retry.",
     "scope_closed": "Reopen it with hive_scope(action='reopen', reason=...) or start a new swarm.",
     "bus_busy": "Retry the same call in a few seconds; concurrent writers hold the SQLite write lock.",
     "bus_unavailable": "Check HERMES_HOME and the plugin-data/swarm-bus directory, then retry.",
@@ -688,7 +688,7 @@ _NEXT_HINTS: dict[str, str] = {
     "internal_error": "Read the error text, fix the invalid argument or state, and retry once.",
     "evidence_required": "Run the acceptance command and pass evidence=['<command> (exit 0)'] to hive_submit.",
     "verification_required": "Have a separate verifier record a PASS, then close the scope.",
-    "budget_exceeded": "Raise the cap with hive_scope(action='budget', ...) or finish with the work you already have.",
+    "budget_exceeded": "Check budget usage with hive_scope(action='status') or finish with the work you already have.",
     "depth_limit": "Route the work through your parent @coordinator instead of spawning deeper.",
     "rejected": "Read the error text and resend a corrected call.",
 }
@@ -2002,21 +2002,101 @@ def profile_supports_vision(profile: Any) -> bool:
     return any(str(t).strip().lower() == "vision" for t in toolsets) if toolsets else False
 
 
+_SENSITIVE_IMAGE_PARTS = frozenset({".ssh", ".aws", ".gnupg", ".config", ".kube", ".docker"})
+
+
+def _default_image_allowed_roots() -> list[Path]:
+    """Safe default roots for inline image handoffs (cwd, swarm spaces/bus, system temp)."""
+    import tempfile
+
+    roots: list[Path] = []
+    for cand in (
+        Path.cwd(),
+        Path(tempfile.gettempdir()),
+    ):
+        with contextlib.suppress(Exception):
+            roots.append(cand.resolve())
+    hh_raw = os.environ.get("HERMES_HOME", "").strip()
+    if hh_raw:
+        hh = Path(hh_raw).expanduser()
+    elif os.name == "nt" and os.environ.get("LOCALAPPDATA", "").strip():
+        hh = Path(os.environ["LOCALAPPDATA"].strip()) / "hermes"
+    else:
+        hh = Path.home() / ".hermes"
+    for sub in ("swarm-spaces", "plugin-data/swarm-bus"):
+        with contextlib.suppress(Exception):
+            roots.append((hh / sub).resolve())
+    return roots
+
+
+def _normalize_allowed_roots(allowed_roots: Any) -> list[Path]:
+    if allowed_roots is None:
+        return _default_image_allowed_roots()
+    if isinstance(allowed_roots, (str, os.PathLike)):
+        raw_items = [allowed_roots]
+    else:
+        raw_items = list(allowed_roots)
+    out: list[Path] = []
+    for item in raw_items:
+        raw = str(item or "").strip()
+        if not raw:
+            continue
+        with contextlib.suppress(Exception):
+            out.append(Path(raw).expanduser().resolve())
+    return out
+
+
+def _image_path_confined(raw: str, path_obj: Path, roots: list[Path]) -> tuple[bool, Path | None, str]:
+    """Verify *path_obj* does not traverse or escape *roots* (or hit sensitive dotfiles/symlinks)."""
+    if not raw or any(ch in raw for ch in ("\x00", "\r", "\n")):
+        return False, None, "invalid_path"
+    norm_raw = raw.replace("\\", "/")
+    if ".." in norm_raw.split("/"):
+        return False, None, "path_traversal_rejected"
+    # Reject NTFS alternate data streams (any ':' after a drive prefix like 'C:').
+    check_colon = raw[2:] if (len(raw) >= 2 and raw[1] == ":" and raw[0].isalpha()) else raw
+    if ":" in check_colon:
+        return False, None, "invalid_path"
+    try:
+        if path_obj.is_symlink():
+            return False, None, "symlink_rejected"
+    except Exception:
+        return False, None, "invalid_path"
+    try:
+        resolved = path_obj.resolve(strict=False)
+    except Exception:
+        return False, None, "invalid_path"
+    parts_low = {p.lower() for p in resolved.parts}
+    if parts_low & _SENSITIVE_IMAGE_PARTS:
+        return False, None, "path_outside_allowed_roots"
+    if not roots:
+        return False, None, "path_outside_allowed_roots"
+    for root in roots:
+        try:
+            resolved.relative_to(root)
+            return True, resolved, ""
+        except ValueError:
+            continue
+    return False, None, "path_outside_allowed_roots"
+
+
 def image_handoff_blocks(
     paths: Any,
     *,
     profile: Any = None,
+    allowed_roots: Any = None,
     max_images: int = _MULTIMODAL_MAX_IMAGES,
     max_bytes: int = _MULTIMODAL_MAX_IMAGE_BYTES,
     total_bytes: int = _MULTIMODAL_MAX_TOTAL_BYTES,
 ) -> dict[str, Any]:
     """Build inline multimodal image blocks plus the ``vision_analyze`` fallback hint.
 
-    Only for a vision-capable role: each existing image file (png/jpeg/webp/gif) of at most
-    ``max_bytes`` is base64-encoded as a data URL, capped in count and total size. Oversized,
-    missing or non-image paths are reported in ``skipped`` instead of silently dropped, and a
-    per-path ``vision_analyze(image_path=...)`` hint is always included so a host without
-    inline-image support still inspects the artifact.
+    Only for a vision-capable role: each existing image file (png/jpeg/webp/gif) confined to
+    ``allowed_roots`` (defaulting to workspace cwd, Hermes swarm spaces/bus, and temp dir) of
+    at most ``max_bytes`` is base64-encoded as a data URL, capped in count and total size.
+    Oversized, missing, unconfined, or non-image paths are reported in ``skipped`` instead of
+    silently dropped, and a per-path ``vision_analyze(image_path=...)`` hint is emitted for
+    confined paths so a host without inline-image support still inspects the artifact.
     """
     out: dict[str, Any] = {"images": [], "paths": [], "hints": [], "skipped": []}
     if not profile_supports_vision(profile):
@@ -2027,28 +2107,33 @@ def image_handoff_blocks(
     except ValueError as exc:
         out["skipped"].append({"reason": str(exc)})
         return out
+    roots = _normalize_allowed_roots(allowed_roots)
     used = 0
     for raw in candidates:
+        try:
+            path_obj = Path(raw).expanduser()
+        except Exception:
+            out["skipped"].append({"path": raw, "reason": "invalid_path"})
+            continue
+        ok_conf, resolved_obj, conf_reason = _image_path_confined(raw, path_obj, roots)
+        if not ok_conf or resolved_obj is None:
+            out["skipped"].append({"path": raw, "reason": conf_reason or "path_outside_allowed_roots"})
+            continue
         hint = f"vision_analyze(image_path={raw!r})"
         if hint not in out["hints"]:
             out["hints"].append(hint)
         if len(out["images"]) >= max(0, int(max_images or 0)):
             out["skipped"].append({"path": raw, "reason": "image_cap_reached"})
             continue
-        try:
-            path_obj = Path(raw).expanduser()
-        except Exception:
-            out["skipped"].append({"path": raw, "reason": "invalid_path"})
-            continue
-        mime = _IMAGE_MIME.get(path_obj.suffix.lower())
+        mime = _IMAGE_MIME.get(resolved_obj.suffix.lower())
         if not mime:
             out["skipped"].append({"path": raw, "reason": "not_an_image"})
             continue
         try:
-            if not path_obj.is_file():
+            if not resolved_obj.is_file():
                 out["skipped"].append({"path": raw, "reason": "missing_file"})
                 continue
-            size = int(path_obj.stat().st_size or 0)
+            size = int(resolved_obj.stat().st_size or 0)
             if size <= 0:
                 out["skipped"].append({"path": raw, "reason": "empty_file"})
                 continue
@@ -2058,7 +2143,7 @@ def image_handoff_blocks(
             if used + size > total_bytes:
                 out["skipped"].append({"path": raw, "reason": "total_image_budget_exceeded", "bytes": size})
                 continue
-            data = path_obj.read_bytes()
+            data = resolved_obj.read_bytes()
         except OSError as exc:
             out["skipped"].append({"path": raw, "reason": f"read_error: {exc}"})
             continue
@@ -2067,10 +2152,10 @@ def image_handoff_blocks(
             {
                 "type": "image_url",
                 "image_url": {"url": f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"},
-                "path": str(path_obj),
+                "path": str(resolved_obj),
             }
         )
-        out["paths"].append(str(path_obj))
+        out["paths"].append(str(resolved_obj))
     return out
 
 _CONTRACT_TYPE_CHECKS: dict[str, tuple[type, ...]] = {

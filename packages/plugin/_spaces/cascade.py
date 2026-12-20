@@ -282,6 +282,19 @@ def _ensure_git_exclude(project_root: Path) -> None:
     write_text_safe(exclude, body)
 
 
+def ensure_swarm_subdir(
+    swarm_dir: str | os.PathLike[str],
+    subdir: str,
+) -> Path:
+    """Lazily create one specific ``.swarm/<subdir>`` only when writing an actual file."""
+    target = Path(swarm_dir).expanduser() / str(subdir or "").strip().strip("/\\")
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    return target
+
+
 def ensure_swarm_tree(
     project_root: str | os.PathLike[str] | None = None,
     *,
@@ -290,10 +303,14 @@ def ensure_swarm_tree(
     data_dir: str | os.PathLike[str] | None = None,
     home: str | os.PathLike[str] | None = None,
     create_excludes: bool = True,
+    minimal: bool = False,
+    subdirs: tuple[str, ...] | list[str] | None = None,
 ) -> Path:
     """Create the standard human-readable ``.swarm`` tree; returns its path.
 
     In Ghost Mode (``hidden_in_bus``) nothing is written into *project_root*.
+    When ``minimal=True`` only *target* (plus any explicit *subdirs*) is created without
+    eagerly stamping out all 8 empty ``SWARM_SUBDIRS`` or starter YAML/Markdown files.
     """
     root = Path(project_root).expanduser().resolve() if project_root else None
     hidden = str(project_storage or "").strip().lower() == "hidden_in_bus"
@@ -316,25 +333,29 @@ def ensure_swarm_tree(
         )
     else:
         raise ValueError("ensure_swarm_tree requires project_root or swarm_dir")
+    want_subdirs = tuple(subdirs) if subdirs is not None else (() if minimal else SWARM_SUBDIRS)
     try:
         target.mkdir(parents=True, exist_ok=True)
-        for sub in SWARM_SUBDIRS:
-            (target / sub).mkdir(parents=True, exist_ok=True)
+        for sub in want_subdirs:
+            clean_sub = str(sub or "").strip().strip("/\\")
+            if clean_sub:
+                (target / clean_sub).mkdir(parents=True, exist_ok=True)
     except OSError:
         return target
 
-    project_yaml = target / "project.yaml"
-    if not project_yaml.exists():
-        write_text_safe(project_yaml, yaml_dump_text(dict(DEFAULT_PROJECT_CONFIG)))
-    local_yaml = target / "local.yaml"
-    if not local_yaml.exists():
-        write_text_safe(local_yaml, "{}\n")
-    pinned = target / "PINNED.md"
-    if not pinned.exists():
-        write_text_safe(pinned, _PINNED_TEMPLATE)
-    gitignore = target / ".gitignore"
-    if not gitignore.exists():
-        write_text_safe(gitignore, "\n".join(_GITIGNORE_LINES) + "\n")
+    if not minimal:
+        project_yaml = target / "project.yaml"
+        if not project_yaml.exists():
+            write_text_safe(project_yaml, yaml_dump_text(dict(DEFAULT_PROJECT_CONFIG)))
+        local_yaml = target / "local.yaml"
+        if not local_yaml.exists():
+            write_text_safe(local_yaml, "{}\n")
+        pinned = target / "PINNED.md"
+        if not pinned.exists():
+            write_text_safe(pinned, _PINNED_TEMPLATE)
+        gitignore = target / ".gitignore"
+        if not gitignore.exists():
+            write_text_safe(gitignore, "\n".join(_GITIGNORE_LINES) + "\n")
     if not hidden and create_excludes and root is not None:
         _ensure_git_exclude(root)
     return target
@@ -627,6 +648,7 @@ __all__ = [
     "deep_merge",
     "default_data_dir",
     "ensure_global_library",
+    "ensure_swarm_subdir",
     "ensure_swarm_tree",
     "get_cascade",
     "global_swarm_dir",

@@ -1804,9 +1804,10 @@ def _format_evidence_gate_fail(
         scope_id=scope_id,
         step_id=step_id,
         next=(
-            "No recognized test/build/typecheck/lint run covers this tree. Run one (for example "
-            "`pytest -q`, `npm test`, `tsc --noEmit` or your project's lint/build command) and retry "
-            "hive_submit — version/help/collect-only/dry-run probes do not count as evidence."
+            "No recognized verification run covers this tree. Run a real verification command for "
+            "this project (e.g. its test suite, build/syntax check, typecheck/lint, or headless "
+            "browser check) and retry hive_submit — version/help/collect-only/dry-run probes do "
+            "not count as evidence."
             if runner_miss
             else "Run verification checks after your latest edits and retry hive_submit."
         ),

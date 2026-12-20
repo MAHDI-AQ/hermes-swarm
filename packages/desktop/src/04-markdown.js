@@ -357,7 +357,18 @@ const InlineDiffBlock = memo(function InlineDiffBlock({
           children: [
             modeBtn('unified', 'u', lblUnified),
             modeBtn('split', 's', lblSplit),
-            modeBtn('prose', 'p', viewMode === 'prose' ? lblRaw : lblProse)
+            jsx(
+              'button',
+              {
+                type: 'button',
+                className: cn('hsw-diff-mode-btn', viewMode === 'prose' && 'is-on'),
+                'aria-pressed': viewMode === 'prose',
+                'data-hsw-diff-mode': 'prose',
+                onClick: () => setViewMode(viewMode === 'prose' ? 'unified' : 'prose'),
+                children: viewMode === 'prose' ? lblRaw : lblProse
+              },
+              'p'
+            )
           ]
         },
         'bar'

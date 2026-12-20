@@ -4,12 +4,14 @@ A Hermes chat with no real project folder (``resolve_agent_cwd`` unset or equal 
 ``$HERMES_HOME``, ``$HERMES_HOME/workspace``, ``$HOME``, an OS temp root or ``/``) is
 classified as ``"homeless_default"``. It never shares ``.swarm`` state or workspace
 locks with another chat: each conversation gets its own isolated Topic Space under
-``plugin_data_dir("hermes-swarm") / "spaces" / "<YYYYMMDD>-<slug>-<id6>"`` with
-``deliverables/``, ``sources/`` and ``.swarm/``.
+``$HERMES_HOME/swarm-spaces/<YYYYMMDD>-<slug>-<id6>`` (outside ``plugin-data/``) with
+``deliverables/`` and ``sources/`` (``.swarm/`` is created lazily only on demand or via
+``/swarm init``).
 
-Bindings ``conversation_id -> space_path`` live in ``session_lineage.db``; Named Spaces
-are permanent folders ``.../spaces/<name>/`` promoted by ``/swarm space save`` and
-selected with ``/swarm space attach``.
+Bindings ``conversation_id -> space_path`` live in ``session_lineage.db`` (retaining full
+read-only compatibility for legacy ``plugin-data/hermes-swarm/spaces/...`` paths); Named
+Spaces are permanent folders ``$HERMES_HOME/swarm-spaces/<name>/`` promoted by
+``/swarm space save`` and selected with ``/swarm space attach``.
 """
 
 from __future__ import annotations
@@ -257,17 +259,53 @@ def current_agent_cwd(ctx: Any = None) -> str:
 
 
 # ── space paths / provisioning ────────────────────────────────────────────────
-def spaces_root(
+def legacy_spaces_root(
     *,
     data_dir: str | os.PathLike[str] | None = None,
-    create: bool = True,
+    create: bool = False,
 ) -> Path:
+    """Legacy pre-v31 spaces root under ``plugin-data/hermes-swarm/spaces`` (read-only compat)."""
     base = Path(data_dir).expanduser() if data_dir is not None else _cascade.default_data_dir(create=create)
     root = base / "spaces"
     if create:
         with contextlib.suppress(OSError):
             root.mkdir(parents=True, exist_ok=True)
     return root
+
+
+def spaces_root(
+    *,
+    data_dir: str | os.PathLike[str] | None = None,
+    home: str | os.PathLike[str] | None = None,
+    create: bool = True,
+) -> Path:
+    """Root directory for Topic Spaces & Named Spaces (``$HERMES_HOME/swarm-spaces`` by default)."""
+    if data_dir is not None:
+        root = Path(data_dir).expanduser() / "spaces"
+    else:
+        root = _hermes_home_path(home) / "swarm-spaces"
+    if create:
+        with contextlib.suppress(OSError):
+            root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def _candidate_spaces_roots(
+    *,
+    data_dir: str | os.PathLike[str] | None = None,
+    home: str | os.PathLike[str] | None = None,
+) -> list[Path]:
+    primary = spaces_root(data_dir=data_dir, home=home, create=False)
+    roots = [primary]
+    if data_dir is None:
+        legacy = legacy_spaces_root(create=False)
+        try:
+            if os.path.normcase(realpath_str(legacy)) != os.path.normcase(realpath_str(primary)):
+                roots.append(legacy)
+        except Exception:
+            if legacy != primary:
+                roots.append(legacy)
+    return roots
 
 
 def topic_slug(text: str, *, fallback: str = "topic", max_len: int = 32) -> str:
@@ -278,13 +316,12 @@ def topic_slug(text: str, *, fallback: str = "topic", max_len: int = 32) -> str:
 
 
 def provision_space_dir(space_path: str | os.PathLike[str]) -> Path:
-    """Create ``deliverables/``, ``sources/`` and the standard ``.swarm/`` tree."""
+    """Create ONLY the space root, ``deliverables/`` and ``sources/`` (no eager ``.swarm/`` subdirs)."""
     path = Path(space_path)
     with contextlib.suppress(OSError):
         path.mkdir(parents=True, exist_ok=True)
         (path / "deliverables").mkdir(parents=True, exist_ok=True)
         (path / "sources").mkdir(parents=True, exist_ok=True)
-    _cascade.ensure_swarm_tree(project_root=path, swarm_dir=path / ".swarm")
     return path
 
 
@@ -518,14 +555,21 @@ def resolve_workspace(*args: Any, **kwargs: Any) -> dict[str, Any]:
 
 # ── space management: save / attach / detach / list ──────────────────────────
 def _remove_space_tree(path: Path, *, data_dir: str | os.PathLike[str] | None = None) -> bool:
-    """Delete a directory only when it is a confined child of the spaces root."""
-    root = spaces_root(data_dir=data_dir, create=False)
+    """Delete a directory only when it is a confined child of a spaces root (current or legacy)."""
     try:
         resolved = path.resolve()
-        root_resolved = root.resolve()
-        if not resolved.is_relative_to(root_resolved) or resolved == root_resolved:
-            return False
     except Exception:
+        return False
+    confined = False
+    for root in _candidate_spaces_roots(data_dir=data_dir):
+        try:
+            root_resolved = root.resolve()
+            if resolved.is_relative_to(root_resolved) and resolved != root_resolved:
+                confined = True
+                break
+        except Exception:
+            continue
+    if not confined:
         return False
     # Never delete a Named Space folder through the ephemeral purge path.
     if not _TOPIC_DIR_RE.match(path.name):
@@ -595,10 +639,11 @@ def save_space(
     if not src_path or not src_path.exists():
         return {"ok": False, "error": "current space is unavailable"}
     root = spaces_root(data_dir=data_dir, create=True)
+    cand_roots = _candidate_spaces_roots(data_dir=data_dir)
     try:
         if target.exists() and overwrite:
             shutil.rmtree(target)
-        if _is_topic_space_dir(src_path, root):
+        if any(_is_topic_space_dir(src_path, r) for r in cand_roots):
             # Promote in place: the Topic Space folder becomes the Named Space folder.
             with contextlib.suppress(OSError):
                 src_path.rename(target)
@@ -667,6 +712,15 @@ def attach_space(
         target = named_space_path(clean, data_dir=data_dir, create=False)
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
+    if not target.is_dir() and data_dir is None:
+        # Read-only backward compatibility for pre-v31 Named Spaces under plugin-data/.../spaces/.
+        leg_root = legacy_spaces_root(create=False)
+        leg_target = (leg_root / clean).resolve()
+        try:
+            if leg_target.is_relative_to(leg_root.resolve()) and leg_target.is_dir():
+                target = leg_target
+        except Exception:
+            pass
     if not target.is_dir():
         return {"ok": False, "error": f"named space {clean!r} does not exist", "space_name": clean}
     if not conv:
@@ -749,14 +803,25 @@ def list_spaces(
         current = next((b for b in bindings if str(b.get("conversation_id") or "") == conv), None)
     named: list[dict[str, Any]] = []
     topics: list[dict[str, Any]] = []
-    if root.is_dir():
+    seen_entry_paths: set[str] = set()
+    seen_named: set[str] = set()
+    for scan_root in _candidate_spaces_roots(data_dir=data_dir):
+        if not scan_root.is_dir():
+            continue
         try:
-            entries = sorted(root.iterdir(), key=lambda p: p.name.lower())
+            entries = sorted(scan_root.iterdir(), key=lambda p: p.name.lower())
         except OSError:
             entries = []
         for entry in entries:
             if not entry.is_dir():
                 continue
+            try:
+                norm_e = os.path.normcase(realpath_str(entry))
+            except Exception:
+                norm_e = str(entry)
+            if norm_e in seen_entry_paths:
+                continue
+            seen_entry_paths.add(norm_e)
             if _TOPIC_DIR_RE.match(entry.name):
                 topics.append({
                     "name": entry.name,
@@ -768,6 +833,10 @@ def list_spaces(
                     "ephemeral": True,
                 })
             else:
+                name_key = entry.name.lower()
+                if name_key in seen_named:
+                    continue
+                seen_named.add(name_key)
                 named.append({
                     "name": entry.name,
                     "space_name": entry.name,
@@ -911,7 +980,11 @@ def init_space(
         )
     else:
         provision_space_dir(space_path)
-        swarm_dir = space_path / ".swarm"
+        swarm_dir = _cascade.ensure_swarm_tree(
+            project_root=space_path,
+            swarm_dir=space_path / ".swarm",
+            minimal=False,
+        )
     _cascade.ensure_global_library(home=home)
     detected = detect_instruction_files(space_path) if kind == PROJECT_CLASS else []
     linked_file = link_instruction_files(swarm_dir, space_path, detected) if link and detected else ""
@@ -940,6 +1013,7 @@ __all__ = [
     "detect_instruction_files",
     "init_space",
     "is_homeless_default",
+    "legacy_spaces_root",
     "link_instruction_files",
     "list_spaces",
     "named_space_path",

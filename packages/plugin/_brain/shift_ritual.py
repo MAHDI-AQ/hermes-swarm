@@ -96,6 +96,32 @@ def _flat(text: Any, limit: int = 200) -> str:
     return s[: max(0, limit - 1)].rstrip() + "…"
 
 
+def _is_placeholder_line(text: Any) -> bool:
+    if layout.is_boilerplate_handover_text(text):
+        return True
+    low = str(text or "").strip().lower()
+    return any(low.startswith(marker) for marker in _EMPTY_MARKERS)
+
+
+_GENERIC_STATE_RE = re.compile(
+    r"^(?:scope\s+\S+\s+action=\S+|session=\S+\s+scope=\S+)$",
+    re.IGNORECASE,
+)
+
+
+def _substantive_lines(value: Any, *, boilerplate_check: bool = False) -> list[str]:
+    out: list[str] = []
+    for line in _as_lines(value):
+        if boilerplate_check:
+            if _is_placeholder_line(line):
+                continue
+        elif layout.is_placeholder_text(line) or any(line.lower().startswith(m) for m in _EMPTY_MARKERS):
+            continue
+        if line not in out:
+            out.append(line)
+    return out
+
+
 def _section_lines(text: Any, names: tuple[str, ...]) -> list[str]:
     wanted = tuple(n.lower() for n in names)
     out: list[str] = []
@@ -112,8 +138,7 @@ def _section_lines(text: Any, names: tuple[str, ...]) -> list[str]:
         val = bm.group(1).strip() if bm else raw.strip()
         if not val or val.startswith("<!--"):
             continue
-        low = val.lower()
-        if any(low.startswith(marker) for marker in _EMPTY_MARKERS):
+        if _is_placeholder_line(val):
             continue
         out.append(val)
     return out
@@ -182,11 +207,38 @@ def resolve_project_root(conn: Any, scope_id: Any, scope: Any = None) -> str:
 
 def resolve_mission_dir(bus_root: Any, scope_id: Any) -> Path | None:
     sid = str(scope_id or "").strip()
-    if not sid:
+    if layout.is_invalid_scope_id(sid):
         return None
     with contextlib.suppress(Exception):
         return layout.mission_root(resolve_bus_root(bus_root), sid)
     return None
+
+
+def _is_confined_lease_path(raw: str, bus_root: Any, scope_id: str) -> bool:
+    """Reject traversal segments and keep lease lookups strictly under mission/external-state roots."""
+    try:
+        p = Path(raw)
+        if ".." in p.parts:
+            return False
+        if not p.is_dir():
+            return False
+        pres = Path(layout.realpath_str(p))
+        allowed_roots: list[Path] = []
+        if scope_id and not layout.is_invalid_scope_id(scope_id):
+            mroot = resolve_mission_dir(bus_root, scope_id)
+            if mroot is not None:
+                allowed_roots.append(Path(layout.realpath_str(mroot)))
+            with contextlib.suppress(Exception):
+                allowed_roots.append(Path(layout.realpath_str(layout.external_scope_state_dir(scope_id))))
+        else:
+            with contextlib.suppress(Exception):
+                allowed_roots.append(Path(layout.realpath_str(layout.missions_root(resolve_bus_root(bus_root)))))
+            with contextlib.suppress(Exception):
+                ext_scopes = layout.external_scope_state_dir(scope_id=None).parent / "scopes"
+                allowed_roots.append(Path(layout.realpath_str(ext_scopes)))
+        return any(pres != root and root in pres.parents for root in allowed_roots)
+    except OSError:
+        return False
 
 
 def resolve_lease_dir(
@@ -199,11 +251,13 @@ def resolve_lease_dir(
 ) -> str:
     """Resolve a worker/judge lease directory from the packet, canonical layout, or a scan."""
     pkt = step_pkt if isinstance(step_pkt, dict) else {}
+    sid = str(scope_id or "").strip()
+    if sid and layout.is_invalid_scope_id(sid):
+        return ""
     for key in ("brain_lease_dir", "lease_dir", "SWARM_LEASE_DIR", "lease_path"):
         raw = str(pkt.get(key) or "").strip()
-        if raw and Path(raw).is_dir():
+        if raw and _is_confined_lease_path(raw, bus_root, sid):
             return raw
-    sid = str(scope_id or "").strip()
     try:
         sid_int = int(step_id or 0)
     except (TypeError, ValueError):
@@ -246,6 +300,8 @@ def resolve_workstream_dir(
 ) -> str:
     pkt = step_pkt if isinstance(step_pkt, dict) else {}
     sid = str(scope_id or "").strip()
+    if sid and layout.is_invalid_scope_id(sid):
+        return ""
     ws = str(ws_slug or pkt.get("workstream") or pkt.get("ws_slug") or "").strip()
     if sid and ws:
         with contextlib.suppress(Exception):
@@ -325,6 +381,32 @@ def _resolve_brain_dir_for_write(
     return None
 
 
+def _peek_existing_brain_dir(
+    *,
+    target: Any = None,
+    project_root: Any = None,
+    brain_dir: Any = None,
+) -> Path | None:
+    """Pure resolver (never creates directories) used before committing handover writes."""
+    if brain_dir is not None and str(brain_dir).strip():
+        bd = Path(str(brain_dir)).expanduser()
+        return bd if bd.is_dir() else None
+    root_raw = str(project_root or target or "").strip()
+    if not root_raw:
+        return None
+    root = Path(root_raw).expanduser()
+    if root.name.lower() == layout.BRAIN_DIRNAME:
+        return root if root.is_dir() else None
+    if root.is_dir() and (root / layout.SWARM_DIRNAME).is_dir():
+        bd = root / layout.SWARM_DIRNAME / layout.BRAIN_DIRNAME
+        return bd if bd.is_dir() else None
+    if root.name.lower() == layout.SWARM_DIRNAME:
+        bd = root / layout.BRAIN_DIRNAME
+        return bd if bd.is_dir() else None
+    bd = layout.resolve_brain_dir(root)
+    return bd if bd.is_dir() else None
+
+
 def _render_handover_entry(
     *,
     event: str,
@@ -338,32 +420,113 @@ def _render_handover_entry(
     findings: Any,
     pending_ledger: list[str],
 ) -> str:
-    completed_lines = _as_lines(completed)
+    summary_clean = str(summary or "").strip()
+    if _is_placeholder_line(summary_clean):
+        summary_clean = ""
+    completed_lines = _substantive_lines(completed, boilerplate_check=True)
     if pending_ledger:
         completed_lines = _dedupe(completed_lines + ["Pending ledger: " + "; ".join(pending_ledger)])
+    state_lines = _substantive_lines(state, boilerplate_check=True)
+    dead_lines = _substantive_lines(dead_ends, boilerplate_check=True)
+    next_lines = _substantive_lines(next_priority, boilerplate_check=True)
+    finding_lines = _substantive_lines(findings, boilerplate_check=True)
+    if not (summary_clean or completed_lines or state_lines or dead_lines or next_lines or finding_lines):
+        return ""
     event_label = str(event or "shift_end").strip() or "shift_end"
     scope_txt = f" — scope {scope_id}" if str(scope_id or "").strip() else ""
-    return (
-        f"## Handover — {iso} — {event_label}{scope_txt}\n"
-        "\n"
-        "### Summary\n"
-        f"{str(summary or '').strip() or '(no summary provided)'}\n"
-        "\n"
-        "### Completed & Verified\n"
-        f"{_bullets(completed_lines)}\n"
-        "\n"
-        "### Current Workspace / SSH / Server State\n"
-        f"{_bullets(_as_lines(state))}\n"
-        "\n"
-        "### Ruled-Out Dead Ends\n"
-        f"{_bullets(_as_lines(dead_ends))}\n"
-        "\n"
-        "### Exact Next Priority\n"
-        f"{_bullets(_as_lines(next_priority))}\n"
-        "\n"
-        "### Folded Verified Findings\n"
-        f"{_bullets(_as_lines(findings))}\n"
-    )
+    sections = [f"## Handover — {iso} — {event_label}{scope_txt}"]
+    if summary_clean:
+        sections.append(f"### Summary\n{summary_clean}")
+    if completed_lines:
+        sections.append(f"### Completed & Verified\n{_bullets(completed_lines)}")
+    if state_lines:
+        sections.append(f"### Current Workspace / SSH / Server State\n{_bullets(state_lines)}")
+    if dead_lines:
+        sections.append(f"### Ruled-Out Dead Ends\n{_bullets(dead_lines)}")
+    if next_lines:
+        sections.append(f"### Exact Next Priority\n{_bullets(next_lines)}")
+    if finding_lines:
+        sections.append(f"### Folded Verified Findings\n{_bullets(finding_lines)}")
+    return "\n\n".join(sections) + "\n"
+
+
+def _sync_ledger_for_handover(
+    bd: Path,
+    *,
+    scope_id: str,
+    ledger_items: Any = None,
+    verified_items: Any = None,
+    verified_by: str = "",
+) -> dict[str, Any]:
+    """Optional real ledger upsert/flip wired into handover transitions (fail-safe)."""
+    stats: dict[str, Any] = {"upserted": [], "flipped": [], "errors": []}
+    if ledger_items:
+        try:
+            real_items = [
+                it
+                for it in (ledger_items if isinstance(ledger_items, (list, tuple)) else [ledger_items])
+                if isinstance(it, dict)
+                and str(it.get("id") or "").strip()
+                and str(it.get("requirement") or "").strip()
+                and not layout.is_placeholder_text(it.get("requirement"))
+            ]
+            if real_items:
+                ledger.upsert_ledger_items(bd, real_items)
+                stats["upserted"] = [str(it["id"]).strip() for it in real_items]
+        except Exception as exc:
+            stats["errors"].append(f"upsert: {exc}")
+    if verified_items:
+        try:
+            items = verified_items if isinstance(verified_items, (list, tuple)) else [verified_items]
+            for raw in items:
+                if isinstance(raw, dict):
+                    vid = str(raw.get("id") or raw.get("item_id") or "").strip()
+                    vby = str(raw.get("verified_by") or verified_by or scope_id or "").strip()
+                    vref = raw.get("evidence_ref")
+                else:
+                    vid = str(raw or "").strip()
+                    vby = str(verified_by or scope_id or "").strip()
+                    vref = None
+                if not vid or not vby or layout.is_placeholder_text(vby):
+                    continue
+                flipped = ledger.flip_ledger_items(
+                    bd, [vid], verified_by=vby, evidence_ref=vref, passes=True, strict=False
+                )
+                stats["flipped"].extend(str(it["id"]) for it in flipped)
+        except Exception as exc:
+            stats["errors"].append(f"flip: {exc}")
+    return stats
+
+
+def _has_real_ledger_items(ledger_items: Any) -> bool:
+    if not ledger_items:
+        return False
+    seq = ledger_items if isinstance(ledger_items, (list, tuple)) else [ledger_items]
+    for it in seq:
+        if (
+            isinstance(it, dict)
+            and str(it.get("id") or "").strip()
+            and str(it.get("requirement") or "").strip()
+            and not layout.is_placeholder_text(it.get("requirement"))
+        ):
+            return True
+    return False
+
+
+def _has_real_verified_items(verified_items: Any, *, scope_id: str, verified_by: str) -> bool:
+    if not verified_items:
+        return False
+    seq = verified_items if isinstance(verified_items, (list, tuple)) else [verified_items]
+    for raw in seq:
+        if isinstance(raw, dict):
+            vid = str(raw.get("id") or raw.get("item_id") or "").strip()
+            vby = str(raw.get("verified_by") or verified_by or scope_id or "").strip()
+        else:
+            vid = str(raw or "").strip()
+            vby = str(verified_by or scope_id or "").strip()
+        if vid and vby and not layout.is_placeholder_text(vby):
+            return True
+    return False
 
 
 def write_handover_entry(
@@ -379,48 +542,133 @@ def write_handover_entry(
     dead_ends: Any = None,
     next_priority: Any = "",
     findings: Any = None,
+    ledger_items: Any = None,
+    verified_items: Any = None,
+    verified_by: str = "",
     max_entries: int | None = None,
     dedupe: bool = True,
     ts: float | None = None,
 ) -> dict[str, Any]:
-    """Append one deterministic handover entry to ``.swarm/brain/HANDOVER.md``."""
+    """Append one deterministic handover entry to ``.swarm/brain/HANDOVER.md``.
+
+    Zero-placeholder guard: empty, template-only, or generic boilerplate handovers
+    are skipped cleanly without creating directories or polluting ``HANDOVER.md``.
+    """
+    sid = str(scope_id or "").strip()
+    if sid and sid.lower() in layout.INVALID_SCOPE_IDS:
+        return {"ok": False, "skipped": True, "reason": "invalid scope_id", "scope_id": sid}
+    ev = str(event or "shift_end").strip() or "shift_end"
+
+    # Pre-check substantive content BEFORE touching the filesystem so placeholder calls
+    # never stamp empty ``.swarm/brain`` directories.
+    summary_clean = str(summary or "").strip()
+    if _is_placeholder_line(summary_clean):
+        summary_clean = ""
+    completed_clean = _substantive_lines(completed, boilerplate_check=True)
+    raw_state_clean = _substantive_lines(state, boilerplate_check=True)
+    state_meaningful = [line for line in raw_state_clean if not _GENERIC_STATE_RE.match(line)]
+    dead_clean = _substantive_lines(dead_ends, boilerplate_check=True)
+    next_clean = _substantive_lines(next_priority, boilerplate_check=True)
+    findings_clean = _substantive_lines(findings, boilerplate_check=True)
+
+    existing_bd = _peek_existing_brain_dir(target=target, project_root=project_root, brain_dir=brain_dir)
+    pending_lines: list[str] = []
+    if existing_bd is not None:
+        with contextlib.suppress(Exception):
+            for it in ledger.pending_items(existing_bd):
+                item_id = str(it.get("id") or "").strip()
+                req = str(it.get("requirement") or "").strip()
+                if (item_id or req) and not layout.is_placeholder_text(req or item_id):
+                    pending_lines.append(f"{item_id} — {req}".strip(" —"))
+
+    has_ledger_mutations = _has_real_ledger_items(ledger_items) or _has_real_verified_items(
+        verified_items, scope_id=sid, verified_by=verified_by
+    )
+    has_substance = bool(
+        summary_clean
+        or completed_clean
+        or state_meaningful
+        or dead_clean
+        or next_clean
+        or findings_clean
+        or pending_lines
+        or has_ledger_mutations
+    )
+    if not has_substance:
+        return {
+            "ok": True,
+            "skipped": True,
+            "reason": "empty_or_placeholder_handover",
+            "event": ev,
+            "scope_id": sid,
+        }
+
     bd = _resolve_brain_dir_for_write(target=target, project_root=project_root, brain_dir=brain_dir)
     if bd is None:
         return {"ok": False, "error": "no project_root/brain_dir for handover"}
-    sid = str(scope_id or "").strip()
-    ev = str(event or "shift_end").strip() or "shift_end"
+
+    ledger_stats = _sync_ledger_for_handover(
+        bd,
+        scope_id=sid,
+        ledger_items=ledger_items,
+        verified_items=verified_items,
+        verified_by=verified_by,
+    )
+    if has_ledger_mutations:
+        pending_lines = []
+        with contextlib.suppress(Exception):
+            for it in ledger.pending_items(bd):
+                item_id = str(it.get("id") or "").strip()
+                req = str(it.get("requirement") or "").strip()
+                if (item_id or req) and not layout.is_placeholder_text(req or item_id):
+                    pending_lines.append(f"{item_id} — {req}".strip(" —"))
+        if ledger_stats.get("flipped"):
+            completed_clean = _dedupe(
+                completed_clean + [f"Verified ledger: {', '.join(ledger_stats['flipped'])}"]
+            )
+
     if dedupe:
         with contextlib.suppress(Exception):
             ho = fold_up.read_handover(bd)
             entries = ho.get("entries") or []
             if entries and ev == "scope_close" and sid and f"scope {sid}" in str(entries[-1]):
-                return {"ok": True, "skipped": True, "path": ho.get("path"), "reason": "duplicate scope_close"}
-    pending_lines: list[str] = []
-    with contextlib.suppress(Exception):
-        for it in ledger.pending_items(bd):
-            item_id = str(it.get("id") or "").strip()
-            req = str(it.get("requirement") or "").strip()
-            if item_id or req:
-                pending_lines.append(f"{item_id} — {req}".strip(" —"))
+                return {
+                    "ok": True,
+                    "skipped": True,
+                    "path": ho.get("path"),
+                    "reason": "duplicate scope_close",
+                    "ledger": ledger_stats,
+                }
     iso = layout.now_iso(ts)
     entry_text = _render_handover_entry(
         event=ev,
         scope_id=sid,
         iso=iso,
-        summary=summary,
-        completed=completed,
-        state=state,
-        dead_ends=dead_ends,
-        next_priority=next_priority,
-        findings=findings,
+        summary=summary_clean,
+        completed=completed_clean,
+        state=raw_state_clean if (summary_clean or completed_clean or dead_clean or next_clean or findings_clean or pending_lines) else state_meaningful,
+        dead_ends=dead_clean,
+        next_priority=next_clean,
+        findings=findings_clean,
         pending_ledger=pending_lines[:8],
     )
+    if not entry_text:
+        return {
+            "ok": True,
+            "skipped": True,
+            "reason": "empty_or_placeholder_handover",
+            "event": ev,
+            "scope_id": sid,
+            "ledger": ledger_stats,
+        }
     max_n = int(max_entries) if max_entries is not None else int(recitation.get_handover_max_entries())
     res = fold_up.append_handover(bd, entry_text, max_entries=max_n, ts=ts)
     out = dict(res) if isinstance(res, dict) else {"ok": bool(res)}
     out["event"] = ev
     out["scope_id"] = sid
     out["entry"] = entry_text
+    if has_ledger_mutations:
+        out["ledger"] = ledger_stats
     return out
 
 
@@ -459,28 +707,39 @@ def shift_start_packet(
     if not milestone:
         for line in north_txt.splitlines():
             s = line.strip()
-            if s and not s.startswith(("#", "<!--", "Primary session:", "Domain:")):
+            if (
+                s
+                and not s.startswith(("#", "<!--", "Primary session:", "Domain:"))
+                and not _is_placeholder_line(s)
+            ):
                 milestone = _flat(s, 180)
                 break
     ho = fold_up.read_handover(bd)
     entries = [str(e) for e in (ho.get("entries") or [])]
-    latest = entries[-1] if entries else ""
     latest_summary = ""
-    if latest:
-        sum_lines = _section_lines(latest, ("summary",))
-        latest_summary = _flat(sum_lines[0] if sum_lines else latest, 420)
-        next_lines = _section_lines(latest, ("exact next priority", "next priority"))
-        next_txt = _flat("; ".join(next_lines[:2]), 240)
-    else:
-        next_txt = ""
+    next_txt = ""
+    for candidate in reversed(entries):
+        sum_lines = _section_lines(candidate, ("summary",))
+        if sum_lines:
+            latest_summary = _flat(sum_lines[0], 420)
+        next_lines = _section_lines(candidate, ("exact next priority", "next priority"))
+        if next_lines:
+            next_txt = _flat("; ".join(next_lines[:2]), 240)
+        if latest_summary or next_txt:
+            break
     pending_parts: list[str] = []
     with contextlib.suppress(Exception):
         for it in ledger.pending_items(bd):
             item_id = str(it.get("id") or "").strip()
-            req = _flat(it.get("requirement") or "", 100)
-            if item_id or req:
-                pending_parts.append(f"{item_id} — {req}".strip(" —"))
-    dead = accumulate_dead_ends(entries)
+            raw_req = str(it.get("requirement") or "").strip()
+            if layout.is_placeholder_text(raw_req):
+                raw_req = ""
+            req = _flat(raw_req, 100)
+            if item_id and req:
+                pending_parts.append(f"{item_id} — {req}")
+            elif req:
+                pending_parts.append(req)
+    dead = [d for d in accumulate_dead_ends(entries) if not _is_placeholder_line(d)]
     with contextlib.suppress(Exception):
         domains_root = bd / layout.DOMAINS_DIRNAME
         if domains_root.is_dir():
@@ -489,27 +748,33 @@ def shift_start_packet(
                     layout.read_text(brief, ""),
                     ("ruled-out dead ends", "ruled out dead ends", "dead ends"),
                 ):
-                    if item not in dead:
+                    if item not in dead and not _is_placeholder_line(item):
                         dead.append(item)
-    parts = ["[SHIFT-START ORIENTATION — durable project brain]"]
-    if milestone:
-        parts.append(f"North Star: {milestone}")
-    if latest:
-        parts.append("Latest handover: " + (latest_summary or _flat(latest, 420)))
+    # Zero-placeholder guard: never emit a fake [SHIFT-START ORIENTATION] banner when
+    # the project brain has only empty/template files (e.g., empty ledger.json).
+    body_parts: list[str] = []
+    if milestone and not _is_placeholder_line(milestone):
+        body_parts.append(f"North Star: {milestone}")
+    if latest_summary and not _is_placeholder_line(latest_summary):
+        body_parts.append("Latest handover: " + latest_summary)
     if pending_parts:
-        parts.append("Next unverified ledger items: " + "; ".join(pending_parts[:8]))
+        body_parts.append("Next unverified ledger items: " + "; ".join(pending_parts[:8]))
     if dead:
-        parts.append("Ruled-Out Dead Ends: " + "; ".join(_flat(d, 110) for d in dead[:8]))
-    if next_txt:
-        parts.append("Exact next priority: " + next_txt)
-    parts.append("Continue from this handover; verify ledger acceptance checks before flipping passes.")
+        body_parts.append("Ruled-Out Dead Ends: " + "; ".join(_flat(d, 110) for d in dead[:8]))
+    if next_txt and not _is_placeholder_line(next_txt):
+        body_parts.append("Exact next priority: " + next_txt)
+    if not body_parts:
+        return ""
+    parts = ["[SHIFT-START ORIENTATION — durable project brain]", *body_parts]
+    if latest_summary or pending_parts:
+        parts.append("Continue from this handover; verify ledger acceptance checks before flipping passes.")
     text = "\n".join(parts)
     if len(text) > max_chars:
         # Preserve the header + dead ends; trim the handover body first.
         keep_dead = "Ruled-Out Dead Ends: " + "; ".join(_flat(d, 110) for d in dead[:6]) if dead else ""
         head = "\n".join(parts[:2])
         tail_bits = [p for p in parts if p.startswith(("Next unverified", "Exact next priority", "Continue from"))]
-        out = "\n".join([head, *tail_bits, keep_dead])
+        out = "\n".join(x for x in [head, *tail_bits, keep_dead] if x)
         text = out[:max_chars] if len(out) > max_chars else out
     return text
 

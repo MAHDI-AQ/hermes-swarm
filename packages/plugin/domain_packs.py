@@ -345,22 +345,173 @@ def _all_packs(packs_dir: str | os.PathLike[str] | None = None) -> dict[str, dic
     return merged
 
 
-def list_domain_packs(packs_dir: str | os.PathLike[str] | None = None) -> list[dict[str, Any]]:
+_TAB_LABEL_KEYS: frozenset[str] = frozenset({"overview", "board", "members", "files", "graph", "past"})
+
+_SOFTWARE_EXT_RE = re.compile(
+    r"(?<=[a-z0-9_])\.(?:py|js|mjs|cjs|ts|tsx|jsx|html|htm|css|scss|go|rs|java|kt|cpp|hpp|cs|rb|php|sql|sh|ps1|json|yaml|yml|toml|vue|svelte)(?![a-z0-9_])",
+    re.IGNORECASE,
+)
+_SOFTWARE_FILE_EXT_RE = re.compile(
+    r"\.(?:py|js|mjs|cjs|ts|tsx|jsx|html|htm|css|scss|go|rs|java|kt|c|cc|cpp|h|hpp|cs|rb|php|sql|sh|ps1|json|yaml|yml|toml|vue|svelte)$",
+    re.IGNORECASE,
+)
+
+_SOFTWARE_SIGNAL_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
+    re.compile(rf"(?<![a-z0-9_]){re.escape(term)}(?![a-z0-9_])", re.IGNORECASE)
+    for term in (
+        "javascript",
+        "typescript",
+        "html5",
+        "html",
+        "css",
+        "webgl",
+        "canvas",
+        "browser",
+        "nodejs",
+        "npm",
+        "pytest",
+        "ruff",
+        "eslint",
+        "vite",
+        "webpack",
+        "nextjs",
+        "fastapi",
+        "django",
+        "flask",
+        "express",
+        "sqlite",
+        "postgres",
+        "graphql",
+        "endpoint",
+        "webapp",
+        "web app",
+        "website",
+        "bugfix",
+        "hotfix",
+        "pull request",
+        "unit test",
+        "integration test",
+        "git",
+        "package.json",
+        "pyproject.toml",
+        "cargo.toml",
+        "go.mod",
+        "index.html",
+        "sql",
+        "json",
+        "yaml",
+        "toml",
+    )
+)
+
+_SOFTWARE_PROJECT_FILENAMES: frozenset[str] = frozenset({
+    "package.json",
+    "pyproject.toml",
+    "cargo.toml",
+    "go.mod",
+    "pom.xml",
+    "tsconfig.json",
+    "index.html",
+    "makefile",
+    "dockerfile",
+    "requirements.txt",
+})
+
+_KW_PATTERN_CACHE: dict[str, re.Pattern[str]] = {}
+
+
+def _keyword_pattern(kw: str) -> re.Pattern[str]:
+    norm = str(kw or "").strip().lower()
+    pat = _KW_PATTERN_CACHE.get(norm)
+    if pat is None:
+        # Allow simple regular plural ("s") only on words >= 4 chars ending in a non-'s' letter
+        # so "clauses" matches "clause" and "citations" matches "citation" without widening
+        # short tokens like "art", "ml", or "sec".
+        plural = "s?" if len(norm) >= 4 and norm[-1].isalpha() and not norm.endswith("s") else ""
+        pat = re.compile(rf"(?<![a-z0-9_]){re.escape(norm)}{plural}(?![a-z0-9_])", re.IGNORECASE)
+        _KW_PATTERN_CACHE[norm] = pat
+    return pat
+
+
+def _score_keywords(text: str, keywords: Any) -> int:
+    if not text or not keywords:
+        return 0
+    hits = 0
+    for kw in keywords:
+        k = str(kw or "").strip().lower()
+        if not k:
+            continue
+        if _keyword_pattern(k).search(text):
+            hits += 1
+    return hits
+
+
+def _score_software_signals(text: str, project_files: Any = None) -> int:
+    score = 0
+    if text:
+        for pat in _SOFTWARE_SIGNAL_PATTERNS:
+            if pat.search(text):
+                score += 1
+        exts = {m.group(0).lower() for m in _SOFTWARE_EXT_RE.finditer(text)}
+        score += min(len(exts), 3)
+    if project_files:
+        proj_exts: set[str] = set()
+        for raw_path in project_files:
+            name = str(raw_path or "").strip().lower().replace("\\", "/").rsplit("/", 1)[-1]
+            if not name:
+                continue
+            if name in _SOFTWARE_PROJECT_FILENAMES:
+                proj_exts.add(name)
+                continue
+            m = _SOFTWARE_FILE_EXT_RE.search(name)
+            if m:
+                proj_exts.add(m.group(0).lower())
+        score += min(len(proj_exts), 3)
+    return score
+
+
+def _apply_ui_label_policy(pack: dict[str, Any], *, include_ui_labels: bool = False) -> dict[str, Any]:
+    """Preserve full ``domain_vocabulary`` while making tab-label renames opt-in."""
+    out = dict(pack)
+    raw_vocab = pack.get("domain_vocabulary") if isinstance(pack.get("domain_vocabulary"), dict) else pack.get("ui_vocabulary")
+    full_vocab = dict(raw_vocab) if isinstance(raw_vocab, dict) else {}
+    out["domain_vocabulary"] = dict(full_vocab)
+    if include_ui_labels:
+        out["ui_vocabulary"] = dict(full_vocab)
+    elif str(out.get("id") or "software") == "software":
+        out["ui_vocabulary"] = {}
+    else:
+        # Keep non-tab domain labels (e.g. checks/deliverables for workstreams) while leaving
+        # Desktop tab names (e.g. "Files") stable unless explicitly opted in.
+        out["ui_vocabulary"] = {k: v for k, v in full_vocab.items() if str(k).lower() not in _TAB_LABEL_KEYS}
+    return out
+
+
+def list_domain_packs(
+    packs_dir: str | os.PathLike[str] | None = None,
+    *,
+    include_ui_labels: bool = False,
+) -> list[dict[str, Any]]:
     """Return all built-in and custom YAML DomainPack manifests."""
-    return list(_all_packs(packs_dir).values())
+    return [_apply_ui_label_policy(p, include_ui_labels=include_ui_labels) for p in _all_packs(packs_dir).values()]
 
 
-def get_domain_pack(pack_id: str, *, packs_dir: str | os.PathLike[str] | None = None) -> dict[str, Any] | None:
+def get_domain_pack(
+    pack_id: str,
+    *,
+    packs_dir: str | os.PathLike[str] | None = None,
+    include_ui_labels: bool = False,
+) -> dict[str, Any] | None:
     """Resolve a DomainPack by exact id or legacy domain alias."""
     raw = str(pack_id or "").strip().lower()
     if not raw or raw == "auto":
         return None
     packs = _all_packs(packs_dir)
     if raw in packs:
-        return dict(packs[raw])
+        return _apply_ui_label_policy(packs[raw], include_ui_labels=include_ui_labels)
     mapped = _LEGACY_DOMAIN_MAP.get(raw)
     if mapped and mapped in packs:
-        return dict(packs[mapped])
+        return _apply_ui_label_policy(packs[mapped], include_ui_labels=include_ui_labels)
     return None
 
 
@@ -369,24 +520,45 @@ def auto_detect_domain_pack(
     domain_hint: str | None = None,
     *,
     packs_dir: str | os.PathLike[str] | None = None,
+    project_files: list[str] | tuple[str, ...] | None = None,
+    include_ui_labels: bool | None = None,
 ) -> dict[str, Any]:
-    """Detect the best-matching DomainPack from explicit domain_hint and goal intent (defaults to software)."""
+    """Detect the best-matching DomainPack from explicit domain_hint, goal intent, and project signals.
+
+    Scores ``software`` alongside every other pack using word-boundary regexes plus
+    file-extension / engineering-stack signals; non-software packs must score ``>= 2``
+    and strictly beat ``software`` to override the default.
+    """
     packs = _all_packs(packs_dir)
     if domain_hint:
-        by_hint = get_domain_pack(domain_hint, packs_dir=packs_dir)
+        hint_raw = str(domain_hint).strip().lower()
+        by_hint = get_domain_pack(
+            domain_hint,
+            packs_dir=packs_dir,
+            include_ui_labels=(
+                bool(include_ui_labels)
+                if include_ui_labels is not None
+                else (hint_raw not in ("", "auto", "software"))
+            ),
+        )
         if by_hint is not None:
             return by_hint
     text = f" {str(goal or '').lower()} "
+    software_pack = packs.get("software") or BUILTIN_DOMAIN_PACKS["software"]
+    software_score = _score_keywords(text, software_pack.get("keywords") or ()) + _score_software_signals(
+        text, project_files=project_files
+    )
     best_id = "software"
-    best_score = 0
+    best_score = software_score
     for pid, pack in packs.items():
         if pid == "software":
             continue
-        score = sum(1 for kw in (pack.get("keywords") or ()) if kw and kw in text)
-        if score > best_score:
+        score = _score_keywords(text, pack.get("keywords") or ())
+        if score >= 2 and score > software_score and score > best_score:
             best_score = score
             best_id = pid
-    return dict(packs.get(best_id) or BUILTIN_DOMAIN_PACKS["software"])
+    chosen = packs.get(best_id) or BUILTIN_DOMAIN_PACKS["software"]
+    return _apply_ui_label_policy(chosen, include_ui_labels=bool(include_ui_labels))
 
 
 _FAMILY_WORKSTREAMS: dict[str, tuple[dict[str, Any], ...]] = {

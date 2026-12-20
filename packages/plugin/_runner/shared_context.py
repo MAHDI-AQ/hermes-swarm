@@ -18,12 +18,15 @@ that were avoided.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import re
+import tempfile
 import threading
 import time
+from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
 PACK_HEADING = "Shared Turn-0 Workspace Context Pack (Stratum 1 — identical for every teammate)"
@@ -76,9 +79,46 @@ def _canon_path(root: str, path: str) -> str:
     return raw.lstrip("./")
 
 
+def _is_homeless_root(raw_path: str | os.PathLike[str] | None) -> bool:
+    """True when *raw_path* is empty, ``$HOME``, ``$HERMES_HOME[/workspace]``, OS temp root, or ``/``."""
+    raw = str(raw_path or "").strip()
+    if not raw:
+        return True
+    try:
+        p = Path(raw).expanduser()
+        norm = os.path.normcase(os.path.realpath(str(p)))
+        lex = os.path.normcase(os.path.abspath(str(p)))
+    except Exception:
+        return True
+    if norm == os.path.normcase(Path(norm).anchor) or lex == os.path.normcase(Path(lex).anchor):
+        return True
+    if norm in ("/", "\\") or lex in ("/", "\\"):
+        return True
+    hh_env = str(os.environ.get("HERMES_HOME") or "").strip()
+    hh = Path(hh_env).expanduser() if hh_env else (Path.home() / ".hermes")
+    cands: list[Path] = [Path.home(), hh, hh / "workspace", Path("/")]
+    for raw_t in (
+        tempfile.gettempdir(),
+        os.environ.get("TEMP"),
+        os.environ.get("TMP"),
+        os.environ.get("TMPDIR"),
+        "/tmp",
+        "/var/tmp",
+    ):
+        ts = str(raw_t or "").strip()
+        if ts:
+            cands.append(Path(ts))
+    homeless: set[str] = set()
+    for c in cands:
+        with contextlib.suppress(Exception):
+            homeless.add(os.path.normcase(os.path.realpath(str(c))))
+            homeless.add(os.path.normcase(os.path.abspath(str(c))))
+    return norm in homeless or lex in homeless
+
+
 def _walk_tree(project_root: str, *, max_entries: int = 120, max_depth: int = 4) -> list[str]:
     root = str(project_root or "").strip()
-    if not root or not os.path.isdir(root):
+    if not root or not os.path.isdir(root) or _is_homeless_root(root):
         return []
     out: list[str] = []
     stack: list[tuple[str, str, int]] = [(root, "", 0)]
@@ -135,7 +175,9 @@ def _symbols_for_text(text: str) -> list[str]:
 
 
 def _detect_toolchain(project_root: str, tree: list[str]) -> dict[str, Any]:
-    root = str(project_root or "")
+    root = str(project_root or "").strip()
+    if not root or _is_homeless_root(root):
+        return {"configs": [], "tools": [], "scripts": {}, "languages": []}
     files = set(tree)
     toolchains: list[str] = []
     configs: list[str] = []
@@ -206,8 +248,8 @@ def _detect_toolchain(project_root: str, tree: list[str]) -> dict[str, Any]:
 
 
 def _brain_domain_briefs(project_root: str, *, max_briefs: int = 6, per_brief_chars: int = 400) -> list[dict[str, str]]:
-    root = str(project_root or "")
-    if not root:
+    root = str(project_root or "").strip()
+    if not root or _is_homeless_root(root):
         return []
     out: list[dict[str, str]] = []
     for sub in (os.path.join(root, ".swarm", "brain", "domains"),):

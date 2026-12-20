@@ -18,12 +18,18 @@ import re
 from typing import Any
 
 _FENCE_RE = re.compile(r"(^```.*?^```\s*$|^~~~.*?^~~~\s*$)", re.MULTILINE | re.DOTALL)
+_INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)", re.DOTALL)
+_ISO_DATE_RE = re.compile(
+    r"\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?\b"
+)
+_SLASH_DATE_RE = re.compile(r"\b\d{1,2}/\d{1,2}/\d{2,4}\b")
+_YEAR_RANGE_RE = re.compile(r"\b(?:19|20)\d{2}\s*[-–—]\s*(?:19|20)\d{2}\b")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9\"“(\[])|(?:\r?\n)+")
 _WORD_OP_RE = re.compile(r"\bplus\b", re.IGNORECASE)
 _EQ_RE = re.compile(
     r"(?<![\w.])(?P<lhs>\d[\d,]*(?:\.\d+)?\s*%?(?:\s*[+\-*/x×÷]\s*\d[\d,]*(?:\.\d+)?\s*%?)+)"
     r"\s*(?:=|equals?|is|totals?|makes?|gives?)\s*"
-    r"(?P<rhs>\d[\d,]*(?:\.\d+)?)\s*(?P<rhs_pct>%?)",
+    r"(?P<rhs>\d[\d,]*(?:\.\d+)?)\s*(?P<rhs_pct>%?)(?![A-Za-z0-9_:/]|(?:\.\d))",
     re.IGNORECASE,
 )
 _TOKEN_RE = re.compile(r"\d[\d,]*(?:\.\d+)?|[+\-*/()]")
@@ -45,7 +51,18 @@ _MAX_ABS_TOL = 0.005
 
 
 def _strip_fences(text: str) -> str:
-    return _FENCE_RE.sub("", text or "")
+    """Strip fenced code blocks and inline backtick spans while preserving line layout."""
+    out = _FENCE_RE.sub("", text or "")
+    out = _INLINE_CODE_RE.sub(" ", out)
+    return out
+
+
+def _mask_dates(text: str) -> str:
+    """Replace ISO dates, slash dates, and year ranges so dashes/slashes aren't read as math."""
+    out = _ISO_DATE_RE.sub(" ", text or "")
+    out = _SLASH_DATE_RE.sub(" ", out)
+    out = _YEAR_RANGE_RE.sub(" ", out)
+    return out
 
 
 def _to_number(token: str) -> float:
@@ -107,7 +124,7 @@ def _normalize_word_ops(sentence: str) -> str:
 
 
 def _sentence_equations(sentence: str) -> list[dict[str, Any]]:
-    normalized = _normalize_word_ops(sentence)
+    normalized = _normalize_word_ops(_mask_dates(sentence))
     findings: list[dict[str, Any]] = []
     for match in _EQ_RE.finditer(normalized):
         lhs = match.group("lhs")

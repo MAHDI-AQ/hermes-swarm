@@ -186,6 +186,13 @@ def _fast_git_tracked_count(root: Path) -> int:
         return 0
 
 
+def _is_home_dir(root: Path) -> bool:
+    try:
+        return root.resolve() == Path.home().resolve()
+    except OSError:
+        return False
+
+
 def measure_workspace_workload(
     project_root: str | os.PathLike[str] | None,
     *,
@@ -200,7 +207,7 @@ def measure_workspace_workload(
     if not raw_root:
         return WorkspaceSizeReport(scan_ms=(time.perf_counter() - t0) * 1000.0)
     root = Path(raw_root)
-    if not root.is_dir():
+    if not root.is_dir() or _is_home_dir(root):
         return WorkspaceSizeReport(project_root=raw_root, scan_ms=(time.perf_counter() - t0) * 1000.0)
 
     total_bytes = 0
@@ -277,12 +284,15 @@ def _step_paths(step: Mapping[str, Any]) -> list[str]:
 
 
 def _root_of_path(norm: str) -> str:
-    """Return top-level directory write root (stripping glob suffixes)."""
+    """Return directory write-root for a normalized relative path (stripping globs and filenames)."""
     clean = norm.split("*", 1)[0].split("?", 1)[0].rstrip("/")
     if not clean:
         return ""
     if "/" in clean:
-        return clean.split("/", 1)[0]
+        parent, base = clean.rsplit("/", 1)
+        if "." in base and not base.startswith("."):
+            return parent
+        return clean
     # Bare file at repo root counts as its own path unless shared; never treat '.' as disjoint dir.
     return clean
 
@@ -428,10 +438,11 @@ def admit_topology(
 
     allow_spec = has_adversarial_posture(a, p)
     opt_in, opt_in_reason = has_operator_tier3_opt_in(a, p)
+    explicit_primary_nc = _truthy(a.get("needs_coordinator")) and p.get("needs_coordinator") is not False
     reasons: list[str] = []
 
-    if opt_in:
-        reasons.append(opt_in_reason)
+    if opt_in or explicit_primary_nc:
+        reasons.append(opt_in_reason if opt_in else "primary:needs_coordinator=true")
         return TopologyAdmission(
             tier="tier_3",
             needs_coordinator=True,
@@ -446,17 +457,22 @@ def admit_topology(
             elapsed_ms=(time.perf_counter() - t0) * 1000.0,
         )
 
-    # Tier-2 check: strictly requires BOTH no shared-file overlap AND either
-    # (a) est_tokens > cap across shardable inputs OR (b) >= 3 genuinely disjoint write roots.
+    # Tier-2 check: requires zero shared-file overlap AND any of:
+    # (a) est_tokens > cap across >= 2 disjoint write roots,
+    # (b) >= 3 genuinely disjoint write roots, OR
+    # (c) greenfield workspace (file_count == 0) with >= 2 builder steps on disjoint write roots.
     d_roots = disjoint_write_roots(raw_steps)
     builder_count = sum(1 for s in raw_steps if isinstance(s, Mapping) and _is_builder_step(s))
     over_token_cap = eff_token_cap > 0 and report.est_tokens > eff_token_cap
     enough_disjoint_roots = len(d_roots) >= 3
-    if (over_token_cap and len(d_roots) >= 2) or enough_disjoint_roots:
+    greenfield_disjoint = report.file_count == 0 and builder_count >= 2 and len(d_roots) >= 2
+    if (over_token_cap and len(d_roots) >= 2) or enough_disjoint_roots or greenfield_disjoint:
         if over_token_cap:
             reasons.append(f"est_tokens={report.est_tokens}>{eff_token_cap} across {len(d_roots)} disjoint roots")
         if enough_disjoint_roots:
             reasons.append(f"disjoint_write_roots={len(d_roots)}>=3")
+        if greenfield_disjoint:
+            reasons.append(f"greenfield_disjoint_builders={len(d_roots)}>=2")
         raw_max = eff_max_t2 if eff_max_t2 > 0 else max(2, builder_count)
         max_w = max(2, min(raw_max, max(len(d_roots), 2)))
         return TopologyAdmission(

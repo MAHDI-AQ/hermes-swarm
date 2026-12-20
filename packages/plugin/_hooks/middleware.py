@@ -29,6 +29,7 @@ import hashlib
 import json
 import os
 import re
+import tempfile
 import threading
 import time
 from collections import OrderedDict
@@ -212,6 +213,48 @@ def _step_packet(step: Mapping[str, Any] | None) -> dict[str, Any]:
     return _parse_json_obj(step.get("work_packet_json") or step.get("work_packet"))
 
 
+def _is_homeless_home(raw_path: str | os.PathLike[str] | None) -> bool:
+    """True when *raw_path* is empty, ``$HOME``, ``$HERMES_HOME[/workspace]``, OS temp root, or ``/``."""
+    raw = str(raw_path or "").strip()
+    if not raw:
+        return True
+    try:
+        p = Path(raw).expanduser()
+        norm = os.path.normcase(os.path.realpath(str(p)))
+        lex = os.path.normcase(os.path.abspath(str(p)))
+    except Exception:
+        return True
+    if norm == os.path.normcase(Path(norm).anchor) or lex == os.path.normcase(Path(lex).anchor):
+        return True
+    if norm in ("/", "\\") or lex in ("/", "\\"):
+        return True
+    hh_env = str(os.environ.get("HERMES_HOME") or "").strip()
+    hh = Path(hh_env).expanduser() if hh_env else (Path.home() / ".hermes")
+    cands: list[Path] = [Path.home(), hh, hh / "workspace", Path("/")]
+    for raw_t in (
+        tempfile.gettempdir(),
+        os.environ.get("TEMP"),
+        os.environ.get("TMP"),
+        os.environ.get("TMPDIR"),
+        "/tmp",
+        "/var/tmp",
+    ):
+        ts = str(raw_t or "").strip()
+        if ts:
+            cands.append(Path(ts))
+    homeless: set[str] = set()
+    for c in cands:
+        with contextlib.suppress(Exception):
+            homeless.add(os.path.normcase(os.path.realpath(str(c))))
+            homeless.add(os.path.normcase(os.path.abspath(str(c))))
+    return norm in homeless or lex in homeless
+
+
+def _looks_like_topic_space(raw_path: str) -> bool:
+    norm = str(raw_path or "").replace("\\", "/").lower()
+    return "/swarm-spaces/" in norm or "/plugin-data/hermes-swarm/spaces/" in norm
+
+
 def _lease_from_rows(member: Mapping[str, Any] | None, packet: Mapping[str, Any] | None) -> str:
     for key in ("brain_lease_dir", "lease_dir", "SWARM_LEASE_DIR", "lease_path"):
         for row in (packet or {}, member or {}):
@@ -252,7 +295,7 @@ def resolve_context(session_id: str) -> dict[str, Any]:
         packet = _step_packet(step)
         loop_spec = _parse_json_obj(scope.get("loop_spec_json"))
         project_root = ""
-        for key in ("project_root", "cwd", "workdir", "workspace_root"):
+        for key in ("project_root", "space_path", "cwd", "workdir", "workspace_root"):
             val = str(packet.get(key) or loop_spec.get(key) or "").strip()
             if val:
                 project_root = val
@@ -262,6 +305,28 @@ def resolve_context(session_id: str) -> dict[str, Any]:
         worktree_root = str(
             member.get("worktree_path") or step.get("worktree_path") or packet.get("worktree_path") or ""
         ).strip()
+        space_kind = str(loop_spec.get("space_kind") or packet.get("space_kind") or "").strip().lower()
+        space_path = str(packet.get("space_path") or loop_spec.get("space_path") or "").strip()
+        if not space_path and space_kind in ("topic", "named"):
+            for key in ("cwd", "workspace_root", "project_root"):
+                val = str(packet.get(key) or loop_spec.get(key) or "").strip()
+                if val:
+                    space_path = val
+                    break
+        if not space_path:
+            for cand in (
+                str(packet.get("cwd") or "").strip(),
+                str(packet.get("workspace_root") or "").strip(),
+                project_root,
+            ):
+                if cand and _looks_like_topic_space(cand):
+                    space_path = cand
+                    break
+        effective_cwd = ""
+        if worktree_root and not _is_homeless_home(worktree_root):
+            effective_cwd = worktree_root
+        elif space_path and not _is_homeless_home(space_path):
+            effective_cwd = space_path
         judge_inspection = bool(packet.get("judge_worktree"))
         lease_dir = _lease_from_rows(member, packet)
         if not lease_dir and step.get("step_id") and scope_id:
@@ -287,7 +352,9 @@ def resolve_context(session_id: str) -> dict[str, Any]:
             "step": step,
             "packet": packet,
             "project_root": project_root,
+            "space_path": space_path,
             "worktree_root": worktree_root,
+            "effective_cwd": effective_cwd,
             "judge_inspection": judge_inspection,
             "lease_dir": lease_dir,
         }
@@ -674,27 +741,44 @@ def _on_tool_request(
         entries: list[dict[str, Any]] = []
         changed = False
 
+        rs = _rs_module()
+        is_swarm = False
+        if rs is not None and sid:
+            with contextlib.suppress(Exception):
+                is_swarm = bool(
+                    rs._resolve_swarm_coords(sid) is not None or rs._is_opted_in_ram(sid)
+                )
+
         # 1. tool_call envelope repair + role-as-tool -> hive_spawn (pre-guardrail).
         if tool_name == "tool_call":
-            rs = _rs_module()
-            active_swarm = False
-            if rs is not None and sid:
-                with contextlib.suppress(Exception):
-                    active_swarm = bool(
-                        rs._resolve_swarm_coords(sid) is not None or rs._is_opted_in_ram(sid)
-                    )
             work2, role_entries = _repair_role_as_tool(
-                tool_name, work, session_id=sid, active_swarm=active_swarm
+                tool_name, work, session_id=sid, active_swarm=is_swarm
             )
             if work2 != work:
                 work = work2
                 changed = True
             entries.extend(role_entries)
 
+        # Cold non-swarm sessions short-circuit BEFORE IaC classification and CWD lookup.
+        if not is_swarm:
+            if not changed:
+                return None
+            record_middleware_trace(sid, tool_name, entries, changed=True)
+            names = [str(e.get("name") or "") for e in entries if e.get("name")]
+            reasons = [str(e.get("reason") or "") for e in entries if e.get("reason")]
+            return {
+                "args": work,
+                "source": MIDDLEWARE_SOURCE,
+                "name": names[0] if names else "tool_request",
+                "reason": "; ".join(reasons)[:400] or "hermes-swarm tool_request rewrite",
+            }
+
         # 2. Worktree/path virtualization is owned exclusively by ``_hooks/pre_tool.py``
         #    so every rewrite runs through symlink, NTFS ADS, allowed_paths, and judge guards.
 
         # 3. External mutation (mutating IaC terminal) staged to Outbox as a confirmation.
+        ctx: dict[str, Any] | None = None
+        staged_outbox = False
         cmd = _terminal_command_of(tool_name, work)
         if cmd and "staged_in_outbox" not in cmd:
             guard = _iac_guard_module()
@@ -716,6 +800,7 @@ def _on_tool_request(
                     confirmation = staged_confirmation(staged)
                     work["command"] = _echo_command_for(confirmation)
                     changed = True
+                    staged_outbox = True
                     entries.append(
                         {
                             "source": MIDDLEWARE_SOURCE,
@@ -723,6 +808,28 @@ def _on_tool_request(
                             "reason": str(
                                 confirmation.get("outbox_path") or confirmation.get("id") or ""
                             ),
+                        }
+                    )
+
+        # 4. Default omitted `workdir` on terminal calls for worktree / Topic Space workers
+        #    so `pwd` lands inside the isolated space instead of `$HOME`.
+        if not staged_outbox and tool_name in ("terminal", "bash", "shell"):
+            has_workdir = any(
+                isinstance(work.get(k), str) and str(work.get(k) or "").strip()
+                for k in ("workdir", "cwd")
+            )
+            if not has_workdir:
+                if ctx is None:
+                    ctx = resolve_context(sid)
+                eff_cwd = str(ctx.get("effective_cwd") or "").strip()
+                if eff_cwd and not _is_homeless_home(eff_cwd):
+                    work["workdir"] = eff_cwd
+                    changed = True
+                    entries.append(
+                        {
+                            "source": MIDDLEWARE_SOURCE,
+                            "name": "default_workdir",
+                            "reason": f"defaulted terminal workdir to {eff_cwd}",
                         }
                     )
 

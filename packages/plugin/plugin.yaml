@@ -270,3 +270,22 @@ config_schema:
     label: "Cross-Profile Repo Lock"
     description: "Coordinate repository mutations across Hermes profiles (hermes -p) with .git/hermes-swarm.lock plus a $TMPDIR/hermes-swarm-locks mirror."
     default: true
+  ui_placement:
+    type: string
+    label: "Cockpit Placement"
+    description: "Default Hermes Desktop placement for the Swarm Cockpit (sidecar right panel, composer.top band, or floating chat overlay)."
+    choices: [sidecar, composer, chat]
+    default: sidecar
+  rsi_mode:
+    type: string
+    label: "RSI Steward Mode"
+    description: "Recursive Self-Improvement mode for the Steward Guild (off: zero overhead no-op, shadow: log proposals without mutating files/prompts, active: full 3-run canary-guarded loop)."
+    choices: ["off", shadow, active]
+    default: "off"
+  rsi_max_budget_share:
+    type: number
+    label: "RSI Max Budget Share"
+    description: "Maximum fraction of run budget the Steward Guild may spend (0.0 disables paid RSI steps; default 0.03 = 3%)."
+    default: 0.03
+    min: 0.0
+    max: 1.0

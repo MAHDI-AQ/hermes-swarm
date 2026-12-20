@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import atexit
 from collections import OrderedDict
 import hashlib
+import importlib.util
 import sqlite3
+import sys
 import threading
 import time
 from pathlib import Path
@@ -18,16 +21,61 @@ from .room_auth import (
 )
 
 _AUDIT_ANCHOR_MOD = None
+_AUDIT_ANCHOR_LOCK = threading.Lock()
 
 
 def _audit_anchor():
-    """Lazy handle on ``_bus.audit_anchor`` (imported on first use to avoid an import cycle)."""
+    """Lazy handle on ``_bus.audit_anchor`` (package, bare gateway, or file fallback)."""
     global _AUDIT_ANCHOR_MOD
-    if _AUDIT_ANCHOR_MOD is None:
-        from .._bus import audit_anchor as _mod
+    if _AUDIT_ANCHOR_MOD is not None:
+        return _AUDIT_ANCHOR_MOD
+    with _AUDIT_ANCHOR_LOCK:
+        if _AUDIT_ANCHOR_MOD is not None:
+            return _AUDIT_ANCHOR_MOD
+        mod = None
+        try:
+            from .._bus import audit_anchor as _mod  # type: ignore[import-not-found]
 
-        _AUDIT_ANCHOR_MOD = _mod
-    return _AUDIT_ANCHOR_MOD
+            mod = _mod
+        except (ImportError, ValueError):
+            pass
+        if mod is None:
+            try:
+                from _bus import audit_anchor as _mod  # type: ignore[no-redef]
+
+                mod = _mod
+            except ImportError:
+                pass
+        if mod is None:
+            anchor_path = (Path(__file__).resolve().parent.parent / "_bus" / "audit_anchor.py").resolve()
+            # Reuse an already-loaded copy pointing at the same file before executing from disk.
+            for existing in list(sys.modules.values()):
+                if existing is None:
+                    continue
+                efile = getattr(existing, "__file__", None)
+                if not efile:
+                    continue
+                try:
+                    if Path(efile).resolve() == anchor_path:
+                        mod = existing
+                        break
+                except OSError:
+                    continue
+            if mod is None and anchor_path.is_file():
+                spec = importlib.util.spec_from_file_location("_hermes_swarm_audit_anchor_board", anchor_path)
+                if spec is not None and spec.loader is not None:
+                    loaded = importlib.util.module_from_spec(spec)
+                    sys.modules["_hermes_swarm_audit_anchor_board"] = loaded
+                    try:
+                        spec.loader.exec_module(loaded)
+                    except Exception:
+                        sys.modules.pop("_hermes_swarm_audit_anchor_board", None)
+                        raise
+                    mod = loaded
+        if mod is None:
+            raise ImportError("Unable to load _bus.audit_anchor from package, bare import, or sibling path.")
+        _AUDIT_ANCHOR_MOD = mod
+        return _AUDIT_ANCHOR_MOD
 
 
 # ── Wave 2.2: Per-Table Watermark Slice Cache & O(1) Incremental audit_verify ──
@@ -43,8 +91,39 @@ _AUDIT_CACHE: OrderedDict[str, dict[str, Any]] = OrderedDict()
 _AUDIT_INCREMENTAL_STATS: dict[str, int] = {"rows_verified": 0, "full_verifies": 0, "cache_hits": 0}
 
 _DV_WITNESS_LOCK = threading.Lock()
-_DV_WITNESS: dict[str, Any] = {}
+_DV_WITNESS: OrderedDict[str, sqlite3.Connection] = OrderedDict()
+_DV_WITNESS_INO: dict[str, int] = {}
 _DV_WITNESS_MAX = 8
+
+
+def _safe_close_conn(conn: Any) -> None:
+    if conn is None:
+        return
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
+def close_witness_connections(db_path: str | None = None) -> int:
+    """Close cached read-only ``data_version`` witness SQLite handle(s) and return count closed."""
+    to_close: list[Any] = []
+    with _DV_WITNESS_LOCK:
+        if db_path is None:
+            to_close.extend(_DV_WITNESS.values())
+            _DV_WITNESS.clear()
+            _DV_WITNESS_INO.clear()
+        else:
+            conn = _DV_WITNESS.pop(db_path, None)
+            _DV_WITNESS_INO.pop(db_path, None)
+            if conn is not None:
+                to_close.append(conn)
+    for conn in to_close:
+        _safe_close_conn(conn)
+    return len(to_close)
+
+
+atexit.register(close_witness_connections)
 
 
 def _witness_data_version(db_path: str) -> tuple[int, int]:
@@ -57,43 +136,64 @@ def _witness_data_version(db_path: str) -> tuple[int, int]:
     """
     if not db_path or db_path.startswith(":memory:"):
         return (0, 0)
-    with _DV_WITNESS_LOCK:
-        conn = _DV_WITNESS.get(db_path)
-        if conn is not None and not Path(db_path).is_file():
-            # Never hold a handle to a deleted partition (Windows would refuse the delete).
-            _DV_WITNESS.pop(db_path, None)
+    stale_to_close: list[Any] = []
+    try:
+        with _DV_WITNESS_LOCK:
+            conn = _DV_WITNESS.get(db_path)
+            p = Path(db_path)
+            cur_ino: int | None = None
             try:
-                conn.close()
-            except Exception:
-                pass
-            conn = None
-        if conn is None:
-            try:
-                conn = sqlite3.connect(
-                    f"file:{Path(db_path).as_posix()}?mode=ro",
-                    uri=True,
-                    timeout=0.5,
-                    check_same_thread=False,
+                st = p.stat()
+                cur_ino = int(getattr(st, "st_ino", 0) or 0)
+            except OSError:
+                cur_ino = None
+            if conn is not None and (
+                cur_ino is None
+                or (
+                    cur_ino != 0
+                    and _DV_WITNESS_INO.get(db_path, 0) != 0
+                    and cur_ino != _DV_WITNESS_INO.get(db_path, 0)
                 )
-                conn.execute("PRAGMA busy_timeout=500")
-            except Exception:
-                return (0, 0)
-            _DV_WITNESS[db_path] = conn
-            while len(_DV_WITNESS) > _DV_WITNESS_MAX:
-                old_path = next(iter(_DV_WITNESS))
-                if old_path == db_path:
-                    break
-                old = _DV_WITNESS.pop(old_path, None)
+            ):
+                # Never hold a handle to a deleted or replaced partition (Windows refuses the delete).
+                _DV_WITNESS.pop(db_path, None)
+                _DV_WITNESS_INO.pop(db_path, None)
+                stale_to_close.append(conn)
+                conn = None
+            if conn is None:
+                if cur_ino is None:
+                    return (0, 0)
+                new_conn: sqlite3.Connection | None = None
                 try:
-                    if old is not None:
-                        old.close()
+                    new_conn = sqlite3.connect(
+                        f"file:{p.as_posix()}?mode=ro",
+                        uri=True,
+                        timeout=0.5,
+                        check_same_thread=False,
+                    )
+                    new_conn.execute("PRAGMA busy_timeout=500")
                 except Exception:
-                    pass
-        try:
-            row = conn.execute("PRAGMA data_version").fetchone()
-            return (id(conn), int(row[0] or 0) if row else 0)
-        except Exception:
-            return (0, 0)
+                    _safe_close_conn(new_conn)
+                    return (0, 0)
+                conn = new_conn
+                _DV_WITNESS[db_path] = conn
+                _DV_WITNESS_INO[db_path] = cur_ino
+            _DV_WITNESS.move_to_end(db_path)
+            while len(_DV_WITNESS) > _DV_WITNESS_MAX:
+                old_path, old_conn = _DV_WITNESS.popitem(last=False)
+                _DV_WITNESS_INO.pop(old_path, None)
+                stale_to_close.append(old_conn)
+            try:
+                row = conn.execute("PRAGMA data_version").fetchone()
+                return (id(conn), int(row[0] or 0) if row else 0)
+            except Exception:
+                _DV_WITNESS.pop(db_path, None)
+                _DV_WITNESS_INO.pop(db_path, None)
+                stale_to_close.append(conn)
+                return (0, 0)
+    finally:
+        for old in stale_to_close:
+            _safe_close_conn(old)
 
 
 def clear_audit_cache() -> None:
@@ -103,12 +203,13 @@ def clear_audit_cache() -> None:
 
 
 def clear_slice_cache() -> None:
-    """Clear process-wide watermark slice cache, schema cache, and incremental audit cache."""
+    """Clear process-wide watermark slice cache, schema cache, incremental audit cache, and witness handles."""
     with _SLICE_CACHE_LOCK:
         _SLICE_CACHE.clear()
     with _SCHEMA_INFO_CACHE_LOCK:
         _SCHEMA_INFO_CACHE.clear()
     clear_audit_cache()
+    close_witness_connections()
 
 
 

@@ -245,7 +245,7 @@ SCHEMA_V7 = SCHEMA_V9
 V7_TABLES = ("scopes", "steps", "roster", "messages", "cursors", "claims", "artifacts")
 V12_TABLES = ("facts", "artifact_annotations", "reviews")
 V18_TABLES = ("campaigns", "epochs", "backlog_items", "events")
-V19_TABLES = ("merge_queue", "pending_external_actions", "audit_chain")
+V19_TABLES = ("merge_queue", "pending_external_actions", "audit_chain", "audit_chain_anchor")
 V8_TABLES = ("claim_history", "worktrees")
 V24_TABLES = ("scope_counters", "runtime_kv")
 V9_TABLES = ("member_snapshots",)
@@ -859,6 +859,15 @@ def ensure_v19_schema(conn: sqlite3.Connection) -> None:
         )""",
         "CREATE INDEX IF NOT EXISTS idx_audit_scope ON audit_chain(scope_id, seq ASC)",
         "CREATE INDEX IF NOT EXISTS idx_audit_actor_ts ON audit_chain(actor_session, ts)",
+        """CREATE TABLE IF NOT EXISTS audit_chain_anchor (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            chain_count INTEGER NOT NULL,
+            head_seq INTEGER NOT NULL,
+            head_hash TEXT NOT NULL,
+            generation INTEGER NOT NULL DEFAULT 1,
+            reset_count INTEGER NOT NULL DEFAULT 0,
+            updated_ts REAL NOT NULL
+        )""",
     ):
         conn.execute(stmt)
     for table, specs in _V19_COLUMNS.items():

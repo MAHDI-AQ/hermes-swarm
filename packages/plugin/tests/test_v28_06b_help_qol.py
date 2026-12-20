@@ -40,6 +40,7 @@ routes_write = load("dashboard.routes_write")
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DESKTOP_SRC = REPO_ROOT / "packages" / "desktop" / "src" / "11-panel.js"
 DESKTOP_BOARD = REPO_ROOT / "packages" / "desktop" / "src" / "08-board.js"
+DESKTOP_I18N = REPO_ROOT / "packages" / "desktop" / "src" / "13-i18n.js"
 DESKTOP_BUNDLE = REPO_ROOT / "packages" / "desktop" / "plugin.js"
 
 _NUMBERED_RE = re.compile(r"^\s*([1-5])\.\s+(/swarm[^\u2014]*?)\s+\u2014\s", re.MULTILINE)
@@ -516,10 +517,11 @@ def test_desktop_explorer_mirrors_catalog_and_room_composer_gating(env):
     assert "resolvedMode === 'room'" in board
     assert "data-hsw-room-composer" in board
     assert "hsw-room-composer" in board
-    # EN + AR labels live with the component (the panel is not the i18n bundle owner).
-    assert "Room mode" in board and "وضع الغرفة" in board
-    assert "Send to room" in board and "أرسل إلى الغرفة" in board
-    assert "Command palette" in src and "لوحة الأوامر" in src
+    # EN + AR labels live in the i18n bundle (13-i18n.js) after Wave 4 cleanup.
+    i18n_src = DESKTOP_I18N.read_text(encoding="utf-8")
+    assert "Room mode" in i18n_src and "وضع الغرفة" in i18n_src
+    assert "Send to room" in i18n_src and "أرسل إلى الغرفة" in i18n_src
+    assert "Command palette" in i18n_src and "لوحة الأوامر" in i18n_src
 
     # The shipped bundle carries the rebuilt module.
     if DESKTOP_BUNDLE.is_file():

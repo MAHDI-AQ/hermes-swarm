@@ -6,6 +6,7 @@ import contextlib
 import json
 import os
 import re
+import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -662,19 +663,278 @@ def _cmd_mentions_own_scratch(combined_norm: str, scratch_dirs: list[Path]) -> b
     return False
 
 
+def _session_own_space_dirs(
+    coords: tuple[str, str] | None,
+    *,
+    session_id: str = "",
+) -> list[Path]:
+    """Return normalized realpath variants strictly for THIS session's bound Topic/Named Space.
+
+    Never returns ``$HOME``, ``$HERMES_HOME``, ``$HERMES_HOME/workspace``, ``plugin-data``,
+    ``swarm-spaces`` root, ``spaces`` root, ``swarm-bus``, OS temp root, or filesystem root.
+    """
+    if not coords and not session_id:
+        return []
+    hh_vars, bus_vars, _, _, _ = _guarded_storage_roots()
+    home_vars = _realpath_variants(Path.home())
+
+    forbidden_exact: set[Path] = set()
+    forbidden_subtrees: list[Path] = list(bus_vars)
+    for hv in hh_vars:
+        forbidden_exact.add(hv)
+        for sub in (
+            "workspace",
+            "plugin-data",
+            "swarm-spaces",
+            "cache",
+            "tools",
+            "plugins",
+            "skills",
+        ):
+            for sv in _realpath_variants(hv / sub):
+                forbidden_exact.add(sv)
+                if sub in ("cache", "tools", "plugins", "skills"):
+                    forbidden_subtrees.append(sv)
+        for sub_parts in (
+            ("plugin-data", "hermes-swarm"),
+            ("plugin-data", "hermes-swarm", "spaces"),
+        ):
+            p_sub = hv.joinpath(*sub_parts)
+            for sv in _realpath_variants(p_sub):
+                forbidden_exact.add(sv)
+    for home_v in home_vars:
+        forbidden_exact.add(home_v)
+    for raw_tmp in (
+        tempfile.gettempdir(),
+        os.environ.get("TEMP"),
+        os.environ.get("TMP"),
+        os.environ.get("TMPDIR"),
+        "/tmp",
+        "/var/tmp",
+    ):
+        t_str = str(raw_tmp or "").strip()
+        if t_str:
+            with contextlib.suppress(Exception):
+                for tv in _realpath_variants(Path(t_str)):
+                    forbidden_exact.add(tv)
+
+    def _is_safe_space_dir(cand: Path) -> bool:
+        try:
+            if cand == cand.parent:
+                return False
+            if cand in forbidden_exact:
+                return False
+            # Never inside swarm-bus or protected HERMES_HOME tool/cache/plugin trees
+            if any(cand == fs or cand.is_relative_to(fs) for fs in forbidden_subtrees):
+                return False
+            # Never an ancestor of swarm-bus (would exempt swarm-bus itself!)
+            if any(bv == cand or bv.is_relative_to(cand) for bv in bus_vars):
+                return False
+            return True
+        except Exception:
+            return False
+
+    raw_paths: list[str] = []
+    owner_session = ""
+    db_file = ""
+    if coords:
+        db_file = _rs._resolve_hook_db_path(session_id, scope_id=coords[1]) or ""
+    if not db_file:
+        with contextlib.suppress(Exception):
+            db_file = str(_rs._db_path())
+
+    if coords:
+        try:
+            conn, mc = _rs._open_unpooled(session_id, scope_id=coords[1])
+            if conn is None and coords[0]:
+                conn, mc = _rs._open_unpooled(str(coords[0]), scope_id=coords[1])
+            if conn is not None:
+                try:
+                    scope = _rs._scope_get(conn, coords[1]) if hasattr(_rs, "_scope_get") else None
+                    if isinstance(scope, Mapping):
+                        owner_session = str(scope.get("owner_session") or "").strip()
+                        raw_lp = scope.get("loop_spec_json")
+                        lp: dict[str, Any] = {}
+                        if isinstance(raw_lp, Mapping):
+                            lp = dict(raw_lp)
+                        elif isinstance(raw_lp, str) and raw_lp.strip():
+                            with contextlib.suppress(Exception):
+                                parsed = json.loads(raw_lp)
+                                if isinstance(parsed, Mapping):
+                                    lp = dict(parsed)
+                        for key in ("space_path", "spaces_path", "project_root", "workspace_root"):
+                            val = str(lp.get(key) or "").strip()
+                            if val:
+                                raw_paths.append(val)
+                    if session_id:
+                        member = _rs._roster_row(conn, coords[1], session_id) if hasattr(_rs, "_roster_row") else None
+                        canon_sid = str((member or {}).get("child_session") or session_id)
+                        step = _rs._step_for_session(conn, coords[1], canon_sid) if hasattr(_rs, "_step_for_session") else None
+                        if isinstance(step, Mapping):
+                            raw_wp = step.get("work_packet_json")
+                            wp: dict[str, Any] = {}
+                            if isinstance(raw_wp, Mapping):
+                                wp = dict(raw_wp)
+                            elif isinstance(raw_wp, str) and raw_wp.strip():
+                                with contextlib.suppress(Exception):
+                                    parsed = json.loads(raw_wp)
+                                    if isinstance(parsed, Mapping):
+                                        wp = dict(parsed)
+                            for key in ("space_path", "project_root", "workspace_root", "cwd"):
+                                val = str(wp.get(key) or "").strip()
+                                if val:
+                                    raw_paths.append(val)
+                finally:
+                    _rs._close_conn(conn, force_close=mc)
+        except Exception:
+            pass
+
+    # Also consult persisted space_bindings in session_lineage.db (read-only).
+    bus_m = _rs._bus_mod()
+    bind_get = getattr(bus_m, "space_binding_get", None) if bus_m is not None else None
+    if callable(bind_get):
+        lookup_keys: list[str] = []
+        for k in (session_id, owner_session, coords[0] if coords else ""):
+            ks = str(k or "").strip()
+            if ks and ks not in lookup_keys:
+                lookup_keys.append(ks)
+        room_fn = getattr(_rs, "_room_key_for_session", None)
+        if callable(room_fn):
+            for k in list(lookup_keys):
+                with contextlib.suppress(Exception):
+                    rk = str(room_fn(k) or "").strip()
+                    if rk and rk not in lookup_keys:
+                        lookup_keys.append(rk)
+        for key in lookup_keys:
+            try:
+                binding = bind_get(key, base_db_path=db_file or None)
+                if isinstance(binding, Mapping):
+                    sp = str(binding.get("space_path") or "").strip()
+                    if sp:
+                        raw_paths.append(sp)
+            except Exception:
+                continue
+
+    hh = hh_vars[0]
+    dirs: list[Path] = []
+    for raw in raw_paths:
+        clean = _from_msys_drive_path(_expand_home_and_env(_normalize_uri_or_path_str(raw), hh))
+        if not clean:
+            continue
+        p = Path(clean)
+        if not p.is_absolute():
+            continue
+        for rv in _realpath_variants(p):
+            if _is_safe_space_dir(rv) and rv not in dirs:
+                dirs.append(rv)
+    return dirs
+
+
+_OWN_SPACE_FORBIDDEN_DB_RE = re.compile(
+    r"\.(?:db(?:-wal|-shm)?|sqlite3?)(?=$|[/\s'\"`;&|)>\]\},])",
+    re.IGNORECASE,
+)
+
+
+def _strip_own_space_subpaths(
+    text: str,
+    own_space_dirs: list[Path] | tuple[Path, ...],
+    hh_vars: tuple[Path, ...],
+) -> str:
+    """Strip verified subpaths of THIS session's own Topic Space, rejecting traversal or store tokens."""
+    norm = str(text or "").replace("\\", "/")
+    if not norm or not own_space_dirs:
+        return norm
+    home_vars = _realpath_variants(Path.home())
+    prefixes: list[str] = []
+    for d in own_space_dirs:
+        win_d = str(d).replace("\\", "/").lower().rstrip("/")
+        if not win_d:
+            continue
+        prefixes.append(win_d)
+        msys_d = _to_msys_drive_path(win_d)
+        if msys_d:
+            prefixes.append(msys_d)
+        for hv in hh_vars:
+            with contextlib.suppress(Exception):
+                if d.is_relative_to(hv) and d != hv:
+                    rel = d.relative_to(hv).as_posix().lower().strip("/")
+                    if rel:
+                        for var_pref in (
+                            "$hermes_home",
+                            "${hermes_home}",
+                            "$env:hermes_home",
+                            "%hermes_home%",
+                            "~/.hermes",
+                            "$home/.hermes",
+                            "${home}/.hermes",
+                            "%userprofile%/.hermes",
+                            "appdata/local/hermes",
+                            "$localappdata/hermes",
+                            "${localappdata}/hermes",
+                            "%localappdata%/hermes",
+                            "$env:localappdata/hermes",
+                        ):
+                            prefixes.append(f"{var_pref}/{rel}")
+        for home_v in home_vars:
+            with contextlib.suppress(Exception):
+                if d.is_relative_to(home_v) and d != home_v:
+                    rel_h = d.relative_to(home_v).as_posix().lower().strip("/")
+                    if rel_h:
+                        for h_pref in ("~", "$home", "${home}", "%userprofile%"):
+                            prefixes.append(f"{h_pref}/{rel_h}")
+
+    uniq_prefs = sorted({p for p in prefixes if p}, key=len, reverse=True)
+    if not uniq_prefs:
+        return norm
+    pat = re.compile(
+        r"(?:" + "|".join(re.escape(p) for p in uniq_prefs) + r")(?:/[^\s'\"`;&|)>\]\},]*)?(?=$|[\s'\"`;&|)>\]\},])",
+        re.IGNORECASE,
+    )
+
+    def _rep(m: re.Match[str]) -> str:
+        frag = m.group(0)
+        if "/.." in frag or "\\.." in frag or frag.endswith(".."):
+            return frag
+        low_frag = frag.lower()
+        if any(
+            bad in low_frag
+            for bad in (
+                "swarm-bus",
+                "swarm_bus",
+                "session_lineage",
+                "playbooks.db",
+                "audit.log",
+                "swarm.db",
+                "swarm-blob://",
+                "plugins/hermes-swarm",
+                "desktop-plugins/hermes-swarm",
+                "skills/swarm",
+            )
+        ) or _OWN_SPACE_FORBIDDEN_DB_RE.search(low_frag):
+            return frag
+        return " <own_space> "
+
+    return pat.sub(_rep, norm)
+
+
 def _is_obfuscated_store_probe(
     src_text: str,
     raw_cands: list[str],
     hh_vars: tuple[Path, ...],
     *,
     active_swarm: bool = False,
+    own_space_dirs: list[Path] | tuple[Path, ...] = (),
 ) -> bool:
-    """Detect obfuscated/direct probes targeting swarm-bus internals (never blocking cold $HERMES_HOME safe paths)."""
+    """Detect obfuscated/direct probes targeting swarm-bus internals (never blocking cold $HERMES_HOME safe paths or own Topic Space)."""
     raw_low_src = str(src_text or "").replace("\\", "/").lower()
     raw_low_cands = [str(rc).replace("\\", "/").lower() for rc in raw_cands]
     cold_safe = not active_swarm
     low_src = _strip_hermes_tools_subpaths(raw_low_src, hh_vars, include_cold_safe=cold_safe)
     stripped_cands = [_strip_hermes_tools_subpaths(rc, hh_vars, include_cold_safe=cold_safe) for rc in raw_low_cands]
+    if own_space_dirs:
+        low_src = _strip_own_space_subpaths(low_src, own_space_dirs, hh_vars)
+        stripped_cands = [_strip_own_space_subpaths(sc, own_space_dirs, hh_vars) for sc in stripped_cands]
     low_all = low_src + "\n" + "\n".join(stripped_cands)
 
     saw_tools_only_cands = any(
@@ -959,12 +1219,14 @@ def _swarm_storage_access_block_reason(
     coords = _rs._resolve_swarm_coords(session_id) if session_id else None
     is_armed = _rs._is_user_armed(session_id) if session_id else False
     active_swarm = coords is not None
+    own_space_dirs = _session_own_space_dirs(coords, session_id=session_id) if active_swarm else []
 
     obfuscated_probe = (is_shell or is_exec_code) and _is_obfuscated_store_probe(
         norm_cmd,
         raw_cands,
         hh_vars,
         active_swarm=active_swarm,
+        own_space_dirs=own_space_dirs,
     )
     if not touched_guarded and not has_store_hint and not obfuscated_probe and not touched_protected_hh_mut:
         # Also block active swarm sessions from reading/writing legacy cache/scratch outside own scratch

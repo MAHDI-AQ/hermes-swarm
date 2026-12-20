@@ -33,7 +33,7 @@ _SCOPE_READY_RE = re.compile(r"^\[Scope\s+Ready\]", re.IGNORECASE)
 # `/swarm off`, `/swarm stop`, `/swarm suspend|resume` never match this shape.
 _SLASH_SWARM_CMD_RE = re.compile(r"^/swarm(?:-goal)?(?:\s|$)", re.IGNORECASE)
 _HANDOVER_PAUSE_RE = re.compile(r"^/swarm(?:-pause|\s+pause)\b", re.IGNORECASE)
-_HANDOVER_WRAP_RE = re.compile(r"^/swarm\s+wrap\b", re.IGNORECASE)
+_HANDOVER_WRAP_RE = re.compile(r"^/swarm\s+wrap(?:\s+(?:--dry|--dry-run|dry))*\s*$", re.IGNORECASE)
 
 # Wave 29.5 (08-v28 §9 Q6): cold-chat discoverability for a clear multi-agent-team ask made
 # without `/swarm` while the swarm is un-armed. One line, never arms anything.
@@ -557,6 +557,23 @@ def _on_pre_llm_call(
         if is_subagent or "user_message" in kwargs:
             _rs._record_live_llm_session(session_id)
 
+        # CS-2: O(1) RAM cold-session short-circuit before scanning hist[-120:], shift_ritual disk I/O, or config.yaml
+        if (
+            not is_subagent
+            and not rearmed
+            and not role_hint
+            and not has_notice
+            and not cold_hint
+            and _rs._is_known_cold_session(session_id)
+            and not _rs._is_opted_in_ram(session_id)
+            and not _rs._is_discovery_locked(session_id)
+            and not _rs._is_opted_out_ram(session_id)
+            and not _rs._is_turn_status_only(session_id)
+        ):
+            u_txt = _extract_message_text(user_msg, 2048).lower()
+            if "swarm" not in u_txt and "subagent" not in u_txt and "solo" not in u_txt and "team" not in u_txt:
+                return None
+
         project_root_hint = _focus_project_root_hint(kwargs)
         shift_packet = ""
         is_slash_swarm_cmd = False
@@ -574,24 +591,6 @@ def _on_pre_llm_call(
                 )
         except Exception as exc:
             logger.debug("shift-start packet skipped: %s", exc)
-
-        # CS-2: O(1) RAM cold-session short-circuit before scanning hist[-120:] or stat'ing config.yaml
-        if (
-            not is_subagent
-            and not rearmed
-            and not role_hint
-            and not has_notice
-            and not shift_packet
-            and not cold_hint
-            and _rs._is_known_cold_session(session_id)
-            and not _rs._is_opted_in_ram(session_id)
-            and not _rs._is_discovery_locked(session_id)
-            and not _rs._is_opted_out_ram(session_id)
-            and not _rs._is_turn_status_only(session_id)
-        ):
-            u_txt = _extract_message_text(user_msg, 2048).lower()
-            if "swarm" not in u_txt and "subagent" not in u_txt and "solo" not in u_txt and "team" not in u_txt:
-                return None
 
         explicit_opt_in = False
         current_opt_in = False
@@ -1436,16 +1435,18 @@ def _on_interim_message(*, session_id: str = "", text: Any = "", already_streame
         logger.debug("on_interim_message skipped: %s", exc)
 
 
+SYSTEM_PROMPT_SECTION_MAX_CHARS = _rs.SYSTEM_PROMPT_SECTION_MAX_CHARS
+DEFERRED_HIVE_SECTION_MAX_CHARS = _rs.DEFERRED_HIVE_SECTION_MAX_CHARS
+
 _ROOT_PROMPT_PREFIX = (
-    "You are the Vision-Only Primary for this session: own the user's goal, architecture, and final delivery, "
-    "never write code, patch files, run builds/servers/tests/browsers, or call `delegate_task` solo while a swarm "
+    "You are the Vision-Only Primary: own the user's goal, architecture, and final delivery. "
+    "Never edit files, write code, run builds/servers/tests/browsers, or call `delegate_task` solo while a swarm "
     "is open (normal tools resume after `hive_scope(action='close')` or suspend).\n"
-    "Launch work in one call via `hive_scope(action='launch', goal=<verbatim goal>, wait=True)` — Python sizes "
-    "the workspace and runs the build/verify baton to a verified receipt (pass `coordinator_opt_in=True` only when "
-    "the user explicitly asks for a coordinator run). Do not poll `hive_scope(status)` or `hive_post` while a "
-    "`wait=True` launch is active; keep replies free of internal IDs/tags, and on completion inspect reported proof "
-    "read-only or push any follow-up gaps back via `hive_post` (which reopens automatically).\n"
-    "Never store swarm rules in global persistent memory or edit bundled swarm skills. "
+    "Launch work in one call via `hive_scope(action='launch', goal=<verbatim goal>)` — non-blocking async on "
+    "interactive sessions (pass `wait=True` only in one-shot mode). After launching, end your turn cleanly with a "
+    "brief status; do not poll `hive_scope(status)` or `hive_post` — you wake automatically when the team finishes "
+    "or needs you. Keep replies free of internal IDs/tags. On completion, inspect reported proof read-only or push "
+    "gaps back via `hive_post`. Never store swarm rules in persistent memory or edit bundled swarm skills.\n"
     f"{_rs._AUTHORITY_ORDER}"
 )
 

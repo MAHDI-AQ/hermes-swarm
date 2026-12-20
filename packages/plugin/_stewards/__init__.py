@@ -31,6 +31,13 @@ from . import (
 
 STEWARDS = ("kaizen", "cartographer", "coach", "calibrator", "alchemist", "warden")
 
+resolve_steward_path = canary_ledger.resolve_steward_path
+observe_run_outcome = canary_ledger.observe_run_outcome
+rollback_on_undo = canary_ledger.rollback_on_undo
+load_coach_lessons_for_packet = coach.load_coach_lessons_for_packet
+load_kaizen_hints_for_launch = kaizen.load_kaizen_hints_for_launch
+hydrate_steward_event = dispatcher.hydrate_steward_event
+
 __all__ = [
     "STEWARDS",
     "alchemist",
@@ -40,6 +47,12 @@ __all__ = [
     "coach",
     "dispatcher",
     "fault_locator",
+    "hydrate_steward_event",
     "kaizen",
+    "load_coach_lessons_for_packet",
+    "load_kaizen_hints_for_launch",
+    "observe_run_outcome",
+    "resolve_steward_path",
+    "rollback_on_undo",
     "warden",
 ]

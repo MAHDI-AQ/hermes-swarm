@@ -511,7 +511,7 @@ def test_launch_reply_points_at_the_human_surface(ux_env):
     ctx = ux_env["ctx"]
     out = ctx.commands["swarm"]["fn"]("add a settings page with tests", session_id="sess_launch_ux", session_key="sess_launch_ux")
     assert "launch queued" in out.lower(), out
-    assert "/swarm status" in out, out
+    assert "handed to primary" in out.lower(), out
     assert "/swarm-status" not in out, out
 
 

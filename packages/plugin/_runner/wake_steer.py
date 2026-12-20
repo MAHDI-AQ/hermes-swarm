@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import importlib
+import sys
 import threading
 import time
 from typing import Any
@@ -81,6 +83,65 @@ def _notify_sync_wait(scope_id: str = "", *, reason: str = "") -> None:
     if callable(fn):
         with contextlib.suppress(Exception):
             fn(str(scope_id or ""), reason=str(reason or ""))
+
+
+def _is_scope_user_stopped_ram(scope_id: str) -> bool:
+    """Query the in-RAM user-STOP fence in ``_hooks.lifecycle`` (fail-safe)."""
+    sid = str(scope_id or "").strip()
+    if not sid:
+        return False
+    mod = None
+    root = (__package__ or "").rpartition(".")[0]
+    for dotted in ([f"{root}._hooks.lifecycle"] if root else []) + ["_hooks.lifecycle"]:
+        mod = sys.modules.get(dotted)
+        if mod is not None:
+            break
+    if mod is None:
+        for name, loaded in list(sys.modules.items()):
+            if name.endswith("._hooks.lifecycle") and loaded is not None:
+                mod = loaded
+                break
+    if mod is None:
+        for dotted in ([f"{root}._hooks.lifecycle"] if root else []) + ["_hooks.lifecycle"]:
+            try:
+                mod = importlib.import_module(dotted)
+                break
+            except Exception:
+                mod = None
+    fn = getattr(mod, "is_scope_user_stopped", None) if mod is not None else None
+    if callable(fn):
+        with contextlib.suppress(Exception):
+            return bool(fn(sid))
+    return False
+
+
+def _is_scope_stopped_by_user(
+    scope_id: str,
+    scope: Any = None,
+    root_scope: Any = None,
+    *,
+    conn: Any = None,
+) -> bool:
+    """True when *scope_id* (or its root) is stopped by user STOP or suspended."""
+    sid = str(scope_id or "").strip()
+    root_id = str((scope or {}).get("root_swarm_id") or (root_scope or {}).get("scope_id") or "").strip()
+    if (sid and _is_scope_user_stopped_ram(sid)) or (root_id and root_id != sid and _is_scope_user_stopped_ram(root_id)):
+        return True
+    rows: list[Any] = [scope, root_scope]
+    if conn is not None and sid:
+        with contextlib.suppress(Exception):
+            fresh = _bus.scope_get(conn, sid)
+            if isinstance(fresh, dict):
+                rows.append(fresh)
+    for sc in rows:
+        if not isinstance(sc, dict):
+            continue
+        if str(sc.get("state") or "").strip().lower() == "suspended":
+            return True
+        lp = _json_loads(sc.get("loop_spec_json"), {})
+        if isinstance(lp, dict) and (lp.get("user_stopped") or lp.get("suspended")):
+            return True
+    return False
 
 
 def _bind_wake_brain_env(
@@ -1765,6 +1826,8 @@ def _attempt_resumption_delivery(conn: Any, entry: dict[str, Any], *, ctx: Any =
         ok = bool(isinstance(res, dict) and (res.get("woke") or res.get("steered") or res.get("queued")))
         return {"delivered": ok, "mode": "wake_teammate", "wake": res}
     # Owner/primary local session: inject directly when the client is attached.
+    if _is_scope_stopped_by_user(sc, conn=conn):
+        return {"delivered": False, "skipped": "scope_stopped_by_user", "mode": "inject_message", "target": target}
     if ctx_use is not None and hasattr(ctx_use, "inject_message"):
         notice = message
         if not notice.startswith(("[System note: swarm", "[swarm-notice ", "<!-- swarm ")):
@@ -1790,6 +1853,10 @@ def _run_resumption_retry(key: str) -> None:
     try:
         rc, rc_close = _connect_for_scope(str(entry.get("db_path") or ""))
         sc_row = _bus.scope_get(rc, str(entry.get("scope_id") or "")) or {}
+        if _is_scope_stopped_by_user(str(entry.get("scope_id") or ""), sc_row):
+            with _RESUMPTION_LOCK:
+                _RESUMPTION_RETRIES.pop(key, None)
+            return
         if not entry.get("allow_closed") and (str(sc_row.get("state") or "") != "open" or sc_row.get("closed_ts")):
             with _RESUMPTION_LOCK:
                 _RESUMPTION_RETRIES.pop(key, None)
@@ -2100,6 +2167,9 @@ def _notify_owner_or_wake_impl(
     ):
         return {"ok": False, "woke": False, "skipped": "scope_closed"}
 
+    if _is_scope_stopped_by_user(scope_id, scope, root_scope):
+        return {"ok": True, "woke": False, "skipped": "scope_stopped_by_user"}
+
     if audience == "human" or target_session == "human":
         signal_board_event()
         return {"ok": True, "woke": False, "audience": "human"}
@@ -2283,6 +2353,8 @@ def _notify_owner_or_wake_impl(
         if is_final_closed:
             meta_parts.append("final=1")
         notice_body = f"[System note: swarm {' '.join(meta_parts)}]\n{message}".strip()
+    if _is_scope_stopped_by_user(scope_id, scope, root_scope, conn=conn):
+        return {"ok": True, "woke": False, "skipped": "scope_stopped_by_user"}
     injected = False
     if ctx is not None and hasattr(ctx, "inject_message") and dest:
         with contextlib.suppress(Exception):

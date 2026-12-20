@@ -4,7 +4,7 @@ const HermesSwarmPlugin = {
   id: ID,
   name: 'Hermes Swarm',
   description:
-    'In-session swarm cockpit above this session’s composer: Overview, Board, Members, Files, Graph, and Past.',
+    'Multi-agent swarm cockpit (Sidecar right panel, Composer band, or In-Chat overlay): Overview, Board, Members, Files, Graph, and Past.',
   defaultEnabled: true,
 
   register(ctx) {
@@ -23,6 +23,38 @@ const HermesSwarmPlugin = {
     if (saved && typeof saved === 'object') $ui.set(prune(saved))
     const stopPersist = $ui.listen(state => ctx.storage.set(UI_KEY, state))
     ctx.onDispose(stopPersist)
+
+    // Pillar 5 — hydrate $placement from ctx.storage using shared UI_PLACEMENT_KEY (default 'sidecar').
+    const placementKey = typeof UI_PLACEMENT_KEY !== 'undefined' ? UI_PLACEMENT_KEY : 'hsw:uiPlacement'
+    const savedPlacement = ctx.storage.get(placementKey, null)
+    if (savedPlacement !== null && savedPlacement !== undefined && savedPlacement !== '') {
+      if (typeof setUiPlacement === 'function') {
+        setUiPlacement(savedPlacement, { persist: false, storage: ctx.storage })
+      }
+    }
+    // Mirror any placement change (e.g. Header [⋯] menu calling setUiPlacement without storage) into ctx.storage.
+    if (typeof $placement !== 'undefined' && $placement && typeof $placement.subscribe === 'function') {
+      const stopPlacementPersist = $placement.subscribe(() => {
+        try {
+          ctx.storage.set(placementKey, getCurrentPlacement())
+        } catch {
+          /* ignore plugin storage errors */
+        }
+      })
+      if (typeof stopPlacementPersist === 'function') ctx.onDispose(stopPlacementPersist)
+    }
+
+    const placementController = createPlacementController({
+      ctx,
+      getTitle: () => {
+        try {
+          return ctx.i18n.t('panel.title')
+        } catch {
+          return 'Swarm'
+        }
+      }
+    })
+    ctx.onDispose(() => placementController.dispose())
 
     if (typeof ctx.onEvent === 'function') {
       const prefix = `plugin.${ID}.`
@@ -84,7 +116,7 @@ const HermesSwarmPlugin = {
       if (typeof stopEvents === 'function') ctx.onDispose(stopEvents)
 
       // Wave 28.21B — live settings reload: `plugin.hermes-swarm.settings.changed` fans out to the
-      // Settings page and mounted surfaces (refetch + motion pref) without reloading Hermes.
+      // Settings page and mounted surfaces (refetch + motion pref + placement) without reloading.
       const settingsEvent = 'plugin.hermes-swarm.settings.changed'
       const stopSettings = ctx.onEvent('plugin.hermes-swarm.settings.changed', ev => {
         const type = String((ev && ev.type) || '')
@@ -96,6 +128,11 @@ const HermesSwarmPlugin = {
     }
 
     const toggleFocused = () => {
+      const eff = resolveEffectivePlacement(getCurrentPlacement())
+      if (eff === 'sidecar') {
+        placementController.toggleSidecar()
+        return
+      }
       const key = host.state.focusedStoredSessionId.get() || host.state.focusedSessionId.get()
       if (!key) return
       setExpanded(key, !$ui.get().expanded[key])
@@ -115,6 +152,50 @@ const HermesSwarmPlugin = {
           }
         },
         {
+          id: 'placement-sidecar',
+          area: PALETTE_AREA,
+          data: {
+            id: 'hermes-swarm.placement.sidecar',
+            action: 'hermes-swarm.placement.sidecar',
+            label: ctx.i18n.t('placement.cmdSidecar'),
+            keywords: ['swarm', 'sidecar', 'panel', 'right', 'placement'],
+            run: () => placementController.setPlacement('sidecar', { persist: true, syncGateway: true })
+          }
+        },
+        {
+          id: 'placement-composer',
+          area: PALETTE_AREA,
+          data: {
+            id: 'hermes-swarm.placement.composer',
+            action: 'hermes-swarm.placement.composer',
+            label: ctx.i18n.t('placement.cmdComposer'),
+            keywords: ['swarm', 'composer', 'split', 'placement'],
+            run: () => placementController.setPlacement('composer', { persist: true, syncGateway: true })
+          }
+        },
+        {
+          id: 'placement-chat',
+          area: PALETTE_AREA,
+          data: {
+            id: 'hermes-swarm.placement.chat',
+            action: 'hermes-swarm.placement.chat',
+            label: ctx.i18n.t('placement.cmdChat'),
+            keywords: ['swarm', 'chat', 'overlay', 'floating', 'placement'],
+            run: () => placementController.setPlacement('chat', { persist: true, syncGateway: true })
+          }
+        },
+        {
+          id: 'placement-cycle',
+          area: PALETTE_AREA,
+          data: {
+            id: 'hermes-swarm.placement.cycle',
+            action: 'hermes-swarm.placement.cycle',
+            label: ctx.i18n.t('placement.cmdCycle'),
+            keywords: ['swarm', 'move', 'dock', 'placement', 'cycle'],
+            run: () => placementController.cyclePlacement({ persist: true, syncGateway: true })
+          }
+        },
+        {
           id: 'toggle-key',
           area: KEYBINDS_AREA,
           data: {
@@ -127,53 +208,62 @@ const HermesSwarmPlugin = {
         }
       ])
 
+    // 1. Composer surface (full cockpit in 'composer', companion reopen pill in 'sidecar' when closed, null otherwise).
     ctx.register({
       id: 'surface',
-      area: 'composer.top',
-      render: () => jsx(SwarmSurface, { ctx })
+      area: resolveComposerTopArea(),
+      render: () => jsx(SwarmComposerSurface, { ctx, controller: placementController })
     })
 
+    // 2. Floating in-chat overlay surface (only registered when host exposes CHAT_OVERLAY_AREA).
+    if (hasChatOverlayArea()) {
+      const stopOverlay = ctx.register({
+        id: 'chat-surface',
+        area: SdkNs.CHAT_OVERLAY_AREA,
+        render: () => jsx(SwarmChatOverlaySurface, { ctx })
+      })
+      if (typeof stopOverlay === 'function') ctx.onDispose(stopOverlay)
+    }
+
+    // 3. Composer action pills.
     ctx.register({
       id: 'swarm-action',
       area: 'composer.actions',
       render: () => jsx(SwarmActionButton, { ctx })
     })
 
-    ctx.register({
-      id: 'swarm-past',
-      area: 'composer.actions',
-      render: () => jsx(SwarmPastAction, { ctx })
+    if (typeof SwarmPastAction === 'function') {
+      ctx.register({
+        id: 'swarm-past',
+        area: 'composer.actions',
+        render: () => jsx(SwarmPastAction, { ctx })
+      })
+    }
+
+    // 4. Official StatusBar right-slot contribution via ctx.register + STATUSBAR_AREAS.right.
+    const stopSb = ctx.register({
+      id: 'swarm-status',
+      area: resolveStatusBarArea(),
+      render: () => jsx(SwarmStatusBarControl, { ctx, controller: placementController })
     })
+    if (typeof stopSb === 'function') ctx.onDispose(stopSb)
 
-    if (typeof ctx.registerStatusBarItem === 'function') {
-      const stopSb = ctx.registerStatusBarItem({
-        id: 'swarm-status',
-        align: 'right',
-        render: () => jsx(SwarmStatusBarPill, { ctx })
-      })
-      if (typeof stopSb === 'function') ctx.onDispose(stopSb)
-    } else if (typeof ctx.registerSlot === 'function') {
-      const stopSb = ctx.registerSlot('statusBar.right', {
-        id: 'swarm-status',
-        render: () => jsx(SwarmStatusBarPill, { ctx })
-      })
-      if (typeof stopSb === 'function') ctx.onDispose(stopSb)
-    }
-
-    if (typeof ctx.registerKanbanCardBadges === 'function') {
-      const stopKb = ctx.registerKanbanCardBadges({
-        id: 'swarm-kanban-badges',
-        resolve: card => {
+    // 5. Official Kanban card badge data contribution via ctx.register + KANBAN_CARD_AREAS.badges.
+    const stopKb = ctx.register({
+      id: 'swarm-kanban-badges',
+      area: resolveKanbanBadgesArea(),
+      data: {
+        decorate: card => {
           const id = String((card && (card.swarm_id || card.scope_id)) || '').trim()
-          if (!id) return []
-          return [{ id: 'swarm-badge', label: `Swarm ${id.slice(0, 8)}`, tone: 'accent' }]
+          if (!id) return null
+          return { label: `Swarm ${id.slice(0, 8)}`, tone: 'blue' }
         }
-      })
-      if (typeof stopKb === 'function') ctx.onDispose(stopKb)
-    }
+      }
+    })
+    if (typeof stopKb === 'function') ctx.onDispose(stopKb)
 
-    // UX-10 — a real Settings ▸ Plugins page: five quick engine controls plus the collapsible
-    // schema-driven Advanced section for every remaining manifest key.
+    // UX-10 — a real Settings ▸ Plugins page: placement selector + five quick engine controls +
+    // collapsible schema-driven Advanced section for every remaining manifest key.
     if (typeof ctx.registerSettingsPage === 'function') {
       const stopSet = ctx.registerSettingsPage({
         id: 'swarm-settings',
@@ -183,6 +273,14 @@ const HermesSwarmPlugin = {
         render: () => jsx(SwarmSettingsPage, { ctx })
       })
       if (typeof stopSet === 'function') ctx.onDispose(stopSet)
+    }
+
+    // Initial placement sync: if default/saved placement is 'sidecar', open the right tool-panel
+    // tab beside native Overview (keeping native Overview untouched).
+    if (resolveEffectivePlacement(getCurrentPlacement()) === 'sidecar') {
+      placementController.openSidecar()
+    } else {
+      placementController.closeSidecar()
     }
 
     let dispose = labels()

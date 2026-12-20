@@ -555,8 +555,14 @@ function SwarmPastAction({ ctx }) {
   const session = useComposerSession() || {}
   const viewer = session.sessionId || ''
   const storedSession = session.storedSessionId || ''
+  const swarmStatusMap = useSyncExternalStore($swarmStatus.subscribe, $swarmStatus.get, $swarmStatus.get)
+  const activeEntry =
+    (viewer && swarmStatusMap && swarmStatusMap[viewer]) ||
+    (storedSession && swarmStatusMap && swarmStatusMap[storedSession]) ||
+    null
+  const hasOpenSwarm = Boolean(activeEntry && activeEntry.known && activeEntry.open)
   const [open, setOpen] = useState(false)
-  if (!viewer) return null
+  if (!viewer || hasOpenSwarm) return null
   return jsxs('span', {
     className: 'hsw-past-action',
     children: [

@@ -177,15 +177,123 @@ def step_slug(step_id: Any, *, fallback: str = "step") -> str:
     return fallback
 
 
-def scope_segment(scope_id: Any) -> str:
-    """Safe single path segment for ``scope_id`` (no traversal, stable fallback)."""
+#: Pseudo-scope selector IDs that must NEVER materialize as mission/scope directories.
+INVALID_SCOPE_IDS: frozenset[str] = frozenset({"all", "*", "__all__"})
+
+#: Exact boilerplate/placeholder tokens rejected from substantive Brain markdown & ledger entries.
+_PLACEHOLDER_EXACT: frozenset[str] = frozenset(
+    {
+        "-",
+        "--",
+        "...",
+        "…",
+        "n/a",
+        "na",
+        "none",
+        "null",
+        "nil",
+        "todo",
+        "tbd",
+        "fixme",
+        "placeholder",
+        "lorem ipsum",
+        "<todo>",
+        "<tbd>",
+        "<placeholder>",
+        "[todo]",
+        "[tbd]",
+        "[placeholder]",
+        "scope close",
+        "scope pause",
+        "scope suspend",
+        "scope wrap",
+        "example requirement",
+        "sample requirement",
+        "continue from the handoff",
+        "continue the active lane from the post-compaction digest.",
+        "resume from the latest handover entry and continue the active lane.",
+    }
+)
+_PLACEHOLDER_PREFIXES: tuple[str, ...] = (
+    "(none",
+    "(no summary",
+    "(no findings",
+    "(no evidence",
+    "(unassigned",
+    "(project)",
+    "(state the",
+    "(define the",
+    "(signed interface",
+    "(workstream checklist",
+    "(deliverable objective",
+    "(anything outside",
+    "(read .swarm",
+    "(the executive",
+    "(the milestone",
+    "(rules that",
+    "(explicitly out",
+    "(durable architecture",
+    "(verified facts",
+    "(ram-first single-wave",
+    "(who is doing",
+    "(current session",
+    "(workspace defaults",
+)
+_BOILERPLATE_HANDOVER_RE = re.compile(
+    r"^(?:"
+    r"scope\s+(?:close|closed|pause|paused|suspend|suspended|wrap|wrapped)\.?$"
+    r"|user\s+requested\s+/swarm\s+\S+\s+before\s+shift\s+end\.?$"
+    r"|shift\s+(?:handover|end|start)\.?$"
+    r"|handover\s+entry\.?$"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def is_invalid_scope_id(scope_id: Any) -> bool:
+    """True when *scope_id* is empty or a reserved pseudo-scope selector (e.g. ``'all'``)."""
     raw = str(scope_id or "").strip()
-    if raw and raw not in (".", "..") and _SAFE_SEG_RE.match(raw):
-        return raw
-    slug = slugify(raw, fallback="", max_len=64)
+    if not raw:
+        return True
+    return raw.lower() in INVALID_SCOPE_IDS
+
+
+def is_placeholder_text(value: Any) -> bool:
+    """True when *value* is empty, a template marker, or generic placeholder slop."""
+    s = " ".join(str(value or "").strip().split())
+    if not s:
+        return True
+    low = s.lstrip("-*+• ").strip().lower()
+    if not low:
+        return True
+    if low in _PLACEHOLDER_EXACT:
+        return True
+    if any(low.startswith(prefix) for prefix in _PLACEHOLDER_PREFIXES):
+        return True
+    if re.fullmatch(r"[\s\-_.*#•:;|/\\]+", low):
+        return True
+    return False
+
+
+def is_boilerplate_handover_text(value: Any) -> bool:
+    """True when *value* is placeholder text or a generic auto-generated handover stub."""
+    if is_placeholder_text(value):
+        return True
+    s = " ".join(str(value or "").strip().split())
+    return bool(_BOILERPLATE_HANDOVER_RE.match(s))
+
+
+def scope_segment(scope_id: Any) -> str:
+    """Safe single path segment for ``scope_id`` (no traversal, rejects ``'all'`` pseudo-scope)."""
+    raw = str(scope_id or "").strip()
     if not raw:
         raise ValueError("scope_id is required")
-    if slug:
+    if raw.lower() in INVALID_SCOPE_IDS:
+        raise ValueError(f"invalid scope_id (pseudo-scope selector is forbidden): {raw!r}")
+    if raw not in (".", "..") and _SAFE_SEG_RE.match(raw):
+        return raw
+    slug = slugify(raw, fallback="", max_len=64)
+    if slug and slug.lower() not in INVALID_SCOPE_IDS:
         suffix = hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()[:4]
         return f"{slug}-{suffix}"
     raise ValueError(f"scope_id cannot be mapped to a safe path segment: {raw!r}")
@@ -759,8 +867,18 @@ def mission_root(
     """``<missions_root>/<scope_id>``. ``mission_root(scope_id)`` uses the default bus root."""
     if scope_id is None and bus_root is not None:
         bus_root, scope_id = None, bus_root
+    if is_invalid_scope_id(scope_id):
+        raise ValueError(f"invalid scope_id for mission_root: {scope_id!r}")
     seg = scope_segment(scope_id)
-    root = missions_root(bus_root, create=create) / seg
+    mroot = missions_root(bus_root, create=create)
+    root = mroot / seg
+    try:
+        mroot_res = Path(realpath_str(mroot))
+        root_res = Path(realpath_str(root))
+        if root_res == mroot_res or mroot_res not in root_res.parents:
+            raise ValueError(f"mission_root escapes missions root: {scope_id!r}")
+    except OSError as exc:
+        raise ValueError(f"cannot validate mission_root path: {exc}") from exc
     if create:
         with contextlib.suppress(OSError):
             root.mkdir(parents=True, exist_ok=True)
@@ -1575,8 +1693,8 @@ def flush_ram_brain_to_disk(
 ) -> dict[str, Any]:
     """Materialise RAM brain state to ``.swarm/brain/*`` + lease files (promotion/close)."""
     sid = str(scope_id or "").strip()
-    if not sid:
-        return {"ok": False, "error": "scope_id required"}
+    if is_invalid_scope_id(sid):
+        return {"ok": False, "error": f"invalid scope_id: {sid!r}"}
     with _RAM_LOCK:
         st = dict(_RAM_BRAIN.get(sid) or {})
     if not st:
@@ -1594,25 +1712,21 @@ def flush_ram_brain_to_disk(
         if info.get("ok"):
             written.extend(info.get("created") or [])
         bd = Path(info.get("brain_dir") or brain_dir(root))
-        goal_txt = str(st.get("goal") or st.get("objective") or "").strip()
-        dead = _dedupe_strs(st.get("dead_ends"))
-        findings = _dedupe_strs(st.get("findings"))
+        raw_goal = str(st.get("goal") or st.get("objective") or "").strip()
+        goal_txt = "" if is_boilerplate_handover_text(raw_goal) else raw_goal
+        dead = [d for d in _dedupe_strs(st.get("dead_ends")) if not is_placeholder_text(d)]
+        findings = [f for f in _dedupe_strs(st.get("findings")) if not is_placeholder_text(f)]
         if goal_txt or dead or findings:
             iso = now_iso()
-            lines = [f"## Handover — {iso} — scope {sid} (RAM flush: {reason or 'promotion'})", "", "### Summary"]
-            lines.append(goal_txt or "(RAM-first single-wave scope flushed on promotion)")
-            lines.append("")
-            lines.append("### Completed & Verified")
+            lines = [f"## Handover — {iso} — scope {sid} (RAM flush: {reason or 'promotion'})"]
+            if goal_txt:
+                lines.extend(["", "### Summary", goal_txt])
             if findings:
+                lines.extend(["", "### Completed & Verified"])
                 lines.extend(f"- {f}" for f in findings[:16])
-            else:
-                lines.append("- (none recorded)")
-            lines.append("")
-            lines.append("### Ruled-Out Dead Ends")
             if dead:
+                lines.extend(["", "### Ruled-Out Dead Ends"])
                 lines.extend(f"- {d}" for d in dead[:16])
-            else:
-                lines.append("- (none recorded)")
             block = "\n".join(lines).strip() + "\n"
             handover_path = bd / HANDOVER_FILENAME
             existing = read_text(handover_path, "")
@@ -1622,13 +1736,21 @@ def flush_ram_brain_to_disk(
                 if atomic_write_text(handover_path, existing.rstrip() + "\n\n" + block):
                     written.append(str(handover_path))
     leases = st.get("leases") if isinstance(st.get("leases"), dict) else {}
+    lroot = leases_root(bus_root, sid)
+    lroot_res = Path(realpath_str(lroot))
     for rec in leases.values():
         if not isinstance(rec, dict):
             continue
         lid = str(rec.get("lease_id") or "").strip()
-        if not lid:
+        if not lid or lid in (".", "..") or not _SAFE_SEG_RE.match(lid):
             continue
-        ldir = leases_root(bus_root, sid) / lid
+        ldir = lroot / lid
+        try:
+            ldir_res = Path(realpath_str(ldir))
+            if ldir_res == lroot_res or lroot_res not in ldir_res.parents:
+                continue
+        except OSError:
+            continue
         try:
             ldir.mkdir(parents=True, exist_ok=True)
             (ldir / RAW_LOGS_DIRNAME).mkdir(parents=True, exist_ok=True)

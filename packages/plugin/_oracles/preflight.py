@@ -59,9 +59,10 @@ _BROWSER_PATHS: tuple[str, ...] = (
 )
 
 _PYTEST_CONFIG_FILES: tuple[str, ...] = ("pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml", "conftest.py")
+_PYTHON_MARKER_FILES: tuple[str, ...] = ("setup.py", "setup.cfg", "requirements.txt", "Pipfile")
 
-_TEST_RUNNER_ORDER: tuple[str, ...] = ("pytest", "npm_test", "vitest", "jest", "cargo", "go")
-_OTHER_RUNNER_ORDER: tuple[str, ...] = ("tsc", "ruff", "playwright")
+_TEST_RUNNER_ORDER: tuple[str, ...] = ("npm_test", "vitest", "jest", "cargo", "go", "pytest")
+_OTHER_RUNNER_ORDER: tuple[str, ...] = ("tsc", "playwright", "ruff")
 
 
 def _which(name: str) -> str:
@@ -106,6 +107,40 @@ def _bin_dir(root: Path, name: str) -> str:
         except Exception:
             continue
     return ""
+
+
+def _venv_pytest(root: Path) -> tuple[str, str]:
+    """Return ``(abs_path, rel_command)`` for a project-local venv pytest binary."""
+    for rel_parts, rel_cmd in (
+        ((".venv", "Scripts", "pytest.exe"), ".venv/Scripts/pytest.exe -q"),
+        ((".venv", "bin", "pytest"), ".venv/bin/pytest -q"),
+    ):
+        cand = root.joinpath(*rel_parts)
+        try:
+            if cand.is_file():
+                return str(cand), rel_cmd
+        except Exception:
+            continue
+    return "", ""
+
+
+def _has_any_py_files(root: Path, due: Callable[[], bool] | None = None) -> bool:
+    """Cheap 1-level scan of ``root``, ``src/``, and ``tests/`` for any ``*.py`` file."""
+    for folder in (root, root / "src", root / "tests"):
+        if due is not None and not due():
+            return False
+        try:
+            if not folder.is_dir():
+                continue
+            with os.scandir(folder) as it:
+                for entry in it:
+                    if due is not None and not due():
+                        return False
+                    if entry.name.endswith(".py") and entry.is_file(follow_symlinks=False):
+                        return True
+        except Exception:
+            continue
+    return False
 
 
 def _expand(path: str) -> str:
@@ -201,32 +236,53 @@ def run_preflight(
 
     # -- project markers (one stat each, in priority order) ---------------
     py_cfg: list[str] = [name for name in _PYTEST_CONFIG_FILES if stat_name(name)]
+    has_py_marker = bool(py_cfg) or any(
+        stat_name(name) for name in _PYTHON_MARKER_FILES if name not in _PYTEST_CONFIG_FILES
+    )
+    if has_py_marker:
+        has_python_project = True
+    elif due():
+        has_python_project = _has_any_py_files(root, due)
+    else:
+        skipped.append("scan:py_files")
+        has_python_project = False
     has_pkg = stat_name("package.json")
     has_tsconfig = stat_name("tsconfig.json")
     has_cargo = stat_name("Cargo.toml")
     has_go = stat_name("go.mod")
     pw_cfg = [name for name in ("playwright.config.ts", "playwright.config.js", "playwright.config.mjs") if stat_name(name)]
 
-    # -- python test runner -----------------------------------------------
-    pytest_mod = _module_available("pytest")
-    pytest_bin = "" if pytest_mod else which("pytest")
-    if pytest_bin:
-        binaries["pytest"] = pytest_bin
-    if pytest_mod or pytest_bin:
-        runners["pytest"] = {
-            "available": True,
-            "command": "python -m pytest -q",
-            "source": "module:pytest" if pytest_mod else "binary:pytest",
-            "configured": bool(py_cfg),
-        }
-    elif py_cfg:
-        runners["pytest"] = {
-            "available": False,
-            "command": "python -m pytest -q",
-            "source": f"config:{py_cfg[0]}",
-            "configured": True,
-            "detail": "pytest config found but the pytest module/binary is not importable here",
-        }
+    # -- python test runner (gated strictly on real Python project presence) --
+    if has_python_project:
+        venv_pytest_bin, venv_pytest_cmd = _venv_pytest(root) if due() else ("", "")
+        if venv_pytest_bin:
+            binaries["pytest"] = venv_pytest_bin
+            runners["pytest"] = {
+                "available": True,
+                "command": venv_pytest_cmd,
+                "source": f"venv:{venv_pytest_bin}",
+                "configured": bool(py_cfg),
+            }
+        else:
+            pytest_mod = _module_available("pytest") if due() else False
+            pytest_bin = "" if pytest_mod else (which("pytest") if due() else "")
+            if pytest_bin:
+                binaries["pytest"] = pytest_bin
+            if pytest_mod or pytest_bin:
+                runners["pytest"] = {
+                    "available": True,
+                    "command": "python -m pytest -q" if pytest_mod else "pytest -q",
+                    "source": "module:pytest" if pytest_mod else "binary:pytest",
+                    "configured": bool(py_cfg),
+                }
+            elif py_cfg:
+                runners["pytest"] = {
+                    "available": False,
+                    "command": "python -m pytest -q",
+                    "source": f"config:{py_cfg[0]}",
+                    "configured": True,
+                    "detail": "pytest config found but the pytest module/binary is not importable here",
+                }
 
     # -- node ecosystem ---------------------------------------------------
     pkg: dict[str, Any] = {}
@@ -245,7 +301,12 @@ def run_preflight(
 
     test_script = str(scripts.get("test") or "").strip()
     if test_script and "no test specified" not in test_script.lower() and node_ok:
-        runners["npm_test"] = {"available": True, "command": "npm test --silent", "source": "package.json:scripts.test"}
+        runners["npm_test"] = {
+            "available": True,
+            "command": "npm test --silent",
+            "source": "package.json:scripts.test",
+            "configured": True,
+        }
 
     for name, cmd in (("vitest", "npx vitest run"), ("jest", "npx jest --ci")):
         local_bin = _bin_dir(root, name) if due() else ""
@@ -254,6 +315,7 @@ def run_preflight(
                 "available": True,
                 "command": cmd,
                 "source": f"binary:{local_bin}" if local_bin else f"package.json:{name}",
+                "configured": True,
             }
 
     if has_tsconfig and node_ok:
@@ -261,15 +323,30 @@ def run_preflight(
         tsc_bin = local_tsc or (which("tsc") if due() else "")
         if tsc_bin:
             binaries.setdefault("tsc", tsc_bin)
-            runners["tsc"] = {"available": True, "command": "npx tsc --noEmit", "source": f"binary:{tsc_bin}"}
+            runners["tsc"] = {
+                "available": True,
+                "command": "npx tsc --noEmit",
+                "source": f"binary:{tsc_bin}",
+                "configured": True,
+            }
 
     if pw_cfg or "playwright" in all_deps or "playwright-core" in all_deps:
         local_pw = _bin_dir(root, "playwright") if due() else ""
-        if (local_pw or pw_cfg or "playwright" in all_deps) and node_ok:
+        if local_pw and node_ok:
+            binaries.setdefault("playwright", local_pw)
             runners["playwright"] = {
                 "available": True,
                 "command": "npx playwright test",
+                "source": f"binary:{local_pw}",
+                "configured": True,
+            }
+        else:
+            runners["playwright"] = {
+                "available": False,
+                "command": "npx playwright test",
                 "source": f"config:{pw_cfg[0]}" if pw_cfg else "package.json:playwright",
+                "configured": True,
+                "detail": "playwright config/dependency found but local node_modules/.bin/playwright is missing",
             }
 
     # -- rust / go --------------------------------------------------------
@@ -277,30 +354,48 @@ def run_preflight(
         cargo_bin = which("cargo")
         if cargo_bin:
             binaries["cargo"] = cargo_bin
-            runners["cargo"] = {"available": True, "command": "cargo test --quiet", "source": "Cargo.toml"}
+            runners["cargo"] = {
+                "available": True,
+                "command": "cargo test --quiet",
+                "source": "Cargo.toml",
+                "configured": True,
+            }
     if has_go and due():
         go_bin = which("go")
         if go_bin:
             binaries["go"] = go_bin
-            runners["go"] = {"available": True, "command": "go test ./...", "source": "go.mod"}
+            runners["go"] = {
+                "available": True,
+                "command": "go test ./...",
+                "source": "go.mod",
+                "configured": True,
+            }
 
-    # -- ruff -------------------------------------------------------------
-    if py_cfg or has_pkg:
+    # -- ruff (Python projects only) --------------------------------------
+    if has_python_project:
         ruff_bin = which("ruff") if due() else ""
-        if not ruff_bin and _module_available("ruff"):
+        if not ruff_bin and due() and _module_available("ruff"):
             ruff_bin = str(binaries.get("python") or "ruff")
         if ruff_bin:
             binaries["ruff"] = ruff_bin
-            runners["ruff"] = {"available": True, "command": "ruff check .", "source": "binary:ruff"}
+            runners["ruff"] = {
+                "available": True,
+                "command": "ruff check .",
+                "source": "binary:ruff",
+                "configured": bool(py_cfg),
+            }
 
     browser = _find_browser(skipped, due, which)
 
-    # -- ordered command list ---------------------------------------------
+    # -- ordered command list (configured project stack first) ------------
     details: list[dict[str, str]] = []
-    for name in (*_TEST_RUNNER_ORDER, *_OTHER_RUNNER_ORDER):
-        entry = runners.get(name) or {}
-        if entry.get("available") and entry.get("command"):
-            details.append({"name": name, "command": str(entry["command"]), "source": str(entry.get("source") or "")})
+    for group in (_TEST_RUNNER_ORDER, _OTHER_RUNNER_ORDER):
+        configured_first = [n for n in group if (runners.get(n) or {}).get("configured")]
+        unconfigured_rest = [n for n in group if n not in configured_first]
+        for name in (*configured_first, *unconfigured_rest):
+            entry = runners.get(name) or {}
+            if entry.get("available") and entry.get("command"):
+                details.append({"name": name, "command": str(entry["command"]), "source": str(entry.get("source") or "")})
     test_names = set(_TEST_RUNNER_ORDER)
     has_suite = any(runners.get(n, {}).get("available") for n in test_names)
     if not due():
@@ -318,6 +413,7 @@ def run_preflight(
         "skipped_probes": skipped,
         "project_root": root_text or str(root),
         "has_git": (root / ".git").exists(),
+        "has_python_project": bool(has_python_project),
         "has_test_suite": bool(has_suite),
         "node": bool(node_ok),
         "python": binaries.get("python", ""),
@@ -328,6 +424,10 @@ def run_preflight(
         "command_details": details,
         "notes": notes,
     }
+
+
+#: Friendly alias for callers/tests referencing ``preflight.probe_toolchain()``.
+probe_toolchain = run_preflight
 
 
 def commands(manifest: Any) -> list[str]:

@@ -24,7 +24,7 @@ _SWARM_SKILL_MARKER_RE = re.compile(
 )
 _SLASH_SWARM_AT_START_RE = re.compile(r"^/swarm(?:\s|$)", re.IGNORECASE)
 _SWARM_STATUS_CMD_RE = re.compile(
-    r"^/swarm(?:-status|\s+(?:status|stop|off|disarm|suspend|resume|help)\b)",
+    r"^/swarm(?:-status|\s+(?:status|stop|off|disarm|suspend|resume)\b|\s+help(?:\s+\S+)?\s*$)",
     re.IGNORECASE,
 )
 _SWARM_STOP_CMD_RE = re.compile(
@@ -167,15 +167,16 @@ def _is_slash_or_skill_opt_in_message(text: Any) -> bool:
         return False
     user_body, paste_texts = _split_user_body_and_composer_pastes(raw)
     body_clean = user_body.strip()
-    if _SWARM_STATUS_CMD_RE.match(body_clean):
-        return False
-    if _OPT_IN_NEGATION_RE.search(body_clean) or _OPT_IN_DIAGNOSTIC_QUESTION_RE.search(body_clean):
+    if _SWARM_STOP_CMD_RE.match(body_clean) or _SWARM_STATUS_CMD_RE.match(body_clean):
         return False
     if _is_slash_or_skill_segment(body_clean):
         return True
+    if _OPT_IN_NEGATION_RE.search(body_clean) or _OPT_IN_DIAGNOSTIC_QUESTION_RE.search(body_clean):
+        return False
     return any(
-        _is_slash_or_skill_segment(p)
-        and not (_OPT_IN_NEGATION_RE.search(p) or _OPT_IN_DIAGNOSTIC_QUESTION_RE.search(p))
+        not _SWARM_STOP_CMD_RE.match(str(p or "").strip())
+        and not _SWARM_STATUS_CMD_RE.match(str(p or "").strip())
+        and _is_slash_or_skill_segment(p)
         for p in paste_texts
     )
 
@@ -192,12 +193,16 @@ def _classify_opt_out_message(text: Any) -> tuple[bool, bool]:
         return True, True
     if _SWARM_STATUS_CMD_RE.match(body_clean):
         return False, True
+    if _is_slash_or_skill_segment(body_clean):
+        return False, False
     if _OPT_IN_NEGATION_RE.search(body_clean) or _OPT_IN_DIAGNOSTIC_QUESTION_RE.search(body_clean):
         return True, False
     for p in paste_texts:
         p_clean = str(p or "").strip()
         if _SWARM_STOP_CMD_RE.match(p_clean):
             return True, True
+        if _is_slash_or_skill_segment(p_clean):
+            continue
         if _OPT_IN_NEGATION_RE.search(p_clean) or _OPT_IN_DIAGNOSTIC_QUESTION_RE.search(p_clean):
             return True, False
     return False, False
@@ -211,13 +216,18 @@ def _is_explicit_swarm_opt_in_message(text: Any) -> bool:
         return False
     user_body, paste_texts = _split_user_body_and_composer_pastes(raw)
     body_clean = user_body.strip()
-    if _SWARM_STATUS_CMD_RE.match(body_clean):
+    if _SWARM_STOP_CMD_RE.match(body_clean) or _SWARM_STATUS_CMD_RE.match(body_clean):
         return False
+    if _is_slash_or_skill_segment(body_clean):
+        return True
     if _OPT_IN_NEGATION_RE.search(body_clean) or _OPT_IN_DIAGNOSTIC_QUESTION_RE.search(body_clean):
         return False
-    if _is_opt_in_text_segment(body_clean):
-        return True
-    return any(_is_opt_in_text_segment(p) for p in paste_texts)
+    return any(
+        not _SWARM_STOP_CMD_RE.match(str(p or "").strip())
+        and not _SWARM_STATUS_CMD_RE.match(str(p or "").strip())
+        and _is_opt_in_text_segment(p)
+        for p in paste_texts
+    )
 
 
 def _inline_body_has_titleable_prose(user_body: str) -> bool:

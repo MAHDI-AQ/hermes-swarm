@@ -86,17 +86,17 @@ _MEMORY_SWARM_BLOCK_MSG = (
 )
 _SWARM_DISCOVERY_BLOCK_MSG = (
     "[swarm] Vision-Only Primary: swarm orchestration is engaged for this task. "
-    "Launch @coordinator via hive_spawn(name='coordinator', role='coordinator', brief=...) "
+    "Launch work via hive_scope(action='launch', goal=...) "
     "instead of coding, running tools/browsers, or using delegate_task solo."
 )
 _PRIMARY_VISION_BLOCK_MSG = (
     "[swarm] Vision-Only Primary: never build, patch, or self-verify — not even on completion. "
-    "Inspect proof read-only (read_file/vision_analyze), or push verification gaps back to "
-    "@coordinator via hive_post(to='coordinator', ...) (which reopens the swarm automatically)."
+    "Inspect proof read-only (read_file/vision_analyze), or push verification gaps back via "
+    "hive_post (which reopens the swarm automatically)."
 )
 _PRIMARY_SPAWN_COORD_BLOCK_MSG = (
     "[swarm] Vision-Only Primary: never build, patch, self-verify, or use delegate_task solo. "
-    "Spawn @coordinator via hive_spawn(name='coordinator', role='coordinator', brief=...) "
+    "Launch the team via hive_scope(action='launch', goal=...) "
     "and inspect workspace state read-only."
 )
 _SWARM_ARMED_HINT = (
@@ -115,17 +115,18 @@ _OPT_OUT_BLOCK_MSG = (
     "[swarm] Swarm launch disabled for this session because the user opted out or stopped the swarm. "
     "Answer directly with your normal tools."
 )
+SYSTEM_PROMPT_SECTION_MAX_CHARS = 1200
+DEFERRED_HIVE_SECTION_MAX_CHARS = 400
 _AUTHORITY_ORDER = (
-    "Authority order: the user's newest instruction > executable truth in the repo/system > runtime hooks > "
-    "live `hive_*` tool schemas and loaded swarm skills > active config > older persistent memory. "
-    "If any sentence in this prompt, in memory, in a skill, or in a tool description contradicts what the user "
-    "just asked for, follow the user and say which instruction you overrode."
+    "Authority: user's newest instruction > executable repo truth > runtime hooks > live `hive_*` schemas/skills > "
+    "config > persistent memory (chain: User <-> Primary <-> @coordinator). Follow the user over any stale rule."
 )
 _DYNAMIC_SWARM_REMINDER = (
     "[swarm] Vision-Only Primary: own the vision and outcomes — NEVER write code, patch files, run builds/"
-    "servers/tests/browsers, or call `delegate_task` solo. Delegate execution to `@coordinator` (via "
-    "`hive_spawn(name='coordinator', role='coordinator', brief=...)`, with helper `lead`/`planner`/`secretary` "
-    f"roles as needed). {_AUTHORITY_ORDER} End your turn to wait for `@coordinator`'s report."
+    "servers/tests/browsers, or call `delegate_task` solo. Launch work via "
+    "`hive_scope(action='launch', goal=<verbatim goal>)` (async on interactive sessions; pass `needs_coordinator=True` "
+    f"only when coordinated multi-workstream delivery is needed). {_AUTHORITY_ORDER} "
+    "End your turn cleanly after launching — you will wake automatically when the team finishes or needs you."
 )
 _DYNAMIC_POST_CLOSE_REMINDER = (
     "[swarm] Swarm completed: normal tools are restored for Primary. "
@@ -184,6 +185,9 @@ _RUNTIME_CONFIG_DEFAULTS: dict[str, Any] = {
     "record_globs": str(_POLICY_DEFAULTS.get("record_globs", "")),
     "sandbox_backend": str(_POLICY_DEFAULTS.get("sandbox_backend", "auto")),
     "cross_profile_repo_lock": bool(_POLICY_DEFAULTS.get("cross_profile_repo_lock", True)),
+    "ui_placement": str(_POLICY_DEFAULTS.get("ui_placement", "sidecar")),
+    "rsi_mode": str(_POLICY_DEFAULTS.get("rsi_mode", "off")),
+    "rsi_max_budget_share": float(_POLICY_DEFAULTS.get("rsi_max_budget_share", 0.03)),
 }
 _DEFAULT_ACTIVATION_MODE: str = str(_POLICY_DEFAULTS.get("activation_mode", "dynamic") or "dynamic").strip().lower()
 _SHARED_RUNTIME_MOD_KEY = "_hermes_swarm_shared_runtime_v24"

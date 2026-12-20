@@ -252,7 +252,7 @@ function renderLocale(locale) {
   const ctx = {
     onDispose: () => {},
     onEvent: () => () => {},
-    storage: { get: (key, fallback) => key === 'ui.v3' ? { expanded: { 'stored-viewer': true }, scopeId: {}, tab: { 'stored-viewer': 'board' }, openSteps: {} } : fallback, set: () => {} },
+    storage: { get: (key, fallback) => key === 'hsw:uiPlacement' ? 'composer' : key === 'ui.v3' ? { expanded: { 'stored-viewer': true }, scopeId: {}, tab: { 'stored-viewer': 'board' }, openSteps: {} } : fallback, set: () => {} },
     i18n: { locale, onLocaleChange: () => () => {}, register: b => { globalThis.__HSW_BUNDLES = b }, t: k => k },
     register: c => { registered.push(c); return () => {} },
     registerMany: cs => { registered.push(...cs); return () => {} },

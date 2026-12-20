@@ -1928,19 +1928,6 @@ def _on_post_api_request_inner(
     **kwargs: Any,
 ) -> None:
     try:
-        if model or provider or kwargs.get("response_model"):
-            from . import live_wiring as _live_wiring
-
-            _live_wiring.note_observed_route(
-                model=model,
-                provider=provider,
-                base_url=kwargs.get("base_url", ""),
-                api_mode=kwargs.get("api_mode", ""),
-                response_model=kwargs.get("response_model", ""),
-            )
-    except Exception:
-        pass
-    try:
         if not session_id:
             return
         sid_str = str(session_id)
@@ -1951,6 +1938,19 @@ def _on_post_api_request_inner(
         root_id, scope_id, step_id, canon_sid = _rs._resolve_telemetry_target(sid_str)
         if not scope_id and not root_id:
             return
+        if model or provider or kwargs.get("response_model"):
+            try:
+                from . import live_wiring as _live_wiring
+
+                _live_wiring.note_observed_route(
+                    model=model,
+                    provider=provider,
+                    base_url=kwargs.get("base_url", ""),
+                    api_mode=kwargs.get("api_mode", ""),
+                    response_model=kwargs.get("response_model", ""),
+                )
+            except Exception:
+                pass
         u = usage if isinstance(usage, Mapping) else {}
         cost_breakdown = compute_cost_breakdown(
             u,
@@ -1960,25 +1960,23 @@ def _on_post_api_request_inner(
             base_url=str(kwargs.get("base_url") or ""),
             api_mode=str(kwargs.get("api_mode") or ""),
         )
-        cost_info = _rs._compute_api_request_cost_usd(
-            u, model=str(model or ""), response_model=str(kwargs.get("response_model") or ""),
-            provider=str(provider or ""), base_url=str(kwargs.get("base_url") or ""),
-            api_mode=str(kwargs.get("api_mode") or ""), session_ids=(sid_str, canon_sid),
-        )
-        if cost_info is None:
-            priced = price_usage_via_host(
-                u,
-                model=str(model or ""),
-                response_model=str(kwargs.get("response_model") or ""),
-                provider=str(provider or ""),
-                base_url=str(kwargs.get("base_url") or ""),
-                api_mode=str(kwargs.get("api_mode") or ""),
+        # Single-pass pricing: derive cost_info directly from compute_cost_breakdown instead of
+        # re-running _compute_api_request_cost_usd + price_usage_via_host (3x redundant pricing!).
+        rep_delta = cost_breakdown.get("reported_cost_usd")
+        est_delta = cost_breakdown.get("estimated_api_equiv_usd")
+        cost_info: tuple[str, float] | None = None
+        if rep_delta is not None:
+            with contextlib.suppress(TypeError, ValueError):
+                cost_info = ("delta", max(0.0, float(rep_delta)))
+        elif est_delta is not None:
+            with contextlib.suppress(TypeError, ValueError):
+                cost_info = ("delta", max(0.0, float(est_delta)))
+        else:
+            cost_info = _rs._compute_api_request_cost_usd(
+                u, model=str(model or ""), response_model=str(kwargs.get("response_model") or ""),
+                provider=str(provider or ""), base_url=str(kwargs.get("base_url") or ""),
+                api_mode=str(kwargs.get("api_mode") or ""), session_ids=(sid_str, canon_sid),
             )
-            if isinstance(priced, Mapping) and priced.get("ok") and priced.get("cost_usd") is not None:
-                try:
-                    cost_info = ("delta", float(priced["cost_usd"]))
-                except (TypeError, ValueError):
-                    cost_info = None
         eff_sid = canon_sid or sid_str
         in_tok = max(0, int(u.get("input_tokens") or 0))
         out_tok = max(0, int(u.get("output_tokens") or 0))
@@ -1994,8 +1992,6 @@ def _on_post_api_request_inner(
             uncached_tok = max(0, (in_tok - cr_tok) if in_tok >= cr_tok else in_tok) + out_tok + cw_tok
 
         cost_delta = 0.0
-        rep_delta = cost_breakdown.get("reported_cost_usd")
-        est_delta = cost_breakdown.get("estimated_api_equiv_usd")
         with _rs.LIVE_TELEMETRY_LOCK:
             entry = _rs._telemetry_entry(root_id, scope_id, step_id, eff_sid, str(model or ""), str(provider or ""))
             prev_cost = float(entry.get("cost_usd") or 0.0)

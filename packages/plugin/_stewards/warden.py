@@ -35,6 +35,32 @@ from typing import Any
 DEFAULT_RSI_MAX_BUDGET_SHARE = 0.03
 DEFAULT_RSI_MODE = "off"
 RSI_MODES: tuple[str, ...] = ("canary_auto", "propose_only", "off")
+RSI_TIERS: tuple[str, ...] = ("off", "shadow", "active")
+RSI_MODE_ALIASES: dict[str, str] = {
+    "off": "off",
+    "disabled": "off",
+    "disable": "off",
+    "none": "off",
+    "false": "off",
+    "shadow": "propose_only",
+    "dry_run": "propose_only",
+    "dryrun": "propose_only",
+    "propose_only": "propose_only",
+    "propose": "propose_only",
+    "staging": "propose_only",
+    "active": "canary_auto",
+    "enabled": "canary_auto",
+    "enable": "canary_auto",
+    "true": "canary_auto",
+    "canary_auto": "canary_auto",
+    "canary": "canary_auto",
+    "auto": "canary_auto",
+}
+_MODE_TO_TIER: dict[str, str] = {
+    "off": "off",
+    "propose_only": "shadow",
+    "canary_auto": "active",
+}
 BUDGET_SHARE_ENV = "HERMES_SWARM_RSI_MAX_BUDGET_SHARE"
 RSI_MODE_ENV = "HERMES_SWARM_RSI_MODE"
 
@@ -162,7 +188,11 @@ def resolve_rsi_mode(
     config: Mapping[str, Any] | None = None,
     env: Mapping[str, str] | None = None,
 ) -> str:
-    """Resolve ``rsi_mode`` (``canary_auto`` | ``propose_only`` | ``off``)."""
+    """Resolve ``rsi_mode`` (``off`` | ``propose_only``/``shadow`` | ``canary_auto``/``active``).
+
+    Returns the canonical internal mode (``off`` | ``propose_only`` | ``canary_auto``).
+    Use :func:`resolve_rsi_tier` for the public ``off | shadow | active`` tier.
+    """
     raw: Any = value
     if raw is None:
         raw = _config_lookup(config, "rsi_mode", "mode")
@@ -171,21 +201,26 @@ def resolve_rsi_mode(
         raw = environ.get(RSI_MODE_ENV)
     if raw is None:
         return DEFAULT_RSI_MODE
+    if isinstance(raw, bool):
+        return "canary_auto" if raw else "off"
     text = str(raw).strip().lower().replace("-", "_")
-    aliases = {
-        "off": "off",
-        "disabled": "off",
-        "disable": "off",
-        "none": "off",
-        "false": "off",
-        "propose_only": "propose_only",
-        "propose": "propose_only",
-        "staging": "propose_only",
-        "canary_auto": "canary_auto",
-        "canary": "canary_auto",
-        "auto": "canary_auto",
-    }
-    return aliases.get(text, DEFAULT_RSI_MODE)
+    return RSI_MODE_ALIASES.get(text, DEFAULT_RSI_MODE)
+
+
+def rsi_tier_of(mode: Any) -> str:
+    """Map an internal or user ``rsi_mode`` string to ``'off' | 'shadow' | 'active'``."""
+    canonical = resolve_rsi_mode(mode)
+    return _MODE_TO_TIER.get(canonical, "off")
+
+
+def resolve_rsi_tier(
+    value: Any = None,
+    *,
+    config: Mapping[str, Any] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve ``rsi_mode`` directly to its public tier: ``'off' | 'shadow' | 'active'``."""
+    return _MODE_TO_TIER.get(resolve_rsi_mode(value, config=config, env=env), "off")
 
 
 resolve_mode = resolve_rsi_mode
@@ -625,12 +660,12 @@ def review(
     total_budget_usd: Any = None,
     projected_cost_usd: Any = 0.0,
 ) -> dict[str, Any]:
-    """Constitutionally review one Steward *proposal*; never raises.
+    """Constitutionally review one Steward *proposal*; never raises and never mangles text.
 
     Returns ``{"ok": True, "allowed": bool, "verdict": "allow"|"deny",
-    "reasons": [...], "proposal": <canonical copy>, ...}``. An allowed proposal
-    has been canonicalized (Wave 28.15) and, for role memory, compacted to the
-    configured soft target.
+    "reasons": [...], "proposal": <non-destructive copy>, ...}``.
+    Destructive canonicalizer rewriting is intentionally excluded from review;
+    role memory is still safely compacted to ``role_memory_soft_lines``.
     """
     if not isinstance(proposal, Mapping):
         return {
@@ -642,6 +677,7 @@ def review(
         }
 
     resolved_mode = resolve_rsi_mode(mode, config=config)
+    resolved_tier = _MODE_TO_TIER.get(resolved_mode, "off")
     resolved_share = resolve_rsi_max_budget_share(share, config=config)
     reasons: list[str] = []
 
@@ -653,7 +689,7 @@ def review(
         reasons.append("invalid_target_path")
     kind = str(proposal.get("kind") or "edit").strip().lower()
 
-    # ASI06: taint check on the raw proposal before canonicalization.
+    # ASI06: taint check on the raw proposal.
     tainted = is_tainted(proposal)
     if tainted:
         reasons.append("asi06_untrusted_taint")
@@ -682,37 +718,25 @@ def review(
     if not budget.get("allowed") and budget.get("reason") not in ("rsi_budget_off",):
         reasons.append(str(budget.get("reason") or "budget_denied"))
 
-    # Canonical copy (Wave 28.15). Only if inputs are sane enough to copy.
-    canonical_proposal: dict[str, Any] = dict(proposal)
-    protect_text = canonical_proposal.get("current_content") or ""
-    canonicalized = False
-    replacements: list[dict[str, str]] = []
+    # Non-destructive copy: preserve content, identifiers, and paths verbatim.
+    reviewed_proposal: dict[str, Any] = dict(proposal)
+    reviewed_proposal["target_path"] = target_path or reviewed_proposal.get("target_path", "")
     compacted = False
     demoted: list[str] = []
-    for field in ("content", "text", "summary"):
-        if isinstance(canonical_proposal.get(field), str):
-            fixed, repl = _canonicalize_text(canonical_proposal[field], project_root, protect_text=protect_text)
-            if fixed != canonical_proposal[field]:
-                canonical_proposal[field] = fixed
-                canonicalized = canonicalized or bool(repl)
-                replacements.extend(repl)
-    if not replacements and canonicalized:
-        replacements = []
-    canonical_proposal["target_path"] = target_path or canonical_proposal.get("target_path", "")
-    if isinstance(canonical_proposal.get("content"), str) and target_path.endswith(".memory.md"):
-        comp = _compact_memory(canonical_proposal["content"], config=config)
+    if isinstance(reviewed_proposal.get("content"), str) and target_path.endswith(".memory.md"):
+        comp = _compact_memory(reviewed_proposal["content"], config=config)
         if comp["changed"]:
-            canonical_proposal["content"] = comp["text"]
+            reviewed_proposal["content"] = comp["text"]
             compacted = True
             demoted = list(comp["demoted"])
-    canonical_proposal["steward"] = steward or canonical_proposal.get("steward", "")
+    reviewed_proposal["steward"] = steward or reviewed_proposal.get("steward", "")
 
     allowed = not reasons
     sig = proposal_signature(
         steward,
         target_path,
-        canonical_proposal.get("content", ""),
-        extra=str(canonical_proposal.get("signature_extra") or ""),
+        reviewed_proposal.get("content", ""),
+        extra=str(reviewed_proposal.get("signature_extra") or ""),
     )
     return {
         "ok": True,
@@ -721,13 +745,14 @@ def review(
         "reasons": sorted(dict.fromkeys(reasons)),
         "steward": steward,
         "target_path": target_path,
-        "proposal": canonical_proposal,
-        "canonicalized": canonicalized,
-        "canonical_replacements": replacements,
+        "proposal": reviewed_proposal,
+        "canonicalized": False,
+        "canonical_replacements": [],
         "compacted": compacted,
         "demoted_lines": demoted,
         "tainted": tainted,
         "mode": resolved_mode,
+        "rsi_tier": resolved_tier,
         "share": resolved_share,
         "budget": budget,
         "signature_hash": sig,

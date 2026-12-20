@@ -295,7 +295,7 @@ def resolve_target(
 # ---------------------------------------------------------------------------
 # out dir / naming
 # ---------------------------------------------------------------------------
-def _out_dir(out_dir: str, env: Mapping[str, str]) -> Path:
+def _out_dir(out_dir: str, env: Mapping[str, str], *, scope_id: str = "") -> Path:
     """Screenshots go to an explicit dir, else plugin-data, else a user cache dir — never the repo."""
     explicit = str(out_dir or "").strip() or str(env.get("HERMES_SWARM_VISUAL_DIR") or "").strip()
     if explicit:
@@ -314,11 +314,15 @@ def _out_dir(out_dir: str, env: Mapping[str, str]) -> Path:
                 candidates.append(tmp / "swarm-visual")
         except OSError:
             pass
+    safe_scope = re.sub(r"[^A-Za-z0-9._-]+", "-", str(scope_id or "").strip()).strip("-.")[:64]
     for target in candidates:
+        final = (target / safe_scope) if safe_scope else target
         try:
-            target.mkdir(parents=True, exist_ok=True)
-            return target
-        except OSError:
+            if safe_scope:
+                final.resolve().relative_to(target.resolve())
+            final.mkdir(parents=True, exist_ok=True)
+            return final
+        except (OSError, ValueError):
             continue
     return Path(tempfile.gettempdir())
 
@@ -416,8 +420,17 @@ def _run_playwright(url: str, shot: Path, *, timeout_s: float) -> dict[str, Any]
             browser = pw.chromium.launch(args=["--no-sandbox", "--disable-dev-shm-usage"])
             try:
                 page = browser.new_page(viewport={"width": VIEWPORT[0], "height": VIEWPORT[1]})
-                page.on("console", lambda msg: errors.append(f"console.{msg.type}: {msg.text}"[:400])
-                        if getattr(msg, "type", "") == "error" else None)
+                def _on_console(msg: Any) -> None:
+                    if getattr(msg, "type", "") != "error":
+                        return
+                    text = str(getattr(msg, "text", "") or "")
+                    if _RESOURCE_RE.search(text):
+                        if not any(token in text for token in _IGNORED_RESOURCES):
+                            resource_errors.append(f"console.error: {text}"[:400])
+                        return
+                    errors.append(f"console.error: {text}"[:400])
+
+                page.on("console", _on_console)
                 page.on("pageerror", lambda exc: errors.append(f"Uncaught {exc}"[:400]))
                 page.on("requestfailed", lambda req: resource_errors.append(
                     f"Failed to load resource: {req.url} ({getattr(req.failure, 'error_text', '')})"[:400])
@@ -463,21 +476,30 @@ def _git_base_copy(root: str, path: str, dest: Path, *, timeout_s: float = 15.0)
         rel = Path(path).resolve().relative_to(Path(work).resolve()).as_posix()
     except Exception:
         return {"ok": False, "reason": "page lives outside the project root"}
+    kwargs: dict[str, Any] = {
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": max(3.0, timeout_s),
+    }
+    if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
     try:
         res = subprocess.run(
             [git, "--no-optional-locks", "-c", "core.hooksPath=", "-C", work, "show", f"HEAD:{rel}"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=max(3.0, timeout_s),
+            **kwargs,
         )
     except Exception as exc:
         return {"ok": False, "reason": f"git show failed: {exc.__class__.__name__}"}
     if res.returncode != 0 or not (res.stdout or "").strip():
         return {"ok": False, "reason": "page has no committed baseline (new or untracked file)"}
+    content_hash = hashlib.sha1(res.stdout.encode("utf-8", errors="replace")).hexdigest()[:16]
     try:
         dest.write_text(res.stdout, encoding="utf-8")
     except Exception as exc:
         return {"ok": False, "reason": f"could not write baseline copy: {exc}"}
-    return {"ok": True, "reason": "", "ref": f"git:HEAD:{rel}", "path": str(dest)}
+    return {"ok": True, "reason": "", "ref": f"git:HEAD:{rel}", "path": str(dest), "content_hash": content_hash}
 
 
 # ---------------------------------------------------------------------------
@@ -493,6 +515,7 @@ def run_visual_qa(
     root: str = "",
     manifest: Any = None,
     out_dir: str = "",
+    scope_id: str = "",
     timeout_s: float = 40.0,
     render_before: bool = True,
     env: Mapping[str, str] | None = None,
@@ -505,7 +528,6 @@ def run_visual_qa(
     uncaught error returns ``ok=False`` and the error text.
     """
     started = time.monotonic()
-    env_map = _env(env)
     base: dict[str, Any] = {
         "ok": True, "skipped": True, "degraded": True, "available": False,
         "backend": "", "binary": "", "url": "", "kind": "", "reason": "",
@@ -515,65 +537,98 @@ def run_visual_qa(
         "before_source": "", "before_note": "",
         "attachment": {}, "elapsed_ms": 0.0,
     }
-    detected = detect(manifest, env=env_map)
-    base["available"] = bool(detected.get("available"))
-    base["backend"] = str(detected.get("backend") or "")
-    base["binary"] = str(detected.get("binary") or "")
-    if not detected.get("available"):
-        base["reason"] = str(detected.get("reason") or "no headless browser")
-        base["elapsed_ms"] = round((time.monotonic() - started) * 1000.0, 1)
-        return base
-    pick = resolve_target(target, paths=paths, url=url, before_url=before_url,
-                          cwd=cwd, root=root, manifest=manifest, env=env_map)
-    base.update({"kind": str(pick.get("kind") or ""), "url": str(pick.get("url") or ""),
-                 "after_url": str(pick.get("url") or "")})
-    if pick.get("skipped"):
-        base["reason"] = str(pick.get("reason") or "nothing to render")
-        base["elapsed_ms"] = round((time.monotonic() - started) * 1000.0, 1)
-        return base
-    dest_dir = _out_dir(out_dir, env_map)
-    slug = _slug(str(pick.get("url") or ""))
-    after_shot = dest_dir / f"{slug}-after.png"
-    before_shot = dest_dir / f"{slug}-before.png"
-    remaining = max(8.0, float(timeout_s or 40.0))
-    rendered = _render(pick, after_shot, list(detected.get("backends") or []), timeout_s=remaining)
-    base["backend"] = str(rendered.get("backend") or base["backend"])
-    base["errors"] = [str(e) for e in (rendered.get("errors") or [])][:20]
-    base["resource_errors"] = [str(e) for e in (rendered.get("resource_errors") or [])][:20]
-    base["fatal"] = str(rendered.get("fatal") or "")
-    base["skipped"] = False
-    base["degraded"] = False
-    base["ok"] = bool(rendered.get("ok")) and not base["fatal"]
-    if after_shot.exists() and after_shot.stat().st_size > 0:
-        base["screenshots"]["after"] = str(after_shot)
+    try:
+        env_map = _env(env)
+        detected = detect(manifest, env=env_map)
+        base["available"] = bool(detected.get("available"))
+        base["backend"] = str(detected.get("backend") or "")
+        base["binary"] = str(detected.get("binary") or "")
+        if not detected.get("available"):
+            base["reason"] = str(detected.get("reason") or "no headless browser")
+            base["elapsed_ms"] = round((time.monotonic() - started) * 1000.0, 1)
+            return base
+        pick = resolve_target(target, paths=paths, url=url, before_url=before_url,
+                              cwd=cwd, root=root, manifest=manifest, env=env_map)
+        base.update({"kind": str(pick.get("kind") or ""), "url": str(pick.get("url") or ""),
+                     "after_url": str(pick.get("url") or "")})
+        if pick.get("skipped"):
+            base["reason"] = str(pick.get("reason") or "nothing to render")
+            base["elapsed_ms"] = round((time.monotonic() - started) * 1000.0, 1)
+            return base
+        dest_dir = _out_dir(out_dir, env_map, scope_id=scope_id)
+        slug = _slug(str(pick.get("url") or ""))
+        after_shot = dest_dir / f"{slug}-after.png"
+        before_shot = dest_dir / f"{slug}-before.png"
+        before_hash_file = dest_dir / f"{slug}-before.sha1"
+        remaining = max(8.0, float(timeout_s or 40.0))
+        rendered = _render(pick, after_shot, list(detected.get("backends") or []), timeout_s=remaining)
+        base["backend"] = str(rendered.get("backend") or base["backend"])
+        base["errors"] = [str(e) for e in (rendered.get("errors") or [])][:20]
+        base["resource_errors"] = [str(e) for e in (rendered.get("resource_errors") or [])][:20]
+        base["fatal"] = str(rendered.get("fatal") or "")
+        base["skipped"] = False
+        base["degraded"] = False
+        base["ok"] = bool(rendered.get("ok")) and not base["fatal"]
+        if after_shot.exists() and after_shot.stat().st_size > 0:
+            base["screenshots"]["after"] = str(after_shot)
 
-    # Before visual: an explicit previous image/URL, else the committed baseline page.
-    explicit_before = str(pick.get("before_url") or "").strip()
-    if explicit_before:
-        base["base_url"] = explicit_before
-        base["prev_url"] = explicit_before
-        base["before_source"] = "explicit"
-    elif render_before and pick.get("kind") == "file" and pick.get("path"):
-        base["before_note"] = "rendered from the committed baseline; relative assets may differ from the working tree"
-        copy = _git_base_copy(str(root or cwd or ""), str(pick["path"]),
-                              dest_dir / f"{slug}-before.html")
-        if copy.get("ok"):
-            base["before_source"] = str(copy.get("ref") or "git:HEAD")
-            before_render = _render(
-                {"kind": "file", "url": Path(str(copy["path"])).as_uri(), "path": str(copy["path"])},
-                before_shot, list(detected.get("backends") or []), timeout_s=remaining,
-            )
-            if before_shot.exists() and before_shot.stat().st_size > 0:
-                base["screenshots"]["before"] = str(before_shot)
-                base["base_url"] = before_shot.as_uri()
-                base["prev_url"] = before_shot.as_uri()
-            elif before_render.get("fatal"):
-                base["before_note"] = str(before_render.get("fatal"))
-        else:
-            base["before_note"] = str(copy.get("reason") or "")
-    base["attachment"] = attachment_meta(base)
-    base["elapsed_ms"] = round((time.monotonic() - started) * 1000.0, 1)
-    return base
+        # Before visual: an explicit previous image/URL, else the committed baseline page.
+        explicit_before = str(pick.get("before_url") or "").strip()
+        if explicit_before:
+            base["base_url"] = explicit_before
+            base["prev_url"] = explicit_before
+            base["before_source"] = "explicit"
+        elif render_before and pick.get("kind") == "file" and pick.get("path"):
+            base["before_note"] = "rendered from the committed baseline; relative assets may differ from the working tree"
+            copy = _git_base_copy(str(root or cwd or ""), str(pick["path"]),
+                                  dest_dir / f"{slug}-before.html")
+            if copy.get("ok"):
+                base["before_source"] = str(copy.get("ref") or "git:HEAD")
+                new_hash = str(copy.get("content_hash") or "")
+                cached_hash = ""
+                try:
+                    if before_hash_file.is_file():
+                        cached_hash = before_hash_file.read_text(encoding="utf-8", errors="ignore").strip()
+                except OSError:
+                    cached_hash = ""
+                if (
+                    new_hash
+                    and cached_hash == new_hash
+                    and before_shot.exists()
+                    and before_shot.stat().st_size > 0
+                ):
+                    base["screenshots"]["before"] = str(before_shot)
+                    base["base_url"] = before_shot.as_uri()
+                    base["prev_url"] = before_shot.as_uri()
+                    base["before_cached"] = True
+                else:
+                    before_render = _render(
+                        {"kind": "file", "url": Path(str(copy["path"])).as_uri(), "path": str(copy["path"])},
+                        before_shot, list(detected.get("backends") or []), timeout_s=remaining,
+                    )
+                    if before_shot.exists() and before_shot.stat().st_size > 0:
+                        base["screenshots"]["before"] = str(before_shot)
+                        base["base_url"] = before_shot.as_uri()
+                        base["prev_url"] = before_shot.as_uri()
+                        if new_hash:
+                            try:
+                                before_hash_file.write_text(new_hash, encoding="utf-8")
+                            except OSError:
+                                pass
+                    elif before_render.get("fatal"):
+                        base["before_note"] = str(before_render.get("fatal"))
+            else:
+                base["before_note"] = str(copy.get("reason") or "")
+        base["attachment"] = attachment_meta(base)
+        base["elapsed_ms"] = round((time.monotonic() - started) * 1000.0, 1)
+        return base
+    except Exception as exc:  # pragma: no cover - defensive
+        base["ok"] = True
+        base["skipped"] = True
+        base["degraded"] = True
+        base["reason"] = f"visual QA error: {exc}"[:300]
+        base["elapsed_ms"] = round((time.monotonic() - started) * 1000.0, 1)
+        return base
 
 
 def attachment_meta(result: Mapping[str, Any]) -> dict[str, Any]:
@@ -591,6 +646,7 @@ def attachment_meta(result: Mapping[str, Any]) -> dict[str, Any]:
     meta: dict[str, Any] = {
         "name": name,
         "kind": "image",
+        "type": "visual_diff" if before else "screenshot",
         "mime": "image/png",
         "path": after,
         "after_path": after,

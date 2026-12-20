@@ -63,7 +63,10 @@ _STRUCTURED_VERDICT_PROPS = {
 
 HIVE_SUBMIT = {
     "name": "hive_submit",
-    "description": "Finish a step in one call: outcome+summary (+inline artifacts/facts/checklist/handoff).",
+    "description": (
+        "Finish a step in one call: outcome+summary (builders: done/blocked; judges: pass/fail/needs_info/blocked). "
+        "Also accepts inline Loose-In keys: artifacts, facts, checklist_completed, handoff, files_changed, evidence_refs, partial, blocker."
+    ),
     "parameters": {
         "type": "object",
         "properties": {
@@ -88,7 +91,10 @@ HIVE_SUBMIT = {
 
 HIVE_POST = {
     "name": "hive_post",
-    "description": "Post a message/decision; @name wakes a teammate, @all broadcasts.",
+    "description": (
+        "Post a board message or decision; @name wakes a teammate, @all broadcasts, human escalates. "
+        "Use kind='need_decision' or decision=true for blockers; resolves closes a prior decision; grant_paths widens scope."
+    ),
     "parameters": {
         "type": "object",
         "properties": {
@@ -114,7 +120,10 @@ HIVE_POST = {
 
 HIVE_INBOX = {
     "name": "hive_inbox",
-    "description": "Read board messages and attachments since the last seen seq.",
+    "description": (
+        "Read board messages and attachments since the last seen seq. "
+        "Filter with channel, thread_id, kinds, from_member, pinned_only; set advance=false to peek without moving the cursor."
+    ),
     "parameters": {
         "type": "object",
         "properties": {
@@ -135,7 +144,10 @@ HIVE_INBOX = {
 
 HIVE_MEMORY = {
     "name": "hive_memory",
-    "description": "Query, record, verify, or retract shared blackboard facts.",
+    "description": (
+        "Query, record, verify, or retract shared blackboard facts across teammates. "
+        "Pass action='put' with key+value+kind, 'query' with query/namespace/since_id, 'verify' with fact_id+verdict, or 'retract' with fact_id+reason."
+    ),
     "parameters": {
         "type": "object",
         "properties": {
@@ -170,7 +182,10 @@ HIVE_MEMORY = {
 
 HIVE_ARTIFACT = {
     "name": "hive_artifact",
-    "description": "Publish, list, fetch, slice, or annotate versioned artifacts.",
+    "description": (
+        "Publish, list, fetch, slice, or annotate versioned artifacts (diffs, screenshots, visual_diff, reports, logs). "
+        "Use start_line/end_line for slice and artifact_id+severity+anchor+body for annotate."
+    ),
     "parameters": {
         "type": "object",
         "properties": {
@@ -224,7 +239,10 @@ _STEP_ITEM_SCHEMA = {"type": "object", "properties": _STEP_ITEM_PROPS, "required
 
 HIVE_TASK = {
     "name": "hive_task",
-    "description": "DAG view; claim/plan/split/reparent/skip/requeue; leases; checkpoint; request_helper (toolsmith/briefer/chore).",
+    "description": (
+        "DAG view and task control: claim/split/plan_steps/reparent/skip/requeue/cancel, leases (op=renew|release|transfer|history|wait_status|wait_cancel), checkpoint, adopt_winner, pause_step/resume_step. "
+        "Loose-In action='request_helper' accepts helper='toolsmith'|'briefer'|'chore', brief, paths, workstream, acceptance_cmd, evidence_cmd, objective, read_only."
+    ),
     "parameters": {
         "type": "object",
         "properties": {
@@ -269,7 +287,10 @@ HIVE_TASK = {
 
 HIVE_REVIEW = {
     "name": "hive_review",
-    "description": "Peer reviews: blinded voting, change requests, quorum convergence.",
+    "description": (
+        "Coordinate independent peer reviews with blinded voting, change requests, and quorum convergence. "
+        "Use action='open' with artifact_ref+reviewers+rubric+quorum_mode, 'critique' with severity+body, 'vote' with decision, then 'resolve' or 'status'."
+    ),
     "parameters": {
         "type": "object",
         "properties": {
@@ -295,7 +316,10 @@ HIVE_REVIEW = {
 
 HIVE_SCOPE = {
     "name": "hive_scope",
-    "description": "Launch/manage swarms: launch(goal, wait=True) runs maker->verifier to receipt; resume waits; close wraps up.",
+    "description": (
+        "Launch and manage swarms: launch(goal) opens a scope and runs maker->verifier to receipt; resume waits; close/reopen/cancel/retire/resize/integrate manage lifecycle. "
+        "Loose-In kwargs honored by handler: reason, summary, topology, needs_coordinator, coordinator_opt_in, profile, domain_pack, cwd, project_root, max_members, max_cost_usd, max_epochs, campaign_id, target_metric, backlog_items, approval_id, decision, pin_budget_chars, force_new."
+    ),
     "parameters": {
         "type": "object",
         "properties": {
@@ -358,7 +382,10 @@ _WORKER_ITEM_PROPS = {
 
 HIVE_SPAWN = {
     "name": "hive_spawn",
-    "description": "Add a persistent @name teammate (or batch via workers).",
+    "description": (
+        "Add a persistent @name teammate with role, brief, and disjoint owned paths (or batch-spawn via workers=[...]). "
+        "Optional isolation='auto'|'worktree'|'shared_claims', depends_on, acceptance_cmd, model_tier, race_group, fresh."
+    ),
     "parameters": {
         "type": "object",
         "properties": {
@@ -544,7 +571,7 @@ PUSH_ONLY_EXCLUDED_TOOLS: tuple[str, ...] = (
     "hive_review",
 )
 
-#: Judge projection: a verifier sees only ``hive_submit`` â€” ``hive_submit(verdict=...)``
+#: Judge projection: a verifier sees only ``hive_submit`` — ``hive_submit(outcome=...)``
 #: already posts the verdict card automatically, so no inbox/post narration is needed.
 JUDGE_PROJECTED_TOOLS: tuple[str, ...] = ("hive_submit",)
 

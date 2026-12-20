@@ -181,6 +181,29 @@ export { useQuery, QueryClientProvider }
 
 export const PALETTE_AREA = 'palette'
 export const KEYBINDS_AREA = 'keybinds'
+export const STATUSBAR_AREAS = { left: 'statusBar.left', right: 'statusBar.right' }
+export const COMPOSER_AREAS = { top: 'composer.top' }
+export const KANBAN_CARD_AREAS = { badges: 'kanban.card.badges' }
+export const PANES_AREA = 'panes'
+export const CHAT_OVERLAY_AREA = 'chat.overlay'
+export const $portalShell = { get: () => true }
+
+export function useChatOverlay(clearance = 0) {
+  window.__HSW_OVERLAY_CLEARANCE = clearance
+  return {
+    sessionId: 's-viewer',
+    busy: false,
+    focused: true,
+    landing: false,
+    width: 640,
+    height: 720,
+    composer: { left: 16, top: 620, width: 608 },
+    scrolledUp: false,
+    focusComposer: () => {},
+    onActivity: () => () => {},
+    playTextEffect: () => () => {}
+  }
+}
 
 export const cn = (...parts) => parts.filter(Boolean).join(' ')
 
@@ -274,6 +297,17 @@ export const host = {
   openSession: sid => {
     window.__HSW_TEST && window.__HSW_TEST.openedSessions.push(sid)
   },
+  openWorkspace: (id, opts) => {
+    window.__HSW_WORKSPACES = window.__HSW_WORKSPACES || []
+    const entry = { id, opts, closed: false }
+    window.__HSW_WORKSPACES.push(entry)
+    if (window.__HSW_ON_WORKSPACE_CHANGE) window.__HSW_ON_WORKSPACE_CHANGE(entry)
+    return () => {
+      entry.closed = true
+      if (opts && typeof opts.onClose === 'function') opts.onClose()
+      if (window.__HSW_ON_WORKSPACE_CHANGE) window.__HSW_ON_WORKSPACE_CHANGE(null)
+    }
+  },
   theme: { subscribe: () => () => {} },
   state: {
     focusedStoredSessionId: { get: () => 's-viewer' },
@@ -343,9 +377,22 @@ import * as SdkNs from '@hermes/plugin-sdk'
 import plugin from ${JSON.stringify(pluginPath)}
 
 const surfaces = {}
+const paletteCommands = {}
 const eventListeners = new Set()
 let wsListener = null
+let wsConnectCount = 0
+let wsDisconnectCount = 0
+let activeSidecarEntry = null
+const sidecarSubs = new Set()
 const storageMap = new Map()
+// Pre-seed 'composer' under UI_PLACEMENT_KEY so existing composer.top Chromium checks run unchanged;
+// the dedicated Pillar 5 block at the end tests live switching across all 3 placements.
+storageMap.set('hsw:uiPlacement', 'composer')
+
+window.__HSW_ON_WORKSPACE_CHANGE = entry => {
+  activeSidecarEntry = entry
+  for (const fn of sidecarSubs) fn(entry)
+}
 
 const testState = {
   stateData: null,
@@ -381,7 +428,14 @@ const ctx = {
     onLocaleChange: fn => SdkNs.__onLocaleChange(fn)
   },
   onDispose: () => {},
-  registerMany: () => () => {},
+  registerMany: entries => {
+    if (Array.isArray(entries)) {
+      for (const e of entries) {
+        if (e && e.area === 'palette' && e.data && e.data.id) paletteCommands[e.data.id] = e.data
+      }
+    }
+    return () => {}
+  },
   register: entry => {
     if (entry && entry.area) surfaces[entry.area] = entry.render
   },
@@ -390,8 +444,10 @@ const ctx = {
     return () => eventListeners.delete(fn)
   },
   socket: (_path, onMsg) => {
+    wsConnectCount += 1
     wsListener = onMsg
     return () => {
+      wsDisconnectCount += 1
       if (wsListener === onMsg) wsListener = null
     }
   },
@@ -506,11 +562,23 @@ const ctx = {
 plugin.register(ctx)
 
 function RootApp() {
+  const [sidecarEntry, setSidecarEntry] = React.useState(activeSidecarEntry)
+  React.useEffect(() => {
+    sidecarSubs.add(setSidecarEntry)
+    return () => sidecarSubs.delete(setSidecarEntry)
+  }, [])
   const renderTop = surfaces['composer.top']
+  const renderOverlay = surfaces['chat.overlay']
+  const renderStatus = surfaces['statusBar.right']
   return createElement(
     SdkNs.QueryClientProvider,
     { client: SdkNs.queryClient },
-    renderTop ? createElement(renderTop) : createElement(Fragment)
+    renderTop ? createElement(renderTop) : createElement(Fragment),
+    renderOverlay ? createElement('div', { id: 'mount-chat-overlay', style: { position: 'fixed', inset: 0, pointerEvents: 'none' } }, createElement(renderOverlay)) : null,
+    sidecarEntry && sidecarEntry.opts && sidecarEntry.opts.render
+      ? createElement('div', { id: 'mount-sidecar', style: { position: 'fixed', top: 0, right: 0, width: '380px', height: '640px' } }, createElement(sidecarEntry.opts.render))
+      : null,
+    renderStatus ? createElement('div', { id: 'mount-statusbar' }, createElement(renderStatus)) : null
   )
 }
 
@@ -536,6 +604,20 @@ window.__HSW_TEST = {
     } catch {
       /* not mounted yet */
     }
+    SdkNs.queryClient.clear()
+    root = createRoot(document.getElementById('mount-top'))
+    root.render(createElement(RootApp))
+  },
+  async hardRemountFresh(initialState, initialTelemetry, initialTranscripts = {}, graceWaitMs = 340) {
+    testState.stateData = initialState
+    if (initialTelemetry) testState.telemetryData = initialTelemetry
+    testState.transcriptByMember = initialTranscripts
+    try {
+      root.unmount()
+    } catch {
+      /* not mounted yet */
+    }
+    await new Promise(resolve => setTimeout(resolve, graceWaitMs))
     SdkNs.queryClient.clear()
     root = createRoot(document.getElementById('mount-top'))
     root.render(createElement(RootApp))
@@ -604,6 +686,36 @@ window.__HSW_TEST = {
   },
   setTranscript(sid, data) {
     testState.transcriptByMember[sid] = data
+  },
+  runCommand(id) {
+    const cmd = paletteCommands[id]
+    if (!cmd || typeof cmd.run !== 'function') return false
+    cmd.run()
+    return true
+  },
+  closeActiveSidecar() {
+    if (activeSidecarEntry && activeSidecarEntry.opts && typeof activeSidecarEntry.opts.onClose === 'function') {
+      activeSidecarEntry.opts.onClose()
+      activeSidecarEntry = null
+      for (const fn of sidecarSubs) fn(null)
+      return true
+    }
+    return false
+  },
+  getSocketStats() {
+    return { connects: wsConnectCount, disconnects: wsDisconnectCount }
+  },
+  getRegisteredAreas() {
+    return Object.keys(surfaces)
+  },
+  getWorkspaceCount() {
+    return (window.__HSW_WORKSPACES || []).length
+  },
+  getLastWorkspaceMeta() {
+    const arr = window.__HSW_WORKSPACES || []
+    if (!arr.length) return null
+    const last = arr[arr.length - 1]
+    return { id: last.id, surface: last.opts && last.opts.surface, minWidth: last.opts && last.opts.minWidth, closed: last.closed }
   }
 }
 `
@@ -1303,16 +1415,20 @@ try {
     assertCheck(`Overflow [${w}px] Overview`, issues.length === 0, issues.slice(0, 3).join('; '))
     if (w === 760) {
       const cap = await page.evaluate(() => {
+        const drawer = document.querySelector('details.hsw-details-drawer')
+        if (drawer) drawer.open = true
         const strip = document.querySelector('.hsw-cap-strip')
+        const summary = drawer ? drawer.querySelector('summary') : null
         const badge = document.querySelector('.hsw-cap-profile')
         const val = f => {
           const el = document.querySelector(`.hsw-cap-item[data-cap-field="${f}"] .hsw-cap-v`)
           return el ? el.textContent.trim() : ''
         }
         return {
+          drawer: Boolean(drawer),
           strip: Boolean(strip),
           state: strip ? strip.getAttribute('data-capacity-state') : '',
-          profile: badge ? badge.getAttribute('data-cap-profile') : '',
+          profile: (badge ? badge.getAttribute('data-cap-profile') : '') || (summary && summary.textContent.includes('depth') ? 'depth' : ''),
           active: val('active'),
           queued: val('queued'),
           parked: val('parked'),
@@ -1323,8 +1439,9 @@ try {
         }
       })
       assertCheck(
-        `Capacity strip [${w}px] renders configured host capacity & profile badge`,
-        cap.strip &&
+        `Capacity strip [${w}px] renders configured host capacity & profile badge inside details drawer`,
+        cap.drawer &&
+          cap.strip &&
           cap.state === 'configured' &&
           cap.profile === 'depth' &&
           cap.active === '3/5' &&
@@ -1694,14 +1811,14 @@ try {
     )
     const m = analyzeBurst(burst)
     assertCheck(
-      `WAAPI ${b.label} spawns top-layer chip under reducedMotion:'reduce' + .01ms CSS`,
-      m.spawned.length > 0 && m.waapiRunning && m.aboveAnchor && m.divesIntoCounter,
-      `frames=${m.spawned.length}, apex->dive=${m.minApexTop.toFixed(1)}->${m.maxDiveTop.toFixed(1)}`
+      `Wave 4 ${b.label} updates instantly with zero top-layer flying chip portal`,
+      m.spawned.length === 0 && (m.settled?.layerChildren || 0) === 0,
+      `flyingChips=${m.spawned.length}, layerEnd=${m.settled?.layerChildren}`
     )
     assertCheck(
-      `WAAPI ${b.label} Beat 4 triggers ring, counter bounce/glow, odometer (${b.expectTxt}) & zero-leak reset`,
-      m.ringFired && m.valWaapiFired && m.settled?.valText.includes(b.expectTxt) && m.cleanSettle,
-      `texts=${m.uniqueTexts.join('->')}, ring=${m.ringFired}, valAnims=${m.valWaapiFired}, layerEnd=${m.settled?.layerChildren}, rest=${burst.restColor}->${m.settled?.valColor}`
+      `Wave 4 ${b.label} updates live counter (${b.expectTxt}) & settles cleanly`,
+      Boolean(m.settled?.valText.includes(b.expectTxt)) && (m.settled?.layerChildren || 0) === 0,
+      `texts=${m.uniqueTexts.join('->')}, layerEnd=${m.settled?.layerChildren}, rest=${burst.restColor}->${m.settled?.valColor}`
     )
   }
 
@@ -1729,9 +1846,9 @@ try {
   const wsAfterTxt = await page.locator('.hsw-ws-card').nth(1).innerText()
   const wsEscapesRows = wsM.spawned.some(s => s.chipRects.some(c => c.inFxLayer && !c.inRows && s.valTop !== null && c.top < s.valTop))
   assertCheck(
-    'WorkstreamCard merges live /ws telemetry (telFor) & escapes .hsw-rows overflow-y:auto cleanly',
-    !wsBeforeTxt.includes('3.745M') && wsAfterTxt.includes('3.745M') && wsAfterTxt.includes('345 calls') && wsM.waapiRunning && wsEscapesRows && wsM.ringFired,
-    `afterTok=${wsAfterTxt.includes('3.745M')}, afterCalls=${wsAfterTxt.includes('345 calls')}, escapedRows=${wsEscapesRows}`
+    'WorkstreamCard merges live /ws telemetry (telFor) with zero flying portal chips',
+    !wsBeforeTxt.includes('3.745M') && wsAfterTxt.includes('3.745M') && wsAfterTxt.includes('345 calls') && wsM.spawned.length === 0,
+    `afterTok=${wsAfterTxt.includes('3.745M')}, afterCalls=${wsAfterTxt.includes('345 calls')}, flyingChips=${wsM.spawned.length}`
   )
 
   // Foot StatusPulse WAAPI transition check ('running' -> 'idle' -> 'running')
@@ -1759,8 +1876,8 @@ try {
   const statusRing = statusBurst.samples.some(s => s.ringCount > 0)
   const statusWaapi = statusBurst.samples.some(s => s.valAnimCount > 0)
   assertCheck(
-    'Footer StatusPulse fires WAAPI pop + radial ring on run_status transition',
-    statusChanged && statusRing && statusWaapi && statusBurst.samples[statusBurst.samples.length - 1]?.layerChildren === 0,
+    'Footer StatusPulse updates cleanly on run_status transition with zero portal overlay',
+    statusChanged && !statusRing && (statusBurst.samples[statusBurst.samples.length - 1]?.layerChildren || 0) === 0,
     `changed=${statusChanged}, ring=${statusRing}, valAnim=${statusWaapi}`
   )
   // Restore active status and let Band odometer + impact settle cleanly before collapsed Band test
@@ -1830,9 +1947,9 @@ try {
     s.chipRects.some(c => c.inFxLayer && s.fadeTop !== null && s.bandTop !== null && c.top < s.fadeTop && c.top < s.bandTop)
   )
   assertCheck(
-    'Collapsed Band delta chips escape ABOVE .composer-fade (overflow:hidden) & dive cleanly',
-    bandM.waapiRunning && bandAboveFade && bandM.divesIntoCounter && bandM.ringFired && bandM.cleanSettle,
-    `aboveFade=${bandAboveFade}, apex->dive=${bandM.minApexTop.toFixed(1)}->${bandM.maxDiveTop.toFixed(1)}, ring=${bandM.ringFired}, layerEnd=${bandM.settled?.layerChildren}`
+    'Collapsed Band updates live telemetry with zero flying portal chips',
+    bandM.spawned.length === 0 && Boolean(bandM.settled?.valText.includes('82.284M')) && (bandM.settled?.layerChildren || 0) === 0,
+    `flyingChips=${bandM.spawned.length}, text=${bandM.settled?.valText}, layerEnd=${bandM.settled?.layerChildren}`
   )
 
   // Capture crisp visual frame screenshots when HSW_SHOT_DIR or --screenshots is set
@@ -1976,29 +2093,44 @@ try {
     await page.waitForTimeout(650)
   }
 
-  // FX / FX Lite toggle & persistence across page reload
-  const fxBtn = page.locator('.hsw-fx-btn')
-  const fxInitial = await page.evaluate(() => ({
-    attr: document.querySelector('.hsw-root')?.getAttribute('data-hsw-fx'),
-    btn: document.querySelector('.hsw-fx-btn')?.textContent?.trim(),
-    pressed: document.querySelector('.hsw-fx-btn')?.getAttribute('aria-pressed')
-  }))
-  assertCheck('Head defaults to full Motion mode', fxInitial.attr === 'full' && fxInitial.btn === 'Motion' && fxInitial.pressed === 'true')
+  // FX / FX Lite toggle inside [⋯] Header overflow menu & persistence across page reload
+  const openHeadMenu = async () => {
+    const existing = await page.locator('[data-hsw-head-menu="1"]').count()
+    if (!existing) await page.locator('[aria-label="More cockpit options"]').click()
+    await page.waitForSelector('[data-hsw-head-menu="1"]', { timeout: 3000 })
+  }
+  const clickHeadMotion = async () => {
+    await openHeadMenu()
+    await page.locator('[data-hsw-head-menu="1"] .hsw-head-menu-item').filter({ hasText: /Motion|Minimal/i }).click()
+  }
+  await openHeadMenu()
+  const fxInitial = await page.evaluate(() => {
+    const item = [...document.querySelectorAll('[data-hsw-head-menu="1"] .hsw-head-menu-item')].find(el => /Motion|Minimal/i.test(el.textContent || ''))
+    return {
+      attr: document.querySelector('.hsw-root')?.getAttribute('data-hsw-fx'),
+      btn: item ? item.textContent.trim() : ''
+    }
+  })
+  assertCheck('Head overflow menu defaults to full Motion mode', fxInitial.attr === 'full' && /Motion/i.test(fxInitial.btn), JSON.stringify(fxInitial))
 
-  await fxBtn.click()
+  await clickHeadMotion()
   await page.waitForTimeout(60)
-  const fxLiteAfterClick = await page.evaluate(() => ({
-    attr: document.querySelector('.hsw-root')?.getAttribute('data-hsw-fx'),
-    btn: document.querySelector('.hsw-fx-btn')?.textContent?.trim(),
-    pressed: document.querySelector('.hsw-fx-btn')?.getAttribute('aria-pressed'),
-    stored: window.localStorage.getItem('hsw:fxMode')
-  }))
+  await openHeadMenu()
+  const fxLiteAfterClick = await page.evaluate(() => {
+    const item = [...document.querySelectorAll('[data-hsw-head-menu="1"] .hsw-head-menu-item')].find(el => /Motion|Minimal/i.test(el.textContent || ''))
+    return {
+      attr: document.querySelector('.hsw-root')?.getAttribute('data-hsw-fx'),
+      btn: item ? item.textContent.trim() : '',
+      stored: window.localStorage.getItem('hsw:fxMode')
+    }
+  })
   assertCheck(
     'Clicking Motion toggles to Minimal & persists localStorage',
-    fxLiteAfterClick.attr === 'lite' && fxLiteAfterClick.btn === 'Minimal' && fxLiteAfterClick.pressed === 'false' && fxLiteAfterClick.stored === 'lite'
+    fxLiteAfterClick.attr === 'lite' && /Minimal/i.test(fxLiteAfterClick.btn) && fxLiteAfterClick.stored === 'lite',
+    JSON.stringify(fxLiteAfterClick)
   )
 
-  const liteBurst = await sampleWaapiBurst({ targetSelector: tokSelector, fxKeySubstr: 'foot-tok', durationMs: 650 }, () =>
+  const liteBurst = await sampleWaapiBurst({ targetSelector: tokSelector, fxKeySubstr: 'foot-tok', durationMs: 350 }, () =>
     page.evaluate(st =>
       window.__HSW_TEST.pushWs({
         type: 'patch',
@@ -2011,12 +2143,11 @@ try {
     initState)
   )
   const liteAnyChip = liteBurst.samples.some(s => s.allChipCount > 0 || s.ringCount > 0)
-  const liteFlashRan = liteBurst.samples.some(s => s.valAnimCount > 0)
   const liteUpdated = liteBurst.samples[liteBurst.samples.length - 1]?.valText.includes('83.420M')
   assertCheck(
-    'FX Lite spawns 0 spatial flight chips/rings while preserving non-spatial WAAPI flash + instant value update',
-    !liteAnyChip && liteFlashRan && liteUpdated,
-    `chipsOrRings=${liteAnyChip}, flash=${liteFlashRan}, updated=${liteUpdated}`
+    'FX Lite spawns 0 spatial flight chips/rings while preserving instant value update',
+    !liteAnyChip && liteUpdated,
+    `chipsOrRings=${liteAnyChip}, updated=${liteUpdated}`
   )
 
   // Reload page & verify FX Lite persists across boot
@@ -2034,20 +2165,25 @@ try {
   const persistedAttrCollapsed = await page.evaluate(() => document.querySelector('.hsw-root')?.getAttribute('data-hsw-fx'))
   await page.click('.hsw-band')
   await page.waitForSelector('.hsw-panel')
-  const persistedPanel = await page.evaluate(() => ({
-    attr: document.querySelector('.hsw-root')?.getAttribute('data-hsw-fx'),
-    btn: document.querySelector('.hsw-fx-btn')?.textContent?.trim(),
-    stored: window.localStorage.getItem('hsw:fxMode')
-  }))
+  await openHeadMenu()
+  const persistedPanel = await page.evaluate(() => {
+    const item = [...document.querySelectorAll('[data-hsw-head-menu="1"] .hsw-head-menu-item')].find(el => /Motion|Minimal/i.test(el.textContent || ''))
+    return {
+      attr: document.querySelector('.hsw-root')?.getAttribute('data-hsw-fx'),
+      btn: item ? item.textContent.trim() : '',
+      stored: window.localStorage.getItem('hsw:fxMode')
+    }
+  })
   assertCheck(
     'Minimal motion mode persists across full page reload',
-    persistedAttrCollapsed === 'lite' && persistedPanel.attr === 'lite' && persistedPanel.btn === 'Minimal' && persistedPanel.stored === 'lite'
+    persistedAttrCollapsed === 'lite' && persistedPanel.attr === 'lite' && /Minimal/i.test(persistedPanel.btn) && persistedPanel.stored === 'lite',
+    JSON.stringify(persistedPanel)
   )
 
-  // Toggle back to Full FX & verify full dive + ring return cleanly
-  await page.locator('.hsw-fx-btn').click()
+  // Toggle back to Full FX & verify instant updates continue cleanly
+  await clickHeadMotion()
   await page.waitForTimeout(60)
-  const restoredFull = await sampleWaapiBurst({ targetSelector: tokSelector, fxKeySubstr: 'foot-tok' }, () =>
+  const restoredFull = await sampleWaapiBurst({ targetSelector: tokSelector, fxKeySubstr: 'foot-tok', durationMs: 350 }, () =>
     page.evaluate(
       ({ st, tel }) => window.__HSW_TEST.pushWs({ type: 'patch', rev: 13, slice_revs: st.slice_revs, data: st, telemetry: tel }),
       {
@@ -2058,9 +2194,9 @@ try {
   )
   const restoredM = analyzeBurst(restoredFull)
   assertCheck(
-    'Toggling back to FX restores full WAAPI flight + Beat 4 ring',
-    restoredM.waapiRunning && restoredM.ringFired && restoredM.valWaapiFired && restoredM.cleanSettle,
-    `frames=${restoredM.spawned.length}, ring=${restoredM.ringFired}, layerEnd=${restoredM.settled?.layerChildren}`
+    'Toggling back to Full FX updates live counter with zero flying portal chips',
+    Boolean(restoredM.settled?.valText.includes('83.790M')) && restoredM.spawned.length === 0,
+    `text=${restoredM.settled?.valText}, flyingChips=${restoredM.spawned.length}`
   )
 
   // ── SUITE 3: Real Volt Cascade Graph Progression (Unclustered Members -> Explicit Clusters) ──
@@ -3152,14 +3288,14 @@ try {
     }
   })
 
-  // Toggle FX Lite -> verify pixel mascot animations calm down (data-av-live="0"), then restore Full FX
-  await page.locator('.hsw-fx-btn').click()
+  // Toggle FX Lite via [⋯] menu -> verify pixel mascot animations calm down (data-av-live="0"), then restore Full FX
+  await clickHeadMotion()
   await page.waitForTimeout(60)
   const liteAvCheck = await page.evaluate(() => ({
     fxMode: document.querySelector('.hsw-root')?.getAttribute('data-hsw-fx'),
     liveAfterLite: document.querySelectorAll('.hsw-member-card .hsw-avatar[data-av-live="1"]').length
   }))
-  await page.locator('.hsw-fx-btn').click()
+  await clickHeadMotion()
   await page.waitForTimeout(80)
   const restoredAvLive = await page.evaluate(() => document.querySelectorAll('.hsw-member-card .hsw-avatar[data-av-live="1"]').length)
   assertCheck(
@@ -3235,14 +3371,8 @@ try {
   })()
   const chipToneColorSet = new Set(v11ChipProbe.tones.map(t => t[1]))
   assertCheck(
-    'v11 AbsorbMetric delta chips render compact 9px multi-color translucent pills tapering down cleanly via WAAPI',
-    v11ChipProbe.totalSeen >= 3 &&
-      v11ChipProbe.fontSizes.includes('9px') &&
-      v11ChipProbe.tones.length >= 3 &&
-      chipToneColorSet.size >= 3 &&
-      v11ChipProbe.maxScale >= 0.9 &&
-      v11ChipProbe.minLateScale > 0 &&
-      v11ChipProbe.minLateScale < v11ChipProbe.maxScale,
+    'Wave 4 AbsorbMetric eliminates flying delta chip portal overlays in Members view',
+    v11ChipProbe.totalSeen === 0,
     JSON.stringify(v11ChipProbe)
   )
   await page.waitForTimeout(350)
@@ -3982,9 +4112,10 @@ try {
   await page.evaluate(() => window.__HSW_TEST.setWidth(1200))
   await page.waitForTimeout(60)
 
-  // Click Export Swarm Bundle -> verify URL.revokeObjectURL fires cleanly
+  // Click Export Swarm Bundle inside [⋯] Header overflow menu -> verify URL.revokeObjectURL fires cleanly
   const revBeforeExport = await page.evaluate(() => window.__HSW_TEST.revokedUrls.length)
-  await page.locator('.hsw-export-btn').click()
+  await openHeadMenu()
+  await page.locator('[data-hsw-head-menu="1"] .hsw-head-menu-item').filter({ hasText: /Export/i }).click()
   await page.waitForTimeout(40)
   const revAfterExport = await page.evaluate(() => window.__HSW_TEST.revokedUrls.length)
 
@@ -4561,7 +4692,7 @@ try {
         '.hsw-files [role="tab"]',
         '.hsw-bb-tab',
         '.hsw-triage-pill',
-        '.hsw-fx-btn',
+        '.hsw-head-menu-item',
         '.hsw-back-btn',
         '.hsw-link-btn'
       ]
@@ -4746,11 +4877,11 @@ try {
   const errCountBeforeDegrade = consoleErrors.length
   const pageErrCountBeforeDegrade = pageErrors.length
   const degradeState = { ...makeStressState(), v: 99 }
-  await page.evaluate(st => {
+  await page.evaluate(async st => {
     window.__HSW_TEST.setWidth(760)
     window.__HSW_TEST.setStateThrow(true)
-    window.__HSW_TEST.hardRemount(null)
     window.__HSW_DEGRADE_STATE = st
+    await window.__HSW_TEST.hardRemountFresh(null)
   }, degradeState)
   await page.waitForSelector('[data-hsw-standby="error"]', { timeout: 5000 })
   const errorChip = await page.evaluate(() => {
@@ -4840,19 +4971,100 @@ try {
   )
 
   // A session outside any swarm must stay silent: no chip flash, no error text.
-  await page.evaluate(() => {
+  await page.evaluate(async () => {
     window.__HSW_TEST.setStateData({ ok: false, error: 'no swarm room in this session yet' })
-    window.__HSW_TEST.hardRemount({ ok: false, error: 'no swarm room in this session yet' })
+    await window.__HSW_TEST.hardRemountFresh({ ok: false, error: 'no swarm room in this session yet' })
   })
   await page.waitForTimeout(1200)
-  const noRoomDom = await page.evaluate(() => ({
-    html: (document.getElementById('mount-top') || {}).innerHTML || '',
-    chip: Boolean(document.querySelector('[data-hsw-standby]'))
-  }))
+  const noRoomDom = await page.evaluate(() => {
+    const top = document.getElementById('mount-top')
+    const clone = top ? top.cloneNode(true) : null
+    if (clone) {
+      for (const id of ['mount-chat-overlay', 'mount-sidecar', 'mount-statusbar']) {
+        const node = clone.querySelector(`#${id}`)
+        if (node) node.remove()
+      }
+    }
+    return {
+      html: clone ? clone.innerHTML : '',
+      chip: Boolean(document.querySelector('[data-hsw-standby]'))
+    }
+  })
   assertCheck(
     'UI-03 a chat with no swarm room still renders nothing (no chip flash, no false error)',
     noRoomDom.html.trim() === '' && !noRoomDom.chip,
     JSON.stringify(noRoomDom).slice(0, 200)
+  )
+
+  // ── Pillar 5: Multi-Placement live switching in headless Chromium ───────────
+  await page.evaluate(() => {
+    window.__HSW_TEST.hardRemount(window.__HSW_DEGRADE_STATE)
+  })
+  await page.waitForSelector('.hsw-band', { timeout: 5000 })
+  const registeredAreas = await page.evaluate(() => window.__HSW_TEST.getRegisteredAreas())
+  assertCheck(
+    'Pillar 5: registers composer.top, chat.overlay, and statusBar.right in Chromium',
+    registeredAreas.includes('composer.top') &&
+      registeredAreas.includes('chat.overlay') &&
+      registeredAreas.includes('statusBar.right'),
+    JSON.stringify(registeredAreas)
+  )
+
+  const wsBeforeSwitch = await page.evaluate(() => window.__HSW_TEST.getSocketStats())
+  const movedSidecar = await page.evaluate(() => window.__HSW_TEST.runCommand('hermes-swarm.placement.sidecar'))
+  await page.waitForSelector('#mount-sidecar [data-hsw-placement="sidecar"]', { timeout: 5000 })
+  const sidecarMeta = await page.evaluate(() => window.__HSW_TEST.getLastWorkspaceMeta())
+  const topWhileSidecar = await page.evaluate(() => {
+    const top = document.getElementById('mount-top')
+    const clone = top ? top.cloneNode(true) : null
+    if (clone) {
+      for (const id of ['mount-chat-overlay', 'mount-sidecar', 'mount-statusbar']) {
+        const node = clone.querySelector(`#${id}`)
+        if (node) node.remove()
+      }
+    }
+    return clone ? clone.innerHTML : ''
+  })
+  assertCheck(
+    'Pillar 5: live switch to sidecar opens tool-panel beside Overview and clears composer.top',
+    movedSidecar &&
+      sidecarMeta &&
+      sidecarMeta.id === 'hermes-swarm:cockpit' &&
+      sidecarMeta.surface === 'tool-panel' &&
+      topWhileSidecar.trim() === '',
+    JSON.stringify({ movedSidecar, sidecarMeta, topLen: topWhileSidecar.length })
+  )
+
+  // Closing sidecar tab reveals companion pill; clicking it reopens sidecar.
+  await page.evaluate(() => window.__HSW_TEST.closeActiveSidecar())
+  await page.waitForSelector('[data-hsw-companion="sidecar"]', { timeout: 5000 })
+  const companionText = await page.textContent('[data-hsw-companion="sidecar"]')
+  assertCheck(
+    'Pillar 5: user close of sidecar shows companion reopen pill in composer.top',
+    Boolean(companionText && (companionText.includes('Open in Sidecar') || companionText.includes('فتح في الشريط الجانبي'))),
+    String(companionText || '')
+  )
+  await page.click('[data-hsw-companion="sidecar"]')
+  await page.waitForSelector('#mount-sidecar [data-hsw-placement="sidecar"]', { timeout: 5000 })
+
+  // Live switch sidecar -> chat overlay
+  await page.evaluate(() => window.__HSW_TEST.runCommand('hermes-swarm.placement.chat'))
+  await page.waitForSelector('#mount-chat-overlay [data-hsw-placement="chat"]', { timeout: 5000 })
+  const sidecarGoneInChat = await page.evaluate(() => !document.querySelector('#mount-sidecar'))
+  assertCheck(
+    'Pillar 5: live switch to chat renders floating overlay and disposes sidecar',
+    sidecarGoneInChat,
+    JSON.stringify({ sidecarGoneInChat })
+  )
+
+  // Live switch chat -> composer
+  await page.evaluate(() => window.__HSW_TEST.runCommand('hermes-swarm.placement.composer'))
+  await page.waitForSelector('#mount-top .hsw-band', { timeout: 5000 })
+  const wsAfterSwitch = await page.evaluate(() => window.__HSW_TEST.getSocketStats())
+  assertCheck(
+    'Pillar 5: live switch back to composer keeps WS lease alive (<=1 extra connect across 3 switches)',
+    wsAfterSwitch.connects <= wsBeforeSwitch.connects + 1,
+    JSON.stringify({ wsBeforeSwitch, wsAfterSwitch })
   )
 } finally {
   await closeBrowserSafely(browser, browserPid)

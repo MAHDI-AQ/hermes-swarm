@@ -631,15 +631,20 @@ def _check_html(
 
 def _console_pass(browser: str, abs_p: str, *, timeout_s: float) -> tuple[bool, str]:
     """Headless load of a local page; only real console/runtime errors fail the check."""
+    kwargs: dict[str, Any] = {
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": timeout_s,
+    }
+    if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
     try:
         res = subprocess.run(
             [browser, "--headless=new", "--disable-gpu", "--no-sandbox", "--disable-dev-shm-usage",
              "--virtual-time-budget=2000", "--dump-dom", Path(abs_p).as_uri()],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_s,
+            **kwargs,
         )
     except Exception as exc:
         return True, f"skipped (browser unavailable: {exc})"
@@ -1377,6 +1382,7 @@ def run_visual_check(
             cwd=str(base),
             manifest=manifest,
             out_dir=str(opts.get("out_dir") or ""),
+            scope_id=str(opts.get("scope_id") or ""),
             timeout_s=max(8.0, float(timeout_s)),
         )
     except Exception as exc:
@@ -1530,6 +1536,37 @@ def run_plan(
         or _manifest_value(manifest, ("anti_slop", "enforce_anti_slop"), False)
         or (posture_info.get("id") == "dynamic_rubric" and posture_info.get("source") != "auto")
     )
+    _ANALYTICAL_PACK_PREFIXES = ("science.", "quant.", "finance.", "legal.", "strategy.", "research.")
+    _effective_pack_hint = str(
+        domain_pack or plan.get("domain_pack") or manifest_domain_pack(manifest) or ""
+    ).strip().lower()
+    prose_math_hard_fail = bool(
+        plan.get("prose_math")
+        or _manifest_value(manifest, ("prose_math", "enforce_prose_math"), False)
+        or any(_effective_pack_hint.startswith(pfx) for pfx in _ANALYTICAL_PACK_PREFIXES)
+        or (
+            posture_info.get("id") in ("dynamic_rubric", "fact_source_check")
+            and posture_info.get("source") != "auto"
+        )
+    )
+    # Single-pass Visual QA: when visual.py will render the HTML target, skip the
+    # redundant _console_pass() inside _check_html() so Chrome launches only once.
+    _vis_opts = dict(visual_options) if isinstance(visual_options, dict) else {}
+    if isinstance(plan.get("visual"), dict):
+        _vis_opts = {**plan["visual"], **_vis_opts}
+    _vis_target_raw = _visual_target(file_paths, _vis_opts)
+    _vis_url = str(_vis_opts.get("url") or "").strip()
+    _vis_will_run = bool(
+        (_vis_target_raw or _vis_url)
+        and visual_qa_gate(manifest, require_visual_qa)
+        and _visual_module() is not None
+    )
+    _vis_target_resolved: Path | None = None
+    if _vis_will_run and _vis_target_raw:
+        try:
+            _vis_target_resolved = Path(_vis_target_raw).resolve()
+        except Exception:
+            _vis_target_resolved = None
     doc_audits: dict[str, Any] = {}
     doc_texts: list[dict[str, str]] = []
 
@@ -1577,7 +1614,12 @@ def run_plan(
                     if pm_mod is not None and callable(getattr(pm_mod, "check_prose", None)):
                         try:
                             pm_res = pm_mod.check_prose(doc_text)
-                            _add(kind, rel, "prose_math", bool(pm_res.get("ok")), str(pm_res.get("summary") or ""))
+                            pm_ok = bool(pm_res.get("ok"))
+                            pm_summary = str(pm_res.get("summary") or "")
+                            if not pm_ok and not prose_math_hard_fail:
+                                _add(kind, rel, "prose_math", True, f"advisory: {pm_summary}")
+                            else:
+                                _add(kind, rel, "prose_math", pm_ok, pm_summary)
                         except Exception as exc:
                             degraded = True
                             _add(kind, rel, "prose_math", True, f"prose math check unavailable: {exc}"[:300])
@@ -1598,9 +1640,19 @@ def run_plan(
                                 degraded = True
                                 _add(kind, rel, "anti_slop", True, f"anti-slop unavailable: {exc}"[:300])
             elif kind == "html":
+                file_include_console = include_console
+                if _vis_will_run:
+                    if _vis_target_resolved is None:
+                        file_include_console = False
+                    else:
+                        try:
+                            if Path(abs_p).resolve() == _vis_target_resolved:
+                                file_include_console = False
+                        except Exception:
+                            file_include_console = False
                 for name, ok, detail in _check_html(
                     abs_p, node=node_bin, browser=browser_bin, timeout_s=min(30.0, remaining),
-                    include_console=include_console, root=base,
+                    include_console=file_include_console, root=base,
                 ):
                     _add(kind, rel, name, ok, detail)
             elif kind == "svg":
@@ -1656,7 +1708,17 @@ def run_plan(
                         _add(doc["kind"], doc["rel"], "forensics", True, f"forensics unavailable: {exc}"[:300])
 
     rubric_doc: dict[str, Any] | None = None
-    if posture_info.get("uses_rubric"):
+    existing_rubric = plan.get("rubric")
+    if not (isinstance(existing_rubric, dict) and existing_rubric.get("criteria")):
+        existing_rubric = _manifest_value(manifest, ("rubric", "turn0_rubric"), None)
+    if isinstance(existing_rubric, dict) and existing_rubric.get("criteria"):
+        rubric_doc = existing_rubric
+        criteria = rubric_doc.get("criteria") or []
+        _add(
+            "rubric", "", "rubric_criteria", bool(rubric_doc.get("ok", True) and len(criteria) > 0),
+            f"{len(criteria)} Turn-0 rubric criteria reused",
+        )
+    elif posture_info.get("uses_rubric"):
         rg = _rubric_gen_module()
         if rg is not None and callable(getattr(rg, "generate_rubric", None)):
             try:

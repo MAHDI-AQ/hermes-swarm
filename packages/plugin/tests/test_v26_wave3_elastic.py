@@ -559,7 +559,7 @@ def test_swarm_command_hands_goal_and_workspace_facts_to_primary(env):
     handler = init._commands._make_swarm_launch_handler(env)
     out = handler("add a settings page with tests", session_key="key-w31", session_id="sess-w31")
     assert "launch queued" in out.lower(), out
-    assert "Primary" in out and "Workspace facts" in out, out
+    assert "Primary" in out and "Workspace" in out, out
     # Wave 29.3: Python no longer guesses a profile or spawns @coordinator before Primary reasons.
     scopes = _query("SELECT scope_id FROM scopes WHERE owner_session=?", ("sess-w31",), owner="sess-w31")
     assert scopes == [], scopes

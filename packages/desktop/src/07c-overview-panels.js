@@ -286,7 +286,9 @@ const GovernanceAndDomainStrip = memo(function GovernanceAndDomainStrip({
   viewer,
   scopeId,
   data,
-  onMutate = null
+  onMutate = null,
+  onlyApprovals = false,
+  hideApprovals = false
 }) {
   const [auditLive, setAuditLive] = useState(null)
   const [auditBusy, setAuditBusy] = useState(false)
@@ -299,8 +301,10 @@ const GovernanceAndDomainStrip = memo(function GovernanceAndDomainStrip({
   const mergeQ = Array.isArray(data && data.merge_queue) ? data.merge_queue : []
   const raceGroups = Array.isArray(data && data.race_groups) ? data.race_groups : []
   const approvals = Array.isArray(data && data.pending_approvals) ? data.pending_approvals : []
+  const showPassive = !onlyApprovals && Boolean(pack || audit || mergeQ.length || raceGroups.length)
+  const showApprovals = !hideApprovals && approvals.length > 0
 
-  if (!pack && !audit && !mergeQ.length && !raceGroups.length && !approvals.length) return null
+  if (!showPassive && !showApprovals) return null
 
   const verifyAuditNow = async () => {
     if (!ctx || typeof ctx.rest !== 'function' || auditBusy) return
@@ -348,7 +352,7 @@ const GovernanceAndDomainStrip = memo(function GovernanceAndDomainStrip({
   return jsxs('div', {
     className: 'hsw-v19-wrap',
     children: [
-      pack || audit || mergeQ.length || raceGroups.length
+      showPassive
         ? jsxs(
             'div',
             {
@@ -413,7 +417,7 @@ const GovernanceAndDomainStrip = memo(function GovernanceAndDomainStrip({
             'strip'
           )
         : null,
-      approvals.length > 0
+      showApprovals
         ? jsxs(
             'section',
             {
@@ -792,13 +796,22 @@ const Overview = memo(function Overview({
   const longSubtitle = goalSubtitle.length > 180
   const shownSubtitle = longSubtitle && !goalExpanded ? `${goalSubtitle.slice(0, 178).trim()}…` : goalSubtitle
 
+  const capacity = capacityModel(data)
+  const auditBase = data && data.audit_chain_status && typeof data.audit_chain_status === 'object' ? data.audit_chain_status : null
+  const auditAnomaly = Boolean(auditBase && (auditBase.verified === false || Number(auditBase.anomalies) > 0))
+  const fxTotals = (telemetry && telemetry.forensics && telemetry.forensics.totals) || null
+  const overheadPct = fxTotals ? Math.round(Math.max(0, Number(fxTotals.orchestration_overhead_ratio) || 0) * 1000) / 10 : null
+  const drawerBits = []
+  if (capacity && capacity.profile) drawerBits.push(String(capacity.profile))
+  if (auditBase) drawerBits.push(auditAnomaly ? 'audit !' : 'audit ✓')
+  if (overheadPct !== null && Number.isFinite(overheadPct)) drawerBits.push(`${overheadPct}% overhead`)
+
   return jsxs('div', {
     className: 'hsw-rows hsw-overview',
     children: [
-      jsx(MissionPhaseHud, { t, data }, 'mission-hud'),
       jsx(PausedScopeCard, { t, ctx, viewer, scopeId, data, onMutate }, 'paused-scope'),
-      jsx(ReversibilityStrip, { t, ctx, viewer, scopeId, data, onMutate }, 'rev-strip'),
-      jsx(GovernanceAndDomainStrip, { t, ctx, viewer, scopeId, data, onMutate }, 'gov-v19'),
+      jsx(GovernanceAndDomainStrip, { t, ctx, viewer, scopeId, data, onMutate, onlyApprovals: true }, 'gov-approvals'),
+      jsx(MissionPhaseHud, { t, data }, 'mission-hud'),
       needsYou
         ? jsxs(
             'div',
@@ -1378,7 +1391,43 @@ const Overview = memo(function Overview({
           )
         : null,
 
-      jsx(SeatOverheadHud, { t, telemetry }, 'finops')
+      jsx(ReversibilityStrip, { t, ctx, viewer, scopeId, data, onMutate }, 'rev-strip'),
+      jsxs(
+        'details',
+        {
+          className: 'hsw-details-drawer',
+          'data-hsw-details-drawer': '1',
+          children: [
+            jsxs(
+              'summary',
+              {
+                className: cn('hsw-details-summary', auditAnomaly && 'is-warn'),
+                children: [
+                  auditAnomaly ? jsx('span', { className: 'hsw-details-dot', 'aria-hidden': 'true' }, 'dot') : null,
+                  jsx('span', { className: 'hsw-details-title', children: 'Details' }, 'ttl'),
+                  drawerBits.length
+                    ? jsx('span', { className: 'hsw-mono hsw-dim hsw-details-meta', children: `· ${drawerBits.join(' · ')}` }, 'meta')
+                    : null
+                ]
+              },
+              'sum'
+            ),
+            jsxs(
+              'div',
+              {
+                className: 'hsw-details-body',
+                children: [
+                  jsx(CapacityStrip, { t, capacity }, 'cap-strip'),
+                  jsx(GovernanceAndDomainStrip, { t, ctx, viewer, scopeId, data, onMutate, hideApprovals: true }, 'gov-v19'),
+                  jsx(SeatOverheadHud, { t, telemetry }, 'finops')
+                ]
+              },
+              'body'
+            )
+          ]
+        },
+        'details-drawer'
+      )
     ]
   })
 })

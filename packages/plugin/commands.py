@@ -377,7 +377,45 @@ def _strip_workflow_flag(raw: str) -> tuple[str, str]:
     return workflow, " ".join(rest).strip()
 
 
-def _primary_dispatch_content(goal: str, facts_text: str, *, topology: str = "", run_mode: str = "") -> str:
+def _is_home_dir(path: Path) -> bool:
+    try:
+        return path.resolve() == Path.home().resolve()
+    except OSError:
+        return False
+
+
+def _lightweight_workspace_status(project_root: str) -> tuple[str, bool]:
+    """O(1) greenfield vs existing-repo check without walking the tree (never scans $HOME)."""
+    raw = str(project_root or "").strip()
+    if not raw:
+        return "empty/greenfield -> isolated Topic Space", True
+    root = Path(raw)
+    if not root.is_dir() or _is_home_dir(root):
+        return "empty/greenfield -> isolated Topic Space", True
+    try:
+        has_git = (root / ".git").exists()
+        has_entry = False
+        with os.scandir(root) as it:
+            for entry in it:
+                if entry.name in (".git", ".swarm", "__pycache__", ".pytest_cache"):
+                    continue
+                has_entry = True
+                break
+    except OSError:
+        return "empty/greenfield -> isolated Topic Space", True
+    if not has_entry:
+        return "empty/greenfield -> isolated Topic Space", True
+    return ("existing git repo" if has_git else "existing workspace"), False
+
+
+def _primary_dispatch_content(
+    goal: str,
+    facts_text: str,
+    *,
+    topology: str = "",
+    run_mode: str = "",
+    workspace_status: str = "",
+) -> str:
     """The Primary turn delivered by ``/swarm <goal>``: lean Turn-1 launch dispatch."""
     prefs: list[str] = []
     if topology:
@@ -393,22 +431,26 @@ def _primary_dispatch_content(goal: str, facts_text: str, *, topology: str = "",
     else:
         # Preserve the <workspace_facts> delimiter so transcript/prompt extractors
         # cleanly isolate the verbatim Goal above the dispatch footer with zero bloat.
-        facts_block = "\n\n<workspace_facts>\nauto-sized in Python at launch\n</workspace_facts>\n\n"
+        ws_line = f"workspace: {workspace_status}\n" if workspace_status else ""
+        facts_block = f"\n\n<workspace_facts>\n{ws_line}auto-sized in Python at launch\n</workspace_facts>\n\n"
     return (
         "[System note: /swarm armed — Primary cognitive dispatch]\n"
         f"Goal:\n{goal}"
         f"{facts_block}"
         f"{pref_line}"
         "You are Primary. Launch immediately on Turn 1 with ONE call:\n"
-        "hive_scope(action='launch', goal=<verbatim goal>, wait=True)\n"
-        "Omit `steps`, `topology`, and `needs_coordinator` on standard tasks — Python sizes "
-        "the workspace deterministically and runs [maker -> verifier] with the verbatim goal "
-        "and a precomputed verify bundle. Only pass `coordinator_opt_in=True` (or `mode='coordinator'`) "
-        "with `needs_coordinator=True` or custom `steps` when the user explicitly asked for a "
-        "multi-workstream/coordinator run (e.g. `--coordinator`) or pinned prefs require it. "
-        "Do not read repo files before launching; once `launch` returns `status='closed'`, "
-        "present the concise verified summary immediately without re-reading files "
-        "or re-running tests. Do not ask the human to re-run /swarm."
+        "- Interactive sessions (default, async): `hive_scope(action='launch', goal=<verbatim goal>)` — "
+        "returns immediately; end your turn with a concise 1-line status and wait (you wake automatically "
+        "when the team finishes or needs you; do not poll).\n"
+        "- One-shot/headless mode only: `hive_scope(action='launch', goal=<verbatim goal>, wait=True)`.\n"
+        "Topology choice:\n"
+        "- Simple single-module fix/task: omit `steps` (lean `[maker -> verifier]`).\n"
+        "- Multi-subsystem greenfield or complex build (e.g. engine + audio + UI + QA): pass explicit disjoint "
+        "`steps=[{name, role, objective, paths, depends_on_indices}]` (Tier-2 parallel workers) OR "
+        "`needs_coordinator=True` (with optional `coordinator_opt_in=True` / `mode='coordinator'`) "
+        "for coordinated multi-workstream builds.\n"
+        "Do not read repo files before launching; on completion present the concise verified summary immediately "
+        "without re-reading files or re-running tests. Do not ask the human to re-run /swarm."
     )
 
 
@@ -582,6 +624,7 @@ def _launch_swarm(
     project_root = ""
     with contextlib.suppress(Exception):
         project_root = str(_command_cwd(ctx) or "")
+    ws_status, is_greenfield = _lightweight_workspace_status(project_root)
     snapshot: dict[str, Any] = {}
     facts_text = ""
     if has_prefs:
@@ -596,45 +639,43 @@ def _launch_swarm(
                 )
         if snapshot and probe_mod is not None and callable(getattr(probe_mod, "render_workspace_facts", None)):
             facts_text = probe_mod.render_workspace_facts(snapshot)
-    content = _primary_dispatch_content(goal, facts_text, topology=topology, run_mode=run_mode)
+    content = _primary_dispatch_content(
+        goal,
+        facts_text,
+        topology=topology,
+        run_mode=run_mode,
+        workspace_status=ws_status,
+    )
     delivered = False
     try:
         delivered = _deliver(content)
     except Exception as exc:  # noqa: BLE001
         _rs.logger.warning("hermes-swarm Primary dispatch delivery failed: %s", exc)
     if delivered:
-        git = snapshot.get("git") if isinstance(snapshot.get("git"), Mapping) else {}
-        git_txt = "none"
-        if git.get("present"):
-            state = "dirty" if git.get("dirty") else ("clean" if git.get("dirty") is False else "unknown")
-            git_txt = f"{git.get('branch') or 'detached'} · {state}"
-        prefs = snapshot.get("pinned_prefs") if isinstance(snapshot.get("pinned_prefs"), Mapping) else {}
-        pref_bits = []
-        if prefs:
-            pref_bits.append("prefs " + json.dumps(dict(prefs), sort_keys=True, ensure_ascii=False))
-        if snapshot.get("pref_sources"):
-            pref_bits.append("sources " + ", ".join(snapshot.get("pref_sources") or []))
         goal_text = _rs._flat(goal, 90).strip() or "this session's current work"
-        elapsed_ms = snapshot.get("elapsed_ms", 0)
         lines = [
-            "hermes-swarm: swarm launch queued — Primary is deciding topology from workspace facts",
-            f"  ✓ Goal understood — {goal_text}",
-            (
-                f"  ✓ Workspace facts — {snapshot.get('file_count', 0)} files · "
-                f"{snapshot.get('dir_count', 0)} dirs · "
-                f"{len(snapshot.get('top_level_subpackages') or [])} subpackage(s) · "
-                f"git {git_txt} · {len(snapshot.get('candidates') or [])} candidate(s) · "
-                f"{elapsed_ms} ms"
-            ),
-            "  ✓ Preferences — " + (" · ".join(pref_bits) if pref_bits else "none pinned"),
-            "  ● Delivered to Primary — it initiates via hive_scope(action='launch', "
-            "needs_coordinator=..., topology=..., pin_sources=[...], steps=[...])",
-            "  Next: /swarm status shows progress · /swarm-goal <new goal> re-aims it mid-flight",
+            "hermes-swarm: swarm launch queued",
+            f"  ✓ Goal — {goal_text}",
         ]
+        if snapshot and (snapshot.get("file_count") or snapshot.get("dir_count")):
+            git = snapshot.get("git") if isinstance(snapshot.get("git"), Mapping) else {}
+            git_txt = "none"
+            if git.get("present"):
+                state = "dirty" if git.get("dirty") else ("clean" if git.get("dirty") is False else "unknown")
+                git_txt = f"{git.get('branch') or 'detached'} · {state}"
+            elapsed_ms = snapshot.get("elapsed_ms", 0)
+            lines.append(
+                f"  ✓ Workspace — {snapshot.get('file_count', 0)} files · "
+                f"{snapshot.get('dir_count', 0)} dirs · "
+                f"git {git_txt} · {elapsed_ms} ms"
+            )
+        elif is_greenfield:
+            lines.append("  ✓ Workspace — greenfield (isolated Topic Space)")
         if topology:
-            lines.insert(3, f"  ✓ Pinned CLI preference — topology {topology} (this run)")
+            lines.append(f"  ✓ Topology — {topology} (this run)")
         if run_mode in ("room", "pyramid"):
-            lines.insert(3, f"  ✓ Pinned interaction preference — {run_mode} (this run)")
+            lines.append(f"  ✓ Mode — {run_mode} (this run)")
+        lines.append("  ● Handed to Primary — launching team now")
         return "\n".join(lines)
     return (
         "hermes-swarm: launch refused — this host does not let the plugin start a turn.\n"
@@ -5497,11 +5538,21 @@ def _qol_dispatch(ctx: Any, session: str, raw: str) -> str | None:
         return None
     head = words[0].lower()
     if head in ("help", "?"):
-        return _help_text(" ".join(words[1:]).strip())
+        if len(words) == 1:
+            return _help_text("")
+        if len(words) == 2:
+            return _help_text(words[1].strip())
+        return None
     if head == "wrap":
-        return _wrap_text(ctx, session, " ".join(words[1:]).strip())
+        rest_words = words[1:]
+        if not rest_words or all(w.lower() in ("--dry", "--dry-run", "dry") or w.startswith("-") for w in rest_words):
+            return _wrap_text(ctx, session, " ".join(rest_words).strip())
+        return None
     if head == "suggest":
-        return _suggest_text(ctx, session)
+        rest_words = words[1:]
+        if not rest_words or all(w.startswith("-") for w in rest_words):
+            return _suggest_text(ctx, session)
+        return None
     if head in ("dry-run", "dryrun"):
         return _dry_run_text(ctx, session, " ".join(words[1:]).strip())
     if head == "telemetry":

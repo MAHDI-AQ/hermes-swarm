@@ -21,7 +21,9 @@ The optional ``ctx`` may provide ``register_idle_task(name, fn)``; passing
 
 from __future__ import annotations
 
+import json
 import os
+import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -200,6 +202,373 @@ def _register_idle(ctx: Any, task: Any) -> bool:
         return False
 
 
+_CONFLICT_ACTIONS = frozenset({"conflict", "denied", "rejected", "collision", "contended", "steal"})
+_DELTA_ARTIFACT_TYPES = frozenset({"delta", "diff", "patch", "file_change", "changes", "structural_diff"})
+_DIFF_FILE_RE = re.compile(r"^\+\+\+\s+b/(.+)$", re.MULTILINE)
+
+
+def _safe_json_loads(raw: Any, default: Any) -> Any:
+    if isinstance(raw, (dict, list)):
+        return raw
+    if not raw or not isinstance(raw, str):
+        return default
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, type(default)) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _extract_paths_from_artifact(row: Mapping[str, Any]) -> list[str]:
+    paths: list[str] = []
+    meta = _safe_json_loads(row.get("meta_json"), {})
+    for key in ("changed_paths", "files_changed", "files", "paths"):
+        val = meta.get(key)
+        if isinstance(val, (list, tuple)):
+            paths.extend(str(p).strip() for p in val if str(p).strip())
+    single_path = meta.get("path") or meta.get("file")
+    if single_path:
+        paths.append(str(single_path).strip())
+    body = str(row.get("body") or "")
+    if body.strip():
+        parsed = _safe_json_loads(body, {})
+        if isinstance(parsed, dict):
+            for key in ("changed_paths", "files_changed", "files", "paths"):
+                val = parsed.get(key)
+                if isinstance(val, (list, tuple)):
+                    paths.extend(str(p).strip() for p in val if str(p).strip())
+        elif body.strip().startswith("["):
+            try:
+                arr = json.loads(body)
+                if isinstance(arr, list):
+                    for item in arr:
+                        if isinstance(item, str) and item.strip():
+                            paths.append(item.strip())
+                        elif isinstance(item, dict) and (item.get("path") or item.get("file")):
+                            paths.append(str(item.get("path") or item.get("file")).strip())
+            except (TypeError, ValueError):
+                pass
+        for match in _DIFF_FILE_RE.findall(body):
+            cand = match.strip()
+            if cand and cand != "/dev/null":
+                paths.append(cand)
+    return [p for p in dict.fromkeys(paths) if p]
+
+
+def hydrate_steward_event(
+    conn: Any,
+    scope: Mapping[str, Any] | None,
+    scope_id: str,
+    project_root: str,
+    *,
+    verified: bool = False,
+    cancelled: bool = False,
+    steps: list[dict[str, Any]] | None = None,
+    closed_runs: int = 0,
+    undo_after_pass: bool = False,
+    judge_verdict: str = "",
+    human_reason: str = "",
+    config: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Hydrate a post-close Steward trigger event with real SQLite signals for ALL 5 Stewards.
+
+    Safe against missing/legacy tables or partial schemas (every query is individually
+    guarded). A clean one-try scope with no conflicts, no spins, no delta artifacts,
+    no recovered attempts, no undo-after-pass, and ``closed_runs % 5 != 0`` produces
+    an event with ``evaluate_triggers(event) == []``.
+    """
+    sc = scope if isinstance(scope, Mapping) else {}
+    step_rows_in = list(steps) if isinstance(steps, (list, tuple)) else []
+    if not step_rows_in and conn is not None and scope_id:
+        try:
+            step_rows_in = [
+                dict(r) for r in conn.execute("SELECT * FROM steps WHERE scope_id=? ORDER BY step_id ASC", (scope_id,)).fetchall()
+            ]
+        except Exception:
+            step_rows_in = []
+
+    rows: list[dict[str, Any]] = []
+    for raw in step_rows_in:
+        if not isinstance(raw, Mapping):
+            continue
+        wp = _safe_json_loads(raw.get("work_packet_json"), {})
+        deps = raw.get("depends_on")
+        if deps is None:
+            deps = _safe_json_loads(raw.get("depends_on_json"), [])
+        edges = raw.get("edges")
+        if edges is None:
+            edges = _safe_json_loads(raw.get("edges_json"), [])
+        rec: dict[str, Any] = {
+            "step_id": raw.get("step_id"),
+            "name": str(raw.get("name") or raw.get("lane_key") or ""),
+            "role": str(raw.get("role_profile") or raw.get("role") or ""),
+            "status": str(raw.get("status") or "").strip().lower(),
+            "attempt": max(1, _int(raw.get("attempt", 1))),
+            "depends_on": deps if isinstance(deps, list) else [],
+            "edges": edges if isinstance(edges, list) else [],
+        }
+        for fkey in ("facts_in", "facts_out", "dropped_facts", "required_facts"):
+            val = raw.get(fkey) if raw.get(fkey) is not None else wp.get(fkey)
+            if val:
+                rec[fkey] = val
+        rows.append(rec)
+
+    retries = sum(max(0, _int(r.get("attempt", 1)) - 1) for r in rows)
+    failed = sum(1 for r in rows if r.get("status") in _FAIL_STATUSES)
+    spins = sum(1 for r in rows if r.get("status") in ("stalled", "blocked") or _int(r.get("attempt", 1)) >= 3)
+    wasted_turns = 0
+    conflicts = 0
+
+    # Scope-level metrics (support both legacy metrics_json and v2+ close_capsule_json).
+    metrics_dict: dict[str, Any] = {}
+    for col in ("metrics_json", "close_capsule_json"):
+        parsed = _safe_json_loads(sc.get(col), {})
+        if isinstance(parsed, dict):
+            nested = parsed.get("metrics") if isinstance(parsed.get("metrics"), dict) else {}
+            metrics_dict.update(nested)
+            for k in ("wasted_turns", "conflicts", "spins", "undo_after_pass", "judge_verdict", "human_reason"):
+                if k in parsed and k not in metrics_dict:
+                    metrics_dict[k] = parsed[k]
+    wasted_turns = max(wasted_turns, _int(metrics_dict.get("wasted_turns")))
+    conflicts = max(conflicts, _int(metrics_dict.get("conflicts")))
+    spins = max(spins, _int(metrics_dict.get("spins")))
+
+    # 1. @kaizen — real claim conflicts from claim_history (schema column is `action`).
+    if conn is not None and scope_id:
+        try:
+            placeholders = ",".join("?" for _ in _CONFLICT_ACTIONS)
+            c_row = conn.execute(
+                f"SELECT COUNT(*) FROM claim_history WHERE scope_id=? AND LOWER(action) IN ({placeholders})",
+                (scope_id, *sorted(_CONFLICT_ACTIONS)),
+            ).fetchone()
+            conflicts += _int(c_row[0] if c_row is not None else 0)
+        except Exception:
+            pass
+
+    # 2. @cartographer — real changed_paths from delta artifacts + active domain_facts.
+    changed_paths: list[str] = []
+    domain_facts: dict[str, list[str]] = {}
+    if conn is not None and scope_id:
+        try:
+            placeholders = ",".join("?" for _ in _DELTA_ARTIFACT_TYPES)
+            art_rows = conn.execute(
+                f"SELECT name, type, body, meta_json, step_id, attempt FROM artifacts "
+                f"WHERE scope_id=? AND LOWER(type) IN ({placeholders}) ORDER BY id ASC",
+                (scope_id, *sorted(_DELTA_ARTIFACT_TYPES)),
+            ).fetchall()
+            for arow in art_rows:
+                changed_paths.extend(_extract_paths_from_artifact(dict(arow)))
+            changed_paths = list(dict.fromkeys(changed_paths))
+        except Exception:
+            pass
+        try:
+            fact_rows = conn.execute(
+                "SELECT namespace, key, value_json, kind FROM facts "
+                "WHERE scope_id=? AND status='active' ORDER BY id ASC",
+                (scope_id,),
+            ).fetchall()
+            for frow in fact_rows:
+                fd = dict(frow)
+                ns = str(fd.get("namespace") or "").strip().lower()
+                kind = str(fd.get("kind") or "").strip().lower()
+                if not (ns.startswith("domain") or kind == "domain"):
+                    continue
+                domain = ns.split(":", 1)[1].strip() if ":" in ns else (ns.split("/", 1)[1].strip() if "/" in ns else str(fd.get("key") or "general").split(":", 1)[0])
+                val_obj = _safe_json_loads(fd.get("value_json"), {})
+                if isinstance(val_obj, dict) and val_obj:
+                    text = str(val_obj.get("fact") or val_obj.get("text") or val_obj.get("summary") or json.dumps(val_obj, ensure_ascii=False))
+                else:
+                    text = str(fd.get("value_json") or "").strip()
+                if text and text != "{}":
+                    domain_facts.setdefault(domain or "general", []).append(text)
+        except Exception:
+            pass
+
+    # 3. @coach — real attempt1 -> attempt2 fail-to-fix deltas for every recovered step.
+    fail_fix_deltas: list[dict[str, Any]] = []
+    recovered = [r for r in rows if _int(r.get("attempt", 1)) >= 2 and r.get("status") in _CLEAN_STATUSES]
+    if recovered and conn is not None and scope_id:
+        for step in recovered:
+            sid = step.get("step_id")
+            if sid is None:
+                continue
+            attempt_n = _int(step.get("attempt", 2))
+            role = str(step.get("role") or "coder")
+            err_text = ""
+            fix_text = ""
+            try:
+                msg_fail = conn.execute(
+                    "SELECT body FROM messages WHERE scope_id=? AND verdict_of_step=? "
+                    "AND (LOWER(kind) LIKE '%fail%' OR verdict_of_attempt < ?) ORDER BY id ASC LIMIT 1",
+                    (scope_id, sid, attempt_n),
+                ).fetchone()
+                if msg_fail and msg_fail[0]:
+                    err_text = str(msg_fail[0]).strip()
+            except Exception:
+                pass
+            if not err_text:
+                try:
+                    art_fail = conn.execute(
+                        "SELECT body FROM artifacts WHERE scope_id=? AND step_id=? AND attempt < ? "
+                        "AND LOWER(type) IN ('error', 'failure', 'verdict_fail', 'test_failure') ORDER BY id DESC LIMIT 1",
+                        (scope_id, sid, attempt_n),
+                    ).fetchone()
+                    if art_fail and art_fail[0]:
+                        err_text = str(art_fail[0]).strip()
+                except Exception:
+                    pass
+            try:
+                msg_pass = conn.execute(
+                    "SELECT body FROM messages WHERE scope_id=? AND verdict_of_step=? "
+                    "AND (LOWER(kind) LIKE '%pass%' OR verdict_of_attempt = ?) ORDER BY id DESC LIMIT 1",
+                    (scope_id, sid, attempt_n),
+                ).fetchone()
+                if msg_pass and msg_pass[0]:
+                    fix_text = str(msg_pass[0]).strip()
+            except Exception:
+                pass
+            if not fix_text:
+                try:
+                    art_fix = conn.execute(
+                        "SELECT body, name FROM artifacts WHERE scope_id=? AND step_id=? AND attempt = ? "
+                        "ORDER BY id DESC LIMIT 1",
+                        (scope_id, sid, attempt_n),
+                    ).fetchone()
+                    if art_fix:
+                        fix_text = str(art_fix[0] or art_fix[1] or "").strip()
+                except Exception:
+                    pass
+            if not err_text:
+                err_text = f"step {step.get('name') or sid} failed on attempt 1"
+            if not fix_text:
+                fix_text = f"resolved on attempt {attempt_n}"
+            delta = coach.distill_delta(
+                {"error": err_text, "retries": attempt_n - 1},
+                {"fix": fix_text, "retries": 0},
+                role=role,
+            )
+            delta["step_id"] = sid
+            fail_fix_deltas.append(delta)
+
+    # 4. @calibrator — real human_undo_after_pass signal.
+    eff_undo_after_pass = bool(undo_after_pass or metrics_dict.get("undo_after_pass"))
+    eff_verdict = str(judge_verdict or metrics_dict.get("judge_verdict") or "").upper()
+    eff_human_reason = str(human_reason or metrics_dict.get("human_reason") or "").strip()
+    if not eff_undo_after_pass and conn is not None and scope_id:
+        try:
+            pass_row = conn.execute(
+                "SELECT id FROM messages WHERE scope_id=? AND LOWER(kind) IN ('verdict_pass', 'pass') LIMIT 1",
+                (scope_id,),
+            ).fetchone()
+            undo_row = conn.execute(
+                "SELECT payload_json FROM events WHERE scope_id=? AND LOWER(event_type) LIKE '%undo%' ORDER BY seq DESC LIMIT 1",
+                (scope_id,),
+            ).fetchone()
+            if pass_row is not None and undo_row is not None:
+                eff_undo_after_pass = True
+                eff_verdict = eff_verdict or "PASS"
+                payload = _safe_json_loads(undo_row[0], {})
+                if not eff_human_reason and isinstance(payload, dict):
+                    eff_human_reason = str(payload.get("reason") or "").strip()
+        except Exception:
+            pass
+
+    # 5. @alchemist — closed_runs count & real closed_run_history tool sequences.
+    eff_closed_runs = _int(closed_runs)
+    if not eff_closed_runs and conn is not None:
+        try:
+            owner = str(sc.get("owner_session") or "")
+            if owner:
+                c_row = conn.execute(
+                    "SELECT COUNT(*) FROM scopes WHERE state='closed' AND closed_ts IS NOT NULL AND owner_session=?",
+                    (owner,),
+                ).fetchone()
+            else:
+                c_row = conn.execute(
+                    "SELECT COUNT(*) FROM scopes WHERE state='closed' AND closed_ts IS NOT NULL"
+                ).fetchone()
+            eff_closed_runs = _int(c_row[0] if c_row is not None else 0)
+        except Exception:
+            eff_closed_runs = 0
+
+    closed_run_history: list[dict[str, Any]] = []
+    if alchemist.should_sweep(eff_closed_runs) and conn is not None:
+        try:
+            owner = str(sc.get("owner_session") or "")
+            if owner:
+                sc_rows = conn.execute(
+                    "SELECT scope_id FROM scopes WHERE state='closed' AND closed_ts IS NOT NULL "
+                    "AND owner_session=? ORDER BY closed_ts DESC LIMIT 20",
+                    (owner,),
+                ).fetchall()
+            else:
+                sc_rows = conn.execute(
+                    "SELECT scope_id FROM scopes WHERE state='closed' AND closed_ts IS NOT NULL "
+                    "ORDER BY closed_ts DESC LIMIT 20"
+                ).fetchall()
+            for srow in sc_rows:
+                hist_sid = str(srow[0] or "")
+                if not hist_sid:
+                    continue
+                ev_rows = conn.execute(
+                    "SELECT event_type, payload_json FROM events WHERE scope_id=? "
+                    "AND LOWER(event_type) IN ('tool_call', 'tool', 'post_tool') ORDER BY seq ASC",
+                    (hist_sid,),
+                ).fetchall()
+                calls: list[str] = []
+                for erow in ev_rows:
+                    payload = _safe_json_loads(erow[1], {})
+                    if isinstance(payload, dict):
+                        tool = payload.get("tool") or payload.get("tool_name") or payload.get("name")
+                        if tool:
+                            calls.append(str(tool).strip().lower())
+                if calls:
+                    closed_run_history.append({"scope_id": hist_sid, "tool_calls": calls})
+        except Exception:
+            pass
+
+    baseline_metrics: dict[str, Any] = {
+        "retries": retries,
+        "conflicts": conflicts,
+        "spins": spins,
+        "wasted_turns": wasted_turns,
+        "failed_steps": failed,
+    }
+    ev: dict[str, Any] = {
+        "scope_id": str(scope_id or ""),
+        "project_root": str(project_root or ""),
+        "steps": rows,
+        "retries": retries,
+        "failed_steps": failed,
+        "conflicts": conflicts,
+        "spins": spins,
+        "wasted_turns": wasted_turns,
+        "verified": bool(verified),
+        "cancelled": bool(cancelled),
+        "baseline_metrics": baseline_metrics,
+    }
+    if changed_paths:
+        ev["changed_paths"] = changed_paths
+    if domain_facts:
+        ev["domain_facts"] = domain_facts
+    if fail_fix_deltas:
+        ev["fail_fix_deltas"] = fail_fix_deltas
+        ev["fail_fix_delta"] = fail_fix_deltas[0]
+        ev["attempt1_failed"] = True
+        ev["attempt2_fixed"] = True
+        ev["role"] = str(fail_fix_deltas[0].get("role") or "coder")
+    if eff_undo_after_pass:
+        ev["undo_after_pass"] = True
+        ev["judge_verdict"] = eff_verdict or "PASS"
+        if eff_human_reason:
+            ev["human_reason"] = eff_human_reason
+    if eff_closed_runs:
+        ev["closed_runs"] = eff_closed_runs
+    if closed_run_history:
+        ev["closed_run_history"] = closed_run_history
+    return ev
+
+
 def dispatch(
     ctx: Any = None,
     event: Mapping[str, Any] | None = None,
@@ -221,12 +590,14 @@ def dispatch(
     root = _resolve_root(ev, project_root)
     ev.setdefault("project_root", root)
     resolved_mode = warden.resolve_rsi_mode(mode, config=config)
+    resolved_tier = warden.rsi_tier_of(resolved_mode)
     resolved_share = warden.resolve_rsi_max_budget_share(share, config=config)
     triggers = evaluate_triggers(ev)
     base_report: dict[str, Any] = {
         "ok": True,
         "scope_id": str(ev.get("scope_id") or ""),
         "mode": resolved_mode,
+        "rsi_tier": resolved_tier,
         "budget_share": resolved_share,
         "triggers": triggers,
         "woke": [],
@@ -295,6 +666,7 @@ def _dispatch_now(
         "ok": True,
         "scope_id": str(ev.get("scope_id") or ""),
         "mode": resolved_mode,
+        "rsi_tier": warden.rsi_tier_of(resolved_mode),
         "budget_share": resolved_share,
         "budget": dict(budget),
         "triggers": triggers,

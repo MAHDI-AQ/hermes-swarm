@@ -858,22 +858,119 @@ function paintFaceLight(g, pal) {
   setPx(g, 29, 32, soft)
 }
 
+// ── Bounded LRU Layer Caches (Cap 256 — eliminates 135,168 slot allocs/render) ─
+
+const _LAYER_CACHE_CAP = 256
+const _charLayerCache = new Map()
+const _wsLayerCache = new Map()
+
+const _layerLruGet = (map, key) => {
+  if (!map.has(key)) return undefined
+  const val = map.get(key)
+  map.delete(key)
+  map.set(key, val)
+  return val
+}
+
+const _layerLruSet = (map, key, val, cap = _LAYER_CACHE_CAP) => {
+  if (map.has(key)) map.delete(key)
+  else if (map.size >= cap) {
+    const oldest = map.keys().next().value
+    if (oldest !== undefined) map.delete(oldest)
+  }
+  map.set(key, val)
+  return val
+}
+
+const _buildCharCacheKey = (p, palette, st, ivKey) => {
+  const sk = p.skin || {}
+  const hr = p.hair || {}
+  return [
+    st,
+    ivKey,
+    p.variantId || p.role || 'coder',
+    p.hairstyle || '',
+    p.hairRamp || '',
+    p.wardrobe || '',
+    p.accessory || '',
+    p.skinTone || '',
+    p.faceStyle || '',
+    sk.highlight || '',
+    sk.base || '',
+    sk.softShade || '',
+    sk.deepContour || '',
+    sk.blush || '',
+    sk.blushWarm || '',
+    sk.selOut || '',
+    sk.freckle || '',
+    hr.shineBand || '',
+    hr.highlight || '',
+    hr.base || '',
+    hr.shadow || '',
+    hr.deepShadow || '',
+    hr.selOut || '',
+    palette.outfit || '',
+    palette.outfitHi || '',
+    palette.outfitLo || '',
+    palette.outfitDeep || '',
+    palette.accent || '',
+    palette.accentHi || '',
+    palette.accentSoft || '',
+    palette.accentLo || '',
+    palette.jewel || '',
+    palette.jewelHi || '',
+    palette.eyeRim || '',
+    palette.eyeTop || '',
+    palette.eyeMid || '',
+    palette.eyeBot || ''
+  ].join('\u0000')
+}
+
+const _buildWsCacheKey = (animState, ivKey, skin, outfit, accent, jewel) =>
+  [
+    animState,
+    ivKey,
+    skin.hi,
+    skin.base,
+    skin.shade,
+    skin.deep,
+    skin.selOut,
+    outfit.hi,
+    outfit.base,
+    outfit.sleeve,
+    outfit.cuff,
+    outfit.shade,
+    outfit.selOut,
+    accent.bright,
+    accent.hi,
+    accent.mid,
+    accent.deep,
+    jewel.bright,
+    jewel.hi,
+    jewel.shade
+  ].join('\u0000')
+
 // ── Master Character Layer Builder (Shared Contract with pixel_workstation_anim.mjs) ──
 
-export function buildCharacterLayers({ persona, pal, animState = 'standby', idleVariant = 'coffee' }) {
+export function buildCharacterLayers({ persona, pal, animState = 'standby', idleVariant = 'coffee' } = {}) {
   const p = persona || getMemberPersona('coder')
-  const palette = pal || getAvatarPalette(p.role, p.variantId)
+  const palette = pal || getAvatarPalette(p.role, p)
   const st = MASCOT_STATES.includes(animState) ? animState : 'standby'
+  const ivKey = st === 'standby' ? (idleVariant === 'phone' || idleVariant === 'music' ? idleVariant : 'coffee') : '-'
+  const cacheKey = _buildCharCacheKey(p, palette, st, ivKey)
+  const cached = _layerLruGet(_charLayerCache, cacheKey)
+  if (cached) return cached
+
   let expr = STATE_EXPR[st] || STATE_EXPR.standby
 
   // Cozy Standby expressions: gentle downward phone glance, joyful ^_^ music eyes!
-  if (st === 'standby' && idleVariant === 'phone') {
+  if (st === 'standby' && ivKey === 'phone') {
     expr = { ...expr, gaze: [0, 1], blush: 'warm' }
-  } else if (st === 'standby' && idleVariant === 'music') {
+  } else if (st === 'standby' && ivKey === 'music') {
     expr = { ...expr, eyes: 'happy', brow: 'cheerful', mouth: 'cheerful', blush: 'warm' }
   }
 
-  return {
+  const layers = Object.freeze({
     eyeMode: expr.eyes,
     hairBack: makeLayer(g => paintHairBack(g, p, palette)),
     torso: makeLayer(g => paintWardrobe(g, p, palette)),
@@ -889,7 +986,8 @@ export function buildCharacterLayers({ persona, pal, animState = 'standby', idle
     hairFront: makeLayer(g => paintHairFront(g, p, palette)),
     accessory: makeLayer(g => paintAccessory(g, p, palette)),
     faceLight: makeLayer(g => paintFaceLight(g, palette))
-  }
+  })
+  return _layerLruSet(_charLayerCache, cacheKey, layers, _LAYER_CACHE_CAP)
 }
 
 function extractColorRamps(persona, pal) {
@@ -1694,22 +1792,27 @@ export function buildWorkstationLayers({
   pal = null
 } = {}) {
   const { skin, outfit, accent, jewel } = extractColorRamps(persona, pal)
+  const ivKey = animState === 'standby' ? (idleVariant === 'phone' || idleVariant === 'music' ? idleVariant : 'coffee') : '-'
+  const cacheKey = _buildWsCacheKey(animState, ivKey, skin, outfit, accent, jewel)
+  const cached = _layerLruGet(_wsLayerCache, cacheKey)
+  if (cached) return cached
+
   const backdrop = buildBackdropPaths(accent, animState)
   const deskBg = buildDeskAndMonitorShellPaths(accent, animState)
   const { screenContent, screenAnim } = buildMonitorScenePaths(animState, accent, jewel)
-  const { screenGlow, faceLight } = buildScreenLightPaths(animState, idleVariant, accent)
+  const { screenGlow, faceLight } = buildScreenLightPaths(animState, ivKey, accent)
   const keyboardFg = buildKeyboardPaths(accent, animState)
   const { poseA, poseB, poseAction, keySparks, headphonesOverlay } = buildHandsAndProps(
     animState,
-    idleVariant,
+    ivKey,
     skin,
     outfit,
     accent,
     jewel
   )
-  const fx = buildFxLayers(animState, idleVariant, accent, jewel)
+  const fx = buildFxLayers(animState, ivKey, accent, jewel)
 
-  return {
+  const layers = Object.freeze({
     backdrop,
     deskBg,
     screenContent,
@@ -1722,6 +1825,7 @@ export function buildWorkstationLayers({
     poseB,
     poseAction,
     headphonesOverlay,
-    fx
-  }
+    fx: Object.freeze(fx)
+  })
+  return _layerLruSet(_wsLayerCache, cacheKey, layers, _LAYER_CACHE_CAP)
 }

@@ -1650,8 +1650,46 @@ def _promote_direct_hive_tools(
     return list(permitted)
 
 
-def _radix_context_prefix(context: Any) -> Any:
-    """Prepend the byte-identical Radix Stratum 0 when the packet does not already carry it."""
+_RESTRICTED_HIVE_ROLES = frozenset({"judge", "verifier", "critic", "auditor", "breaker", "helper"})
+_SWARM_TOOLSET_NAMES = frozenset({"swarm-leaf", "swarm-collab", "swarm-manage"})
+_STRATUM0_SCHEMAS_SECTION_RE = re.compile(
+    r"\n\nCanonical hive_\* tool schemas \(byte-identical[^\n]*\):\n\[[^\n]*\]",
+)
+
+
+def _child_has_restricted_hive_tools(
+    *,
+    role: str = "leaf",
+    toolsets: list[str] | tuple[str, ...] | None = None,
+    disabled_toolsets: list[str] | tuple[str, ...] | None = None,
+) -> bool:
+    """True when a child seat must NOT receive all 9 canonical hive_* tool JSON schemas in Stratum 0."""
+    disabled = {str(t or "").strip().lower() for t in (disabled_toolsets or ()) if str(t or "").strip()}
+    if disabled & _SWARM_TOOLSET_NAMES:
+        return True
+    role_norm = str(role or "").strip().lower()
+    if toolsets:
+        granted = {str(t or "").strip().lower() for t in toolsets if str(t or "").strip()}
+        has_full_hive = {"swarm-manage", "swarm-collab"}.issubset(granted)
+        if not has_full_hive:
+            return True
+    if role_norm in _RESTRICTED_HIVE_ROLES:
+        return True
+    return False
+
+
+def _strip_stratum0_schemas(text: str) -> str:
+    """Remove the canonical JSON schema dump section while keeping the Stratum-0 base contract."""
+    return _STRATUM0_SCHEMAS_SECTION_RE.sub("", text)
+
+
+def _radix_context_prefix(context: Any, *, include_schemas: bool = True) -> Any:
+    """Prepend the byte-identical Radix Stratum 0 when the packet does not already carry it.
+
+    When ``include_schemas=False`` (restricted leaf/judge/helper child launches), omit the
+    canonical full-9-tool JSON dump and strip any pre-attached dump so excluded tools are not
+    leaked as text into restricted prompts.
+    """
     if context is None or _radix is None:
         return context
     try:
@@ -1659,8 +1697,8 @@ def _radix_context_prefix(context: Any) -> Any:
         if not text.strip():
             return context
         if _radix.RADIX_STRATUM0_MARKER in text[:600]:
-            return context
-        s0 = _radix.stratum0_block(include_schemas=True)
+            return text if include_schemas else _strip_stratum0_schemas(text)
+        s0 = _radix.stratum0_block(include_schemas=include_schemas)
         return f"{s0}\n\n{text}" if s0 else context
     except Exception:
         return context
@@ -1728,9 +1766,14 @@ def _build_child_kwargs(
     iterations = int(max_iterations) if max_iterations else _resolve_child_max_iterations(parent_agent)
     if max_step_turns and int(max_step_turns) > 0:
         iterations = min(iterations, int(max_step_turns))
-    # Wave 28.19: the child context starts with the byte-identical Stratum 0 block (canonical
-    # tool schema + base system); the compiled packet supplies Stratum 1 + Stratum 2 behind it.
-    context = _radix_context_prefix(context)
+    # Wave 28.19 / Wave 31: Stratum-0 base contract stays intact, but restricted leaf/judge/helper
+    # seats do NOT receive excluded hive_* tool JSON schemas dumped as text inside Stratum 0.
+    include_s0_schemas = not _child_has_restricted_hive_tools(
+        role=role,
+        toolsets=toolsets,
+        disabled_toolsets=disabled_toolsets,
+    )
+    context = _radix_context_prefix(context, include_schemas=include_s0_schemas)
     kw: dict[str, Any] = {
         "task_index": 0,
         "goal": goal,

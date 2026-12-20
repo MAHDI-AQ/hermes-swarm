@@ -8,6 +8,7 @@ import inspect
 import json
 import os
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -534,8 +535,70 @@ def _brain_prepare_launch(
     return info
 
 
+def _is_homeless_home(raw_path: str | os.PathLike[str] | None) -> bool:
+    """True when *raw_path* is empty, ``$HOME``, ``$HERMES_HOME[/workspace]``, temp root, or ``/``."""
+    raw = str(raw_path or "").strip()
+    if not raw:
+        return True
+    try:
+        p = Path(raw).expanduser()
+        norm = os.path.normcase(os.path.realpath(str(p)))
+        lex = os.path.normcase(os.path.abspath(str(p)))
+    except Exception:
+        return True
+    if norm == os.path.normcase(Path(norm).anchor) or lex == os.path.normcase(Path(lex).anchor):
+        return True
+    if norm in ("/", "\\") or lex in ("/", "\\"):
+        return True
+    hh_env = str(os.environ.get("HERMES_HOME") or "").strip()
+    hh = Path(hh_env).expanduser() if hh_env else (Path.home() / ".hermes")
+    cands: list[Path] = [Path.home(), hh, hh / "workspace", Path("/")]
+    for raw_t in (
+        tempfile.gettempdir(),
+        os.environ.get("TEMP"),
+        os.environ.get("TMP"),
+        os.environ.get("TMPDIR"),
+        "/tmp",
+        "/var/tmp",
+    ):
+        ts = str(raw_t or "").strip()
+        if ts:
+            cands.append(Path(ts))
+    homeless: set[str] = set()
+    for c in cands:
+        with contextlib.suppress(Exception):
+            homeless.add(os.path.normcase(os.path.realpath(str(c))))
+            homeless.add(os.path.normcase(os.path.abspath(str(c))))
+    return norm in homeless or lex in homeless
+
+
+def _scope_is_ram_ephemeral(
+    conn: Any,
+    scope_id: str,
+    scope: Any,
+    step: Any,
+    packet: Any,
+    *,
+    attempt: int = 1,
+) -> bool:
+    """True when the scope uses RAM-first brain storage (skip disk leases and COMPASS suffix)."""
+    if attempt >= 2:
+        return False
+    pkt = packet if isinstance(packet, dict) else {}
+    if bool(pkt.get("force_disk") or pkt.get("braindump_disk")):
+        return False
+    resolve_fn = _brain_fn("resolve_scope_storage_mode")
+    if not callable(resolve_fn):
+        return False
+    try:
+        mode = resolve_fn(scope_id, conn=conn, force_disk=False)
+        return str(mode or "").strip().lower() == "ram_ephemeral"
+    except Exception:
+        return False
+
+
 def _brain_packet_suffix(info: Any) -> str:
-    if not isinstance(info, dict) or not info.get("available"):
+    if not isinstance(info, dict) or not info.get("available") or info.get("ram_ephemeral"):
         return ""
     lines = ["Brain & lease:"]
     if info.get("project_dir"):
@@ -1074,10 +1137,14 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
             packet["allowed_paths"] = effective_allowed
         allowed_paths = effective_allowed
     # Provision worktree if isolation='worktree' requested without pre-provisioned worktree_path
+    _scope_lp_sp = _json_loads(scope.get("loop_spec_json"), {})
+    if not isinstance(_scope_lp_sp, dict):
+        _scope_lp_sp = {}
     wt_proj_sp = str(
         overrides.get("project_root")
         or packet.get("project_root")
-        or _json_loads(scope.get("loop_spec_json"), {}).get("project_root")
+        or _scope_lp_sp.get("project_root")
+        or _scope_lp_sp.get("space_path")
         or ""
     ).strip()
     wt_path_sp = str(overrides.get("worktree_path") or packet.get("worktree_path") or "").strip()
@@ -1167,46 +1234,66 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                 packet.update(judge_updates)
 
     # Wave 28.4: ensure project brain + Tier-3 lease (Workers/Judges) and expose paths.
+    # Wave 30.1C / 31.1B: when a scope is RAM-ephemeral, do NOT create disk lease dirs or
+    # append a disk-COMPASS suffix that contradicts the RAM-first prompt instruction.
     brain_root = str(
         wt_proj_sp
         or packet.get("project_root")
-        or _json_loads(scope.get("loop_spec_json"), {}).get("project_root")
+        or _scope_lp_sp.get("project_root")
+        or _scope_lp_sp.get("space_path")
         or packet.get("cwd")
         or ""
     ).strip()
     attempt_pre = max(1, int(step.get("attempt") or 1))
-    brain_info = _brain_prepare_launch(
-        conn,
-        scope,
-        scope_id,
-        step,
-        profile,
-        lane_key=lane_key,
-        workstream=workstream,
-        project_root=brain_root,
-        attempt=attempt_pre,
-        allowed_paths=allowed_paths,
-        packet=packet,
-        requested_role=req_role_name,
-    )
+    ram_ephemeral = _scope_is_ram_ephemeral(conn, scope_id, scope, step, packet, attempt=attempt_pre)
+    if ram_ephemeral:
+        brain_info: dict[str, Any] = {
+            "available": False,
+            "ram_ephemeral": True,
+            "tier": _brain_role_tier(profile, req_role_name),
+            "project_dir": "",
+            "mission_dir": "",
+            "workstream_dir": "",
+            "lease_dir": "",
+            "dead_ends": _brain_dead_ends_from_packet(packet),
+            "packet_updates": {},
+            "env": {},
+        }
+    else:
+        brain_info = _brain_prepare_launch(
+            conn,
+            scope,
+            scope_id,
+            step,
+            profile,
+            lane_key=lane_key,
+            workstream=workstream,
+            project_root=brain_root,
+            attempt=attempt_pre,
+            allowed_paths=allowed_paths,
+            packet=packet,
+            requested_role=req_role_name,
+        )
     if brain_info.get("packet_updates"):
         pkt_updates.update(brain_info["packet_updates"])
         packet.update(brain_info["packet_updates"])
 
-    # Wave 1.1: a worktree-isolated child works *in* its worktree and is told so through the
-    # environment, so relative paths, workspace discovery and `$SWARM_WORKSPACE_ROOT` all agree
-    # with the containment rule the guard enforces.
+    # Wave 1.1 / 31.1B: both worktree-isolated AND non-worktree/Topic Space children work *in*
+    # their effective workspace directory (never $HOME / homeless root) and receive it via
+    # cwd, workspace_root, SWARM_WORKSPACE_ROOT, launch_spec["cwd"], and req.metadata["cwd"].
+    _raw_eff_cwd = str(wt_path_sp or wt_proj_sp or "").strip()
+    effective_cwd = _raw_eff_cwd if (_raw_eff_cwd and not _is_homeless_home(_raw_eff_cwd)) else ""
     child_env: dict[str, str] = {}
     if brain_info.get("env"):
         child_env.update({str(k): str(v) for k, v in brain_info["env"].items() if str(v or "").strip()})
-    if wt_path_sp:
-        if str(packet.get("cwd") or "").strip() != wt_path_sp:
-            pkt_updates["cwd"] = wt_path_sp
-            packet["cwd"] = wt_path_sp
-        if str(packet.get("workspace_root") or "").strip() != wt_path_sp:
-            pkt_updates["workspace_root"] = wt_path_sp
-            packet["workspace_root"] = wt_path_sp
-        child_env["SWARM_WORKSPACE_ROOT"] = wt_path_sp
+    if effective_cwd:
+        if str(packet.get("cwd") or "").strip() != effective_cwd:
+            pkt_updates["cwd"] = effective_cwd
+            packet["cwd"] = effective_cwd
+        if str(packet.get("workspace_root") or "").strip() != effective_cwd:
+            pkt_updates["workspace_root"] = effective_cwd
+            packet["workspace_root"] = effective_cwd
+        child_env["SWARM_WORKSPACE_ROOT"] = effective_cwd
     if scratch_dir:
         child_env["SWARM_LANE_SCRATCH"] = scratch_dir
     # Wave 3.4A (TOOL-06): the lane's leased dev-server ports travel into the child environment so
@@ -1386,7 +1473,7 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
     )
 
     work_packet = compile_work_packet(conn, scope_id, step)
-    _brain_suffix = _brain_packet_suffix(brain_info)
+    _brain_suffix = "" if ram_ephemeral else _brain_packet_suffix(brain_info)
     if _brain_suffix:
         work_packet = f"{work_packet.rstrip()}\n\n{_brain_suffix}"
     goal_text = str(packet.get("objective") or step.get("name") or f"Execute step {step_id}")
@@ -1414,10 +1501,9 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
         "attempt": next_attempt,
         "read_only": not eff.can_write,
         **({"workstream": workstream} if workstream else {}),
-        # Wave 1.1: the child's working directory defaults to its worktree and the workspace root
-        # is exported, so a relative path means the same thing to the lane, the guard and the
-        # packet. A launcher that cannot honour these still gets them through the metadata below.
-        **({"cwd": wt_path_sp} if wt_path_sp else {}),
+        # Wave 1.1 / 31.1B: the child's working directory defaults to its worktree or Topic Space
+        # (never $HOME) and SWARM_WORKSPACE_ROOT is exported so relative paths agree everywhere.
+        **({"cwd": effective_cwd} if effective_cwd else {}),
         **({"env": dict(child_env)} if child_env else {}),
         **({"images": multimodal_images} if multimodal_images else {}),
         **({"brain_lease_dir": brain_info["lease_dir"]} if brain_info.get("lease_dir") else {}),
@@ -1911,9 +1997,8 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
                 "role_profile": profile.name,
                 "lane_key": lane_key,
                 "attempt": next_attempt,
-                # Wave 1.1: a launcher that forwards metadata can honour the lane's worktree
-                # as cwd and export these variables into the child's environment.
-                **({"cwd": wt_path_sp, "workspace_root": wt_path_sp} if wt_path_sp else {}),
+                # Wave 1.1 / 31.1B: forward effective_cwd (worktree or Topic Space, never $HOME).
+                **({"cwd": effective_cwd, "workspace_root": effective_cwd} if effective_cwd else {}),
                 **({"env": dict(child_env)} if child_env else {}),
                 **({"images": multimodal_images} if multimodal_images else {}),
             },

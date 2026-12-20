@@ -13,10 +13,10 @@ from typing import Any
 SEAT = "judge"
 
 DEFAULT_RUBRIC: tuple[str, ...] = (
-    "Acceptance criteria are met (not just the author's summary).",
-    "Checks ran on the candidate tree; evidence matches the candidate SHA.",
-    "No test weakening, skipped assertions, or hidden regressions.",
-    "Spec edge cases and failure paths were exercised independently.",
+    "Acceptance criteria met (not just author summary).",
+    "Checks ran on candidate tree; evidence matches SHA.",
+    "No weakened tests, skipped assertions, or regressions.",
+    "Edge cases and failure paths verified independently.",
 )
 
 #: Wave 29.4 — source clauses the verifier must falsify, not merely re-test.
@@ -105,7 +105,7 @@ def _render_precomputed_bundle(raw: Any) -> str:
             "Directive: unit tests, obligation probe and unified diff are ALREADY executed below. "
             "Do NOT re-read unchanged files, do NOT re-run already-green test suites unless testing one "
             "uncovered edge hypothesis, and do NOT build massive secondary fuzzers when obligations are proven. "
-            "Audit the diff against the spec in 1-3 tool calls max and call hive_submit(verdict=...).",
+            "Audit the diff against the spec in 1-3 tool calls max and call hive_submit(outcome='pass'|'fail'|'needs_info'|'blocked', ...).",
         ]
         if str(fields.get("diff_stat") or "").strip():
             lines.append("Diff stat (ALREADY EXECUTED IN PYTHON):\n" + str(fields.get("diff_stat"))[:4000])
@@ -194,26 +194,41 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
     scratch_dir = _s(c.get("scratch_dir"))
     lines = ["How to finish:"]
     if can_write and scratch_dir:
-        lines.append(f"- Use {scratch_dir} for temporary scripts only; never edit the deliverable.")
+        lines.append(f"- Temp scripts only in {scratch_dir}; never edit the deliverable.")
     else:
-        lines.append("- Read-only: do NOT edit files, redirect shell output, or launch background commands.")
+        lines.append("- Read-only: do NOT edit files, redirect shell output, or launch background jobs.")
     lines.append(
-        "- Audit the precomputed bundle (diff, tests, probes already ran) against the spec in <=3 probe calls; "
-        "do not re-run green suites or build secondary fuzzers."
+        "- Audit the precomputed bundle against the spec in <=3 probe calls; "
+        "skip green re-runs and secondary fuzzers."
     )
     lines.append(
-        "- FAIL only for a concrete violation of an explicit prompt/spec requirement, a reproducible "
-        "crash or error-precedence bug, or a failing test. Never FAIL for style, nitpicks, or unrequested features."
+        "- FAIL only for a concrete violation of an explicit requirement, crash, precedence bug, "
+        "or failing test. Never FAIL for style, nitpicks, or unrequested features."
     )
     lines.append(
-        f"- Submit once: hive_submit(outcome='pass'|'fail'|'needs_info'|'blocked'{target_part}, summary=..., evidence=[...]). "
-        "If blocked or missing information, submit outcome='needs_info' or 'blocked' with the exact gap in summary."
+        f"- Submit once: hive_submit(outcome='pass'|'fail'|'needs_info'|'blocked'{target_part}, summary=..., evidence=[...])."
     )
     return "\n".join(lines)
+
+def _bundle_has_unified_diff(raw: Any) -> bool:
+    """True when a precomputed verify bundle already carries a non-empty unified_diff."""
+    if raw is None:
+        return False
+    try:
+        fields = raw
+        if isinstance(raw, dict) and isinstance(raw.get("precomputed_verify_bundle"), dict):
+            fields = raw.get("precomputed_verify_bundle")
+        if isinstance(fields, dict):
+            return bool(str(fields.get("unified_diff") or "").strip())
+        return bool(str(getattr(fields, "unified_diff", "") or "").strip())
+    except Exception:
+        return False
+
 
 def review_sections(ctx: dict[str, Any] | None = None, **overrides: Any) -> list[str]:
     """Render review-brief sections from structured context (cwd, diff, tamper, rubric, oracle)."""
     c = {**(ctx or {}), **overrides}
+    omit_specification = bool(c.pop("_omit_specification", False))
     sections: list[str] = []
     is_blinded = bool(c.get("is_blinded", True))
     cwd = _s(c.get("cwd") or c.get("judge_cwd") or c.get("worktree_path"))
@@ -227,8 +242,14 @@ def review_sections(ctx: dict[str, Any] | None = None, **overrides: Any) -> list
     if tree_lines:
         sections.append("Review tree:\n" + "\n".join(tree_lines))
 
+    raw_bundle = c.get("precomputed_verify_bundle")
+    if raw_bundle is None:
+        raw_bundle = c.get("verify_bundle")
+    bundle_section = _render_precomputed_bundle(raw_bundle) if raw_bundle is not None else ""
+    bundle_carries_diff = bool(bundle_section and _bundle_has_unified_diff(raw_bundle))
+
     diff_text = str(c.get("diff") or "")
-    if diff_text.strip():
+    if diff_text.strip() and not bundle_carries_diff:
         sections.append("Unified diff (base..candidate):\n```diff\n" + diff_text.strip()[:24000] + "\n```")
 
     tamper = c.get("test_tamper") or c.get("tamper_findings")
@@ -324,21 +345,17 @@ def review_sections(ctx: dict[str, Any] | None = None, **overrides: Any) -> list
     if oracle:
         sections.append("Oracle:\n" + "\n".join(f"- {item}" for item in oracle[:6]))
 
-    objective = _s(c.get("objective"))
-    if objective:
-        if is_blinded:
-            objective = blind_maker_rationale(objective)
+    if not omit_specification:
+        objective = _s(c.get("objective"))
         if objective:
-            sections.append(f"Specification:\n{objective}")
+            if is_blinded:
+                objective = blind_maker_rationale(objective)
+            if objective:
+                sections.append(f"Specification:\n{objective}")
 
     # Wave 30.1B — dynamic pre-computed verify bundle, appended AFTER the static gates.
-    raw_bundle = c.get("precomputed_verify_bundle")
-    if raw_bundle is None:
-        raw_bundle = c.get("verify_bundle")
-    if raw_bundle is not None:
-        bundle_section = _render_precomputed_bundle(raw_bundle)
-        if bundle_section:
-            sections.append(bundle_section)
+    if bundle_section:
+        sections.append(bundle_section)
     return sections
 
 
@@ -353,14 +370,16 @@ def compose(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
     objective = _s(c.get("objective"))
     if goal and goal != objective:
         parts.append(f"Goal:\n{goal}")
+    emitted_assignment = False
     if objective:
         spec = blind_maker_rationale(objective) if bool(c.get("is_blinded", True)) else objective
         if spec:
             parts.append(f"Assignment:\n{spec}")
+            emitted_assignment = True
     for extra in c.get("extra_sections") or []:
         if str(extra or "").strip():
             parts.append(str(extra).strip())
-    parts.extend(review_sections(c))
+    parts.extend(review_sections(c, _omit_specification=emitted_assignment))
     parts.append(guidance(c))
     return "\n\n".join(p for p in parts if p)
 

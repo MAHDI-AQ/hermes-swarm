@@ -429,22 +429,55 @@ const _avTracked = new Map()
 let _avIo = null
 let _avVisBound = false
 
-const syncAvPlayback = entry => {
-  const hidden = typeof document !== 'undefined' && Boolean(document.hidden)
-  const shouldRun = !hidden && entry.visible
-  for (const a of entry.anims) {
+const cancelAnimList = anims => {
+  if (!anims || !anims.length) return
+  for (const a of anims) {
     try {
-      if (a.playState === 'finished') continue
-      if (shouldRun && a.playState === 'paused') a.play()
-      else if (!shouldRun && a.playState === 'running') a.pause()
+      a.cancel()
     } catch {
       /* ignore */
     }
   }
 }
 
+const syncAvPlayback = entry => {
+  if (!entry) return
+  const hidden = typeof document !== 'undefined' && Boolean(document.hidden)
+  const shouldRun = !hidden && entry.visible !== false
+  const apply = list => {
+    if (!list || !list.length) return
+    for (const a of list) {
+      try {
+        if (a.playState === 'finished') continue
+        if (shouldRun && a.playState === 'paused') a.play()
+        else if (!shouldRun && (a.playState === 'running' || a.playState === 'pending')) a.pause()
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  apply(entry.ambient)
+  apply(entry.state)
+}
+
 const onAvVisibility = () => {
-  for (const entry of _avTracked.values()) syncAvPlayback(entry)
+  for (const [wrap, entry] of [..._avTracked.entries()]) {
+    if (wrap && wrap.isConnected === false) {
+      cancelAnimList(entry.ambient)
+      cancelAnimList(entry.state)
+      if (_avIo) {
+        try {
+          _avIo.unobserve(wrap)
+        } catch {
+          /* ignore */
+        }
+      }
+      _avTracked.delete(wrap)
+      continue
+    }
+    syncAvPlayback(entry)
+  }
+  if (_avTracked.size === 0) disposeAvatarFx()
 }
 
 const ensureAvObservers = () => {
@@ -458,7 +491,7 @@ const ensureAvObservers = () => {
         for (const ie of entries) {
           const rec = _avTracked.get(ie.target)
           if (!rec) continue
-          rec.visible = ie.isIntersecting
+          rec.visible = Boolean(ie.isIntersecting)
           syncAvPlayback(rec)
         }
       },
@@ -467,15 +500,54 @@ const ensureAvObservers = () => {
   }
 }
 
-const disposeAvatarFx = () => {
-  for (const rec of _avTracked.values()) {
-    for (const a of rec.anims) {
+const registerAvAnims = (wrap, slot, anims) => {
+  if (!wrap || !anims || !anims.length) return
+  ensureAvObservers()
+  let rec = _avTracked.get(wrap)
+  const isNew = !rec
+  if (!rec) {
+    rec = { ambient: [], state: [], visible: true }
+    _avTracked.set(wrap, rec)
+  }
+  if (rec[slot] && rec[slot].length) {
+    cancelAnimList(rec[slot])
+  }
+  rec[slot] = anims
+  if (isNew && _avIo) {
+    try {
+      _avIo.observe(wrap)
+    } catch {
+      /* ignore */
+    }
+  }
+  syncAvPlayback(rec)
+}
+
+const releaseAvAnims = (wrap, slot, anims) => {
+  cancelAnimList(anims)
+  if (!wrap) return
+  const rec = _avTracked.get(wrap)
+  if (!rec) return
+  if (rec[slot] === anims) {
+    rec[slot] = []
+  }
+  if (!rec.ambient.length && !rec.state.length) {
+    if (_avIo) {
       try {
-        a.cancel()
+        _avIo.unobserve(wrap)
       } catch {
         /* ignore */
       }
     }
+    _avTracked.delete(wrap)
+    if (_avTracked.size === 0) disposeAvatarFx()
+  }
+}
+
+const disposeAvatarFx = () => {
+  for (const rec of _avTracked.values()) {
+    cancelAnimList(rec.ambient)
+    cancelAnimList(rec.state)
   }
   _avTracked.clear()
   if (_avIo) {
@@ -582,20 +654,9 @@ function useMascotAvatarWaapi(wrapRef, svgRef, auraRef, { animState, idleVariant
       )
     }
     if (!ambientAnims.length) return undefined
-    ensureAvObservers()
-    const ambKey = `${seed || 'amb'}:ambient`
-    const rec = { anims: ambientAnims, visible: true }
-    _avTracked.set(ambKey, rec)
-    syncAvPlayback(rec)
+    registerAvAnims(wrap, 'ambient', ambientAnims)
     return () => {
-      _avTracked.delete(ambKey)
-      for (const a of ambientAnims) {
-        try {
-          a.cancel()
-        } catch {
-          /* ignore */
-        }
-      }
+      releaseAvAnims(wrap, 'ambient', ambientAnims)
     }
   }, [animated, motionOff, motionMinimal, size, seed, wrapRef, svgRef])
 
@@ -659,28 +720,10 @@ function useMascotAvatarWaapi(wrapRef, svgRef, auraRef, { animState, idleVariant
     }
 
     if (!anims.length) return undefined
-    ensureAvObservers()
-    const rec = { anims, visible: true }
-    _avTracked.set(wrap, rec)
-    if (_avIo) _avIo.observe(wrap)
-    syncAvPlayback(rec)
+    registerAvAnims(wrap, 'state', anims)
 
     return () => {
-      if (_avIo) {
-        try {
-          _avIo.unobserve(wrap)
-        } catch {
-          /* ignore */
-        }
-      }
-      _avTracked.delete(wrap)
-      for (const a of anims) {
-        try {
-          a.cancel()
-        } catch {
-          /* ignore */
-        }
-      }
+      releaseAvAnims(wrap, 'state', anims)
     }
   }, [animState, idleVariant, size, animated, motionOff, motionMinimal, seed, wrapRef, svgRef, auraRef])
 }

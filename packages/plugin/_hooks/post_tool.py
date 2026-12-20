@@ -322,6 +322,13 @@ def _compute_git_tree_sha(cwd: str = "") -> str:
     if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
         kw["creationflags"] = subprocess.CREATE_NO_WINDOW
     try:
+        # Check if work or any ancestor holds .git before spawning 3 git subprocesses.
+        cur = Path(work).resolve()
+        if not any((p / ".git").exists() for p in (cur, *cur.parents)):
+            digest = f"nogit:{hashlib.sha256(work.encode('utf-8', errors='replace')).hexdigest()[:12]}"
+            with _rs._GIT_CACHE_LOCK:
+                _rs._GIT_SHA_CACHE[work] = (now, index_mtime, digest)
+            return digest
         head_res = subprocess.run(["git", "rev-parse", "HEAD"], **kw)
         if head_res.returncode != 0:
             digest = f"nogit:{hashlib.sha256(work.encode('utf-8', errors='replace')).hexdigest()[:12]}"
@@ -901,8 +908,32 @@ def _on_post_tool_call_inner(
 ) -> None:
     try:
         tcid = str(tool_call_id or "").strip()
+        # Fast cold-path guard: avoid shell/AST parsing, tool_after_submit, and integrity checks
+        # on sessions with no active swarm (still allow hive_scope/hive_spawn, tool_call wrappers,
+        # and discovery tools to run their lightweight opt-in/discovery paths).
+        coords = _rs._resolve_swarm_coords(session_id) if session_id else None
+        is_swarm = coords is not None
+        if not is_swarm:
+            if tool_name == "tool_call" and session_id:
+                pass  # let wrapper unwrapping inspect inner hive_scope/hive_spawn/role-as-tool
+            elif tool_name not in ("hive_scope", "hive_spawn") and tool_name not in _rs._DISCOVERY_TOOL_NAMES:
+                return
+            elif (
+                tool_name in _rs._DISCOVERY_TOOL_NAMES
+                and (
+                    str(kwargs.get("platform") or "").strip().lower() == "subagent"
+                    or _rs._is_opted_out_ram(session_id)
+                    or _rs._is_turn_status_only(session_id)
+                    or (
+                        _rs._get_activation_mode() == "slash_only"
+                        and not _rs._is_slash_or_skill_opted_in(session_id)
+                    )
+                )
+            ):
+                return
+
         mw_mod = _middleware_module()
-        if mw_mod is not None:
+        if mw_mod is not None and is_swarm:
             with contextlib.suppress(Exception):
                 mw_mod.audit_host_trace(session_id, tool_name, kwargs.get("middleware_trace"))
         if tool_name == "tool_call":
@@ -914,25 +945,32 @@ def _on_post_tool_call_inner(
             elif session_id and tcid:
                 _rs._take_tool_call_inner(session_id, tcid)
         else:
-            if session_id and tcid:
+            if session_id and tcid and is_swarm:
                 _rs._take_tool_call_inner(session_id, tcid)
             raw_entries = [(tool_name, args)]
 
         entry_meta: list[dict[str, Any]] = []
         for en, ea in raw_entries:
             e_name = en or tool_name
-            note_tool_after_submit(session_id, e_name)
+            if is_swarm:
+                note_tool_after_submit(session_id, e_name)
             e_args = ea if (tool_name == "tool_call" and e_name != "tool_call") else (ea if ea is not None else args)
             e_term = e_name == "terminal"
-            # TOOL-03: one policy predicate decides "write" for host, MCP and plugin tools alike,
-            # so a file-mutating MCP call invalidates evidence and counts as churn like an edit.
-            e_write = _policies.is_workspace_write_entry({"name": e_name, "args": e_args})
-            e_shell = e_name in _rs._SHELL_TOOLS
-            e_exec = e_name == "execute_code"
-            e_mut_term = _ig._is_mutating_execute_code(e_args) if e_exec else (e_shell and _ig._is_mutating_terminal(e_args))
+            if is_swarm:
+                # TOOL-03: one policy predicate decides "write" for host, MCP and plugin tools alike,
+                # so a file-mutating MCP call invalidates evidence and counts as churn like an edit.
+                e_write = _policies.is_workspace_write_entry({"name": e_name, "args": e_args})
+                e_shell = e_name in _rs._SHELL_TOOLS
+                e_exec = e_name == "execute_code"
+                e_mut_term = _ig._is_mutating_execute_code(e_args) if e_exec else (e_shell and _ig._is_mutating_terminal(e_args))
+            else:
+                e_write = False
+                e_shell = False
+                e_exec = False
+                e_mut_term = False
             e_cmd = ""
             e_rc: int | None = None
-            if e_term:
+            if e_term and is_swarm:
                 raw_cmd = _ig._terminal_command(e_args)
                 taken = _terminal_take(task_id, tcid, raw_cmd)
                 if taken is not None:
@@ -950,17 +988,15 @@ def _on_post_tool_call_inner(
 
         primary = entry_meta[-1] if entry_meta else {
             "name": tool_name, "args": args, "is_term": tool_name == "terminal",
-            "is_write": _policies.is_workspace_write_entry({"name": tool_name, "args": args}),
-            "is_shell": tool_name in _rs._SHELL_TOOLS,
-            "is_exec": tool_name == "execute_code", "is_mut_term": False, "cmd": "", "term_rc": None,
+            "is_write": _policies.is_workspace_write_entry({"name": tool_name, "args": args}) if is_swarm else False,
+            "is_shell": tool_name in _rs._SHELL_TOOLS if is_swarm else False,
+            "is_exec": tool_name == "execute_code" if is_swarm else False, "is_mut_term": False, "cmd": "", "term_rc": None,
         }
         resolved_tool = primary["name"]
         eff_args = primary["args"]
-        coords = _rs._resolve_swarm_coords(session_id) if session_id else None
-        is_swarm = coords is not None
 
         # GIT-02: assert project_root did not move outside the lane's claims during this call.
-        if session_id:
+        if is_swarm and session_id:
             _project_root_integrity_check(session_id, tcid)
 
         if is_swarm and session_id and resolved_tool:

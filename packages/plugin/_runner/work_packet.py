@@ -1895,6 +1895,60 @@ def _playbook_memory_lines(
     return lines
 
 
+def _is_home_dir(path_str: str) -> bool:
+    """True when *path_str* resolves to the current user's home directory."""
+    raw = str(path_str or "").strip()
+    if not raw:
+        return False
+    try:
+        cand = Path(raw).expanduser().resolve()
+        home = Path.home().resolve()
+        return os.path.normcase(str(cand)) == os.path.normcase(str(home))
+    except Exception:
+        return False
+
+
+def _scope_has_python_toolchain(conn: Any, scope: dict[str, Any], scope_id: str) -> bool:
+    """True when the scope's preflight toolchain manifest detected a Python project or pytest."""
+    raw = scope.get("oracle_manifest_json")
+    doc = _json_loads(raw, {}) if raw else {}
+    if not isinstance(doc, dict) or "toolchain" not in doc:
+        with contextlib.suppress(Exception):
+            row = conn.execute(
+                "SELECT oracle_manifest_json FROM scopes WHERE scope_id=?",
+                (scope_id,),
+            ).fetchone()
+            if row is not None and row[0]:
+                loaded = _json_loads(row[0], {})
+                if isinstance(loaded, dict):
+                    doc = loaded
+    if not isinstance(doc, dict):
+        return False
+    tc = doc.get("toolchain")
+    if not isinstance(tc, dict):
+        return False
+    if tc.get("has_python_project") is True:
+        return True
+    runners = tc.get("runners")
+    if isinstance(runners, dict):
+        py_runner = runners.get("pytest")
+        if isinstance(py_runner, dict) and (py_runner.get("available") or py_runner.get("configured")):
+            return True
+        if isinstance(runners.get("ruff"), dict) and runners["ruff"].get("available"):
+            return True
+    details = tc.get("command_details")
+    if isinstance(details, list):
+        for item in details:
+            if isinstance(item, dict) and str(item.get("name") or "").strip().lower() in ("pytest", "ruff"):
+                return True
+    cmds = tc.get("commands")
+    if isinstance(cmds, list):
+        for cmd in cmds:
+            if "pytest" in str(cmd or "").lower():
+                return True
+    return False
+
+
 def _provisioning_lines(packet: dict | None, project_root: str = "") -> list[str]:
     """PROJ-02/07/09/10: what the provisioner did to this lane, in the worker's own words.
 
@@ -2028,6 +2082,9 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
     acceptance_cmd = str(step_dict.get("evidence_cmd") or packet.get("acceptance_cmd") or "").strip()
     # Wave 30.1C — RAM-first brain classification: single-wave needs_coordinator=False scopes keep
     # COMPASS/CHECKLIST/Ruled-Out Dead Ends in memory and never ask workers to read/write files.
+    _lease_dir_pkt = str(
+        packet.get("brain_lease_dir") or packet.get("lease_dir") or packet.get("SWARM_LEASE_DIR") or ""
+    ).strip()
     brain_mode = "disk_durable"
     ram_brain_view: dict[str, Any] = {}
     _layout_mod = _brain_layout_module()
@@ -2038,7 +2095,7 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
                 scope_id,
                 conn=conn,
                 steps=_all_steps,
-                force_disk=bool(packet.get("force_disk") or packet.get("braindump_disk")),
+                force_disk=bool(packet.get("force_disk") or packet.get("braindump_disk") or _lease_dir_pkt),
             )
             if brain_mode == "ram_ephemeral":
                 _layout_mod.register_scope_storage_mode(scope_id, "ram_ephemeral")
@@ -2466,8 +2523,37 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
         )
         if pb_lines:
             lines.extend(pb_lines)
+    # Wave 3A: inject bounded, sanitized @coach lessons for non-blinded workers when rsi_mode == 'active'.
+    if not is_blinded and project_root_pkt:
+        with contextlib.suppress(Exception):
+            try:
+                from .._policies.config import runtime_config_doc as _rsi_cfg_doc
+                from .._stewards.coach import load_coach_lessons_for_packet as _load_coach_lessons
+            except ImportError:
+                from _policies.config import runtime_config_doc as _rsi_cfg_doc  # type: ignore
+                from _stewards.coach import load_coach_lessons_for_packet as _load_coach_lessons  # type: ignore
+            _coach_res = _load_coach_lessons(
+                project_root_pkt,
+                str(getattr(profile, "name", "") or "coder"),
+                error=failure_delta,
+                task=str(step_dict.get("name") or packet.get("title") or ""),
+                config=_rsi_cfg_doc(),
+                blinded=is_blinded,
+            )
+            if isinstance(_coach_res, dict) and _coach_res.get("text"):
+                lines.append("Learned @coach lessons (previous fail -> fix):\n" + str(_coach_res["text"]))
     # v21.0.0 role-specific speed & ergonomics guidance
     wt_pkt = str(packet.get("worktree_path") or "").strip()
+    _loop_spec_pkt = _json_loads(scope.get("loop_spec_json"), {})
+    if not isinstance(_loop_spec_pkt, dict):
+        _loop_spec_pkt = {}
+    _has_space_path = bool(
+        str(_loop_spec_pkt.get("space_path") or "").strip()
+        or str(_loop_spec_pkt.get("space_kind") or "").strip() not in ("", "project")
+    )
+    _is_worktree_backed_repo = bool(
+        str(packet.get("base_sha") or _loop_spec_pkt.get("base_sha") or "").strip()
+    ) and not _has_space_path
     if eff.can_write and wt_pkt:
         map_note = (
             " A project-root spelling of one of your files is mapped into the same relative path "
@@ -2482,7 +2568,12 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
         )
         # PROJ-02/07/09/10: provisioning facts the lane would otherwise have to guess at.
         lines.extend(_provisioning_lines(packet, project_root_pkt))
-    if profile.name in ("verifier", "critic", "auditor"):
+    elif eff.can_write and project_root_pkt and not _is_home_dir(project_root_pkt) and not _is_worktree_backed_repo:
+        lines.append(
+            f"Workspace root: {project_root_pkt} (exported as SWARM_WORKSPACE_ROOT). "
+            "Create and edit deliverables inside this directory — never in $HOME or parent folders."
+        )
+    if profile.name in ("verifier", "critic", "auditor") and _scope_has_python_toolchain(conn, scope, scope_id):
         lines.append(f"- QA runtime: Run project .venv python/pytest with PYTHONDONTWRITEBYTECODE=1 -p no:cacheprovider -o cache_dir={scratch_dir or '<own_scratch>'}.")
     if profile.name in ("auditor", "researcher"):
         lines.append("- Read-only project tree: write reports/CSVs/scripts to your Scratch directory and publish via hive_artifact(action='publish', path=...) or hive_submit(attachments=[...]).")
@@ -2499,10 +2590,7 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
             "kill background processes via process_manage."
         )
     # Wave 28.19: Stratum 2 agent-specific tail names the COMPASS anchor when a lease exists.
-    _lease_dir_pkt = str(
-        packet.get("brain_lease_dir") or packet.get("lease_dir") or packet.get("SWARM_LEASE_DIR") or ""
-    ).strip()
-    if brain_mode == "ram_ephemeral":
+    if brain_mode == "ram_ephemeral" and not _lease_dir_pkt:
         lines.append(
             "Brain (RAM-first): objective, checklist and dead-ends are in memory — "
             "no $SWARM_LEASE_DIR/COMPASS.md, CHECKLIST.json or NOTES.md; skip scratchpad files."

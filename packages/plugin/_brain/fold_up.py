@@ -116,7 +116,7 @@ def _section_bullets(text: Any, names: Iterable[str]) -> list[str]:
             continue
         val = m.group(1).strip()
         low = val.lower()
-        if not val or any(low.startswith(marker) for marker in _EMPTY_MARKERS):
+        if not val or any(low.startswith(marker) for marker in _EMPTY_MARKERS) or layout.is_placeholder_text(val):
             continue
         out.append(val)
     return _dedupe(out)
@@ -222,27 +222,32 @@ def _research_block(
     ws_slug: str,
     distilled: dict[str, Any],
 ) -> str:
-    return (
-        f"\n### Fold-Up — step {step_id} · {role} · attempt {attempt} · {outcome} · {iso}\n"
-        "\n"
-        f"**Lease:** `{lease_id}` · **Workstream:** `{ws_slug}`\n"
-        "\n"
-        "#### Verified Findings & Edits\n"
-        f"{_bullets(distilled.get('findings') or [])}\n"
-        "\n"
-        "#### Ruled-Out Dead Ends\n"
-        f"{_bullets(distilled.get('dead_ends') or [])}\n"
-        "\n"
-        "#### Evidence Refs\n"
-        f"{_bullets(distilled.get('evidence') or [])}\n"
-    )
+    findings = [x for x in (distilled.get("findings") or []) if not layout.is_placeholder_text(x)]
+    dead_ends = [x for x in (distilled.get("dead_ends") or []) if not layout.is_placeholder_text(x)]
+    evidence = [x for x in (distilled.get("evidence") or []) if not layout.is_placeholder_text(x)]
+    if not (findings or dead_ends or evidence):
+        return ""
+    sections = [
+        f"\n### Fold-Up — step {step_id} · {role} · attempt {attempt} · {outcome} · {iso}",
+        f"**Lease:** `{lease_id}` · **Workstream:** `{ws_slug}`",
+    ]
+    if findings:
+        sections.append("#### Verified Findings & Edits\n" + _bullets(findings))
+    if dead_ends:
+        sections.append("#### Ruled-Out Dead Ends\n" + _bullets(dead_ends))
+    if evidence:
+        sections.append("#### Evidence Refs\n" + _bullets(evidence))
+    return "\n\n".join(sections) + "\n"
 
 
 def _evidence_block(step_id: Any, role: Any, attempt: int, iso: str, distilled: dict[str, Any]) -> str:
+    evidence = [x for x in (distilled.get("evidence") or []) if not layout.is_placeholder_text(x)]
+    if not evidence:
+        return ""
     return (
         f"\n### Evidence — step {step_id} · {role} · attempt {attempt} · {iso}\n"
         "\n"
-        f"{_bullets(distilled.get('evidence') or [])}\n"
+        f"{_bullets(evidence)}\n"
     )
 
 
@@ -320,10 +325,12 @@ def fold_up_lease(
     iso = layout.now_iso(ts)
     research_path = Path(ws_info["research"])
     evidence_path = Path(ws_info["evidence"])
-    layout.atomic_append_text(
-        research_path, _research_block(step_id, role, cur_attempt, str(outcome), iso, lid, ws, distilled)
-    )
-    layout.atomic_append_text(evidence_path, _evidence_block(step_id, role, cur_attempt, iso, distilled))
+    r_block = _research_block(step_id, role, cur_attempt, str(outcome), iso, lid, ws, distilled)
+    if r_block:
+        layout.atomic_append_text(research_path, r_block)
+    e_block = _evidence_block(step_id, role, cur_attempt, iso, distilled)
+    if e_block:
+        layout.atomic_append_text(evidence_path, e_block)
 
     def _mut(cur: dict[str, Any]) -> dict[str, Any]:
         cur.setdefault("lease_id", lid)
@@ -412,6 +419,22 @@ def read_handover(target: Any) -> dict[str, Any]:
     return {"path": str(path), "header": header, "entries": entries, "count": len(entries)}
 
 
+def _has_substantive_handover_body(text: str) -> bool:
+    """True when a handover markdown entry carries at least one non-placeholder content line."""
+    for raw in str(text or "").splitlines():
+        s = raw.strip()
+        if not s or s.startswith(("<!--", "#")):
+            continue
+        val = s.lstrip("-*+• ").strip()
+        if not val:
+            continue
+        if not layout.is_boilerplate_handover_text(val) and not any(
+            val.lower().startswith(m) for m in _EMPTY_MARKERS
+        ):
+            return True
+    return False
+
+
 def append_handover(
     target: Any,
     entry: Any,
@@ -423,8 +446,13 @@ def append_handover(
     bd = layout.resolve_brain_dir(target)
     path = bd / layout.HANDOVER_FILENAME
     text = str(entry or "").strip()
-    if not text:
-        return {"ok": False, "error": "handover entry is empty", "path": str(path)}
+    if not text or not _has_substantive_handover_body(text):
+        return {
+            "ok": False,
+            "skipped": True,
+            "error": "handover entry is empty or placeholder",
+            "path": str(path),
+        }
     iso = layout.now_iso(ts)
     first_line = text.splitlines()[0].strip() if text.splitlines() else ""
     if not _HANDOVER_ENTRY_RE.match(first_line):
@@ -572,6 +600,11 @@ def _domain_brief_block(
     evidence: list[str],
     dead_ends: list[str],
 ) -> str:
+    clean_findings = [x for x in findings if not layout.is_placeholder_text(x)]
+    clean_evidence = [x for x in evidence if not layout.is_placeholder_text(x)]
+    clean_dead = [x for x in dead_ends if not layout.is_placeholder_text(x)]
+    if not (items or clean_findings or clean_evidence or clean_dead):
+        return ""
     item_lines = [
         f"{it.get('id')} — {it.get('requirement')}"
         + (f" (verified by {it.get('verified_by')})" if it.get("verified_by") else "")
@@ -582,16 +615,16 @@ def _domain_brief_block(
         f"\n### Scope {scope_id} — closed {iso}\n",
         f"- **Domain:** {slug}",
         f"- **Workstreams:** {', '.join(ws_names) if ws_names else '(none)'}",
-        "\n#### Verified Ledger Items",
-        _bullets(item_lines),
-        "\n#### Verified Findings",
-        _bullets(findings),
-        "\n#### Evidence",
-        _bullets(evidence),
-        "\n#### Ruled-Out Dead Ends",
-        _bullets(dead_ends),
-        "",
     ]
+    if item_lines:
+        parts.extend(["\n#### Verified Ledger Items", _bullets(item_lines)])
+    if clean_findings:
+        parts.extend(["\n#### Verified Findings", _bullets(clean_findings)])
+    if clean_evidence:
+        parts.extend(["\n#### Evidence", _bullets(clean_evidence)])
+    if clean_dead:
+        parts.extend(["\n#### Ruled-Out Dead Ends", _bullets(clean_dead)])
+    parts.append("")
     return "\n".join(parts) + "\n"
 
 
@@ -642,7 +675,7 @@ def _render_handover_entry(
         dead_ends = _dedupe(_as_lines(handover.get("dead_ends")) + list(dead_ends))
         if handover.get("findings") is not None and not findings:
             findings = _as_lines(handover.get("findings"))
-    completed_lines = _as_lines(completed)
+    completed_lines = [x for x in _as_lines(completed) if not layout.is_boilerplate_handover_text(x)]
     verified_lines = [
         f"{it.get('id')} — {it.get('requirement')}"
         + (f" (verified by {it.get('verified_by')})" if it.get("verified_by") else "")
@@ -652,27 +685,29 @@ def _render_handover_entry(
         completed_lines = verified_lines or [f"Workstream folded: {w}" for w in ws_names]
     elif verified_lines:
         completed_lines = _dedupe(verified_lines + completed_lines)
-    return (
-        f"## Handover — {iso} — scope {scope_id}\n"
-        "\n"
-        "### Summary\n"
-        f"{str(summary or '').strip() or '(no summary provided)'}\n"
-        "\n"
-        "### Completed & Verified\n"
-        f"{_bullets(completed_lines)}\n"
-        "\n"
-        "### Current Workspace / SSH / Server State\n"
-        f"{_bullets(_as_lines(state))}\n"
-        "\n"
-        "### Ruled-Out Dead Ends\n"
-        f"{_bullets(dead_ends)}\n"
-        "\n"
-        "### Exact Next Priority\n"
-        f"{_bullets(_as_lines(next_priority))}\n"
-        "\n"
-        "### Folded Verified Findings\n"
-        f"{_bullets(findings)}\n"
-    )
+    summary_clean = str(summary or "").strip()
+    if layout.is_boilerplate_handover_text(summary_clean):
+        summary_clean = ""
+    state_lines = [x for x in _as_lines(state) if not layout.is_boilerplate_handover_text(x)]
+    dead_lines = [x for x in dead_ends if not layout.is_boilerplate_handover_text(x)]
+    next_lines = [x for x in _as_lines(next_priority) if not layout.is_boilerplate_handover_text(x)]
+    finding_lines = [x for x in findings if not layout.is_boilerplate_handover_text(x)]
+    if not (summary_clean or completed_lines or state_lines or dead_lines or next_lines or finding_lines):
+        return ""
+    sections = [f"## Handover — {iso} — scope {scope_id}"]
+    if summary_clean:
+        sections.append(f"### Summary\n{summary_clean}")
+    if completed_lines:
+        sections.append(f"### Completed & Verified\n{_bullets(completed_lines)}")
+    if state_lines:
+        sections.append(f"### Current Workspace / SSH / Server State\n{_bullets(state_lines)}")
+    if dead_lines:
+        sections.append(f"### Ruled-Out Dead Ends\n{_bullets(dead_lines)}")
+    if next_lines:
+        sections.append(f"### Exact Next Priority\n{_bullets(next_lines)}")
+    if finding_lines:
+        sections.append(f"### Folded Verified Findings\n{_bullets(finding_lines)}")
+    return "\n\n".join(sections) + "\n"
 
 
 def close_scope_fold(
@@ -688,6 +723,7 @@ def close_scope_fold(
     verified_ids: Any = None,
     passed: Any = None,
     ledger_updates: Any = None,
+    ledger_items: Any = None,
     verified_by: str = "scope_close",
     handover: Any = None,
     summary: str = "",
@@ -735,6 +771,37 @@ def close_scope_fold(
     flips = _collect_verified(
         verified_items, verified, verified_ids, passed, ledger_updates, default_by=verified_by or "scope_close"
     )
+    # Upsert genuine new ledger items (when provided with real non-placeholder requirements)
+    # BEFORE flipping verified transitions so the audit trail stays false -> true.
+    upserted_ids: list[str] = []
+    new_req_items: list[dict[str, Any]] = []
+    for source in (ledger_items, verified_items, ledger_updates):
+        seq = source if isinstance(source, (list, tuple)) else ([source] if isinstance(source, dict) else [])
+        for raw in seq:
+            if not isinstance(raw, dict):
+                continue
+            rid = str(raw.get("id") or raw.get("item_id") or "").strip()
+            req = str(raw.get("requirement") or "").strip()
+            if not rid or not req or layout.is_placeholder_text(req):
+                continue
+            if not any(x["id"] == rid for x in new_req_items):
+                new_req_items.append(
+                    {
+                        "id": rid,
+                        "domain": str(raw.get("domain") or domain or "").strip(),
+                        "requirement": req,
+                        "acceptance_check": str(raw.get("acceptance_check") or "").strip(),
+                        "passes": False,
+                    }
+                )
+    if new_req_items:
+        with contextlib.suppress(Exception):
+            existing_ids = {str(it.get("id")) for it in ledger.read_ledger(bd)}
+            missing_new = [it for it in new_req_items if it["id"] not in existing_ids]
+            if missing_new:
+                ledger.upsert_ledger_items(bd, missing_new)
+                upserted_ids = [it["id"] for it in missing_new]
+
     flipped_items: list[dict[str, Any]] = []
     unknown_verified: list[str] = []
     skipped_flips: list[str] = []
@@ -776,6 +843,7 @@ def close_scope_fold(
             "mission_dir": str(mission),
             "removed": False,
             "leases_remaining": 0,
+            "upserted": upserted_ids,
             "flipped": [],
             "flipped_items": [],
             "unknown_verified": unknown_verified,
@@ -840,7 +908,8 @@ def close_scope_fold(
             all_evidence if is_primary else [],
             all_dead if is_primary else [],
         )
-        domain_briefs[slug] = str(_append_domain_brief(bd, slug, block))
+        if block:
+            domain_briefs[slug] = str(_append_domain_brief(bd, slug, block))
 
     entry_text = _render_handover_entry(
         scope_id=scope_id,
@@ -855,7 +924,9 @@ def close_scope_fold(
         ws_names=all_ws,
         findings=all_findings,
     )
-    handover_res = append_handover(bd, entry_text, max_entries=handover_max_entries)
+    handover_res: dict[str, Any] = {}
+    if entry_text:
+        handover_res = append_handover(bd, entry_text, max_entries=handover_max_entries)
 
     removed = False
     if remove_mission and mission.exists():
@@ -879,6 +950,7 @@ def close_scope_fold(
         "mission_dir": str(mission),
         "removed": bool(removed and mission_gone),
         "leases_remaining": leases_remaining,
+        "upserted": upserted_ids,
         "flipped": flipped_ids,
         "flipped_items": flipped_items,
         "unknown_verified": unknown_verified,

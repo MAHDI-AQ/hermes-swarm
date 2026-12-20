@@ -63,6 +63,9 @@ __all__ = [
 #: outside this plugin's owned files changes state without signalling. It is not a poll
 #: loop: the loop sleeps in ``Condition.wait`` and does not touch SQLite unless it wakes.
 _SAFETY_WAKE_S = 5.0
+#: In-RAM host interrupt check chunk (<= 0.5s) so clicking STOP exits sync_baton promptly
+#: without waiting for Hermes's 3s abandon timeout and without polling SQLite.
+_INTERRUPT_POLL_S = 0.5
 # Wave 30.2 / v0.31 Cut 3: Hermes aborts an in-flight tool call at its host tool timeout (420 s
 # observed in the lab TUI). Wait in bounded 360 s slices so we never get killed mid-baton; an
 # internal slice cap returns status='continue_wait' (not alarming 'timeout') telling Primary to
@@ -177,6 +180,95 @@ def _parallel_verify_module() -> Any:
         return importlib.import_module("_runner.parallel_verify")
     except Exception:
         return None
+
+
+def _lifecycle_module() -> Any:
+    """Lazy ``_hooks.lifecycle`` lookup for STOP fence coordination (fail-safe)."""
+    root = (__package__ or "").rpartition(".")[0]
+    for dotted in ([f"{root}._hooks.lifecycle"] if root else []) + ["_hooks.lifecycle"]:
+        mod = sys.modules.get(dotted)
+        if mod is not None:
+            return mod
+    for name, loaded in list(sys.modules.items()):
+        if name.endswith("._hooks.lifecycle") and loaded is not None:
+            return loaded
+    for dotted in ([f"{root}._hooks.lifecycle"] if root else []) + ["_hooks.lifecycle"]:
+        try:
+            return importlib.import_module(dotted)
+        except Exception:
+            continue
+    return None
+
+
+def _hooks_activity_module() -> Any:
+    """Lazy ``_hooks.activity`` lookup for compact live progress telemetry (fail-safe)."""
+    root = (__package__ or "").rpartition(".")[0]
+    for dotted in ([f"{root}._hooks.activity"] if root else []) + ["_hooks.activity"]:
+        mod = sys.modules.get(dotted)
+        if mod is not None:
+            return mod
+    for name, loaded in list(sys.modules.items()):
+        if name.endswith("._hooks.activity") and loaded is not None:
+            return loaded
+    return None
+
+
+def _hooks_state_module() -> Any:
+    """Lazy ``_hooks.state`` lookup for ``LIVE_TELEMETRY`` counters (fail-safe)."""
+    root = (__package__ or "").rpartition(".")[0]
+    for dotted in ([f"{root}._hooks.state"] if root else []) + ["_hooks.state"]:
+        mod = sys.modules.get(dotted)
+        if mod is not None:
+            return mod
+    for name, loaded in list(sys.modules.items()):
+        if name.endswith("._hooks.state") and loaded is not None:
+            return loaded
+    return None
+
+
+def _is_host_interrupted() -> bool:
+    """Poll Hermes host ``tools.context.is_interrupted()`` with fail-safe ``False`` fallback."""
+    tc = sys.modules.get("tools.context")
+    if tc is None:
+        try:
+            tc = importlib.import_module("tools.context")
+        except Exception:
+            tc = None
+    fn = getattr(tc, "is_interrupted", None) if tc is not None else None
+    if callable(fn):
+        try:
+            return bool(fn())
+        except Exception:
+            return False
+    return False
+
+
+def _halt_owner_on_interrupt(
+    conn: Any,
+    scope: dict[str, Any] | None,
+    scope_id: str,
+    *,
+    reason: str = "explicit_stop",
+) -> list[str]:
+    """Trigger the clean STOP fence for the scope's owner session (fail-safe)."""
+    owner_sid = str((scope or {}).get("owner_session") or "").strip()
+    lc = _lifecycle_module()
+    halted: list[str] = []
+    if lc is not None:
+        halt_fn = getattr(lc, "halt_owner_scopes_on_user_stop", None)
+        if callable(halt_fn) and owner_sid:
+            try:
+                res = halt_fn(owner_sid, reason=reason)
+                if isinstance(res, list):
+                    halted = [str(x) for x in res if x]
+            except Exception as exc:
+                logger.debug("halt_owner_scopes_on_user_stop skipped (%s): %s", scope_id, exc)
+        if scope_id and scope_id not in halted:
+            mark_fn = getattr(lc, "mark_scope_user_stopped", None)
+            if callable(mark_fn):
+                with contextlib.suppress(Exception):
+                    mark_fn(scope_id)
+    return halted
 
 
 def _json_loads(raw: Any, default: Any = None) -> Any:
@@ -1148,13 +1240,125 @@ def _paused_payload(
     }
 
 
-def _continue_wait_payload(scope_id: str, state: dict[str, Any], elapsed: float, *, slice_s: float) -> dict[str, Any]:
+def _stopped_payload(
+    conn: Any,
+    scope_id: str,
+    scope: dict[str, Any],
+    *,
+    reason: str,
+    state: dict[str, Any],
+    halted_scopes: list[str] | tuple[str, ...] = (),
+) -> dict[str, Any]:
+    elapsed = max(0.0, time.monotonic() - float(state.get("started_mono") or time.monotonic()))
+    return {
+        "ok": True,
+        "status": "stopped",
+        "stopped_by_user": True,
+        "scope_id": scope_id,
+        "state": str(scope.get("state") or "open"),
+        "reason": str(reason or "explicit_stop"),
+        "halted_scopes": list(halted_scopes) if halted_scopes else [scope_id],
+        "resumption_idle_gap_s": 0.0,
+        "sync_wait": _sync_meta(state, elapsed),
+        "next": "Swarm stopped by user. Do not poll or resume automatically — wait for the user's next instruction.",
+    }
+
+
+def _live_progress_telemetry(conn: Any, scope_id: str) -> dict[str, Any]:
+    """Compact live progress snapshot for ``continue_wait`` payloads (fail-safe)."""
+    steps = _steps_for(conn, scope_id) if conn is not None else []
+    members = _members_for(conn, scope_id) if conn is not None else []
+    active_step: dict[str, Any] | None = None
+    for preferred in ("active", "waiting", "pending"):
+        for st in steps:
+            if _step_status(st) == preferred:
+                active_step = {
+                    "step_id": int(st.get("step_id") or 0),
+                    "name": str(st.get("lane_key") or st.get("name") or ""),
+                    "role": str(st.get("role_profile") or ""),
+                    "status": preferred,
+                    "attempt": max(1, int(st.get("attempt") or 1)),
+                }
+                break
+        if active_step is not None:
+            break
+
+    tool_calls = 0
+    hs = _hooks_state_module()
+    if hs is not None:
+        with contextlib.suppress(Exception):
+            lock = getattr(hs, "LIVE_TELEMETRY_LOCK", None)
+            tmap = getattr(hs, "LIVE_TELEMETRY", None)
+            if lock is not None and isinstance(tmap, dict):
+                with lock:
+                    for key, bucket in tmap.items():
+                        if isinstance(key, tuple) and len(key) >= 1 and str(key[0]) == str(scope_id):
+                            tool_calls += int((bucket or {}).get("tool_calls") or 0)
+    if conn is not None:
+        with contextlib.suppress(Exception):
+            row = conn.execute(
+                "SELECT COALESCE(SUM(tool_calls), 0) FROM member_snapshots WHERE scope_id = ?",
+                (scope_id,),
+            ).fetchone()
+            snap_tc = int((row[0] if row is not None else 0) or 0)
+            if snap_tc > tool_calls:
+                tool_calls = snap_tc
+
+    files_changed: list[str] = []
+    if conn is not None:
+        with contextlib.suppress(Exception):
+            files_changed = _collect_changed_files(conn, scope_id, {}, steps)[:25]
+
+    last_tool = ""
+    best_ts = -1.0
+    member_sids: set[str] = set()
+    for m in members:
+        for k in ("child_session", "tip_session_id"):
+            v = str(m.get(k) or "").strip()
+            if v:
+                member_sids.add(v)
+    act_mod = _hooks_activity_module()
+    get_act = getattr(act_mod, "get_live_activity_map", None) if act_mod is not None else None
+    if callable(get_act) and member_sids:
+        with contextlib.suppress(Exception):
+            amap = get_act() or {}
+            for msid in member_sids:
+                ent = amap.get(msid)
+                if not isinstance(ent, dict):
+                    continue
+                tname = str(ent.get("tool") or "").strip()
+                ts = float(ent.get("updated_ts") or ent.get("since_ts") or 0.0)
+                if tname and ts >= best_ts:
+                    best_ts = ts
+                    last_tool = tname
+
+    return {
+        "active_step": active_step,
+        "tool_calls": int(tool_calls),
+        "files_changed": files_changed,
+        "last_tool": last_tool,
+    }
+
+
+def _continue_wait_payload(
+    conn: Any,
+    scope_id: str,
+    state: dict[str, Any],
+    elapsed: float,
+    *,
+    slice_s: float,
+) -> dict[str, Any]:
+    progress = _live_progress_telemetry(conn, scope_id)
     return {
         "ok": True,
         "status": "continue_wait",
         "scope_id": scope_id,
         "slice_s": float(slice_s),
         "elapsed_s": round(max(0.0, elapsed), 3),
+        "active_step": progress["active_step"],
+        "tool_calls": progress["tool_calls"],
+        "files_changed": progress["files_changed"],
+        "last_tool": progress["last_tool"],
         "resumption_idle_gap_s": 0.0,
         "sync_wait": _sync_meta(state, elapsed),
         "next": f"Call hive_scope(action='resume', scope_id='{scope_id}', wait=True) immediately",
@@ -1314,10 +1518,21 @@ def _evaluate(
     park_reason = _park_request_for(scope_id)
     if park_reason:
         _pop_park_request(scope_id)
+        if park_reason == "stop":
+            return _stopped_payload(conn, scope_id, scope, reason="explicit_stop", state=state)
         return _paused_payload(conn, scope_id, scope, reason=park_reason, state=state)
 
     if _is_suspended(conn, scope, scope_id):
         _pop_park_request(scope_id)
+        lp_sc = _json_loads(scope.get("loop_spec_json"), {})
+        if isinstance(lp_sc, dict) and lp_sc.get("user_stopped"):
+            return _stopped_payload(
+                conn,
+                scope_id,
+                scope,
+                reason=str(lp_sc.get("user_stopped_reason") or "explicit_stop"),
+                state=state,
+            )
         return _paused_payload(conn, scope_id, scope, reason="pause", state=state)
 
     steps = _steps_for(conn, scope_id)
@@ -1515,6 +1730,18 @@ def run_scope_until_settled_or_blocked(
         first = True
         notified = False
         while True:
+            if _is_host_interrupted():
+                scope_now = _scope_get(conn, sid) or scope0 or {"scope_id": sid}
+                halted = _halt_owner_on_interrupt(conn, scope_now, sid, reason="explicit_stop")
+                state["elapsed"] = time.monotonic() - started
+                return _stopped_payload(
+                    conn,
+                    sid,
+                    scope_now,
+                    reason="explicit_stop",
+                    state=state,
+                    halted_scopes=halted,
+                )
             with sig.cond:
                 rev = int(sig.rev)
             outcome = _evaluate(ctx, conn, sid, sig, state, rev, allow_drive=bool(first or not notified))
@@ -1528,19 +1755,45 @@ def run_scope_until_settled_or_blocked(
                     elapsed = now - started
                     if is_explicit_timeout:
                         return _timeout_payload(sid, opts, state, elapsed)
-                    return _continue_wait_payload(sid, state, elapsed, slice_s=wait_slice_s)
+                    return _continue_wait_payload(conn, sid, state, elapsed, slice_s=wait_slice_s)
                 wait_s = min(remaining, _SAFETY_WAKE_S)
             else:
                 wait_s = _SAFETY_WAKE_S
-            with sig.cond:
-                if int(sig.rev) != rev:
-                    state["wake_count"] = int(state.get("wake_count") or 0) + 1
-                    notified = True
-                    first = False
-                    continue
-                timed_out = not sig.cond.wait(timeout=wait_s)
+            # Sleep in <= 0.5s condition-wait chunks so host STOP interrupts cleanly within 0.5s
+            # without touching SQLite on idle ticks.
+            wait_until = now + wait_s
+            woke_by_signal = False
+            interrupted_now = False
+            while True:
+                if _is_host_interrupted():
+                    interrupted_now = True
+                    break
+                rem_chunk = wait_until - time.monotonic()
+                if rem_chunk <= 0.0:
+                    break
+                chunk_s = min(rem_chunk, _INTERRUPT_POLL_S)
+                with sig.cond:
+                    if int(sig.rev) != rev:
+                        woke_by_signal = True
+                        break
+                    woke = sig.cond.wait(timeout=chunk_s)
+                    if woke or int(sig.rev) != rev:
+                        woke_by_signal = True
+                        break
+            if interrupted_now or _is_host_interrupted():
+                scope_now = _scope_get(conn, sid) or scope0 or {"scope_id": sid}
+                halted = _halt_owner_on_interrupt(conn, scope_now, sid, reason="explicit_stop")
+                state["elapsed"] = time.monotonic() - started
+                return _stopped_payload(
+                    conn,
+                    sid,
+                    scope_now,
+                    reason="explicit_stop",
+                    state=state,
+                    halted_scopes=halted,
+                )
             state["wake_count"] = int(state.get("wake_count") or 0) + 1
-            notified = not timed_out
+            notified = woke_by_signal
             first = False
     except KeyboardInterrupt:
         elapsed = time.monotonic() - started

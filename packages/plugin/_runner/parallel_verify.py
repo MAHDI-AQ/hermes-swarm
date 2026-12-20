@@ -1417,7 +1417,7 @@ def render_verify_bundle(bundle: Any) -> str:
             "Directive: The unit tests, obligation probe and unified diff below were ALREADY executed and are included here. "
             "Do NOT re-read unchanged files, do NOT re-run already-green test suites unless testing one uncovered edge hypothesis, "
             "and do NOT build massive secondary fuzzers when obligations are proven. Audit the diff against the spec in "
-            "1-3 tool calls max and call hive_submit(verdict=...).",
+            "1-3 tool calls max and call hive_submit(outcome='pass'|'fail'|'needs_info'|'blocked', ...).",
         ]
         if b.diff_stat.strip():
             lines.append("Diff stat (ALREADY EXECUTED IN PYTHON):\n" + b.diff_stat.strip()[:MAX_STAT_CHARS])

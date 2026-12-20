@@ -246,6 +246,37 @@ def _target_file(project_root: Any, rel: Any) -> Path | None:
     return target
 
 
+def resolve_steward_path(project_root: Any, rel_path: Any) -> Path | None:
+    """Single shared path resolver for ALL Steward reads and writes.
+
+    For ``.swarm/**`` targets: uses ``<project_root>/.swarm`` when it already
+    exists; otherwise routes to external state under
+    ``$HERMES_HOME/plugins/hermes-swarm/state/projects/<hash12>/`` so clean
+    repositories are never polluted and every Steward reads back its own writes.
+    """
+    return _target_file(project_root, rel_path)
+
+
+def read_steward_text(project_root: Any, rel_path: Any) -> str:
+    """Read UTF-8 text from :func:`resolve_steward_path`; returns ``""`` when absent."""
+    target = resolve_steward_path(project_root, rel_path)
+    if target is None or not target.is_file():
+        return ""
+    try:
+        return _read_text(target)
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+
+def _norm_project_root(project_root: Any) -> str:
+    if not project_root:
+        return ""
+    try:
+        return os.path.normcase(str(Path(os.fspath(project_root)).expanduser().resolve()))
+    except (OSError, TypeError, ValueError):
+        return os.path.normcase(str(project_root))
+
+
 def _read_text(path: Path) -> str:
     with open(path, "r", encoding="utf-8", newline="") as fh:
         return fh.read()
@@ -518,6 +549,10 @@ def begin_canary(
     mode_s = str(mode or "canary_auto").strip().lower().replace("-", "_")
     if mode_s in ("disabled", "disable", "none", "false"):
         mode_s = "off"
+    elif mode_s in ("shadow", "dry_run", "dryrun", "propose", "staging"):
+        mode_s = "propose_only"
+    elif mode_s in ("active", "enabled", "enable", "true", "canary", "auto"):
+        mode_s = "canary_auto"
     if mode_s not in ("canary_auto", "propose_only", "off"):
         mode_s = "canary_auto"
     rel = _safe_rel(target_path)
@@ -843,9 +878,16 @@ def observe_run(
     undo_count: Any = None,
     signature: str | None = None,
     project_root: Any = None,
+    skip_creating_scope: bool = False,
     now: Any = None,
 ) -> dict[str, Any]:
     """Record one matching run against a ``canary`` mutation and decide.
+
+    Matches subsequent runs by *project_root* (fixing the old scope-id filter
+    that prevented a canary created in scope A from ever being observed by
+    scopes B/C/D). When *skip_creating_scope* is True and *undo* is False, the
+    scope that originally created the canary is skipped so it cannot count as
+    its own probation run. Idempotent per *scope_id* via ``meta.observed_scopes``.
 
     Regressions (any worse tracked metric, a declared regression, or a
     ``/swarm undo``) atomically restore ``before_snapshot`` and set
@@ -874,9 +916,41 @@ def observe_run(
                 "reason": "not_in_canary",
                 "row": _row_dict(row),
             }
-        if scope_id is not None and row["scope_id"] and str(scope_id) != str(row["scope_id"]):
-            c.rollback()
-            return {"ok": True, "changed": False, "mutation_id": mid, "status": "canary", "reason": "scope_mismatch"}
+        if project_root and row["project_root"]:
+            if _norm_project_root(project_root) != _norm_project_root(row["project_root"]):
+                c.rollback()
+                return {
+                    "ok": True,
+                    "changed": False,
+                    "mutation_id": mid,
+                    "status": "canary",
+                    "reason": "project_root_mismatch",
+                }
+        obs_scope = str(scope_id).strip() if scope_id is not None else ""
+        row_meta = _loads(row["meta_json"], {})
+        if not isinstance(row_meta, dict):
+            row_meta = {}
+        observed_scopes = list(row_meta.get("observed_scopes") or [])
+        if obs_scope and not undo:
+            if skip_creating_scope and row["scope_id"] and obs_scope == str(row["scope_id"]):
+                c.rollback()
+                return {
+                    "ok": True,
+                    "changed": False,
+                    "mutation_id": mid,
+                    "status": "canary",
+                    "reason": "creating_scope_skipped",
+                }
+            if obs_scope in observed_scopes:
+                c.rollback()
+                return {
+                    "ok": True,
+                    "changed": False,
+                    "mutation_id": mid,
+                    "status": "canary",
+                    "reason": "scope_already_observed",
+                    "matching_runs": int(row["matching_runs"] or 0),
+                }
         if signature and row["signature_hash"] and str(signature) != str(row["signature_hash"]):
             c.rollback()
             return {"ok": True, "changed": False, "mutation_id": mid, "status": "canary", "reason": "signature_mismatch"}
@@ -948,20 +1022,24 @@ def observe_run(
 
         matching = int(row["matching_runs"] or 0) + 1
         required = max(1, int(row["required_runs"] or DEFAULT_REQUIRED_RUNS))
+        if obs_scope and obs_scope not in observed_scopes:
+            observed_scopes.append(obs_scope)
+            row_meta["observed_scopes"] = observed_scopes[-64:]
+        meta_json_new = _json(row_meta, {})
         if matching >= required:
             status = "promoted"
             reason = f"{matching} matching runs improved/steady with 0 undos"
             c.execute(
                 "UPDATE rsi_mutations SET status='promoted', matching_runs=?, observed_metrics_json=?, "
-                "reason=?, updated_ts=?, decided_ts=? WHERE id=?",
-                (matching, _json(obs_in, {}), reason, ts, ts, mid),
+                "meta_json=?, reason=?, updated_ts=?, decided_ts=? WHERE id=?",
+                (matching, _json(obs_in, {}), meta_json_new, reason, ts, ts, mid),
             )
         else:
             status = "canary"
             reason = f"{matching}/{required} matching runs"
             c.execute(
-                "UPDATE rsi_mutations SET matching_runs=?, observed_metrics_json=?, updated_ts=? WHERE id=?",
-                (matching, _json(obs_in, {}), ts, mid),
+                "UPDATE rsi_mutations SET matching_runs=?, observed_metrics_json=?, meta_json=?, updated_ts=? WHERE id=?",
+                (matching, _json(obs_in, {}), meta_json_new, ts, mid),
             )
         c.commit()
         fresh = _row_dict(_fetch(c, mid))
@@ -990,8 +1068,149 @@ def observe_run(
     }
 
 
+def observe_run_outcome(
+    conn: Any,
+    *,
+    project_root: Any = None,
+    scope_id: str = "",
+    metrics: Mapping[str, Any] | None = None,
+    undo: bool = False,
+    signature: str | None = None,
+    now: Any = None,
+) -> dict[str, Any]:
+    """Idempotently observe a closing scope's outcome against all active project canaries.
+
+    Matches active ``status='canary'`` rows by normalized *project_root* (skipping
+    each row's own creating *scope_id* unless *undo* is True, and skipping any
+    *scope_id* already recorded in ``meta.observed_scopes``). Safe to call on
+    every scope close; returns a structured summary and never raises.
+    """
+    c, close_after = _open(conn)
+    if c is None:
+        return {"ok": False, "observed": [], "promoted": [], "reverted": [], "skipped": [], "error": "store_unavailable"}
+    try:
+        rows = list_mutations(c, status="canary", limit=500)
+        norm_root = _norm_project_root(project_root) if project_root else ""
+        observed: list[dict[str, Any]] = []
+        promoted: list[int] = []
+        reverted: list[int] = []
+        skipped: list[dict[str, Any]] = []
+        for row in rows:
+            mid = int(row.get("id") or 0)
+            if not mid:
+                continue
+            if norm_root and row.get("project_root") and _norm_project_root(row["project_root"]) != norm_root:
+                continue
+            if norm_root and not row.get("project_root"):
+                continue
+            res = observe_run(
+                c,
+                mid,
+                metrics or {},
+                scope_id=scope_id or None,
+                undo=undo,
+                signature=signature,
+                project_root=project_root,
+                skip_creating_scope=not undo,
+                now=now,
+            )
+            if res.get("changed"):
+                observed.append(res)
+                if res.get("status") == "promoted":
+                    promoted.append(mid)
+                elif res.get("status") == "auto_reverted":
+                    reverted.append(mid)
+            else:
+                skipped.append({"mutation_id": mid, "reason": res.get("reason") or res.get("error") or "unchanged"})
+        return {
+            "ok": True,
+            "scope_id": str(scope_id or ""),
+            "observed": observed,
+            "promoted": promoted,
+            "reverted": reverted,
+            "skipped": skipped,
+        }
+    except Exception as exc:  # pragma: no cover - fail-safe
+        return {"ok": False, "observed": [], "promoted": [], "reverted": [], "skipped": [], "error": str(exc)}
+    finally:
+        if close_after:
+            c.close()
+
+
+def rollback_on_undo(
+    conn: Any,
+    *,
+    project_root: Any = None,
+    scope_id: str = "",
+    mutation_ids: list[int] | tuple[int, ...] | None = None,
+    reason: str = "undo_during_canary",
+    now: Any = None,
+) -> dict[str, Any]:
+    """Idempotently auto-revert active canary mutations on ``/swarm undo``.
+
+    Reverts explicit *mutation_ids* if provided; otherwise reverts every active
+    ``status='canary'`` row belonging to *project_root* (or *scope_id* when
+    *project_root* is omitted). Safe to call repeatedly — already-reverted rows
+    are skipped cleanly.
+    """
+    c, close_after = _open(conn)
+    if c is None:
+        return {"ok": False, "reverted": [], "count": 0, "skipped": [], "errors": ["store_unavailable"]}
+    try:
+        if mutation_ids is not None:
+            candidates = [get_mutation(c, mid) for mid in mutation_ids]
+            candidates = [r for r in candidates if r and r.get("status") == "canary"]
+        else:
+            candidates = list_mutations(c, status="canary", limit=500)
+            norm_root = _norm_project_root(project_root) if project_root else ""
+            filtered: list[dict[str, Any]] = []
+            for row in candidates:
+                if norm_root:
+                    if row.get("project_root") and _norm_project_root(row["project_root"]) == norm_root:
+                        filtered.append(row)
+                elif scope_id and str(row.get("scope_id") or "") == str(scope_id):
+                    filtered.append(row)
+                elif not norm_root and not scope_id:
+                    filtered.append(row)
+            candidates = filtered
+        reverted: list[dict[str, Any]] = []
+        skipped: list[dict[str, Any]] = []
+        errors: list[str] = []
+        for row in candidates:
+            mid = int(row.get("id") or 0)
+            res = observe_run(
+                c,
+                mid,
+                {"undo": True, "undo_reason": str(reason or "undo_during_canary")},
+                scope_id=scope_id or None,
+                undo=True,
+                project_root=project_root or row.get("project_root") or None,
+                skip_creating_scope=False,
+                now=now,
+            )
+            if res.get("ok") and res.get("changed"):
+                reverted.append(res)
+            elif res.get("ok"):
+                skipped.append({"mutation_id": mid, "reason": res.get("reason") or "unchanged"})
+            else:
+                errors.append(f"{mid}:{res.get('error') or 'revert_failed'}")
+        return {
+            "ok": not errors,
+            "reverted": reverted,
+            "count": len(reverted),
+            "skipped": skipped,
+            "errors": errors,
+        }
+    except Exception as exc:  # pragma: no cover - fail-safe
+        return {"ok": False, "reverted": [], "count": 0, "skipped": [], "errors": [str(exc)]}
+    finally:
+        if close_after:
+            c.close()
+
+
 # Tolerant aliases.
 observe = observe_run
+observe_active_canaries = observe_run_outcome
 record_mutation = begin_canary
 promote_mutation = promote
 list_ledger = list_mutations

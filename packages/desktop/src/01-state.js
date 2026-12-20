@@ -230,6 +230,84 @@ const $liveActivities = createMiniStore({})
 const $swarmStatus = createMiniStore({})
 const $statusBarSummary = createMiniStore({})
 const $transport = createMiniStore('poll')
+const UI_PLACEMENTS = ['sidecar', 'composer', 'chat']
+const UI_PLACEMENT_DEFAULT = 'sidecar'
+const UI_PLACEMENT_KEY = 'hsw:uiPlacement'
+const normalizeUiPlacement = raw => {
+  const s = String(raw || '').trim().toLowerCase()
+  return UI_PLACEMENTS.includes(s) ? s : UI_PLACEMENT_DEFAULT
+}
+let _hasLocalPlacementOverride = false
+const readStoredUiPlacement = (storage = null) => {
+  try {
+    if (storage && typeof storage.get === 'function') {
+      const v = storage.get(UI_PLACEMENT_KEY)
+      if (v) {
+        _hasLocalPlacementOverride = true
+        return normalizeUiPlacement(v)
+      }
+    }
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const v = window.localStorage.getItem(UI_PLACEMENT_KEY)
+      if (v) {
+        _hasLocalPlacementOverride = true
+        return normalizeUiPlacement(v)
+      }
+    }
+  } catch {
+    /* ignore storage sandbox */
+  }
+  return UI_PLACEMENT_DEFAULT
+}
+const $placement = createMiniStore(readStoredUiPlacement())
+const setUiPlacement = (next, { persist = true, storage = null } = {}) => {
+  const mode = normalizeUiPlacement(next)
+  _hasLocalPlacementOverride = true
+  $placement.set(mode)
+  if (persist) {
+    try {
+      if (storage && typeof storage.set === 'function') storage.set(UI_PLACEMENT_KEY, mode)
+    } catch {
+      /* ignore plugin storage errors */
+    }
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.setItem(UI_PLACEMENT_KEY, mode)
+      }
+    } catch {
+      /* ignore storage sandbox */
+    }
+  }
+  return mode
+}
+const seedUiPlacement = (raw, { storage = null } = {}) => {
+  if (_hasLocalPlacementOverride) return $placement.get()
+  try {
+    if (storage && typeof storage.get === 'function') {
+      const stored = storage.get(UI_PLACEMENT_KEY)
+      if (stored) {
+        _hasLocalPlacementOverride = true
+        const m = normalizeUiPlacement(stored)
+        $placement.set(m)
+        return m
+      }
+    }
+  } catch {
+    /* ignore plugin storage errors */
+  }
+  const mode = normalizeUiPlacement(raw)
+  $placement.set(mode)
+  return mode
+}
+const cycleUiPlacement = (opts = {}) => {
+  const cur = $placement.get()
+  const idx = UI_PLACEMENTS.indexOf(cur)
+  return setUiPlacement(UI_PLACEMENTS[(idx + 1) % UI_PLACEMENTS.length], opts)
+}
+const useUiPlacement = () => useSyncExternalStore($placement.subscribe, $placement.get, $placement.get)
+const $sidecarOpen = createMiniStore(false)
+const setSidecarOpen = on => $sidecarOpen.set(Boolean(on))
+const useSidecarOpen = () => useSyncExternalStore($sidecarOpen.subscribe, $sidecarOpen.get, $sidecarOpen.get)
 const PaneContext = createContext({ mountId: 'default', mascotMotion: 'smooth', uiPrefs: {} })
 const _mountedPanes = new Set()
 let _lastActivePaneId = ''
@@ -1249,8 +1327,17 @@ export const mergeTranscriptData = (
   return merged
 }
 
+// Per-session projected stream selector: streaming deltas in Agent A never re-render Agent B.
 function useMemberLiveStream(sessionId, tipSessionId, fallbackSnap) {
-  const streams = useSyncExternalStore($liveStreams.subscribe, $liveStreams.get, $liveStreams.get)
+  const pickLatest = () => {
+    const streams = $liveStreams.get() || {}
+    const aRaw = sessionId ? streams[sessionId] : null
+    const bRaw = tipSessionId && tipSessionId !== sessionId ? streams[tipSessionId] : null
+    if (!aRaw && !bRaw) return null
+    if (aRaw && bRaw) return (Number(bRaw.updated_ts) || 0) > (Number(aRaw.updated_ts) || 0) ? bRaw : aRaw
+    return aRaw || bRaw || null
+  }
+  const picked = useSyncExternalStore($liveStreams.subscribe, pickLatest, pickLatest)
   const clearedGen = Math.max(
     sessionId ? clearedGenBySid.get(sessionId) || 0 : 0,
     tipSessionId ? clearedGenBySid.get(tipSessionId) || 0 : 0
@@ -1270,11 +1357,7 @@ function useMemberLiveStream(sessionId, tipSessionId, fallbackSnap) {
     }
     return !(clearedTs > 0 && ts > 0 && ts <= clearedTs)
   }
-  const aRaw = sessionId ? streams[sessionId] : null
-  const bRaw = tipSessionId && tipSessionId !== sessionId ? streams[tipSessionId] : null
-  const a = isUnexpired(aRaw) ? aRaw : null
-  const b = isUnexpired(bRaw) ? bRaw : null
-  const pick = a && b ? ((Number(b.updated_ts) || 0) > (Number(a.updated_ts) || 0) ? b : a) : a || b || null
+  const pick = isUnexpired(picked) ? picked : null
   const validFallback = isUnexpired(fallbackSnap) ? fallbackSnap : null
   if (pick && validFallback) {
     const pGen = Number(pick.stream_gen) || 0
@@ -1418,17 +1501,62 @@ const applyLiveActivityEvent = (evtName, payload) => {
   $liveActivities.set(pruneMapObj({ ...cur, [sid]: nextEntry }, getLiveStreamCap()))
 }
 
+function projectStreamPhaseSig(s) {
+  if (!s || typeof s !== 'object') return ''
+  const tools = s.active_tools && typeof s.active_tools === 'object' ? Object.values(s.active_tools) : []
+  const t0 = tools[0]
+  return [
+    s.phase || '',
+    s.active_tool_kind || s.activity_kind || '',
+    s.active_tool_name || (t0 && t0.tool_name) || '',
+    s.activity_detail || (t0 && t0.label) || '',
+    (t0 && t0.started_ts) || '',
+    tools.length
+  ].join('\u0001')
+}
+
+function projectActivitySig(a) {
+  if (!a || typeof a !== 'object') return ''
+  return [a.activity_kind || '', a.activity_detail || '', a.tool_name || '', a.phase || '', a.state || '', a.since_ts || ''].join('\u0001')
+}
+
 function useMemberLiveActivity(m, fallbackStream = null) {
-  const activities = useSyncExternalStore($liveActivities.subscribe, $liveActivities.get, $liveActivities.get)
-  const streams = useSyncExternalStore($liveStreams.subscribe, $liveStreams.get, $liveStreams.get)
   const sid = String((m && m.session) || '')
   const tip = String((m && m.tip_session_id) || '')
+  // Projected per-session selectors: only re-render when THIS member's phase/tool fields change.
+  // Streaming text deltas in this member or ANY other member produce the exact same snapshot string.
+  const actSnap = useSyncExternalStore(
+    $liveActivities.subscribe,
+    () => {
+      const map = $liveActivities.get() || {}
+      const actA = sid ? map[sid] : null
+      const actB = tip && tip !== sid ? map[tip] : null
+      const ev = actA && actB ? ((Number(actB.updated_ts) || 0) > (Number(actA.updated_ts) || 0) ? actB : actA) : actA || actB || null
+      return projectActivitySig(ev)
+    },
+    () => ''
+  )
+  const strPhaseSnap = useSyncExternalStore(
+    $liveStreams.subscribe,
+    () => {
+      const map = $liveStreams.get() || {}
+      const stA = sid ? map[sid] : null
+      const stB = tip && tip !== sid ? map[tip] : null
+      const st = stA && stB ? ((Number(stB.updated_ts) || 0) > (Number(stA.updated_ts) || 0) ? stB : stA) : stA || stB || null
+      return projectStreamPhaseSig(st)
+    },
+    () => ''
+  )
+  const activities = $liveActivities.get() || {}
+  const streams = $liveStreams.get() || {}
   const actA = sid ? activities[sid] : null
   const actB = tip && tip !== sid ? activities[tip] : null
   const liveEv = actA && actB ? ((Number(actB.updated_ts) || 0) > (Number(actA.updated_ts) || 0) ? actB : actA) : actA || actB || null
   const stA = sid ? streams[sid] : null
   const stB = tip && tip !== sid ? streams[tip] : null
   const liveStr = stA && stB ? ((Number(stB.updated_ts) || 0) > (Number(stA.updated_ts) || 0) ? stB : stA) : stA || stB || fallbackStream || (m && m.live_stream) || null
+  void actSnap
+  void strPhaseSnap
 
   const retired = isRetiredMember(m)
   const dormant = isDormantMember(m)

@@ -79,6 +79,7 @@ const resolveAdaptiveDensity = (pref, count) => {
 }
 
 const MemberMatrixCell = memo(function MemberMatrixCell({ t, m, tel, active, onSelect }) {
+  const { mountId } = useContext(PaneContext)
   const name = label(m)
   const actInfo = useMemberLiveActivity(m)
   const retired = actInfo.retired
@@ -97,8 +98,7 @@ const MemberMatrixCell = memo(function MemberMatrixCell({ t, m, tel, active, onS
   if (callsCount > 0) tipParts.push(t('panel.callsCompact', num(callsCount)))
   if (tokCount > 0) tipParts.push(t('panel.tokensCompact', num(tokCount)))
 
-  return jsxs('button', {
-    type: 'button',
+  return jsxs('div', {
     className: cn(
       'hsw-member-card hsw-matrix-cell is-matrix',
       retired && 'is-retired',
@@ -111,42 +111,81 @@ const MemberMatrixCell = memo(function MemberMatrixCell({ t, m, tel, active, onS
     'data-dormant': dormant ? '1' : '0',
     'data-settled': settled ? '1' : '0',
     title: tipParts.join(' · '),
-    'aria-label': `@${name} — ${statusTxt}`,
     onClick: () => onSelect(m),
     children: [
       jsxs(
-        'span',
+        'button',
         {
-          className: cn('hsw-matrix-av-ring', `is-${stateTone}`, working && 'is-live'),
+          type: 'button',
+          className: 'hsw-matrix-hit',
+          'aria-label': `@${name} — ${statusTxt}`,
+          onClick: e => {
+            e.stopPropagation()
+            onSelect(m)
+          },
           children: [
-            jsx(
-              RoleAvatar,
+            jsxs(
+              'span',
               {
-                role: avatarRole,
-                memberName: name,
-                size: 32,
-                retired,
-                state: m.display_state || m.state || '',
-                phase: actInfo.phase || (m.live_stream && m.live_stream.phase) || '',
-                activityKind: actInfo.activityKind || (m.live_activity && m.live_activity.kind) || '',
-                seed: m.session || name,
-                animated: true,
-                inspectLabel: t('mascot.inspectHint', name),
-                inspectData: { session: m.session || '', name, member: m, tel: mTel }
+                className: cn('hsw-matrix-av-ring', `is-${stateTone}`, working && 'is-live'),
+                children: [
+                  jsx(
+                    RoleAvatar,
+                    {
+                      role: avatarRole,
+                      memberName: name,
+                      size: 32,
+                      retired,
+                      state: m.display_state || m.state || '',
+                      phase: actInfo.phase || (m.live_stream && m.live_stream.phase) || '',
+                      activityKind: actInfo.activityKind || (m.live_activity && m.live_activity.kind) || '',
+                      seed: m.session || name,
+                      animated: true
+                    },
+                    'av'
+                  ),
+                  jsx(StateDot, { m, className: 'hsw-matrix-dot' }, 'dot')
+                ]
               },
-              'av'
+              'ring'
             ),
-            jsx(StateDot, { m, className: 'hsw-matrix-dot' }, 'dot')
+            jsx('span', { className: 'hsw-member-name hsw-matrix-name', children: `@${name}` }, 'nm')
           ]
         },
-        'ring'
+        'hit'
       ),
-      jsx('span', { className: 'hsw-member-name hsw-matrix-name', children: `@${name}` }, 'nm')
+      jsx(
+        'button',
+        {
+          type: 'button',
+          className: 'hsw-mascot-studio-btn',
+          title: t('mascot.inspectHint', name),
+          'aria-label': t('mascot.inspectHint', name),
+          onClick: e => {
+            e.stopPropagation()
+            openMascotInspector(
+              {
+                session: m.session || '',
+                name,
+                member: m,
+                tel: mTel,
+                role: avatarRole,
+                seed: m.session || name,
+                animState: actInfo.animState
+              },
+              mountId
+            )
+          },
+          children: '✦'
+        },
+        'studio'
+      )
     ]
   })
 })
 
 const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, compact = false, tile = false, onSelect, onSelectScope, onRecover = null }) {
+  const { mountId } = useContext(PaneContext)
   const name = label(m)
   const actInfo = useMemberLiveActivity(m)
   const retired = actInfo.retired
@@ -278,8 +317,7 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, comp
     metaNodes.push(jsx('span', { children: ago(m.last_seen_s) }, 'ago'))
   }
 
-  return jsxs('button', {
-    type: 'button',
+  return jsxs('article', {
     className: cn(
       'hsw-member-card',
       compact && 'is-compact',
@@ -306,14 +344,7 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, comp
           phase: actInfo.phase || (m.live_stream && m.live_stream.phase) || '',
           activityKind: actInfo.activityKind || (m.live_activity && m.live_activity.kind) || '',
           seed: m.session || name,
-          animated: true,
-          inspectLabel: t('mascot.inspectHint', name),
-          inspectData: {
-            session: m.session || '',
-            name,
-            member: m,
-            tel: mTel
-          }
+          animated: true
         },
         'av'
       ),
@@ -327,7 +358,45 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, comp
               {
                 className: 'hsw-member-top',
                 children: [
-                  jsx('span', { className: 'hsw-member-name', children: `@${name}` }, 'nm'),
+                  jsx(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'hsw-member-name hsw-member-name-btn',
+                      onClick: e => {
+                        e.stopPropagation()
+                        onSelect(m)
+                      },
+                      children: `@${name}`
+                    },
+                    'nm'
+                  ),
+                  jsx(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'hsw-mascot-studio-btn',
+                      title: t('mascot.inspectHint', name),
+                      'aria-label': t('mascot.inspectHint', name),
+                      onClick: e => {
+                        e.stopPropagation()
+                        openMascotInspector(
+                          {
+                            session: m.session || '',
+                            name,
+                            member: m,
+                            tel: mTel,
+                            role: avatarRole,
+                            seed: m.session || name,
+                            animState: actInfo.animState
+                          },
+                          mountId
+                        )
+                      },
+                      children: '✦'
+                    },
+                    'studio'
+                  ),
                   jsxs(
                     'span',
                     {
@@ -360,21 +429,13 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, comp
                             jsx('span', { children: t('members.orphanedBadge') }, 'olbl'),
                             typeof onRecover === 'function'
                               ? jsx(
-                                  'span',
+                                  'button',
                                   {
-                                    role: 'button',
-                                    tabIndex: 0,
+                                    type: 'button',
                                     className: 'hsw-recover-btn',
                                     onClick: e => {
                                       e.stopPropagation()
                                       onRecover(m)
-                                    },
-                                    onKeyDown: e => {
-                                      if (e.key === 'Enter' || e.key === ' ') {
-                                        e.stopPropagation()
-                                        e.preventDefault()
-                                        onRecover(m)
-                                      }
                                     },
                                     children: t('members.recover')
                                   },
@@ -401,21 +462,13 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, comp
                   objective ? jsx('span', { className: 'hsw-member-obj', title: objective, children: objective }, 'obj') : null,
                   isAllView && m.scope_label && m.scope_id
                     ? jsx(
-                        'span',
+                        'button',
                         {
-                          role: 'button',
-                          tabIndex: 0,
+                          type: 'button',
                           className: 'hsw-chip hsw-scope-chip',
                           onClick: e => {
                             e.stopPropagation()
                             onSelectScope(m.scope_id)
-                          },
-                          onKeyDown: e => {
-                            if (e.key === 'Enter' || e.key === ' ') {
-                              e.stopPropagation()
-                              e.preventDefault()
-                              onSelectScope(m.scope_id)
-                            }
                           },
                           children: m.scope_label
                         },
@@ -696,8 +749,16 @@ const Members = memo(function Members({
     const splitOpen = Boolean(selected && isWide)
     const onKey = event => {
       if (event.defaultPrevented) return
+      if (event.ctrlKey || event.metaKey || event.altKey) return
       if (selected && !isWide) return
-      const inField = event.target && /INPUT|TEXTAREA|SELECT/.test(event.target.tagName || '')
+      const root = membersRootRef.current
+      if (!root) return
+      const inField = isEditableTarget(event.target)
+      const activeEl = typeof document !== 'undefined' ? document.activeElement : null
+      const focusInside = Boolean(
+        (event.target && root.contains(event.target)) || (activeEl && root.contains(activeEl))
+      )
+      if (!focusInside) return
       if (event.key === '/' && !inField) {
         const input = searchWrapRef.current && searchWrapRef.current.querySelector('input')
         if (input) {
@@ -710,6 +771,7 @@ const Members = memo(function Members({
       if (event.key !== 'j' && event.key !== 'k' && event.key !== 'Enter') return
       if (!navRows.length) return
       if (event.key === 'Enter') {
+        if (event.target && event.target.tagName === 'BUTTON') return
         const hit = navRows.find(m => m.session === (cursorSession || selected)) || navRows[0]
         if (hit) {
           event.preventDefault()
@@ -772,6 +834,7 @@ const Members = memo(function Members({
       {
         ref: membersRootRef,
         className: 'hsw-members-root',
+        tabIndex: -1,
         children: jsx(LaneDetail, {
           t,
           ctx,
@@ -1124,6 +1187,7 @@ const Members = memo(function Members({
     return jsxs('div', {
       ref: membersRootRef,
       className: 'hsw-members-root hsw-members-split',
+      tabIndex: -1,
       children: [
         listPane,
         jsx(
@@ -1160,6 +1224,7 @@ const Members = memo(function Members({
   return jsx('div', {
     ref: membersRootRef,
     className: 'hsw-members-root',
+    tabIndex: -1,
     children: listPane
   })
 })

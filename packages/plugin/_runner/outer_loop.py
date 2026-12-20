@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import contextlib
+import importlib
 import inspect
 import json
 import os
 import re
+import sys
 import time
 from typing import Any
 
@@ -512,10 +514,12 @@ def _compile_scope_digest(conn: Any, scope: dict, steps: list[dict]) -> str:
 
 
 def _notify_parent(ctx: Any, scope: dict, text: str) -> None:
+    scope_id = str(scope.get("scope_id") or "")
+    if _scope_user_stopped(None, scope, scope_id) or _scope_suspended(None, scope, scope_id):
+        return
     route_key = str(_json_loads(scope.get("loop_spec_json"), {}).get("owner_route_key") or "").strip()
     target_key = route_key or str(scope.get("owner_session") or "")
     if not text.startswith(("[System note:", "[swarm-notice ", "<!-- swarm ")):
-        scope_id = str(scope.get("scope_id") or "")
         text = f"[System note: swarm scope={scope_id}]\n{text}".strip()
     if ctx is not None and hasattr(ctx, "inject_message") and target_key:
         with contextlib.suppress(Exception):
@@ -596,6 +600,22 @@ def _escalate_freeze(
     retry_res: dict,
 ) -> dict:
     scope_id = str(scope["scope_id"])
+    if _scope_user_stopped(conn, scope, scope_id):
+        return {
+            "ok": True,
+            "action": "noop",
+            "reason": "scope_stopped_by_user",
+            "scope_id": scope_id,
+            "step_id": int(step_id),
+        }
+    if _scope_suspended(conn, scope, scope_id):
+        return {
+            "ok": True,
+            "action": "noop",
+            "reason": "scope_paused",
+            "scope_id": scope_id,
+            "step_id": int(step_id),
+        }
     root_swarm_id = str(scope.get("root_swarm_id") or scope_id)
     parent_scope_id = scope.get("parent_scope_id")
     st_row = _step_fetch(conn, scope_id, step_id) or {}
@@ -734,6 +754,22 @@ def _retry_or_freeze_coder(
     retry_brief: dict[str, Any] | None = None,
 ) -> dict:
     scope_id = str(scope["scope_id"])
+    if _scope_user_stopped(conn, scope, scope_id):
+        return {
+            "ok": True,
+            "action": "noop",
+            "reason": "scope_stopped_by_user",
+            "scope_id": scope_id,
+            "step_id": int(target_step_id),
+        }
+    if _scope_suspended(conn, scope, scope_id):
+        return {
+            "ok": True,
+            "action": "noop",
+            "reason": "scope_paused",
+            "scope_id": scope_id,
+            "step_id": int(target_step_id),
+        }
     root_swarm_id = str(scope.get("root_swarm_id") or scope_id)
     cur_step = _step_fetch(conn, scope_id, target_step_id)
     # Reshape before attempt 2: a first attempt that died on a ceiling (timeout, context window,
@@ -995,6 +1031,21 @@ def _promotion_notes(
     return mission_path
 
 
+_TIER1_PROMOTION_TRIGGERS = frozenset(
+    {
+        "cross_slice_merge_conflict",
+        "blocker_message",
+        "blocked_step",
+        "multi_subsystem_friction",
+        "multi_subsystem_expansion",
+        "scope_expansion",
+        "subsystem_expansion",
+        "decomposition_needed",
+        "structural_blocker",
+    }
+)
+
+
 def promote_primary_led_scope(
     ctx: Any,
     conn: Any,
@@ -1010,14 +1061,17 @@ def promote_primary_led_scope(
     if not scope_id:
         return None
     scope = _bus.scope_get(conn, scope_id) or scope
+    if _scope_user_stopped(conn, scope, scope_id) or _scope_suspended(conn, scope, scope_id):
+        return None
     if not _scope_is_primary_direct(scope):
         return None
     if _promotion_already_done(conn, scope):
         return None
     if _baton_has_live_coordinator(conn, scope_id):
         return None
-    # v0.31.0 Cut 1: prevent silent Tier-1 mid-flight promotion flipping needs_coordinator=True
-    # unless a genuine cross-slice merge conflict or explicit operator opt-in occurred.
+    # v0.31.0 Wave 1A: suppress silent Tier-1 promotion on routine single-maker failures
+    # (e.g. verifier_failed_twice), while allowing promotion when the trigger indicates
+    # genuine multi-subsystem friction/expansion, a structural blocker, or operator opt-in.
     lp_guard = _scope_loop_spec(scope)
     admission = lp_guard.get("admission") if isinstance(lp_guard.get("admission"), dict) else {}
     tier_val = str(admission.get("tier") or "").strip().lower()
@@ -1026,7 +1080,8 @@ def promote_primary_led_scope(
         or lp_guard.get("allow_coordinator")
         or lp_guard.get("coordinator_opt_in")
     )
-    if tier_val == "tier_1" and trigger != "cross_slice_merge_conflict" and not operator_ok:
+    trig_low = str(trigger or "").strip().lower()
+    if tier_val == "tier_1" and trig_low not in _TIER1_PROMOTION_TRIGGERS and not operator_ok:
         logger.debug("suppressed silent Tier-1 promotion (%s, trigger=%s)", scope_id, trigger)
         return None
     steps = _steps_in_scope(conn, scope_id)
@@ -1258,6 +1313,56 @@ def wake_fact_subscribers(
             if isinstance(sp_res, dict) and sp_res.get("ok"):
                 woken_ids.append(st_id)
     return woken_ids
+
+
+def _is_scope_user_stopped_ram(scope_id: str) -> bool:
+    """Check the in-RAM user-STOP fence in ``_hooks.lifecycle`` (fail-safe)."""
+    sid = str(scope_id or "").strip()
+    if not sid:
+        return False
+    mod = None
+    root = (__package__ or "").rpartition(".")[0]
+    for dotted in ([f"{root}._hooks.lifecycle"] if root else []) + ["_hooks.lifecycle"]:
+        mod = sys.modules.get(dotted)
+        if mod is not None:
+            break
+    if mod is None:
+        for name, loaded in list(sys.modules.items()):
+            if name.endswith("._hooks.lifecycle") and loaded is not None:
+                mod = loaded
+                break
+    if mod is None:
+        for dotted in ([f"{root}._hooks.lifecycle"] if root else []) + ["_hooks.lifecycle"]:
+            try:
+                mod = importlib.import_module(dotted)
+                break
+            except Exception:
+                mod = None
+    fn = getattr(mod, "is_scope_user_stopped", None) if mod is not None else None
+    if callable(fn):
+        with contextlib.suppress(Exception):
+            return bool(fn(sid))
+    return False
+
+
+def _scope_user_stopped(conn: Any, scope: dict | None, scope_id: str = "") -> bool:
+    """True when *scope_id* (or its root) is fenced by an explicit user STOP."""
+    row = scope or {}
+    sid = str(scope_id or row.get("scope_id") or "").strip()
+    root_id = str(row.get("root_swarm_id") or "").strip()
+    if (sid and _is_scope_user_stopped_ram(sid)) or (root_id and root_id != sid and _is_scope_user_stopped_ram(root_id)):
+        return True
+    spec = _json_loads(row.get("loop_spec_json"), {})
+    if isinstance(spec, dict) and bool(spec.get("user_stopped")):
+        return True
+    if conn is not None and sid:
+        with contextlib.suppress(Exception):
+            fresh = _bus.scope_get(conn, sid)
+            if isinstance(fresh, dict):
+                f_spec = _json_loads(fresh.get("loop_spec_json"), {})
+                if isinstance(f_spec, dict) and bool(f_spec.get("user_stopped")):
+                    return True
+    return False
 
 
 def _scope_suspended(conn: Any, scope: dict | None, scope_id: str = "") -> bool:
@@ -2714,6 +2819,16 @@ def _on_step_completed_impl(ctx: Any, conn: Any, scope_id: str, step_id: int) ->
     step = _step_fetch(conn, scope_id, step_id)
     if not step:
         return {"ok": False, "error": f"step {step_id} not found"}
+
+    # v0.31 Wave 1A: an explicitly user-stopped scope must NEVER retry, freeze-escalate, or wake Primary.
+    if _scope_user_stopped(conn, scope, scope_id):
+        return {
+            "ok": True,
+            "action": "noop",
+            "reason": "scope_stopped_by_user",
+            "scope_id": scope_id,
+            "step_id": int(step_id),
+        }
 
     # TOPO-07: a parked step — or any step of a suspended scope — is not driven by the runner.
     # Nothing is retried, auto-chained, escalated or closed until a resume lands in SQLite.

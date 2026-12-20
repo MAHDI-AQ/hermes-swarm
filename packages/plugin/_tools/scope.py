@@ -88,6 +88,191 @@ def _notify_sync_state(scope_id: str = "", *, reason: str = "") -> None:
             fn(str(scope_id or ""), reason=str(reason or ""))
 
 
+def _clear_scope_user_stopped(scope_id: str) -> None:
+    """Clear the in-RAM user-STOP fence in ``_hooks.lifecycle`` on explicit resume/reopen/launch."""
+    sid = str(scope_id or "").strip()
+    if not sid:
+        return
+    mod = None
+    root = (__package__ or "").rpartition(".")[0]
+    for dotted in ([f"{root}._hooks.lifecycle"] if root else []) + ["_hooks.lifecycle"]:
+        mod = sys.modules.get(dotted)
+        if mod is not None:
+            break
+    if mod is None:
+        for name, loaded in list(sys.modules.items()):
+            if name.endswith("._hooks.lifecycle") and loaded is not None:
+                mod = loaded
+                break
+    if mod is None:
+        for dotted in ([f"{root}._hooks.lifecycle"] if root else []) + ["_hooks.lifecycle"]:
+            try:
+                mod = importlib.import_module(dotted)
+                break
+            except Exception:
+                mod = None
+    fn = getattr(mod, "clear_scope_user_stopped", None) if mod is not None else None
+    if callable(fn):
+        with contextlib.suppress(Exception):
+            fn(sid)
+
+
+_FINITE_PLATFORMS = frozenset(
+    {"cron", "kanban", "oneshot", "batch", "stateless", "http", "api", "webhook", "headless", "ci", "eval", "subagent"}
+)
+_INTERACTIVE_PLATFORMS = frozenset(
+    {
+        "desktop",
+        "gateway",
+        "web",
+        "tui",
+        "cli",
+        "interactive",
+        "telegram",
+        "slack",
+        "discord",
+        "teams",
+        "matrix",
+        "whatsapp",
+        "signal",
+    }
+)
+_FINITE_SESSION_KEY_PREFIXES = (
+    "cron:",
+    "kanban:",
+    "oneshot:",
+    "batch:",
+    "http:",
+    "api:",
+    "webhook:",
+    "stateless:",
+)
+_ASYNC_TURN_PARK_NEXT = (
+    "End your turn cleanly with a brief status line. Do not poll or block — you will "
+    "automatically wake in a new turn when the swarm finishes or needs your input."
+)
+
+
+def _session_env_or_os(name: str) -> str:
+    try:
+        from gateway.session_context import get_session_env
+
+        val = str(get_session_env(name) or "").strip()
+        if val:
+            return val
+    except Exception:
+        pass
+    return str(os.environ.get(name) or "").strip()
+
+
+def _is_truthy_flag(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    return str(val or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _is_interactive_async_session(ctx: Any) -> bool:
+    """True when running in an interactive/Desktop/gateway session that supports async turn-parking.
+
+    Mirrors Hermes's native ``delegate_task(background=True)`` model: interactive Desktop,
+    Gateway, messaging, and TTY CLI sessions park cleanly and wake in a new turn when the
+    swarm settles or needs input, while finite/one-shot runs (``HERMES_ONESHOT``,
+    ``HERMES_NONINTERACTIVE``, cron/kanban/stateless HTTP, or explicit sync callers) stay
+    synchronous via ``sync_baton``.
+    """
+    # 1. Explicit finite / one-shot env opt-outs always win.
+    for env_name in (
+        "HERMES_ONESHOT",
+        "HERMES_NONINTERACTIVE",
+        "HERMES_BATCH",
+        "HERMES_CRON",
+        "HERMES_KANBAN",
+        "HERMES_SWARM_SYNC_LAUNCH",
+    ):
+        if _is_truthy_flag(_session_env_or_os(env_name)):
+            return False
+
+    # 2. Explicit config overrides via centralized runtime config (plus optional ctx override).
+    with contextlib.suppress(Exception):
+        _cfg_map = _t._runtime_cfg() or {}
+        if _is_truthy_flag(_cfg_map.get("sync_launch_default", None)):
+            return False
+        async_cfg = _cfg_map.get("async_launch_default", None)
+        if async_cfg is not None:
+            return _is_truthy_flag(async_cfg)
+    _get_cfg = getattr(ctx, "get_config", None) if ctx is not None else None
+    if callable(_get_cfg):
+        with contextlib.suppress(Exception):
+            if _is_truthy_flag(_get_cfg("sync_launch_default", None)):
+                return False
+            async_cfg = _get_cfg("async_launch_default", None)
+            if async_cfg is not None:
+                return _is_truthy_flag(async_cfg)
+
+    # 3. Direct ctx / parent-agent flags.
+    if ctx is not None:
+        if bool(getattr(ctx, "oneshot", False)) or bool(getattr(ctx, "_oneshot_session", False)):
+            return False
+        if getattr(ctx, "interactive", None) is False or getattr(ctx, "is_interactive", None) is False:
+            return False
+
+    parent: Any = None
+    if ctx is not None:
+        parent = getattr(ctx, "agent", None) or getattr(ctx, "parent_agent", None)
+    if parent is None:
+        with contextlib.suppress(Exception):
+            hb = None
+            root = (__package__ or "").rpartition(".")[0]
+            for dotted in ([f"{root}._runner.hermes_bridge"] if root else []) + ["_runner.hermes_bridge"]:
+                hb = sys.modules.get(dotted)
+                if hb is not None:
+                    break
+            getter = getattr(hb, "_get_active_subagent_parent", None) if hb is not None else None
+            if callable(getter):
+                parent = getter()
+    if parent is not None and bool(getattr(parent, "_oneshot_session", False)):
+        return False
+
+    # 4. Platform and session-key classification.
+    platforms = [
+        str(getattr(ctx, "platform", "") or "").strip().lower() if ctx is not None else "",
+        str(getattr(ctx, "surface", "") or "").strip().lower() if ctx is not None else "",
+        str(getattr(parent, "platform", "") or "").strip().lower() if parent is not None else "",
+        _session_env_or_os("HERMES_PLATFORM").lower(),
+    ]
+    for plat in platforms:
+        if plat in _FINITE_PLATFORMS:
+            return False
+
+    skeys = [
+        _current_session_key(),
+        str(getattr(ctx, "session_key", "") or "").strip() if ctx is not None else "",
+        str(getattr(parent, "gateway_session_key", "") or "").strip() if parent is not None else "",
+    ]
+    non_empty_skeys = [sk for sk in skeys if sk]
+    for sk in non_empty_skeys:
+        if sk.lower().startswith(_FINITE_SESSION_KEY_PREFIXES):
+            return False
+
+    # 5. Positive interactive / Desktop / gateway signals.
+    if ctx is not None and (getattr(ctx, "is_interactive", None) is True or getattr(ctx, "interactive", None) is True):
+        return True
+    if any(plat in _INTERACTIVE_PLATFORMS for plat in platforms):
+        return True
+    if non_empty_skeys:
+        return True
+    for env_name in ("HERMES_DESKTOP", "HERMES_GATEWAY", "HERMES_INTERACTIVE"):
+        if _is_truthy_flag(_session_env_or_os(env_name)):
+            return True
+    if parent is not None and getattr(parent, "_oneshot_session", None) is False:
+        return True
+    if not os.environ.get("PYTEST_CURRENT_TEST") and not os.environ.get("CI"):
+        with contextlib.suppress(Exception):
+            if hasattr(sys.stdin, "isatty") and sys.stdin.isatty():
+                return True
+    return False
+
+
 def _parse_sync_wait_args(args: dict[str, Any], *, default_wait: bool) -> tuple[bool, float, bool]:
     """``(wait, timeout_s, detach)`` for launch/resume. 0 timeout = unlimited."""
     detach = any(
@@ -1738,7 +1923,9 @@ def _scope_action_launch(
     ctx = kwargs.get("ctx") or _t.get_ctx()
     if conn is None:
         return _t._fail("bus unavailable for this session", error_code="no_store")
-    wait_flag, timeout_s, _detach_flag = _parse_sync_wait_args(args, default_wait=True)
+    interactive_async = _is_interactive_async_session(ctx)
+    default_wait = not interactive_async
+    wait_flag, timeout_s, _detach_flag = _parse_sync_wait_args(args, default_wait=default_wait)
     goal = _t._text(
         args.get("goal") if args.get("goal") is not None else (args.get("brief") or args.get("objective")),
         "goal",
@@ -1771,6 +1958,7 @@ def _scope_action_launch(
     )
 
     # Wave 29.3 structured launch contract (Primary semantic choice + hard project.yaml pins).
+    _clear_scope_user_stopped(scope_id)
     existing_lp = _t._driver._json_loads((scope or {}).get("loop_spec_json"), {})
     contract = _resolve_launch_contract(args, project_root, existing_loop_spec=existing_lp if isinstance(existing_lp, dict) else {})
     needs_coordinator = bool(contract.get("needs_coordinator"))
@@ -1784,11 +1972,42 @@ def _scope_action_launch(
         "pin_budget_chars": pin_budget_chars,
         "allow_spec_tester": bool(contract.get("allow_spec_tester")),
     }
+    if isinstance(existing_lp, dict) and existing_lp.get("user_stopped"):
+        lp_patch["user_stopped"] = False
+        lp_patch["suspended"] = False
     if topology_contract:
         for _tk in ("topology", "selected_topology", "orchestration_mode", "topology_requested"):
             lp_patch[_tk] = topology_contract
     if pin_sources:
         lp_patch["pin_sources"] = pin_sources
+    # Wave 3A: apply @kaizen rsi_hints as soft defaults at launch (never overrides explicit args).
+    with contextlib.suppress(Exception):
+        try:
+            from .._policies.config import runtime_config_doc as _rsi_cfg_doc
+            from .._stewards.kaizen import load_kaizen_hints_for_launch as _load_kaizen_hints
+        except ImportError:
+            from _policies.config import runtime_config_doc as _rsi_cfg_doc  # type: ignore
+            from _stewards.kaizen import load_kaizen_hints_for_launch as _load_kaizen_hints  # type: ignore
+        _rt_cfg = _t._runtime_cfg() or {}
+        _rsi_mode_cfg = _rt_cfg.get("rsi_mode", None)
+        if _rsi_mode_cfg is None:
+            _get_rsi_cfg = getattr(ctx, "get_config", None) if ctx is not None else None
+            if callable(_get_rsi_cfg):
+                _rsi_mode_cfg = _get_rsi_cfg("rsi_mode", None)
+        _kaizen_hints = _load_kaizen_hints(
+            project_root,
+            config=_rt_cfg or _rsi_cfg_doc(),
+            rsi_mode=_rsi_mode_cfg,
+            explicit_overrides={
+                "coupling": args.get("coupling"),
+                "mode": args.get("mode") or args.get("execution_mode"),
+                "routes": args.get("routes"),
+            },
+        )
+        if _kaizen_hints:
+            lp_patch["kaizen_hints"] = _kaizen_hints
+            for _hk, _hv in _kaizen_hints.items():
+                lp_patch.setdefault(_hk, _hv)
     if isinstance(contract.get("admission"), dict) and contract["admission"]:
         lp_patch["admission"] = dict(contract["admission"])
     for _opt_flag in ("operator_opt_in", "allow_coordinator", "coordinator_opt_in"):
@@ -2171,13 +2390,14 @@ def _scope_action_launch(
         next_txt = "Team is running in-tool; wait for the settled/blocked payload."
     elif wait_flag:
         next_txt = "The DAG is planned and the profile is recorded; act on dispatch.next to start the first turn."
-    elif dispatch.get("ok"):
-        next_txt = "Turn 1 is dispatched; end your turn cleanly and let the team work (hive_scope(action='status') to watch)."
+    elif dispatch.get("ok") or interactive_async:
+        next_txt = _ASYNC_TURN_PARK_NEXT
     else:
         next_txt = "The DAG is planned and the profile is recorded; act on dispatch.next to start the first turn."
     launch_payload: dict[str, Any] = {
         "action": "launch",
         "scope_id": scope_id,
+        **({"status": "launched", "mode": "async"} if not wait_flag else {}),
         "state": (scope or {}).get("state") or "open",
         "goal": str((va or {}).get("goal") or goal),
         "domain": (scope or {}).get("domain_profile") or (lp or {}).get("domain_profile") or "auto",
@@ -2884,6 +3104,9 @@ def _hive_scope_body(
             "primary_unlocked": is_susp,
             "suspended_ts" if is_susp else "resumed_ts": time.time(),
         }
+        if not is_susp:
+            lp_patch["user_stopped"] = False
+            _clear_scope_user_stopped(scope_id)
         reason = _t._text(args.get("reason") or args.get("summary"), "reason", limit=2000).strip()
         if reason:
             lp_patch["suspend_reason" if is_susp else "resume_reason"] = reason
@@ -3463,6 +3686,13 @@ def _hive_scope_body(
 
     if action == "reopen":
         res_raw = _t._scope_action_reopen(tctx, scope_id, session_id=session_id, **kwargs)
+        _clear_scope_user_stopped(scope_id)
+        with contextlib.suppress(Exception):
+            parsed_ro = json.loads(res_raw) if isinstance(res_raw, str) else {}
+            if isinstance(parsed_ro, dict) and parsed_ro.get("ok"):
+                patch_ro = getattr(_t._bus, "scope_patch_loop_spec", None)
+                if callable(patch_ro):
+                    patch_ro(conn, scope_id, {"user_stopped": False, "suspended": False})
         _scope_sync_catalog_reopen(conn, res_raw, session_id=session_id)
         _cancel_scope_resumption_retries(res_raw, scope_id)
         _notify_sync_state(scope_id, reason="resume")

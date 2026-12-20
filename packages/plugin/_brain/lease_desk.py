@@ -412,7 +412,7 @@ def append_notes(lease_dir: str | os.PathLike[str], text: Any) -> bool:
 def add_dead_end(lease_dir: str | os.PathLike[str], text: Any) -> bool:
     """Append a bullet under NOTES.md ``## Ruled-Out Dead Ends`` (creating it if needed)."""
     line = str(text or "").strip()
-    if not line:
+    if not line or layout.is_placeholder_text(line):
         return False
     path = Path(lease_dir) / layout.NOTES_FILENAME
     with layout.file_lock(path):

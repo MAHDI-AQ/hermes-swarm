@@ -11,7 +11,11 @@ const SWARM_SECTION_FALLBACK_MSG = 'This section could not render.'
 /** The recovery card. Plain DOM only: it must never throw while reporting a throw. */
 export function SwarmSectionFallback({ id = '', label = '', t, error, onReload }) {
   const title = label || (typeof t === 'function' ? t('resilience.sectionFailed') : SWARM_SECTION_FALLBACK_MSG)
-  const raw = String((error && (error.message || error.toString)) || error || '')
+  const raw = String(
+    (error && (error.message || (typeof error.toString === 'function' ? error.toString() : ''))) ||
+      error ||
+      ''
+  )
   const detail = raw.replace(/\s+/g, ' ').trim().slice(0, 180)
   const reloadLabel = typeof t === 'function' ? t('resilience.reloadSection') : 'Reload Section'
   return jsxs('div', {

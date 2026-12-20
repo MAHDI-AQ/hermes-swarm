@@ -30,7 +30,7 @@ _POSTURE_HINTS: dict[str, dict[str, str]] = {
     },
     "fact_source_check": {
         "criterion": "Every factual claim, URL, quote, and statistic resolves to a named tool span or source",
-        "falsifier": "Any claim has no matching span in the captured tool output, or is left unbaged",
+        "falsifier": "Any claim has no matching span in the captured tool output, or is left unbadged",
     },
     "dynamic_rubric": {
         "criterion": "All four Turn-0 criteria are satisfied by observable evidence in the deliverable",
@@ -44,25 +44,35 @@ _POSTURE_HINTS: dict[str, dict[str, str]] = {
 
 _SIGNAL_CRITERIA: tuple[tuple[re.Pattern[str], str, str, str], ...] = (
     (
-        re.compile(r"\b(?:xlsx|spreadsheet|workbook|excel|formula|totals?)\b", re.IGNORECASE),
+        re.compile(
+            r"\b(?:xlsx|xlsm|spreadsheet|workbook|excel|csv\s+totals?|sum\s+formula|live\s+formulas?)\b"
+            r"|\b(?:cell|sheet|row|column)\b[^.]{0,40}\bformulas?\b"
+            r"|\bformulas?\b[^.]{0,40}\b(?:cell|sheet|row|column)\b",
+            re.IGNORECASE,
+        ),
         "data_formulas",
         "Spreadsheet totals are live formulas with zero cached errors and match prose summary numbers",
         "A total cell is a hardcoded number, any cell shows #REF!/#DIV/0!/#VALUE!/#NAME?, or the total disagrees with the prose summary",
     ),
     (
-        re.compile(r"\b(?:docx|word document|redline|track changes|headings?)\b", re.IGNORECASE),
+        re.compile(r"\b(?:docx|word\s+document|redline|track\s+changes|document\s+headings?|section\s+headings?)\b", re.IGNORECASE),
         "document_structure",
         "The Word document carries every required heading, balanced tables, and zero placeholders",
         "A required heading is missing, a table row has a ragged cell count, or [TODO]/Lorem ipsum remains",
     ),
     (
-        re.compile(r"\b(?:pptx|slides?|deck|presentation)\b", re.IGNORECASE),
+        re.compile(r"\b(?:pptx|slide\s+deck|slide\s+count|slides?\s+(?:deck|outline|presentation)|presentation\s+deck|keynote|powerpoint|deck)\b", re.IGNORECASE),
         "slide_density",
         "Slides match the outline, contain no blank template slides, and stay within readable word density",
         "Slide count differs from the outline, a slide is blank/template-only, or a slide exceeds 400 words",
     ),
     (
-        re.compile(r"\b(?:prose|essay|article|report|plan|memo|copy|draft)\b", re.IGNORECASE),
+        re.compile(
+            r"\b(?:prose|essay|article|blog\s+post|newsletter|memo|whitepaper|"
+            r"editorial\s+copy|marketing\s+copy|research\s+report|written\s+report|"
+            r"draft\s+(?:the\s+)?(?:post|essay|article|report|memo|note|release\s+note))\b",
+            re.IGNORECASE,
+        ),
         "prose_quality",
         "Prose is specific, free of generic LLM filler, and every embedded arithmetic statement is correct",
         "Anti-slop patterns remain, a percentage/total sums past 100%, or an equation in prose evaluates false",
@@ -74,11 +84,22 @@ _SIGNAL_CRITERIA: tuple[tuple[re.Pattern[str], str, str, str], ...] = (
         "Compilation fails, a targeted test fails, or the verification command reports a non-zero exit",
     ),
     (
-        re.compile(r"\b(?:research|cite|citations?|sources?|references?|survey|literature)\b", re.IGNORECASE),
+        re.compile(
+            r"\b(?:research|cite|citations?|bibliograph(?:y|ies)|literature\s+review|"
+            r"academic\s+survey|peer[- ]reviewed|primary\s+sources?|cited\s+sources?|"
+            r"external\s+references?|fact[- ]?check)\b",
+            re.IGNORECASE,
+        ),
         "source_grounding",
         "Citations resolve to real references and quotes/stats agree verbatim with the captured spans",
         "A reference is malformed/unresolvable, a citation is missing, or a quote/stat is absent from the spans",
     ),
+)
+
+_CLEAN_NOOP_RE = re.compile(
+    r"^(?:ok|okay|pass(?:ed)?|clean|none|n/?a|no\s+(?:errors?|failures?|issues?|problems?)|"
+    r"0\s+(?:errors?|failures?|issues?)|zero\s+(?:errors?|failures?|issues?)|all\s+checks?\s+passed)[.!]?$",
+    re.IGNORECASE,
 )
 
 
@@ -282,6 +303,8 @@ def evolve_rubric(
             if len(criteria) >= limit:
                 break
             flat = re.sub(r"\s+", " ", text)[:240]
+            if not flat or _CLEAN_NOOP_RE.match(flat):
+                continue
             lower = flat.lower()
             if lower in known_falsifiers or lower in known_criteria:
                 continue
@@ -373,13 +396,15 @@ def evaluate_rubric(rubric: dict[str, Any], evidence: Iterable[Any] = (), failur
         for f in (failures or ())
     ]
     fail_text = " ".join(fail_items).lower()
+    evidence_list = [str(e).strip() for e in (evidence or ()) if str(e or "").strip()]
     results: list[dict[str, Any]] = []
     for item in doc.get("criteria") or []:
         key = str(item.get("key") or "").lower()
+        item_ev = str(item.get("evidence") or "").strip()
         status = "unverified"
         if key and key.replace("_", " ") in fail_text:
             status = "failed"
-        elif str(item.get("evidence")) or evidence:
+        elif item_ev or evidence_list:
             status = "satisfied"
         results.append({"id": item.get("id"), "key": item.get("key"), "status": status})
     return {

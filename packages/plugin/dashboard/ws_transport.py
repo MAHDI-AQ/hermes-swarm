@@ -83,6 +83,29 @@ def _read_pragma_data_version(conn: sqlite3.Connection) -> int:
         return 0
 
 
+def _sidecar_dir_stat_sig(bus_dir: Path | None) -> tuple[Any, ...]:
+    """Stat signature covering legacy ``live_state.json`` and all ``live_state.*.*.json`` shards."""
+    if bus_dir is None:
+        return ()
+    entries: list[tuple[str, tuple[int, int, int, int]]] = []
+    try:
+        legacy = bus_dir / "live_state.json"
+        if legacy.exists():
+            entries.append(("live_state.json", _stat_sig(legacy)))
+        shard_paths: list[Path] = []
+        with os.scandir(bus_dir) as it:
+            for entry in it:
+                name = entry.name
+                if name.startswith("live_state.") and name.endswith(".json") and name != "live_state.json":
+                    shard_paths.append(Path(entry.path))
+        shard_paths.sort(key=lambda p: p.name)
+        for sp in shard_paths[:64]:
+            entries.append((sp.name, _stat_sig(sp)))
+    except OSError:
+        return ()
+    return tuple(entries)
+
+
 def _lightweight_rev_sig(
     bus_path: Path | None,
     board: Any,
@@ -103,13 +126,13 @@ def _lightweight_rev_sig(
             live_rev = int(board.get_live_rev() or 0)
         except Exception:
             live_rev = 0
-    sidecar_path = (bus_path.parent / "live_state.json") if bus_path is not None else None
+    bus_dir = bus_path.parent if bus_path is not None else None
     return (
         hub_rev,
         live_rev,
         _stat_sig(bus_path),
         _stat_sig(state_path),
-        _stat_sig(sidecar_path),
+        _sidecar_dir_stat_sig(bus_dir),
     )
 
 
@@ -293,6 +316,10 @@ def _extract_patch_data(st: dict[str, Any], changed_slices: list[str]) -> dict[s
         _copy_keys(("brain", "status"))
     if "workstreams" in changed:
         _copy_keys(("workstream_records", "counts"))
+    if "reversibility" in changed:
+        _copy_keys(("git_landed_sha", "review_receipt", "attention_zones"))
+    if "interaction_mode" in changed:
+        _copy_keys(("interaction_mode",))
     if "waiting_reason" in changed:
         _copy_keys(("status",))
         st_status = st.get("status")
@@ -832,17 +859,17 @@ async def ws_events(
                         tele_changed = new_tele_sig != last_tele_sig
                         if changed_slices or tele_changed:
                             patch_data = _extract_patch_data(st, changed_slices)
-                            await websocket.send_json(
-                                {
-                                    "type": "patch",
-                                    "rev": st.get("rev", ""),
-                                    "live_rev": st.get("live_rev", 0),
-                                    "slice_revs": new_slices,
-                                    "changed_slices": changed_slices,
-                                    "data": patch_data,
-                                    "telemetry": tele,
-                                }
-                            )
+                            patch_msg: dict[str, Any] = {
+                                "type": "patch",
+                                "rev": st.get("rev", ""),
+                                "live_rev": st.get("live_rev", 0),
+                                "slice_revs": new_slices,
+                                "changed_slices": changed_slices,
+                                "data": patch_data,
+                            }
+                            if tele_changed:
+                                patch_msg["telemetry"] = tele
+                            await websocket.send_json(patch_msg)
                             last_slices = new_slices
                             last_tele_sig = new_tele_sig
                             last_room = str((st.get("root_swarm") or {}).get("id") or "")

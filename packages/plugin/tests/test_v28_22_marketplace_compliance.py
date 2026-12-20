@@ -222,12 +222,13 @@ def test_pyproject_is_zero_dependency_and_python311_floor():
 # removing one requires updating the baseline (so the list never silently rots).
 PRIVATE_BASELINE = sorted(
     [
-        "_hooks/lifecycle.py:633 tools.calls.suppress_post_tool_call_hook",
-        "_hooks/opt_in.py:245 agent.title_generator",
+        "_hooks/lifecycle.py:882 tools.calls.suppress_post_tool_call_hook",
+        "_hooks/opt_in.py:255 agent.title_generator",
         "_hooks/telemetry_store.py:271 agent.usage_pricing.CanonicalUsage",
         "_hooks/telemetry_store.py:271 agent.usage_pricing.estimate_usage_cost",
         "_hooks/telemetry_store.py:271 agent.usage_pricing.normalize_usage",
         "_policies/capability.py:363 agent.subagents.toolsets._expand_parent_toolsets",
+        "_runner/sync_baton.py:234 tools.context",
     ]
 )
 

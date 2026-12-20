@@ -402,7 +402,7 @@ def _section_lines(text: Any, names: tuple[str, ...]) -> list[str]:
         if not val or val.startswith("<!--"):
             continue
         low = val.lower()
-        if any(low.startswith(marker) for marker in _EMPTY_MARKERS):
+        if any(low.startswith(marker) for marker in _EMPTY_MARKERS) or layout.is_placeholder_text(val):
             continue
         out.append(val)
     return out
@@ -512,12 +512,13 @@ def _primary_pulse(project_root: str) -> list[str]:
             total = int(summary.get("total") or 0)
             passes = int(summary.get("passes") or 0)
             pending = list(summary.get("pending_ids") or [])[:4]
-            ledger_counts = f"{passes}/{total} verified" + (
-                f" (next: {', '.join(pending)})" if pending else ""
-            )
+            if total > 0:
+                ledger_counts = f"{passes}/{total} verified" + (
+                    f" (next: {', '.join(pending)})" if pending else ""
+                )
         except Exception:
             items = _read_json(brain / layout.LEDGER_FILENAME, [])
-            if isinstance(items, list):
+            if isinstance(items, list) and items:
                 passed = sum(1 for it in items if isinstance(it, dict) and it.get("passes"))
                 ledger_counts = f"{passed}/{len(items)} verified"
     lines = ["[COMPASS & FOCUS PULSE] Primary"]

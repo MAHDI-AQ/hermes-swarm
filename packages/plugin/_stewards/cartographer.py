@@ -53,11 +53,7 @@ def _project_root(event: Mapping[str, Any], project_root: Any) -> str:
 def _read_existing(project_root: Any, rel_path: str) -> str:
     if not project_root:
         return ""
-    try:
-        path = Path(project_root) / rel_path
-        return path.read_text(encoding="utf-8") if path.is_file() else ""
-    except OSError:
-        return ""
+    return canary_ledger.read_steward_text(project_root, rel_path)
 
 
 def _merge_bullets(existing: str, heading: str, bullets: list[str]) -> tuple[str, list[str]]:

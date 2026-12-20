@@ -216,7 +216,7 @@ def test_swarm_mode_flag_parsing_alias_validation_and_launch_carry(env):
     assert not ctx.calls
 
     out = handler("--mode pyramid build the settings page", session_id="sess-mode-09b")
-    assert "Pinned CLI preference" in out and "hierarchical" in out
+    assert "Topology — hierarchical" in out, out
     # Wave 29.3: --mode is a pinned CLI preference carried into the Primary dispatch, not a
     # Python-decided launch/spawn.
     assert not ctx.calls

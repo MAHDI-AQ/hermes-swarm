@@ -187,6 +187,13 @@ def _compute_mission_phase(
     chk_sum = bb_checks.get("summary") or {}
     checks_passed = int(chk_sum.get("passed") or 0)
     checks_failed = int(chk_sum.get("failed") or 0)
+    checks_pending = int(chk_sum.get("pending") or 0)
+    raw_checks_total = chk_sum.get("total")
+    try:
+        checks_total = int(raw_checks_total) if raw_checks_total is not None else (checks_passed + checks_failed + checks_pending)
+    except (TypeError, ValueError):
+        checks_total = checks_passed + checks_failed + checks_pending
+    checks_total = max(checks_total, checks_passed + checks_failed + checks_pending)
     vs = verif_summary if isinstance(verif_summary, dict) else {}
     has_writer_steps = bool(vs.get("has_writer_steps"))
     has_judge_pass = bool(vs.get("has_judge_pass"))
@@ -311,7 +318,8 @@ def _compute_mission_phase(
         "steps_total": int(steps_total),
         "checks_passed": checks_passed,
         "checks_failed": checks_failed,
-        "checks_total": checks_passed + checks_failed,
+        "checks_pending": checks_pending,
+        "checks_total": checks_total,
         "reviews_passed": reviews_passed,
         "active_workers": active_workers,
         "awaiting_qa": awaiting_qa,

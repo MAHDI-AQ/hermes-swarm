@@ -59,16 +59,7 @@ function useCockpitLocale(ctx) {
   const effectiveOverride = override || ''
   const locale = effectiveOverride || readCockpitLocale(ctx, appLocale)
   const dir = resolveTextDir(locale)
-  useEffect(() => {
-    if (!override || typeof document === 'undefined' || !document.documentElement) return
-    const el = document.documentElement
-    try {
-      el.setAttribute('lang', override)
-      el.setAttribute('dir', resolveTextDir(override))
-    } catch {
-      /* ignore read-only document stubs */
-    }
-  }, [override])
+  // Scope RTL strictly to the plugin's own root container — never mutate host documentElement.
   const toggleLocale = useCallback(() => {
     const next = isRtlLocale(locale) ? 'en' : 'ar'
     if (typeof setLocaleOverride === 'function') setLocaleOverride(next)

@@ -1153,10 +1153,12 @@ const Panel = memo(function Panel({
         setPaletteOpen(v => !v)
         return
       }
-      // Wave 28.21B — keyboard a11y: j/k step views, r refresh, a actions, u scope up,
-      // 1-5 jump to the five primary views, Esc closes the topmost layer.
+      // Wave 28.21B — keyboard a11y: j/k step views (skipped on Members so its own list nav runs),
+      // r refresh, a actions, u scope up, 1-6 jump to the six tabs, Esc closes the topmost layer.
       const action =
-        typeof resolveCockpitShortcut === 'function' ? resolveCockpitShortcut(event, { disabled: !canHandle }) : null
+        typeof resolveCockpitShortcut === 'function'
+          ? resolveCockpitShortcut(event, { disabled: !canHandle, skipTabStep: tab === 'members' })
+          : null
       if (!action) return
       if (action.type === 'escape') {
         event.preventDefault()
@@ -1447,6 +1449,7 @@ const Panel = memo(function Panel({
                 id: 'canvas:graph',
                 label: t('tab.graph'),
                 resetKey: `canvas:graph|${scopeId || 'all'}|${graphLaunch.mode}|${graphLaunch.nonce}`,
+                onReload: onRefresh,
                 t,
                 children: jsx(GraphTab, {
                   state: data,
@@ -1551,6 +1554,7 @@ const Panel = memo(function Panel({
             id: `tab:${tab}`,
             label: t(`tab.${tab}`),
             resetKey: `${tab}|${Number(data.board_head_seq ?? data.head_seq ?? 0) || 0}`,
+            onReload: onRefresh,
             t,
             children: body
           })
@@ -2151,6 +2155,9 @@ function SwarmSurface({ ctx }) {
                 id: 'cockpit',
                 label: t('v20.settingsTitle'),
                 resetKey: `cockpit|${effStoredSession || viewer}|${scopeId}`,
+                onReload: () => {
+                  if (typeof refetchRef.current === 'function') refetchRef.current()
+                },
                 t,
                 children: jsx(Panel, {
                   t,

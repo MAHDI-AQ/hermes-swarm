@@ -20,8 +20,9 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from . import warden
+    from . import canary_ledger, warden
 except ImportError:  # pragma: no cover - flat fallback
+    import canary_ledger  # type: ignore
     import warden  # type: ignore
 
 PROTECTED_SURFACES = warden.PROTECTED_SURFACES
@@ -45,6 +46,13 @@ def _project_root(event: Mapping[str, Any], project_root: Any) -> str:
 
 def rubric_target(rubric: Any = "quality") -> str:
     return f".swarm/rubrics/{_slug(rubric)}.md"
+
+
+def read_rubric(project_root: Any, rubric: Any = "quality") -> str:
+    """Read a rubric via the unified Steward external-state path resolver."""
+    if not project_root:
+        return ""
+    return canary_ledger.read_steward_text(project_root, rubric_target(rubric))
 
 
 def detect_disagreement(event: Mapping[str, Any] | None) -> dict[str, Any] | None:
@@ -191,12 +199,7 @@ def propose(
     if rubric_text_override is not None:
         existing = str(rubric_text_override)
     elif root:
-        path = Path(root) / target_rel
-        try:
-            if path.is_file():
-                existing = path.read_text(encoding="utf-8")
-        except OSError:
-            existing = ""
+        existing = canary_ledger.read_steward_text(root, target_rel)
     report = sharpen_rubric_report(existing, disagreement)
     if not report.get("changed"):
         return None, []
