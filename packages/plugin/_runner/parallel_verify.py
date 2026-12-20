@@ -969,10 +969,14 @@ def _run_builder_tests(cmd: str, candidate_dir: str, timeout_s: float) -> tuple[
         return -1, ""
     if not candidate_dir or not os.path.isdir(candidate_dir):
         return -1, f"candidate directory not found: {candidate_dir}"
+    exec_cmd = str(cmd)
+    if shutil.which("python") is None:
+        repl = shlex.quote(sys.executable) if sys.executable else "python3"
+        exec_cmd = re.sub(r"(^|[;&|]\s*)python(?=\s|$)", lambda m: f"{m.group(1)}{repl}", exec_cmd)
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "CI": "1", "PYTHONUNBUFFERED": "1"}
     try:
         proc = subprocess.run(
-            cmd,
+            exec_cmd,
             shell=True,
             cwd=str(candidate_dir),
             capture_output=True,

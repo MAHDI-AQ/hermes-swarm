@@ -19,8 +19,10 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import shutil
 import subprocess
+import sys
 import time
 from typing import Any
 
@@ -58,23 +60,35 @@ def _strip_masking_sink(command: str) -> str:
     return stripped or str(command or "").strip()
 
 
+def _resolve_python_cmd(command: str) -> str:
+    """Rewrite a bare leading ``python`` token when only ``python3``/``sys.executable`` exists."""
+    cmd = str(command or "")
+    if not cmd or shutil.which("python") is not None:
+        return cmd
+    repl = shlex.quote(sys.executable) if sys.executable else "python3"
+    return re.sub(r"(^|[;&|]\s*)python(?=\s|$)", lambda m: f"{m.group(1)}{repl}", cmd)
+
+
 def shell_plan(command: str) -> dict[str, Any]:
     """Decide the argv (and the recorded command string) for ``command``."""
     cmd = str(command or "").strip()
     bash = shutil.which("bash")
     if not cmd:
         return {"argv": [], "recorded": "", "shell": "", "pipefail": False, "stripped_sink": False}
+    exec_cmd = _resolve_python_cmd(cmd)
     if bash:
         prefix = "" if "pipefail" in cmd.lower() else "set -o pipefail; "
         recorded = prefix + cmd
-        return {"argv": [bash, "-c", recorded], "recorded": recorded, "shell": "bash",
+        exec_recorded = prefix + exec_cmd
+        return {"argv": [bash, "-c", exec_recorded], "recorded": recorded, "shell": "bash",
                 "pipefail": True, "stripped_sink": False}
     stripped = _strip_masking_sink(cmd)
+    exec_stripped = _strip_masking_sink(exec_cmd)
     if os.name == "nt":
         comspec = os.environ.get("COMSPEC") or "cmd.exe"
-        return {"argv": [comspec, "/d", "/s", "/c", stripped], "recorded": stripped, "shell": "cmd",
+        return {"argv": [comspec, "/d", "/s", "/c", exec_stripped], "recorded": stripped, "shell": "cmd",
                 "pipefail": False, "stripped_sink": stripped != cmd}
-    return {"argv": ["/bin/sh", "-c", stripped], "recorded": stripped, "shell": "sh",
+    return {"argv": ["/bin/sh", "-c", exec_stripped], "recorded": stripped, "shell": "sh",
             "pipefail": False, "stripped_sink": stripped != cmd}
 
 
