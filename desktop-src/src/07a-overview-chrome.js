@@ -483,7 +483,7 @@ function Band({ t, data, telemetry, expanded, onToggle, offline }) {
  * 0 bytes: a slow gateway looked identical to a broken one and a 503 gave the user nothing to act
  * on. This keeps a one-line chip in the composer band with the real error text and a Retry.
  */
-function SwarmBandStandby({ t, expanded = false, loading = false, error = '', transport = 'poll', onRetry = null, onToggle = null }) {
+function SwarmBandStandby({ t, expanded = false, loading = false, error = '', transport = 'poll', onRetry = null, onToggle = null, dir = 'ltr', locale = 'en' }) {
   // A session outside any swarm resolves /state in one round-trip; never flash a chip for that.
   // SSR renders the loading chip straight away (no timers), the live client waits ~900ms.
   const [delayed, setDelayed] = useState(() => typeof window === 'undefined')
@@ -499,9 +499,29 @@ function SwarmBandStandby({ t, expanded = false, loading = false, error = '', tr
   const detail = String(error || '').trim()
   const failed = !loading
   if (loading && !delayed) return null
+  const errLower = detail.toLowerCase()
+  const errKind = /\b401\b|unauthorized|session\s+expired/.test(errLower)
+    ? 'auth'
+    : /\b403\b|forbidden|access\s+denied/.test(errLower)
+      ? 'forbidden'
+      : /\b50[234]\b|bad\s+gateway|service\s+unavailable|restarting/.test(errLower)
+        ? 'restarting'
+        : 'network'
+  const allowRetry = failed && onRetry && errKind !== 'auth' && errKind !== 'forbidden'
+  const errTitle =
+    errKind === 'auth'
+      ? 'Session expired'
+      : errKind === 'forbidden'
+        ? 'Access denied to this swarm room'
+        : errKind === 'restarting'
+          ? 'Gateway restarting…'
+          : t('band.loadErrorTitle')
   return jsx('div', {
     className: 'hsw-root hsw-root--standby',
+    dir: dir === 'rtl' ? 'rtl' : 'ltr',
+    lang: locale || undefined,
     'data-hsw-standby': failed ? 'error' : 'loading',
+    'data-hsw-err-kind': failed ? errKind : '',
     children: jsxs('div', {
       className: cn('hsw-band-state', failed ? 'is-error' : 'is-loading'),
       role: 'status',
@@ -520,7 +540,7 @@ function SwarmBandStandby({ t, expanded = false, loading = false, error = '', tr
         ),
         jsx(
           'span',
-          { className: 'hsw-band-state-title', children: failed ? t('band.loadErrorTitle') : t('band.connecting') },
+          { className: 'hsw-band-state-title', children: failed ? errTitle : t('band.connecting') },
           'title'
         ),
         failed && detail
@@ -530,7 +550,7 @@ function SwarmBandStandby({ t, expanded = false, loading = false, error = '', tr
           ? jsx('span', { className: 'hsw-band-state-hint', children: t('band.connectingHint') }, 'hint')
           : null,
         jsx('span', { className: 'hsw-spacer' }, 'sp'),
-        failed && onRetry
+        allowRetry
           ? jsx(
               'button',
               {
@@ -681,6 +701,13 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
   const placement = useUiPlacement()
   const [menuOpen, setMenuOpen] = useState(false)
   const menuWrapRef = useRef(null)
+  const moreBtnRef = useRef(null)
+  const closeMenu = (returnFocus = false) => {
+    setMenuOpen(false)
+    if (returnFocus && moreBtnRef.current && typeof moreBtnRef.current.focus === 'function') {
+      try { moreBtnRef.current.focus() } catch { /* ignore */ }
+    }
+  }
 
   useEffect(() => {
     if (!menuOpen || typeof document === 'undefined') return undefined
@@ -690,7 +717,7 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
       }
     }
     const onKey = ev => {
-      if (ev && ev.key === 'Escape') setMenuOpen(false)
+      if (ev && ev.key === 'Escape') closeMenu(true)
     }
     document.addEventListener('mousedown', onDocDown)
     document.addEventListener('keydown', onKey)
@@ -702,7 +729,7 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
 
   const choosePlacement = next => {
     const mode = typeof onSetPlacement === 'function' ? onSetPlacement(next) : setUiPlacement(next)
-    setMenuOpen(false)
+    closeMenu(true)
     return mode
   }
 
@@ -792,6 +819,7 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
                   jsx(
                     'button',
                     {
+                      ref: moreBtnRef,
                       type: 'button',
                       className: cn('hsw-icon-btn hsw-head-more-btn', menuOpen && 'is-open'),
                       'aria-haspopup': 'menu',
@@ -852,7 +880,7 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
                                     className: 'hsw-head-menu-item',
                                     'data-hsw-menu-export': '1',
                                     onClick: () => {
-                                      setMenuOpen(false)
+                                      closeMenu(true)
                                       onExportBundle()
                                     },
                                     children: t('panel.exportBtn')
@@ -899,7 +927,7 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
                               {
                                 className: 'hsw-head-menu-meta',
                                 children: [
-                                  jsx('span', { className: 'hsw-dim', children: 'Transport' }, 'tl'),
+                                  jsx('span', { className: 'hsw-dim', children: (() => { const lbl = t('transport.label'); return lbl && lbl !== 'transport.label' ? lbl : 'Transport' })() }, 'tl'),
                                   jsx(
                                     'span',
                                     {
@@ -971,7 +999,7 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
             const origin = name === 'board' ? boardOrigin : name === 'members' ? membersOrigin : name === 'files' ? filesOrigin : null
             const dpVocab = (data && data.domain_pack && data.domain_pack.ui_vocabulary && typeof data.domain_pack.ui_vocabulary === 'object') ? data.domain_pack.ui_vocabulary : null
             const tabLabel = (dpVocab && typeof dpVocab[name] === 'string' && dpVocab[name].trim()) ? dpVocab[name].trim() : t(`tab.${name}`)
-            return jsx(
+            return jsxs(
               'button',
               {
                 type: 'button',
@@ -979,7 +1007,7 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
                 role: 'tab',
                 'aria-selected': tab === name,
                 'aria-controls': `hsw-tabpanel-${name}`,
-                'aria-keyshortcuts': idx < 5 ? String(idx + 1) : undefined,
+                'aria-keyshortcuts': idx < 6 ? String(idx + 1) : undefined,
                 tabIndex: tab === name ? 0 : -1,
                 'data-hsw-tab-index': idx + 1,
                 className: cn('hsw-tab', tab === name && 'is-on', name === 'overview' && needsYou && 'has-alert'),
@@ -987,7 +1015,7 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
                 children: [
                   jsx('span', { children: tabLabel }, 'lbl'),
                   name === 'overview' && needsYou
-                    ? jsx('span', { className: 'hsw-tab-alert', children: '!' }, 'alert')
+                    ? jsxs('span', { className: 'hsw-tab-alert', children: [jsx('span', { 'aria-hidden': 'true', children: '!' }, 'g'), jsx('span', { className: 'hsw-sr', children: t('overview.needsYouBadge') }, 'sr')] }, 'alert')
                     : cnt > 0
                       ? jsx(
                           AbsorbMetric,

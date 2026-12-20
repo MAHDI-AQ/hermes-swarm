@@ -197,8 +197,10 @@ def test_scope_open_is_fail_open_when_oracles_are_unavailable(env, monkeypatch):
         raise RuntimeError("oracle glue exploded")
 
     monkeypatch.setattr(verification, "scope_oracle_manifest", _boom)
-    _open_scope(ws, sid)  # still ok=True
-    assert bus.scope_get(conn, sid) is not None
+    res = _open_scope(ws, sid)  # still ok=True
+    assert res.get("ok") is True, res
+    sc = bus.scope_get(conn, sid)
+    assert sc is not None and sc.get("state") == "open" and sc.get("scope_id") == sid
 
 
 # ---------------------------------------------------------------------------

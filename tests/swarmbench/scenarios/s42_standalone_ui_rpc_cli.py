@@ -27,7 +27,6 @@ from .base import Case, Scenario, as_json
 
 init = load("__init__")
 plugin_api = load("dashboard.plugin_api")
-sandbox = load("_host.sandbox_burst")
 
 
 def _settle(room, case: Case) -> None:
@@ -92,11 +91,8 @@ def run(room, case: Case) -> None:
     case.check("rpc_state_answers_service_descriptor", state.get("ok") is True and state.get("service") == "hermes-swarm" and state.get("rpc_protocol") == "plugin-rpc-v1" and state.get("api_version") == 3 and state.get("session_present") is True, as_json(state)[:300])
     surfaces = init._rpc_surfaces({}, session_id="sess-42")
     surf = surfaces.get("surfaces") or []
-    case.check("rpc_surfaces_lists_native_capabilities", surfaces.get("ok") is True and {"ui", "state", "events", "ws", "rpc", "cli", "messaging_cards", "kanban_sync", "blueprints"} <= set(surf), as_json(surf)[:400])
-    case.check("rpc_surfaces_lists_locales_and_sandbox_backends", surfaces.get("locales") == ["ar", "en"] and surfaces.get("sandbox_backends") == list(sandbox.SANDBOX_BACKENDS), as_json({"locales": surfaces.get("locales"), "backends": surfaces.get("sandbox_backends")}))
-    case.check("rpc_surfaces_lists_kanban_hooks", len(surfaces.get("kanban_hooks") or []) == 8, str(len(surfaces.get("kanban_hooks") or [])))
-    sandbox_rpc = init._rpc_sandbox({"backend": "auto", "count": 2}, session_id="sess-42")
-    case.check("rpc_sandbox_returns_burst_plan", sandbox_rpc.get("ok") is True and sandbox_rpc.get("count") == 2, as_json(sandbox_rpc)[:300])
+    case.check("rpc_surfaces_lists_native_capabilities", surfaces.get("ok") is True and {"ui", "state", "events", "ws", "rpc", "cli", "messaging_cards", "blueprints"} <= set(surf), as_json(surf)[:400])
+    case.check("rpc_surfaces_lists_locales", sorted(surfaces.get("locales") or []) == ["ar", "en"], as_json({"locales": surfaces.get("locales")}))
 
     # ── hermes swarm CLI subcommands ──────────────────────────────────────────
     expected_cmds = ["status", "eval", "history", "hygiene", "packs", "evolution", "open-ui"]
@@ -121,15 +117,17 @@ def run(room, case: Case) -> None:
     case.check("cli_without_command_prints_usage_exit_2", bare_rc == 2 and "usage: hermes swarm" in bare_buf.getvalue(), f"rc={bare_rc}")
 
     # ── live settings reload wiring (desktop source + bundle) ────────────────
-    desktop = Path(__file__).resolve().parents[4] / "desktop"
-    index_js = (desktop / "src" / "14-index.js").read_text(encoding="utf-8")
-    settings_js = (desktop / "src" / "13b-settings.js").read_text(encoding="utf-8")
+    repo_root = Path(__file__).resolve().parents[3]
+    desktop_src = repo_root / "desktop-src"
+    desktop = repo_root / "desktop"
+    index_js = (desktop_src / "src" / "14-index.js").read_text(encoding="utf-8")
+    settings_js = (desktop_src / "src" / "13b-settings.js").read_text(encoding="utf-8")
     bundle = (desktop / "plugin.js").read_text(encoding="utf-8")
     settings_event = "plugin.hermes-swarm.settings.changed"
     case.check("desktop_registers_settings_changed_event", settings_event in index_js and "ctx.onEvent(" in index_js, "14-index onEvent registration")
     case.check("settings_module_fans_out_reload_event", "hermes-swarm:settings-changed" in settings_js and "swarmSettingsRevision" in settings_js, "13b-settings fanout")
     case.check("committed_bundle_contains_settings_sync", settings_event in bundle and "hermes-swarm:settings-changed" in bundle, "plugin.js contains event wiring")
-    case.check("standalone_shim_retired", not (desktop / "src" / "13c-standalone.js").exists() and json.loads(json.dumps(surfaces))["ok"] is True, "retired 13c-standalone + serialisable rpc payload")
+    case.check("standalone_shim_retired", not (desktop_src / "src" / "13c-standalone.js").exists() and json.loads(json.dumps(surfaces))["ok"] is True, "retired 13c-standalone + serialisable rpc payload")
 
     _settle(room, case)
 

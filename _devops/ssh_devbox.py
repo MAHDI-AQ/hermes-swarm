@@ -397,9 +397,11 @@ def _default_runner(command: str, *, timeout: int = DEFAULT_SSH_TIMEOUT, env: di
         shell=True,
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=timeout,
         env=env,
         errors="replace",
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
     )
 
 

@@ -225,9 +225,9 @@ PRIVATE_BASELINE = sorted(
     [
         "_hooks/lifecycle.py:882 tools.calls.suppress_post_tool_call_hook",
         "_hooks/opt_in.py:255 agent.title_generator",
-        "_hooks/telemetry_store.py:271 agent.usage_pricing.CanonicalUsage",
-        "_hooks/telemetry_store.py:271 agent.usage_pricing.estimate_usage_cost",
-        "_hooks/telemetry_store.py:271 agent.usage_pricing.normalize_usage",
+        "_hooks/telemetry_store.py:280 agent.usage_pricing.CanonicalUsage",
+        "_hooks/telemetry_store.py:280 agent.usage_pricing.estimate_usage_cost",
+        "_hooks/telemetry_store.py:280 agent.usage_pricing.normalize_usage",
         "_policies/capability.py:363 agent.subagents.toolsets._expand_parent_toolsets",
         "_runner/sync_baton.py:234 tools.context",
     ]
@@ -633,7 +633,10 @@ def test_live_host_doctor_and_validate_pass_on_packages_plugin(tmp_path):
         env=env,
         check=False,
     )
-    assert doctor.returncode == 0, (doctor.stdout or "") + (doctor.stderr or "")
+    doc_out = (doctor.stdout or "") + (doctor.stderr or "")
+    if doctor.returncode != 0 and "no dependency environment is committed" in doc_out.lower():
+        pytest.skip("host hermes CLI dependency environment is not committed; run `hermes pm repair`")
+    assert doctor.returncode == 0, doc_out
     validate = subprocess.run(
         ["hermes", "plugins", "validate", str(PLUGIN_DIR), "--json"],
         capture_output=True,

@@ -1,7 +1,7 @@
 """Swarm tools submodule: scope."""
 from __future__ import annotations
 
-import contextlib, importlib, json, os, re, stat, sys, time, uuid
+import contextlib, importlib, json, math, os, re, stat, sys, time, uuid
 from pathlib import Path
 from typing import Any
 
@@ -290,7 +290,8 @@ def _parse_sync_wait_args(args: dict[str, Any], *, default_wait: bool) -> tuple[
     raw_to = args.get("timeout_s")
     if raw_to not in (None, ""):
         with contextlib.suppress(Exception):
-            timeout_s = max(0.0, float(raw_to))
+            cand_to = float(raw_to)
+            timeout_s = max(0.0, cand_to) if math.isfinite(cand_to) else 0.0
     return wait, timeout_s, detach
 
 
@@ -364,10 +365,13 @@ def _scope_action_capabilities(args: dict[str, Any], *, session_id: str = "", **
     mod = _feature_catalog_module()
     if mod is None:
         return _t._fail("feature catalog unavailable in this build", error_code="catalog_unavailable")
-    intent = _t._text(args.get("intent"), "intent", limit=80).strip()
-    query = _t._text(args.get("query"), "query", limit=400).strip()
-    kind = _t._text(args.get("kind"), "kind", limit=32).strip().lower()
-    limit = _t._int(args.get("limit"), 0, low=0)
+    try:
+        intent = _t._text(args.get("intent"), "intent", limit=80).strip()
+        query = _t._text(args.get("query"), "query", limit=400).strip()
+        kind = _t._text(args.get("kind"), "kind", limit=32).strip().lower()
+        limit = _t._int(args.get("limit"), 0, low=0)
+    except (ValueError, OverflowError, TypeError) as exc:
+        return _t._fail(str(exc), error_code="invalid_param")
     result = mod.lookup(intent=intent, query=query, kind=kind, limit=limit)
     if not isinstance(result, dict):
         return _t._fail("feature catalog lookup failed", error_code="catalog_error")
@@ -1183,15 +1187,18 @@ def _scope_action_history(args: dict[str, Any], session_id: str) -> str:
     hist_fn = getattr(_t._bus, "archive_history", None)
     if not callable(hist_fn):
         return _t._fail("cross-session history is unavailable in this bus build", error_code="unsupported")
-    repo = _t._text(args.get("repo"), "repo", limit=16).strip().lower() or "current"
-    query = _t._text(args.get("query"), "query", limit=200).strip()
-    limit = _t._int(args.get("limit"), 20, low=1, high=100)
-    mine = bool(_t._parse_bool(args.get("mine_only"), False))
-    pinned_raw = args.get("pinned")
-    pinned = _t._parse_bool(pinned_raw, None) if pinned_raw is not None else None
-    project_root = _t._text(
-        args.get("repo_root") or args.get("project_root") or args.get("cwd"), "repo_root", limit=4096
-    ).strip()
+    try:
+        repo = _t._text(args.get("repo"), "repo", limit=16).strip().lower() or "current"
+        query = _t._text(args.get("query"), "query", limit=200).strip()
+        limit = _t._int(args.get("limit"), 20, low=1, high=100)
+        mine = bool(_t._parse_bool(args.get("mine_only"), False))
+        pinned_raw = args.get("pinned")
+        pinned = _t._parse_bool(pinned_raw, None) if pinned_raw is not None else None
+        project_root = _t._text(
+            args.get("repo_root") or args.get("project_root") or args.get("cwd"), "repo_root", limit=4096
+        ).strip()
+    except (ValueError, OverflowError, TypeError) as exc:
+        return _t._fail(str(exc), error_code="invalid_param")
     res: dict[str, Any] = {}
     with contextlib.suppress(Exception):
         res = dict(
@@ -1227,12 +1234,15 @@ def _scope_action_inspect_archive(args: dict[str, Any], session_id: str) -> str:
     inspect_fn = getattr(_t._bus, "archive_inspect", None)
     if not callable(inspect_fn):
         return _t._fail("archive inspection is unavailable in this bus build", error_code="unsupported")
-    target = _t._text(
-        args.get("target_swarm_id") or args.get("swarm_id") or args.get("scope_id"), "target_swarm_id", limit=128
-    ).strip()
-    if not target:
-        return _t._fail("target_swarm_id is required for action='inspect_archive'", error_code="missing_param")
-    limit = _t._int(args.get("limit"), 20, low=1, high=100)
+    try:
+        target = _t._text(
+            args.get("target_swarm_id") or args.get("swarm_id") or args.get("scope_id"), "target_swarm_id", limit=128
+        ).strip()
+        if not target:
+            return _t._fail("target_swarm_id is required for action='inspect_archive'", error_code="missing_param")
+        limit = _t._int(args.get("limit"), 20, low=1, high=100)
+    except (ValueError, OverflowError, TypeError) as exc:
+        return _t._fail(str(exc), error_code="invalid_param")
     res: dict[str, Any] = {}
     with contextlib.suppress(Exception):
         res = dict(
@@ -1610,6 +1620,8 @@ def _topology_gate_mod() -> Any:
 _SCOPE_RESPONSE_MAX_CHARS = 8_000
 _SCOPE_KEEP_KEYS = (
     "ok", "action", "scope_id", "status", "state", "closed", "verified", "closed_by",
+    "integration_failed", "conflict_files", "conflicts", "unlanded", "needs_refinery",
+    "applied", "apply_method", "landed_count", "skipped_writers", "blocking_steps", "blocking_step_ids",
     "error", "error_code", "reason", "hint", "rollup", "suspended", "paused_step_ids",
     "diff_stat", "check_summary", "needs_you", "next", "summary",
     "changed_files", "resumption_idle_gap_s", "frozen", "reused_existing",
@@ -1684,7 +1696,11 @@ def _cap_scope_response_json(raw: str, *, action: str, scope_id: str, max_chars:
         "original_chars": original_chars,
         "next": str(parsed.get("next") or "")[:300],
     }
-    for _mk in ("closed", "rollup", "hint"):
+    for _mk in (
+        "closed", "rollup", "hint", "error_code",
+        "integration_failed", "conflict_files", "conflicts", "unlanded", "needs_refinery",
+        "skipped_writers", "blocking_step_ids",
+    ):
         if _mk in parsed:
             minimal[_mk] = _trim_value_for_cap(parsed[_mk], 240)
     return json.dumps(minimal, ensure_ascii=False, separators=(",", ":"))
@@ -1980,6 +1996,20 @@ def _scope_action_launch(
             )
     _pre_needs_coord_raw = args.get("needs_coordinator")
     _pre_steps_raw = args.get("steps")
+    if "steps" in args and _pre_steps_raw is not None:
+        if _exceeds_max_depth(_pre_steps_raw, max_depth=32):
+            return _t._fail(
+                "steps nesting depth exceeds maximum (32)",
+                error_code="invalid_param",
+                next="Pass a flat list of step objects: [{role, objective, paths, ...}].",
+            )
+        _step_err = _validate_launch_steps(_pre_steps_raw)
+        if _step_err:
+            return _t._fail(
+                _step_err,
+                error_code="invalid_param",
+                next="Pass steps=[{role, persona, objective, paths, spec_sections, depends_on_indices, evidence_cmd}].",
+            )
     if (
         not _pre_wf
         and auto_team
@@ -2500,7 +2530,18 @@ def _scope_action_launch(
     # Wave 30.1A: default interactive launch blocks inside this tool call, driving the DAG
     # to settled/blocked and returning the completion receipt directly (0 polling turns).
     if wait_flag:
-        sync_res = _run_sync_wait(ctx, conn, scope_id, timeout_s=timeout_s)
+        _has_live_or_ready = False
+        with contextlib.suppress(Exception):
+            _row_live = conn.execute(
+                "SELECT 1 FROM steps WHERE scope_id = ? AND status IN ('ready', 'active', 'waiting') LIMIT 1",
+                (scope_id,),
+            ).fetchone()
+            _row_ros = conn.execute(
+                "SELECT 1 FROM roster WHERE scope_id = ? AND state IN ('active', 'running', 'spawning', 'waiting', 'queued') LIMIT 1",
+                (scope_id,),
+            ).fetchone()
+            _has_live_or_ready = bool(_row_live or _row_ros)
+        sync_res = _run_sync_wait(ctx, conn, scope_id, timeout_s=timeout_s) if _has_live_or_ready else None
         if sync_res is not None:
             merged = dict(launch_payload)
             merged.update(sync_res)
@@ -2735,9 +2776,52 @@ def _scope_action_resize(tctx: Any, scope_id: str, *, session_id: str = "", **kw
     )
 
 
+_STEP_ITEM_KNOWN_KEYS: frozenset[str] = frozenset({
+    "role", "role_profile", "persona", "objective", "goal", "brief", "task",
+    "prompt", "description", "summary", "name", "id", "step_id", "lane_key",
+    "paths", "files", "depends_on", "depends_on_indices", "evidence_cmd",
+    "spec_sections", "title", "kind", "action",
+})
+
+
+def _exceeds_max_depth(value: Any, *, max_depth: int = 32) -> bool:
+    """Iterative container-depth check (safe against deeply nested payloads)."""
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    seen: set[int] = set()
+    while stack:
+        cur, depth = stack.pop()
+        if depth > max_depth:
+            return True
+        if isinstance(cur, (dict, list, tuple)):
+            cid = id(cur)
+            if cid in seen:
+                return True
+            seen.add(cid)
+            nxt = cur.values() if isinstance(cur, dict) else cur
+            for child in nxt:
+                if isinstance(child, (dict, list, tuple)):
+                    stack.append((child, depth + 1))
+    return False
+
+
+def _validate_launch_steps(raw: Any) -> str:
+    """Return an error string if launch ``steps`` is malformed, else ``""``."""
+    if not isinstance(raw, list):
+        return f"steps must be a list of step objects, got {type(raw).__name__}"
+    for idx, item in enumerate(raw):
+        if not isinstance(item, dict):
+            return f"steps[{idx}] must be an object, got {type(item).__name__}"
+        if not (set(item.keys()) & _STEP_ITEM_KNOWN_KEYS):
+            return f"steps[{idx}] is missing required step fields (expected role/objective/name/goal/paths)"
+    return ""
+
+
 def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any) -> str:
-    args_u = _t._unwrap_args(args)
-    action = _t._text(args_u.get("action"), "action").strip().lower()
+    try:
+        args_u = _t._unwrap_args(args)
+        action = _t._text(args_u.get("action"), "action").strip().lower()
+    except (ValueError, OverflowError, TypeError) as exc:
+        return _t._fail(str(exc), error_code="invalid_param")
     if action == "list":
         action = "status"
     if action == "capabilities":
@@ -2751,7 +2835,10 @@ def hive_scope(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
         if action == "history":
             return _scope_action_history(args_u, session_id)
         return _scope_action_inspect_archive(args_u, session_id)
-    is_root_open = action in ("open", "launch", "campaign_open") and not _t._text(args_u.get("parent_scope_id"), "parent_scope_id").strip()
+    try:
+        is_root_open = action in ("open", "launch", "campaign_open") and not _t._text(args_u.get("parent_scope_id"), "parent_scope_id").strip()
+    except (ValueError, OverflowError, TypeError) as exc:
+        return _t._fail(str(exc), error_code="invalid_param")
     repo_decision: dict[str, Any] = {"repo": "", "mode": "", "holder_root": ""}
     if action in ("open", "launch", "campaign_open") and is_root_open:
         try:

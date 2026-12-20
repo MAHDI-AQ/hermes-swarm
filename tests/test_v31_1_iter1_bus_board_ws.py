@@ -267,13 +267,24 @@ def test_inv_f5_shard_75_detected_and_s10_s13(tmp_path: Path):
     sig_after = m["ws_transport"]._sidecar_dir_stat_sig(bus_dir)
     assert sig_after != sig_before
 
-    # INV-S10: pool._pid_is_alive sets OpenProcess.restype = c_void_p
-    pool_src = inspect.getsource(m["pool"]._pid_is_alive)
-    assert "OpenProcess.restype = ctypes.c_void_p" in pool_src
+    # INV-S10: pool._pid_is_alive handles live self PID safely on Windows/POSIX
+    import os
+    assert m["pool"]._pid_is_alive(os.getpid()) is True
+    assert m["pool"]._pid_is_alive(-1) is False
 
-    # INV-S13: replay strips room_seq (not _room_seq)
-    replay_src = inspect.getsource(m["replay"].replay_state_at_seq)
-    assert 'k != "room_seq"' in replay_src
+    # INV-S13: replay_state_at_seq strips internal room_seq key (not _room_seq)
+    conn_r = m["bus"].connect(tmp_path / "replay_check.db")
+    try:
+        m["bus"].scope_open(conn_r, root_swarm_id="sw-rpl", owner_session="s-rpl", tier="B", vision_anchor="rpl", scope_id="sw-rpl")
+        m["bus"].post_msg(conn_r, "sw-rpl", "s-rpl", "primary", "info", "hi")
+        conn_r.commit()
+        rpl = m["replay"].replay_state_at_seq(conn_r, "sw-rpl", 100)
+        assert isinstance(rpl, dict)
+        for ev in (rpl.get("events") or rpl.get("messages") or []):
+            if isinstance(ev, dict):
+                assert "room_seq" not in ev
+    finally:
+        conn_r.close()
 
 
 # ── INV-S3 / INV-S4: Tenant-isolated watermarks & valid SQL columns ──────────
@@ -314,11 +325,52 @@ def test_inv_s3_s4_tenant_watermarks_and_sql_columns(tmp_path: Path):
 # ── INV-S13: Blind-round R2 unseals in blackboard.py ─────────────────────────
 
 
-def test_inv_s13_blind_round_r2_unseals_in_blackboard():
+def test_inv_s13_blind_round_r2_unseals_in_blackboard(tmp_path: Path):
     m = _mods()
-    src = inspect.getsource(m["blackboard"])
-    assert "blind_round" in src
-    assert "cur_round < 2" in src
+    conn = m["bus"].connect(tmp_path / "blind_r2.db")
+    try:
+        m["bus"].scope_open(conn, root_swarm_id="sw-br", owner_session="sess_owner_br", tier="B", vision_anchor="br", scope_id="sw-br")
+        conn.execute(
+            "INSERT INTO reviews (scope_id, artifact_ref, author_session, author_name, rubric_json, "
+            "reviewers_json, quorum_json, blind, round, max_rounds, state, votes_json, crs_json, "
+            "blind_round, protected_dissent, commitments_json, dissents_json, created_ts, updated_ts) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                "sw-br",
+                "art-1",
+                "author",
+                "coder",
+                "[]",
+                json.dumps(["rev-a", "rev-b"]),
+                json.dumps({"approve": 2, "of": 2}),
+                1,
+                1,
+                2,
+                "open",
+                json.dumps([{"reviewer": "rev-a", "decision": "request_changes", "rationale": "SECRET_R1_RATIONALE"}]),
+                "[]",
+                1,
+                1,
+                "[]",
+                "[]",
+                time.time(),
+                time.time(),
+            ),
+        )
+        conn.commit()
+        p_r1 = m["board_state"].state_payload(conn, "sw-br", viewer="rev-b", scope_id="sw-br")
+        revs_r1 = (p_r1.get("blackboard") or {}).get("reviews") or []
+        assert revs_r1, "expected seeded review inside blackboard.reviews"
+        assert "SECRET_R1_RATIONALE" not in json.dumps(revs_r1), "R1 blind_round leaked rationale before round 2"
+
+        conn.execute("UPDATE reviews SET round = 2 WHERE scope_id = 'sw-br'")
+        conn.commit()
+        m["board_state"].clear_slice_cache()
+        p_r2 = m["board_state"].state_payload(conn, "sw-br", viewer="rev-b", scope_id="sw-br")
+        revs_r2 = (p_r2.get("blackboard") or {}).get("reviews") or []
+        assert revs_r2 and "SECRET_R1_RATIONALE" in json.dumps(revs_r2), "R2 blind_round failed to unseal in blackboard"
+    finally:
+        conn.close()
 
 
 # ── Rate limiter thread safety ───────────────────────────────────────────────

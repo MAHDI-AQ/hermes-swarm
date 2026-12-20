@@ -11,6 +11,7 @@ export function LaneDetail({
   allMembers = [],
   artifacts = [],
   wsLive = false,
+  offline = false,
   showBack = true,
   onSelectScope = null,
   onBack,
@@ -386,7 +387,7 @@ export function LaneDetail({
                     {
                       className: 'hsw-drawer-title-row',
                       children: [
-                        jsx('span', { className: 'hsw-lane-name', children: `@${name}` }, 'nm'),
+                        jsx('span', { className: 'hsw-lane-name', children: jsx('bdi', { dir: 'ltr', children: `@${name}` }) }, 'nm'),
                         jsx(StateDot, { m: member }, 'dot'),
                         jsx('span', { className: 'hsw-muted', children: stateWord(t, member) }, 'st'),
                         !actInfo.isStandby && !retired && !isCancelledMem && !(actInfo.waitingOnWorkers.length > 0 && !working)
@@ -773,7 +774,7 @@ export function LaneDetail({
                     title: rawItem || dispItem,
                     children: [
                       jsx('span', { 'aria-hidden': 'true', children: '🔒' }, 'ico'),
-                      jsx('span', { className: 'hsw-mono', children: dispItem }, 'it')
+                      jsx('span', { className: 'hsw-mono', children: jsx('bdi', { dir: 'ltr', children: dispItem }) }, 'it')
                     ]
                   },
                   rawItem || dispItem
@@ -944,6 +945,7 @@ export function LaneDetail({
               scopeId: effectiveScopeId,
               member,
               closed,
+              offline,
               onMutate,
               onTranscriptMutate: () => typeof q.refetch === 'function' && q.refetch()
             },

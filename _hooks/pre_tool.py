@@ -1695,7 +1695,16 @@ def _git_changed_paths(repo: str, *, unstaged: bool) -> tuple[bool, list[str]]:
     args = ["diff", "--name-only", "-z"] + ([] if unstaged else ["--cached"])
     cmd = ["git", "-c", "core.longpaths=true", "-C", repo, *args]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10, check=False, env=_hook_git_env())
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            check=False,
+            env=_hook_git_env(),
+        )
     except Exception:
         return False, []
     if proc.returncode != 0:
@@ -1934,6 +1943,8 @@ def _project_root_probe(root: str) -> dict[str, Any]:
     kw: dict[str, Any] = {
         "capture_output": True,
         "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
         "timeout": 8.0,
         "check": False,
         "env": _hook_git_env(),
@@ -3221,6 +3232,10 @@ def _tool_metadata_for(tool_name: str, call_metadata: Any = None) -> Any:
 
 def _host_adapter_module() -> Any:
     """TOOL-10: the host adapter seam, loaded lazily (hooks must stay cheap)."""
+    with contextlib.suppress(Exception):
+        mod = _import_plugin_module(__package__, "_runner.host_adapter")
+        if mod is not None:
+            return mod
     try:
         from .._runner import host_adapter as _ha  # type: ignore[import-not-found]
 
@@ -3922,6 +3937,9 @@ def _check_seat_budgets_and_readonly(
             should_remind = False
             with _SEAT_BUDGET_LOCK:
                 if key not in _SEAT_MAKER_REMINDED:
+                    if len(_SEAT_MAKER_REMINDED) >= _SEAT_BUDGET_CAP:
+                        for _old_key in list(_SEAT_MAKER_REMINDED)[:256]:
+                            _SEAT_MAKER_REMINDED.discard(_old_key)
                     _SEAT_MAKER_REMINDED.add(key)
                     should_remind = True
             if should_remind:
@@ -4362,11 +4380,13 @@ def _on_pre_tool_call_inner(
             ):
                 return _allow_or_modify()
             if any(_ig._is_primary_disallowed_action(wn, wa) for wn, wa in wrapped_calls):
-                # Fail closed: an armed session that cannot be bound to any scope must not mutate.
-                # Discovery-locked sessions keep their existing guidance message (same policy, older copy).
-                if not _rs._is_discovery_locked(session_id) and _armed_scope_unbound(session_id):
+                if _rs._is_discovery_locked(session_id):
+                    return _block_pre_tool_call(session_id, coords, eff_tool, _rs._SWARM_DISCOVERY_BLOCK_MSG)
+                # MF-03: fail closed only when an armed session has no scope binding at all;
+                # a closed/cancelled/suspended scope resolves via any-state and keeps its unlock.
+                if _armed_scope_unbound(session_id):
                     return _block_pre_tool_call(session_id, coords, eff_tool, _PRIMARY_SCOPE_UNRESOLVED_BLOCK_MSG)
-                return _block_pre_tool_call(session_id, coords, eff_tool, _rs._SWARM_DISCOVERY_BLOCK_MSG)
+                return _allow_or_modify()
             return _allow_or_modify()
 
         entry_checks: list[dict[str, Any]] = []
@@ -4616,7 +4636,10 @@ def _on_pre_tool_call_inner(
                 # with no session scratch) leaves no scratch at all, so the plugin mints the
                 # per-owner/per-scope directory it owns rather than refusing the report: the
                 # target is still inside the swarm bus, never the caller's project root.
-                judge_report_write = bool(not eff.can_write and getattr(profile, "can_judge", False))
+                _allow_prof_scratch = getattr(profile, "allow_scratch_write", True) is not False
+                judge_report_write = bool(
+                    not eff.can_write and getattr(profile, "can_judge", False) and _allow_prof_scratch
+                )
                 wants_report = any(
                     e["name"] in _VIRTUAL_WRITE_TOOLS and not e["is_shell"] and not e["is_exec"]
                     for e in entry_checks
@@ -4634,6 +4657,7 @@ def _on_pre_tool_call_inner(
                 judge_scratch_route = bool(judge_report_write and (scratch_dir or own_scratch_dirs))
                 allow_scratch_only = (
                     not _policies.is_manager_role(canon_role)
+                    and _allow_prof_scratch
                     and bool(
                         getattr(
                             profile,
@@ -4721,7 +4745,7 @@ def _on_pre_tool_call_inner(
                             worktree_root=wt_raw,
                             scratch_dirs=own_scratch_dirs or ((Path(scratch_dir),) if scratch_dir else ()),
                             allowed_patterns=tuple(eff.write_paths),
-                            redirect_scratch=bool(judge_scratch_route and (wn in _VIRTUAL_WRITE_TOOLS or e["is_write"])),
+                            redirect_scratch=bool(judge_scratch_route and _allow_prof_scratch and (wn in _VIRTUAL_WRITE_TOOLS or e["is_write"])),
                             base_cwd=_v_base,
                             map_relative=bool(judge_inspection and not eff.can_write),
                         )

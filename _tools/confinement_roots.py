@@ -109,22 +109,95 @@ def _is_symlink_or_reparse_point(p: Path) -> bool:
         return True
     return False
 
+def _strip_verbatim_prefix_local(raw: str) -> str:
+    """Strip Win32 extended-length prefix (``\\\\?\\`` / ``\\\\?\\UNC\\``)."""
+    text = str(raw or "")
+    pu_strip = getattr(_t._path_utils, "strip_win32_verbatim_prefix", None) if _t._path_utils is not None else None
+    if callable(pu_strip):
+        with contextlib.suppress(Exception):
+            return str(pu_strip(text))
+    if text.startswith("\\\\?\\UNC\\") or text.startswith("//?/UNC/"):
+        return "\\\\" + text[8:]
+    if text.startswith("\\\\?\\") or text.startswith("//?/"):
+        return text[4:]
+    return text
+
+
+_FALLBACK_WIN_SYS_PREFIXES: tuple[str, ...] = (
+    "c:/windows/",
+    "c:/program files/",
+    "c:/program files (x86)/",
+    "c:/programdata/",
+)
+_FALLBACK_POSIX_SYS_PREFIXES: tuple[str, ...] = (
+    "/etc/",
+    "/bin/",
+    "/sbin/",
+    "/usr/",
+    "/proc/",
+    "/sys/",
+    "/dev/",
+    "/boot/",
+)
+
+
+def _is_dangerous_dep_target(resolved: Path) -> bool:
+    """Reject dep symlinks/junctions pointing to OS system directories (even via ``\\\\?\\``)."""
+    norm = _strip_verbatim_prefix_local(str(resolved)).replace("\\", "/").rstrip("/") + "/"
+    low = norm.lower()
+    pu_danger = getattr(_t._path_utils, "_is_dangerous_symlink_target", None) if _t._path_utils is not None else None
+    if callable(pu_danger):
+        with contextlib.suppress(Exception):
+            if pu_danger(resolved):
+                return True
+            stripped_path = Path(_strip_verbatim_prefix_local(str(resolved)))
+            if pu_danger(stripped_path):
+                return True
+    if any(low.startswith(pref) for pref in _FALLBACK_WIN_SYS_PREFIXES):
+        return True
+    if any(low.startswith(pref) for pref in _FALLBACK_POSIX_SYS_PREFIXES):
+        return True
+    return False
+
+
 def _has_reparse_or_symlink_ancestor(p: Path, *, allow_readonly_deps: bool = False) -> bool:
     """Return True if *p* or any component of *p* is a symlink or NTFS reparse point."""
+    raw_stripped = _strip_verbatim_prefix_local(str(p))
+    p_norm = Path(raw_stripped) if raw_stripped else p
     if _t._path_utils is not None and callable(getattr(_t._path_utils, "has_reparse_or_symlink_ancestor", None)):
         with contextlib.suppress(Exception):
             if _t._BUS_CAPS.has(_t._path_utils.has_reparse_or_symlink_ancestor, "allow_readonly_deps"):
-                return bool(_t._path_utils.has_reparse_or_symlink_ancestor(p, allow_readonly_deps=allow_readonly_deps))
+                if bool(_t._path_utils.has_reparse_or_symlink_ancestor(p_norm, allow_readonly_deps=allow_readonly_deps)):
+                    return True
+                # Only check symlinked readonly-dep ancestors for dangerous targets (never reject
+                # regular non-symlinked files under HERMES_HOME scratch/blob roots).
+                if allow_readonly_deps:
+                    cur_d = Path(p_norm.anchor) if p_norm.anchor else Path("/")
+                    parts_d = p_norm.parts[1:] if p_norm.anchor else p_norm.parts
+                    for idx_d, part_d in enumerate(parts_d):
+                        cur_d = cur_d / part_d
+                        if (
+                            str(part_d or "").strip().lower() in _READONLY_DEP_DIRS
+                            and idx_d < len(parts_d) - 1
+                            and _is_symlink_or_reparse_point(cur_d)
+                            and _is_dangerous_dep_target(cur_d.resolve(strict=False))
+                        ):
+                            return True
+                return False
             if not allow_readonly_deps:
-                return bool(_t._path_utils.has_reparse_or_symlink_ancestor(p))
+                return bool(_t._path_utils.has_reparse_or_symlink_ancestor(p_norm))
     try:
-        cur = Path(p.anchor) if p.anchor else Path("/")
-        parts = p.parts[1:] if p.anchor else p.parts
+        cur = Path(p_norm.anchor) if p_norm.anchor else Path("/")
+        parts = p_norm.parts[1:] if p_norm.anchor else p_norm.parts
         for idx, part in enumerate(parts):
             cur = cur / part
             if os.name != "nt" and idx < 1 and cur.is_symlink():
                 continue
             if allow_readonly_deps and str(part or "").strip().lower() in _READONLY_DEP_DIRS and idx < len(parts) - 1:
+                if _is_symlink_or_reparse_point(cur):
+                    resolved_dep = cur.resolve(strict=False)
+                    if _is_dangerous_dep_target(resolved_dep):
+                        return True
                 continue
             if _is_symlink_or_reparse_point(cur):
                 return True

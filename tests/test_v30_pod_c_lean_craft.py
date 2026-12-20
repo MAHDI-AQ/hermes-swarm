@@ -226,7 +226,7 @@ def test_three_call_protocol_and_zero_bounce_submit(env, monkeypatch):
     primary_guidance = load("_runner.packets.primary").guidance({})
     assert "ONE hive_* call" in primary_guidance
     assert "hive_scope(action='launch', goal='<the full task, spec included>', wait=True)" in primary_guidance
-    assert "Do NOT poll hive_scope(action='status')" in primary_guidance
+    assert "never batch hive_scope(action='status')" in primary_guidance or "Do NOT poll hive_scope(action='status')" in primary_guidance
     assert "continue_wait" in primary_guidance and "hive_scope(action='resume'" in primary_guidance
     assert "Omit steps" in primary_guidance
     # Coordinator sees the lean protocol too.
@@ -250,7 +250,7 @@ def test_three_call_protocol_and_zero_bounce_submit(env, monkeypatch):
     # Scope launch options schema: v31 Cut 2 keeps only ``wait`` LLM-facing (detach/timeout_s are
     # still parsed by the handler, Loose-In).
     scope_props = schemas.HIVE_SCOPE["parameters"]["properties"]
-    assert scope_props["wait"]["type"] == "boolean" and scope_props["wait"]["default"] is True
+    assert scope_props["wait"]["type"] == "boolean" and scope_props["wait"]["default"] is False
     assert "detach" not in scope_props and "timeout_s" not in scope_props
     scope_src = (PLUGIN_DIR / "_tools" / "scope.py").read_text(encoding="utf-8")
     assert '"detach"' in scope_src and '"timeout_s"' in scope_src
@@ -295,13 +295,14 @@ def test_three_call_protocol_and_zero_bounce_submit(env, monkeypatch):
 
     monkeypatch.setattr(tools, "hive_submit", _counting_submit)
 
-    # ── call 2: Maker submit with no summary/files/checklist but a green bundle ──
+    # ── call 2: Maker submit with green bundle and concise summary (CHAOS-10 rejects blank summary) ──
     maker_res = json.loads(
         tools.hive_submit(
             {
                 "scope_id": sid,
                 "step_id": maker_step,
                 "outcome": "done",
+                "summary": "Verified green bundle changes.",
                 "precomputed_verify_bundle": bundle,
                 "verdict_data": "malformed container shape",
             },

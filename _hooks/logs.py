@@ -94,7 +94,11 @@ def unbind(token: str) -> None:
 
 
 def set_session_context(session_id: str) -> None:
-    """Record the current session (and its known scope) for every later record."""
+    """Record the current session (and its known scope) in this execution context only.
+
+    Uses ``contextvars.ContextVar`` strictly (no global ``_ACTIVE["session"]`` slot) so
+    concurrent swarm background threads never misattribute logs to the last caller.
+    """
     corr = dict(_CORR.get() or {})
     session = str(session_id or "").strip()
     if session:
@@ -103,11 +107,6 @@ def set_session_context(session_id: str) -> None:
         corr.pop("swarm_session", None)
     corr = _enrich(corr)
     _CORR.set(corr or None)
-    with _LOCK:
-        if corr:
-            _ACTIVE["session"] = corr
-        else:
-            _ACTIVE.pop("session", None)
 
 
 def get_correlation() -> dict[str, str]:

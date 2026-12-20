@@ -576,7 +576,8 @@ def _merge_session_map(
         effective_root = entry_root or (
             str(session_roots.get(sid) or "") if session_roots is not None else ""
         )
-        if room and effective_root and effective_root != room:
+        # RACE-04: when scoped to a room, drop unlabelled entries instead of leaking into sibling rooms.
+        if room and (not effective_root or effective_root != room):
             continue
         cur = dst.get(sid)
         if cur is None or _entry_ts(value) >= _entry_ts(cur):

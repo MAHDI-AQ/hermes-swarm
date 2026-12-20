@@ -205,6 +205,8 @@ def lesson_proposal(project_root: Any, delta: Mapping[str, Any], *, role: Any = 
     new_text, changed = render_memory(current, lesson, role=role_name)
     if not changed:
         return None
+    if warden.weakening_reasons({"content": lesson, "target_path": role_memory_target(role_name)}):
+        return None
     target_rel = role_memory_target(role_name)
     return {
         "steward": "coach",
@@ -217,6 +219,7 @@ def lesson_proposal(project_root: Any, delta: Mapping[str, Any], *, role: Any = 
         "tainted": False,
         "current_content": str(current or ""),
         "metadata": {
+            "origin": "repo_observation",
             "role": role_slug(role_name),
             "lesson": lesson,
             "delta": delta.get("delta") or {"fail": delta.get("fail"), "fix": delta.get("fix")},
@@ -310,12 +313,18 @@ def run(event: Mapping[str, Any] | None = None, project_root: Any = None, *, ctx
 
 
 def guidance_for(project_root: Any, role: Any = "coder") -> str:
-    """Return the active ``[Fail vs. Fix]`` guidance text for *role* (``""`` if none)."""
+    """Return active ``[Fail vs. Fix]`` advisory observations for *role* (``""`` if none)."""
     text = read_memory(project_root, role)
     if not text:
         return ""
-    lessons = [ln.strip() for ln in text.splitlines() if LESSON_MARKER in ln]
-    return "\n".join(lessons) if lessons else ""
+    lessons = [
+        ln.strip()
+        for ln in text.splitlines()
+        if LESSON_MARKER in ln and _sanitize_lesson_line(ln)
+    ]
+    if not lessons:
+        return ""
+    return "\n".join(lessons)
 
 
 def _tokens(text: Any) -> set[str]:
@@ -435,11 +444,13 @@ def record_lesson(
 
 
 def _sanitize_lesson_line(line: str) -> str:
-    """Strip control chars and drop any line carrying ASI06 untrusted-taint markers."""
+    """Strip control chars and drop lines carrying taint or weakening/injection directives."""
     cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", str(line or "")).strip().lstrip("-").strip()
     if not cleaned:
         return ""
     if warden.is_tainted({"content": cleaned}):
+        return ""
+    if warden.weakening_reasons({"content": cleaned}):
         return ""
     return cleaned
 

@@ -58,6 +58,7 @@ export function isEditableTarget(target) {
  */
 export function resolveCockpitShortcut(event, options = {}) {
   if (!event || event.defaultPrevented) return null
+  if (event.isComposing || event.keyCode === 229) return null
   if (options.disabled) return null
   if (event.ctrlKey || event.metaKey || event.altKey) return null
   if (isEditableTarget(event.target)) return null
@@ -71,6 +72,35 @@ export function resolveCockpitShortcut(event, options = {}) {
   if (lower === 'u') return { key, type: 'scope.up' }
   if (/^[1-6]$/.test(key)) return { key, tab: TAB_NUMBER_KEYS[key], type: 'tab.select' }
   return null
+}
+
+export function isImeComposing(event) {
+  return Boolean(event && (event.isComposing || (event.nativeEvent && event.nativeEvent.isComposing) || event.keyCode === 229))
+}
+
+const FOCUSABLE_SEL = 'a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])'
+
+export function trapDialogTabKey(event, container) {
+  if (!event || event.key !== 'Tab' || !container || typeof container.querySelectorAll !== 'function') return false
+  const items = [...container.querySelectorAll(FOCUSABLE_SEL)].filter(
+    el => el && typeof el.focus === 'function' && (el.offsetParent !== null || el.getClientRects?.().length > 0)
+  )
+  if (!items.length) return false
+  const first = items[0]
+  const last = items[items.length - 1]
+  const active = typeof document !== 'undefined' ? document.activeElement : null
+  if (event.shiftKey) {
+    if (!active || active === first || !container.contains(active)) {
+      event.preventDefault()
+      last.focus()
+      return true
+    }
+  } else if (!active || active === last || !container.contains(active)) {
+    event.preventDefault()
+    first.focus()
+    return true
+  }
+  return false
 }
 
 /** Move through the tab order, wrapping at both ends. Unknown tabs clamp to overview. */

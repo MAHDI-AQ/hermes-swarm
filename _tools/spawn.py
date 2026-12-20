@@ -363,9 +363,13 @@ def _hive_spawn_batch(
             errors.append({"index": idx, "error": "each worker must be an object {name, role, brief}"})
             continue
         it = dict(item)
-        role_raw = _t._text(it.get("role") if it.get("role") is not None else it.get("role_profile"), "role").strip()
-        brief_raw = _t._text(it.get("brief") or it.get("objective") or it.get("goal"), "brief", limit=65536).strip()
-        nm = _t._text(it.get("name"), "name", limit=128).strip()
+        try:
+            role_raw = _t._text(it.get("role") if it.get("role") is not None else it.get("role_profile"), "role").strip()
+            brief_raw = _t._text(it.get("brief") or it.get("objective") or it.get("goal"), "brief", limit=65536).strip()
+            nm = _t._text(it.get("name"), "name", limit=128).strip()
+        except (ValueError, OverflowError, TypeError) as exc:
+            errors.append({"index": idx, "error": str(exc), "error_code": "invalid_param"})
+            continue
         if not role_raw or not brief_raw:
             errors.append(
                 {
@@ -528,8 +532,11 @@ def hive_spawn(args: dict, session_id: str = "", task_id: str = "", **kwargs: An
         raw_workers = [raw_workers]
     if isinstance(raw_workers, (list, tuple)) and raw_workers:
         return _hive_spawn_batch(args, list(raw_workers), session_id=session_id, task_id=task_id, **kwargs)
-    raw_role_pre = args.get("role") if args.get("role") is not None else args.get("role_profile")
-    role_pre = _t._text(raw_role_pre, "role").strip()
+    try:
+        raw_role_pre = args.get("role") if args.get("role") is not None else args.get("role_profile")
+        role_pre = _t._text(raw_role_pre, "role").strip()
+    except (ValueError, OverflowError, TypeError) as exc:
+        return _t._fail(str(exc), error_code="invalid_param")
     with _t._open_tool_ctx(args, session_id, create_for_owner=False, require_scope=False, allow_missing_conn=True, kwargs=kwargs) as tctx:
         if tctx.error:
             return tctx.error

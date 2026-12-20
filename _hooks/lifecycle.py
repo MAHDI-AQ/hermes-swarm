@@ -2496,18 +2496,47 @@ def _install_session_delete_space_purge() -> bool:
     if not callable(orig) or getattr(orig, "_spaces_purge_wrapped", False):
         return callable(orig)
 
-    def _on_session_delete_wrapped(*, session_id: str = "", conversation_id: str = "", **kwargs: Any) -> Any:
+    def _on_session_delete_wrapped(
+        *,
+        session_id: str = "",
+        conversation_id: str = "",
+        deleted_ids: Any = None,
+        **kwargs: Any,
+    ) -> Any:
         sid = str(session_id or "").strip()
         conv = str(conversation_id or "").strip()
+        all_ids: list[str] = [sid] if sid else []
+        if isinstance(deleted_ids, (list, tuple, set)):
+            for item in deleted_ids:
+                item_s = str(item or "").strip()
+                if item_s and item_s not in all_ids:
+                    all_ids.append(item_s)
+        conv_map: dict[str, str] = {}
+        with contextlib.suppress(Exception):
+            room_fn = getattr(_rs, "_room_key_for_session", None)
+            if callable(room_fn):
+                for target_sid in all_ids:
+                    mapped = str(room_fn(target_sid) or "").strip()
+                    if mapped and mapped != target_sid:
+                        conv_map[target_sid] = mapped
         if not conv and sid:
-            with contextlib.suppress(Exception):
-                room_fn = getattr(_rs, "_room_key_for_session", None)
-                if callable(room_fn):
-                    conv = str(room_fn(sid) or "").strip()
+            conv = conv_map.get(sid, "")
         try:
-            return orig(session_id=session_id, conversation_id=conversation_id, **kwargs)
+            return orig(
+                session_id=session_id,
+                conversation_id=conversation_id,
+                deleted_ids=deleted_ids,
+                **kwargs,
+            )
         finally:
-            purge_ephemeral_spaces_on_session_delete(session_id=sid, conversation_id=conv)
+            if all_ids:
+                for target_sid in all_ids:
+                    purge_ephemeral_spaces_on_session_delete(
+                        session_id=target_sid,
+                        conversation_id=conv_map.get(target_sid) or (conv if target_sid == sid else ""),
+                    )
+            elif conv:
+                purge_ephemeral_spaces_on_session_delete(session_id="", conversation_id=conv)
 
     _on_session_delete_wrapped._spaces_purge_wrapped = True  # type: ignore[attr-defined]
     _on_session_delete_wrapped._spaces_original = orig  # type: ignore[attr-defined]

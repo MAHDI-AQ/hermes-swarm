@@ -228,12 +228,13 @@ def _claim_fold(value: str, project_root: str = "", *, fold: bool | None = None)
 
 
 def _paths_overlap(a: str, b: str, *, case_insensitive: bool | None = None) -> bool:
-    na = _b.normalize_claim_item(a)
-    nb = _b.normalize_claim_item(b)
-    if not na or not nb:
+    import posixpath
+    na_raw = _b._schema._strip_claim_trailing_wildcards(str(a or ""))
+    nb_raw = _b._schema._strip_claim_trailing_wildcards(str(b or ""))
+    if not na_raw or not nb_raw:
         return False
-    na = na.replace("\\", "/")
-    nb = nb.replace("\\", "/")
+    na = posixpath.normpath(unicodedata.normalize("NFC", na_raw).replace("\\", "/"))
+    nb = posixpath.normpath(unicodedata.normalize("NFC", nb_raw).replace("\\", "/"))
     fold = _claim_case_insensitive("") if case_insensitive is None else bool(case_insensitive)
     na, nb = _claim_fold(na, fold=fold), _claim_fold(nb, fold=fold)
     na_trim = "/" if na == "/" else na.rstrip("/")
@@ -347,9 +348,10 @@ def claim_history_list(
     clauses = ["scope_id=?"]
     params: list[Any] = [scope_id]
     if item:
-        norm_i = _b.normalize_claim_item(item)
-        clauses.append("(item=? OR item=?)")
-        params.extend([item, norm_i or item])
+        norm_i = _b.normalize_claim_item(item) or item
+        legacy_bs = norm_i.replace("/", "\\")
+        clauses.append("(item=? OR item=? OR item=?)")
+        params.extend([item, norm_i, legacy_bs])
     if holder_session:
         clauses.append("(holder_session=? OR actor_session=?)")
         params.extend([holder_session, holder_session])
@@ -838,8 +840,19 @@ def claim_normalize_path(path: str, project_root: str = "") -> str:
     raw = str(path or "").strip()
     if not raw:
         return ""
+    pu = _path_utils_module()
+    _strip_verb = getattr(pu, "strip_win32_verbatim_prefix", None) if pu is not None else None
+    _from_msys = getattr(pu, "from_msys_drive_path", None) if pu is not None else None
+    if callable(_strip_verb):
+        raw = str(_strip_verb(raw))
+    if callable(_from_msys):
+        raw = str(_from_msys(raw))
     root_raw = str(project_root or "").strip()
     if root_raw:
+        if callable(_strip_verb):
+            root_raw = str(_strip_verb(root_raw))
+        if callable(_from_msys):
+            root_raw = str(_from_msys(root_raw))
         is_abs_raw = os.path.isabs(raw) or bool(re.match(r"^[A-Za-z]:[\\/]", raw))
         if is_abs_raw:
             try:
@@ -852,14 +865,12 @@ def claim_normalize_path(path: str, project_root: str = "") -> str:
                     return "."
                 if cmp_path.startswith(sep_root):
                     rel = os.path.relpath(path_norm, root_norm).replace("\\", "/")
-                    return _b.normalize_claim_item(rel) or "."
+                    return (_b.normalize_claim_item(rel) or ".").replace("\\", "/")
             except (OSError, ValueError):
                 pass
     fwd = raw.replace("\\", "/")
     if re.match(r"^[A-Za-z]:/", fwd):
         drive, rest = fwd[:2], fwd[2:]
-        if os.name == "nt":
-            drive = drive.lower()
         norm_rest = posixpath.normpath(rest)
         if not norm_rest.startswith("/"):
             norm_rest = "/" + norm_rest
@@ -938,6 +949,13 @@ def _scope_project_root_norm(conn: sqlite3.Connection, scope_id: str, explicit_r
             raw = str(lp.get("project_root") or lp.get("repo_root") or lp.get("workspace_root") or lp.get("cwd") or "").strip()
     if not raw:
         return ""
+    pu = _path_utils_module()
+    _nck = getattr(pu, "norm_case_key", None) if pu is not None else None
+    if callable(_nck):
+        try:
+            return str(_nck(raw)).rstrip("/")
+        except Exception:
+            pass
     norm = _claim_fold(os.path.abspath(os.path.expanduser(raw)).replace("\\", "/")).rstrip("/")
     return norm
 
@@ -964,7 +982,7 @@ def _claim_group_scopes(conn: sqlite3.Connection, scope_id: str, project_root: s
         if cur_proj:
             lp_o = _b._parse_meta(srow["loop_spec_json"])
             raw_o = str(lp_o.get("project_root") or lp_o.get("repo_root") or lp_o.get("workspace_root") or lp_o.get("cwd") or "").strip()
-            other_proj = _claim_fold(os.path.abspath(os.path.expanduser(raw_o)).replace("\\", "/")).rstrip("/") if raw_o else ""
+            other_proj = _scope_project_root_norm(conn, "", raw_o) if raw_o else ""
             if other_proj and other_proj != cur_proj:
                 continue
         scopes.append(sid_other)
@@ -1014,6 +1032,14 @@ def claim_upsert(conn: sqlite3.Connection, scope_id: str, item: str, holder_sess
         raise ValueError("item and holder_session are required")
     ttl_clamped = max(1, min(int(ttl), _b.MAX_CLAIM_TTL))
     def _op() -> dict[str, Any]:
+        scope_chk = _b.scope_get(conn, scope_id)
+        if scope_chk is None or str(scope_chk.get("state") or "").strip().lower() != "open" or scope_chk.get("closed_ts"):
+            return {
+                "ok": False,
+                "item": norm_item,
+                "error_code": "scope_not_open",
+                "error": f"scope {scope_id!r} is closed or cancelled; cannot acquire claim",
+            }
         now = _b._now()
         ref = _lease_ref(now)
         expires = now + ttl_clamped
@@ -1091,6 +1117,14 @@ def claim_renew(conn: sqlite3.Connection, scope_id: str, item: str, holder_sessi
         raise ValueError("item and holder_session are required")
     ttl_clamped = max(1, min(int(ttl), _b.MAX_CLAIM_TTL))
     def _op() -> dict[str, Any]:
+        scope_chk = _b.scope_get(conn, scope_id)
+        if scope_chk is None or str(scope_chk.get("state") or "").strip().lower() != "open" or scope_chk.get("closed_ts"):
+            return {
+                "ok": False,
+                "item": norm_item,
+                "error_code": "scope_not_open",
+                "error": f"scope {scope_id!r} is closed or cancelled; cannot acquire claim",
+            }
         now = _b._now()
         ref = _lease_ref(now)
         expires = now + ttl_clamped
@@ -1238,6 +1272,7 @@ def claim_transfer(
     from_session: str = "",
     to_session: str = "",
     actor_session: str = "",
+    project_root: str = "",
 ) -> int | dict[str, Any]:
     """Transfer claims between holders: supports whole-holder (returns int) or item-scoped multi-sender transfer (returns dict)."""
     pos_items_mode = isinstance(old_holder, (list, tuple, set))
@@ -1263,11 +1298,19 @@ def claim_transfer(
             return 0
         def _whole_op() -> int:
             now = _b._now()
-            rows = conn.execute("SELECT item, holder_session, lease_gen, expires_ts FROM claims WHERE scope_id=? AND holder_session=?", (scope_id, eff_from)).fetchall()
-            cnt = int(conn.execute("UPDATE claims SET holder_session=?, lease_gen=lease_gen+1, heartbeat_ts=? WHERE scope_id=? AND holder_session=?", (eff_to, now, scope_id, eff_from)).rowcount or 0)
+            from_ids = _claim_holder_ids(conn, scope_id, eff_from) or (eff_from,)
+            ph_f = ",".join("?" * len(from_ids))
+            rows = conn.execute(
+                f"SELECT item, holder_session, lease_gen, expires_ts FROM claims WHERE scope_id=? AND holder_session IN ({ph_f})",
+                (scope_id, *from_ids),
+            ).fetchall()
+            cnt = int(conn.execute(
+                f"UPDATE claims SET holder_session=?, lease_gen=lease_gen+1, heartbeat_ts=? WHERE scope_id=? AND holder_session IN ({ph_f})",
+                (eff_to, now, scope_id, *from_ids),
+            ).rowcount or 0)
             for rr in rows:
                 _mono_lease_forget(scope_id, str(rr["item"]))
-                _log_claim_history(conn, scope_id, str(rr["item"]), holder_session=eff_to, action="transfer", actor_session=actor_session or eff_from, lease_gen=int(rr["lease_gen"] or 1) + 1, ts=now, expires_ts=float(rr["expires_ts"] or 0.0), meta={"from": eff_from, "to": eff_to})
+                _log_claim_history(conn, scope_id, str(rr["item"]), holder_session=eff_to, action="transfer", actor_session=actor_session or eff_from, lease_gen=int(rr["lease_gen"] or 1) + 1, ts=now, expires_ts=float(rr["expires_ts"] or 0.0), meta={"from": str(rr["holder_session"]), "to": eff_to})
             return cnt
         return int(_b._run_immediate(conn, _whole_op))
 
@@ -1275,8 +1318,19 @@ def claim_transfer(
     clean_from_list = [str(s or "").strip() for s in raw_from_list if str(s or "").strip()]
     if not (scope_id and clean_from_list and eff_to):
         return {"ok": False, "error": "scope_id, from_session(s), and to_session are required.", "transferred": [], "conflicts": [], "from": eff_from, "to": eff_to, "ttl": ttl_clamped}
-    wanted = list(dict.fromkeys(_b.normalize_claim_item(p) for p in eff_paths_raw if _b.normalize_claim_item(p)))
-    if not wanted:
+    fold_tr = _claim_case_insensitive(project_root)
+    wanted_pairs: list[tuple[str, str]] = []
+    seen_cmp_w: set[str] = set()
+    for p in eff_paths_raw:
+        disp_p = claim_normalize_path(p, project_root) if project_root else _b.normalize_claim_item(p)
+        if not disp_p:
+            continue
+        ck = _claim_match_key(p, project_root) or _claim_fold(disp_p, fold=fold_tr)
+        if ck in seen_cmp_w:
+            continue
+        seen_cmp_w.add(ck)
+        wanted_pairs.append((disp_p, ck))
+    if not wanted_pairs:
         return {"ok": False, "error": "items/paths is required for claim_transfer", "transferred": [], "conflicts": [], "from": eff_from, "to": eff_to, "ttl": ttl_clamped}
 
     def _op() -> dict[str, Any]:
@@ -1298,29 +1352,47 @@ def claim_transfer(
         _sweep_expired_claims(conn, scope_id, now)
         transferred: list[dict[str, Any]] = []
         conflicts: list[dict[str, Any]] = []
-        active_rows = conn.execute(
-            "SELECT item, holder_session, lease_gen, expires_ts FROM claims WHERE scope_id=? AND expires_ts>? AND holder_session!=''",
-            (scope_id, ref),
+        all_scope_rows = conn.execute(
+            "SELECT item, holder_session, lease_gen, expires_ts FROM claims WHERE scope_id=?",
+            (scope_id,),
         ).fetchall()
-        for norm_item in wanted:
-            existing = conn.execute("SELECT item, holder_session, lease_gen, expires_ts FROM claims WHERE scope_id=? AND item=?", (scope_id, norm_item)).fetchone()
+        active_rows = [r for r in all_scope_rows if float(r["expires_ts"] or 0.0) > ref and str(r["holder_session"] or "")]
+        for norm_item, cmp_key in wanted_pairs:
+            # Match by canonical comparison key (case/separator/NFC-NFD insensitive when applicable)
+            # so transferring 'src/app.js' finds and updates an existing 'src/App.js' row in-place.
+            existing = next(
+                (r for r in all_scope_rows if str(r["item"]) == norm_item),
+                None,
+            ) or next(
+                (r for r in all_scope_rows if _claim_match_key(str(r["item"]), project_root) == cmp_key),
+                None,
+            )
+            existing_key = str(existing["item"]) if existing is not None else norm_item
             holder_now = str(existing["holder_session"] or "") if existing is not None else ""
             is_active = bool(existing is not None and holder_now and float(existing["expires_ts"] or 0.0) > ref)
             if not is_active or holder_now not in from_ids:
                 if is_active and holder_now not in from_ids:
                     conflicts.append({
-                        "item": norm_item, "held_by": holder_now, "conflict_item": str(existing["item"]),
+                        "item": norm_item, "held_by": holder_now, "conflict_item": existing_key,
                         "lease_gen": int(existing["lease_gen"] or 1), "expires_in": max(0, int(float(existing["expires_ts"]) - now)),
                         "reason": "held_by_other",
                     })
                     continue
-                # Also check if a sender holds a covering parent/glob claim that encloses norm_item
                 covering_sender = next(
-                    (r for r in active_rows if str(r["holder_session"]) in from_ids and _paths_overlap(_b.normalize_claim_item(str(r["item"])), norm_item)),
+                    (
+                        r for r in active_rows
+                        if str(r["holder_session"]) in from_ids
+                        and _paths_overlap(str(r["item"]), norm_item, case_insensitive=fold_tr)
+                    ),
                     None,
                 )
                 overlap_other = next(
-                    (r for r in active_rows if _paths_overlap(norm_item, _b.normalize_claim_item(str(r["item"]))) and str(r["holder_session"]) not in from_ids and str(r["holder_session"]) not in to_ids),
+                    (
+                        r for r in active_rows
+                        if _paths_overlap(norm_item, str(r["item"]), case_insensitive=fold_tr)
+                        and str(r["holder_session"]) not in from_ids
+                        and str(r["holder_session"]) not in to_ids
+                    ),
                     None,
                 )
                 if overlap_other is not None:
@@ -1331,17 +1403,29 @@ def claim_transfer(
                     })
                     continue
                 if covering_sender is not None:
-                    # Carve/grant child lease directly while recording transfer from covering_sender
+                    cov_item = str(covering_sender["item"])
+                    cov_cmp = _claim_match_key(cov_item, project_root)
+                    if cov_cmp == cmp_key:
+                        # Same logical file spelled differently — transfer in place, never insert duplicate row.
+                        nxt_gen = int(covering_sender["lease_gen"] or 1) + 1
+                        conn.execute(
+                            "UPDATE claims SET holder_session=?, lease_gen=?, expires_ts=?, heartbeat_ts=?, ts=? WHERE scope_id=? AND item=?",
+                            (to_canon, nxt_gen, expires, now, now, scope_id, cov_item),
+                        )
+                        _log_claim_history(conn, scope_id, cov_item, holder_session=to_canon, action="transfer", actor_session=actor_session or str(covering_sender["holder_session"]), lease_gen=nxt_gen, ts=now, expires_ts=expires, meta={"from": str(covering_sender["holder_session"]), "to": to_canon})
+                        _mono_lease_forget(scope_id, cov_item)
+                        transferred.append({"item": cov_item, "holder": to_canon, "lease_gen": nxt_gen, "expires_in": ttl_clamped})
+                        continue
                     nxt_gen = 1 if existing is None else int(existing["lease_gen"] or 1) + 1
                     conn.execute(
                         "INSERT INTO claims(scope_id, item, holder_session, lease_gen, expires_ts, heartbeat_ts, ts)"
                         " VALUES(?, ?, ?, ?, ?, ?, ?) ON CONFLICT(scope_id, item) DO UPDATE SET"
                         " holder_session=excluded.holder_session, lease_gen=excluded.lease_gen, expires_ts=excluded.expires_ts, heartbeat_ts=excluded.heartbeat_ts, ts=excluded.ts",
-                        (scope_id, norm_item, to_canon, nxt_gen, expires, now, now),
+                        (scope_id, existing_key, to_canon, nxt_gen, expires, now, now),
                     )
-                    _log_claim_history(conn, scope_id, norm_item, holder_session=to_canon, action="transfer", actor_session=actor_session or str(covering_sender["holder_session"]), lease_gen=nxt_gen, ts=now, expires_ts=expires, meta={"from": str(covering_sender["holder_session"]), "to": to_canon, "carved_from": str(covering_sender["item"])})
-                    _mono_lease_forget(scope_id, norm_item)
-                    transferred.append({"item": norm_item, "holder": to_canon, "lease_gen": nxt_gen, "expires_in": ttl_clamped})
+                    _log_claim_history(conn, scope_id, existing_key, holder_session=to_canon, action="transfer", actor_session=actor_session or str(covering_sender["holder_session"]), lease_gen=nxt_gen, ts=now, expires_ts=expires, meta={"from": str(covering_sender["holder_session"]), "to": to_canon, "carved_from": cov_item})
+                    _mono_lease_forget(scope_id, existing_key)
+                    transferred.append({"item": existing_key, "holder": to_canon, "lease_gen": nxt_gen, "expires_in": ttl_clamped})
                     continue
                 conflicts.append({
                     "item": norm_item, "held_by": "", "conflict_item": "",
@@ -1350,7 +1434,7 @@ def claim_transfer(
                 continue
             blockers = [
                 r for r in active_rows
-                if _paths_overlap(norm_item, _b.normalize_claim_item(str(r["item"])))
+                if _paths_overlap(norm_item, str(r["item"]), case_insensitive=fold_tr)
                 and str(r["holder_session"]) not in from_ids
                 and str(r["holder_session"]) not in to_ids
             ]
@@ -1365,11 +1449,11 @@ def claim_transfer(
             nxt_gen = int(existing["lease_gen"] or 1) + 1
             conn.execute(
                 "UPDATE claims SET holder_session=?, lease_gen=?, expires_ts=?, heartbeat_ts=?, ts=? WHERE scope_id=? AND item=?",
-                (to_canon, nxt_gen, expires, now, now, scope_id, norm_item),
+                (to_canon, nxt_gen, expires, now, now, scope_id, existing_key),
             )
-            _log_claim_history(conn, scope_id, norm_item, holder_session=to_canon, action="transfer", actor_session=actor_session or holder_now, lease_gen=nxt_gen, ts=now, expires_ts=expires, meta={"from": holder_now, "to": to_canon})
-            _mono_lease_forget(scope_id, norm_item)
-            transferred.append({"item": norm_item, "holder": to_canon, "lease_gen": nxt_gen, "expires_in": ttl_clamped})
+            _log_claim_history(conn, scope_id, existing_key, holder_session=to_canon, action="transfer", actor_session=actor_session or holder_now, lease_gen=nxt_gen, ts=now, expires_ts=expires, meta={"from": holder_now, "to": to_canon})
+            _mono_lease_forget(scope_id, existing_key)
+            transferred.append({"item": existing_key, "holder": to_canon, "lease_gen": nxt_gen, "expires_in": ttl_clamped})
         ok = len(transferred) > 0 and len(conflicts) == 0
         out: dict[str, Any] = {"ok": ok, "transferred": transferred, "conflicts": conflicts, "from": from_canons[0], "to": to_canon, "ttl": ttl_clamped}
         if not ok:
@@ -1566,9 +1650,35 @@ def claim_wait_register(
         meta_payload.setdefault("project_root", str(project_root))
 
     def _op() -> dict[str, Any]:
+        scope_chk = _b.scope_get(conn, scope_id)
+        if scope_chk is None or str(scope_chk.get("state") or "").strip().lower() != "open" or scope_chk.get("closed_ts"):
+            return {"ok": False, "reason": "scope_not_open"}
         if not _claim_wait_ensure(conn):
             return {"ok": False, "reason": "wait_table_unavailable"}
-        now = float(_b._now())
+        # Wait-for cycle detection (FSM-22): fail fast instead of parking until TTL expiry.
+        now_cyc = float(_b._now())
+        edges: dict[str, set[str]] = {}
+        try:
+            for wr in conn.execute("SELECT waiter_session, holder_session FROM claim_waiters WHERE scope_id=? AND state='waiting'", (scope_id,)).fetchall():
+                w_s, h_s = str(wr["waiter_session"] or "").strip(), str(wr["holder_session"] or "").strip()
+                if w_s and h_s:
+                    edges.setdefault(w_s, set()).add(h_s)
+        except sqlite3.OperationalError:
+            pass
+        new_holders = {str((by_item.get(n) or {}).get("holder_session") or (by_item.get(n) or {}).get("holder") or holder_session or "").strip() for n in norm_items}
+        new_holders.discard("")
+        # BFS from new_holders to see if waiter is already reachable (cycle!)
+        stack = list(new_holders)
+        seen_w: set[str] = set()
+        while stack:
+            cur_w = stack.pop()
+            if cur_w == waiter:
+                return {"ok": False, "reason": "claim_wait_cycle", "error_code": "claim_wait_cycle"}
+            if cur_w in seen_w:
+                continue
+            seen_w.add(cur_w)
+            stack.extend(edges.get(cur_w, ()))
+        now = now_cyc
         deadline = now + ttl_s
         wait_ids: list[int] = []
         duplicates = 0
@@ -1617,6 +1727,8 @@ def claim_wait_register(
     if not res.get("ok"):
         out["ok"] = False
         out["reason"] = str(res.get("reason") or "wait_register_failed")
+        if res.get("error_code"):
+            out["error_code"] = str(res["error_code"])
         return out
     out["waiting"] = True
     out["wait_ids"] = list(res.get("wait_ids") or [])

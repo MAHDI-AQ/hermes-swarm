@@ -96,7 +96,32 @@ const HermesSwarmPlugin = {
           evtName === 'scope_opened' ||
           (typeof isScopeReopenEvent === 'function' && isScopeReopenEvent(evtName))
         ) {
-          placementController.notifyRoomAvailable()
+          // RACE-09: only auto-open the Sidecar when the opened/reopened scope belongs to the
+          // currently focused session (fail closed on foreign or unlabelled events so blank chats
+          // are never hijacked by another tab's swarm).
+          const focusedSid =
+            typeof host !== 'undefined' && host && host.state && host.state.focusedSessionId
+              ? String(host.state.focusedSessionId.get() || '')
+              : ''
+          const focusedStored =
+            typeof host !== 'undefined' && host && host.state && host.state.focusedStoredSessionId
+              ? String(host.state.focusedStoredSessionId.get() || '')
+              : ''
+          const activeKeys = new Set([focusedSid, focusedStored].filter(Boolean))
+          const evKeys = [
+            payload.session_id,
+            payload.owner_session,
+            payload.owner_session_id,
+            payload.stored_session_id,
+            payload.stored_session,
+            payload.viewer_session_id,
+            payload.session
+          ]
+            .map(v => String(v || '').trim())
+            .filter(Boolean)
+          if (activeKeys.size > 0 && evKeys.some(k => activeKeys.has(k))) {
+            placementController.notifyRoomAvailable()
+          }
         }
         if (
           evtName.startsWith('board.') ||
@@ -290,10 +315,11 @@ const HermesSwarmPlugin = {
     }
 
     let dispose = labels()
-    ctx.i18n.onLocaleChange(() => {
+    const stopLocale = ctx.i18n.onLocaleChange(() => {
       dispose()
       dispose = labels()
     })
+    if (typeof stopLocale === 'function') ctx.onDispose(stopLocale)
     ctx.onDispose(() => dispose())
   }
 }

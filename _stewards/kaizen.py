@@ -36,6 +36,21 @@ def _as_int(value: Any) -> int:
         return 0
 
 
+import re as _re
+
+_SAFE_YAML_KEY_RE = _re.compile(r"^[A-Za-z0-9_.-]+$")
+
+
+def _yaml_key(key: Any) -> str:
+    """Serialize a YAML mapping key safely (prevents newline/colon key injection)."""
+    raw = str(key or "").strip()
+    if raw and _SAFE_YAML_KEY_RE.match(raw):
+        return raw
+    # Strip control chars / newlines and always JSON-quote non-identifier keys.
+    cleaned = _re.sub(r"[\x00-\x1f\x7f]+", " ", raw).strip()
+    return json.dumps(cleaned or "unknown", ensure_ascii=False)
+
+
 def _scalar(value: Any) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
@@ -65,13 +80,17 @@ def build_hints(event: Mapping[str, Any] | None, fault: Mapping[str, Any] | None
     explicit_routes = ev.get("routes")
     if isinstance(explicit_routes, Mapping):
         for role, tier in explicit_routes.items():
-            if str(role).strip() and str(tier).strip():
-                routes[str(role).strip()] = str(tier).strip()
+            rk = _re.sub(r"[\x00-\x1f\x7f]+", " ", str(role or "")).strip()
+            tk = str(tier or "").strip()
+            if rk and tk and _SAFE_YAML_KEY_RE.match(rk):
+                routes[rk] = tk
     fault_role = ""
     if isinstance(fault, Mapping):
-        fault_role = str(fault.get("role") or "").strip()
+        fault_role = _re.sub(r"[\x00-\x1f\x7f]+", " ", str(fault.get("role") or "")).strip()
         if not fault_role and fault.get("fault_step_id") is not None:
-            fault_role = str(ev.get("fault_role") or "").strip()
+            fault_role = _re.sub(r"[\x00-\x1f\x7f]+", " ", str(ev.get("fault_role") or "")).strip()
+    if fault_role and not _SAFE_YAML_KEY_RE.match(fault_role):
+        fault_role = ""
     if fault_role:
         routes.setdefault(fault_role, "reasoning")
     fault_metrics = _as_int(ev.get("failed_step_attempt"))
@@ -93,14 +112,15 @@ def render_hints_block(hints: Mapping[str, Any]) -> str:
     lines = ["rsi_hints:"]
     for key in sorted(hints):
         value = hints[key]
+        k_out = _yaml_key(key)
         if isinstance(value, Mapping):
             if not value:
                 continue
-            lines.append(f"  {key}:")
+            lines.append(f"  {k_out}:")
             for sub in sorted(value):
-                lines.append(f"    {sub}: {_scalar(value[sub])}")
+                lines.append(f"    {_yaml_key(sub)}: {_scalar(value[sub])}")
         else:
-            lines.append(f"  {key}: {_scalar(value)}")
+            lines.append(f"  {k_out}: {_scalar(value)}")
     return "\n".join(lines) + "\n"
 
 

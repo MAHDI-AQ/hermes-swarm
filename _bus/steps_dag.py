@@ -16,7 +16,7 @@ def step_claim_ready(conn: sqlite3.Connection, scope_id: str, session_id: str, *
         m = _b.member_row(conn, scope_id, session_id)
         canon = str(m["child_session"]) if m else str(session_id).strip()
         rows = conn.execute("SELECT * FROM steps WHERE scope_id=? ORDER BY step_id ASC", (scope_id,)).fetchall()
-        smap = {int(r["step_id"]): str(r["status"]) for r in rows}
+        smap = _b._step_dep_status_map(rows)
         unassigned_ready = [
             r for r in rows
             if r["status"] == "pending"
@@ -73,7 +73,20 @@ def _rewire_dep_expr(expr: Any, old_id: int, new_ids: list[int]) -> Any:
             elif k == "quorum" and isinstance(v, dict):
                 q = dict(v)
                 if isinstance(q.get("of"), list):
-                    q["of"] = _rewire_dep_expr(q["of"], old_id, new_ids)
+                    # Preserve quorum slot weight: splitting one prerequisite into [c1, c2]
+                    # replaces that single slot with {"all": [c1, c2]} rather than flattening
+                    # into two sibling slots that could satisfy k without the other branches.
+                    new_of: list[Any] = []
+                    for item in q["of"]:
+                        if isinstance(item, (int, str)) and not isinstance(item, bool):
+                            try:
+                                if int(item) == old_id:
+                                    new_of.append({"all": list(new_ids)} if len(new_ids) > 1 else (new_ids[0] if new_ids else old_id))
+                                    continue
+                            except (TypeError, ValueError):
+                                pass
+                        new_of.append(_rewire_dep_expr(item, old_id, new_ids))
+                    q["of"] = new_of
                 nd[k] = q
             else:
                 nd[k] = _rewire_dep_expr(v, old_id, new_ids)
@@ -306,8 +319,19 @@ def step_skip(
             }
         if str(st.get("status") or "") in ("done", "skipped"):
             return {"ok": True, "already": True, "scope_id": scope_id, "step_id": sid_i, "status": str(st.get("status") or "")}
-        now = _b._now()
+        st_cur_c = str(st.get("status") or "").strip().lower()
         pkt = _b._parse_meta(st.get("work_packet_json"))
+        if st_cur_c == "done" and not force:
+            return {
+                "ok": False,
+                "error_code": "cannot_cancel_done_step",
+                "error": f"Refused: step #{sid_i} is already done; cannot overwrite with cancel without force=True.",
+                "step_id": sid_i,
+                "status": "done",
+            }
+        if st_cur_c in ("skipped", "cancelled", "canceled") and pkt.get("cancelled"):
+            return {"ok": True, "already": True, "cancelled": True, "scope_id": scope_id, "step_id": sid_i, "status": st_cur_c, "step": st}
+        now = _b._now()
         pkt["skip_reason"] = clean_reason
         if actor_session:
             pkt["skipped_by"] = actor_session
@@ -357,8 +381,19 @@ def step_cancel(
                 "step_id": sid_i,
                 "status": str(st.get("status") or ""),
             }
-        now = _b._now()
+        st_cur_c = str(st.get("status") or "").strip().lower()
         pkt = _b._parse_meta(st.get("work_packet_json"))
+        if st_cur_c == "done" and not force:
+            return {
+                "ok": False,
+                "error_code": "cannot_cancel_done_step",
+                "error": f"Refused: step #{sid_i} is already done; cannot overwrite with cancel without force=True.",
+                "step_id": sid_i,
+                "status": "done",
+            }
+        if st_cur_c in ("skipped", "cancelled", "canceled") and pkt.get("cancelled"):
+            return {"ok": True, "already": True, "cancelled": True, "scope_id": scope_id, "step_id": sid_i, "status": st_cur_c, "step": st}
+        now = _b._now()
         pkt["cancelled"] = True
         pkt["cancel_reason"] = clean_reason
         if actor_session:
@@ -398,9 +433,15 @@ def step_reparent(
     sid_i = int(step_id)
 
     def _op() -> dict[str, Any]:
+        scope = _b.scope_get(conn, scope_id)
+        if scope is None or str(scope.get("state") or "").strip().lower() != "open" or scope.get("closed_ts"):
+            return {"ok": False, "error_code": "scope_not_open", "error": f"scope {scope_id!r} is missing or closed"}
         st = _b.step_get(conn, scope_id, sid_i)
         if st is None:
             return {"ok": False, "error": f"step #{sid_i} not found in scope {scope_id!r}"}
+        if str(st.get("status") or "").strip().lower() in ("done", "skipped", "cancelled", "canceled"):
+            return {"ok": False, "error_code": "step_terminal", "error": f"cannot reparent terminal step #{sid_i} ({st.get('status')})"}
+        old_child_session = str(st.get("child_session") or "").strip()
         updates: list[str] = []
         params: list[Any] = []
         if depends_on is not None:
@@ -429,9 +470,18 @@ def step_reparent(
                 return {"ok": False, "error": f"Cycle detected: step #{sid_i} cannot depend on itself or downstream step(s) {sorted(new_dep_ids & closure)}."}
             updates.append("depends_on_json=?")
             params.append(json.dumps(norm_deps, ensure_ascii=False))
+        new_child_clean: str | None = None
         if child_session is not None:
+            new_child_clean = str(child_session or "").strip()
+            if new_child_clean:
+                target_m = _b.member_row(conn, scope_id, new_child_clean)
+                if target_m is None:
+                    return {"ok": False, "error_code": "member_not_found", "error": f"member {new_child_clean!r} not found in scope {scope_id!r}"}
+                if str(target_m.get("state") or "").strip().lower() == _b.STATE_RETIRED:
+                    return {"ok": False, "error_code": "member_retired", "error": f"cannot reparent step #{sid_i} to retired member {new_child_clean!r}"}
+                new_child_clean = str(target_m["child_session"])
             updates.append("child_session=?")
-            params.append(str(child_session or "").strip() or None)
+            params.append(new_child_clean or None)
         if lane_key is not None:
             updates.append("lane_key=?")
             params.append(str(lane_key or "").strip()[:128])
@@ -442,6 +492,8 @@ def step_reparent(
             updates.append("work_packet_json=?")
             params.append(json.dumps(pkt, ensure_ascii=False))
             conn.execute(f"UPDATE steps SET {', '.join(updates)} WHERE scope_id=? AND step_id=?", (*params, scope_id, sid_i))
+            if new_child_clean is not None and old_child_session and old_child_session != new_child_clean:
+                _sync_member_roster_after_step_stop_tx(conn, scope_id, old_child_session, _b._now())
         return {"ok": True, "scope_id": scope_id, "step_id": sid_i, "step": _b.step_get(conn, scope_id, sid_i)}
 
     return _b._run_immediate(conn, _op)
@@ -454,6 +506,9 @@ def step_split(conn: sqlite3.Connection, scope_id: str, parent_step_id: int, sub
         raise ValueError("subtasks must be a non-empty list")
     pid = int(parent_step_id)
     def _op() -> dict[str, Any]:
+        scope = _b.scope_get(conn, scope_id)
+        if scope is None or str(scope.get("state") or "").strip().lower() != "open" or scope.get("closed_ts"):
+            return {"ok": False, "error_code": "scope_not_open", "error": f"scope {scope_id!r} is missing or closed"}
         pstep = _b.step_get(conn, scope_id, pid)
         if pstep is None:
             raise ValueError(f"step #{pid} not found in scope {scope_id!r}")
@@ -472,7 +527,9 @@ def step_split(conn: sqlite3.Connection, scope_id: str, parent_step_id: int, sub
             orig_deps = []
         # Pre-compute transitive downstream closure of pid and validate all subtasks atomically before writes.
         dependents: dict[int, set[int]] = {}
-        for row_s in conn.execute("SELECT step_id, depends_on_json FROM steps WHERE scope_id=?", (scope_id,)).fetchall():
+        all_step_rows = conn.execute("SELECT step_id, depends_on_json FROM steps WHERE scope_id=?", (scope_id,)).fetchall()
+        existing_ids = {int(row_s["step_id"]) for row_s in all_step_rows}
+        for row_s in all_step_rows:
             sid_s = int(row_s["step_id"])
             for dep_id in _extract_dep_ids(_b._decode_json_val(row_s["depends_on_json"])):
                 dependents.setdefault(dep_id, set()).add(sid_s)
@@ -492,6 +549,9 @@ def step_split(conn: sqlite3.Connection, scope_id: str, parent_step_id: int, sub
                     if isinstance(i, bool) or not isinstance(i, int) or i < 0 or i >= idx:
                         return {"ok": False, "error": "Cycle detected: split child depends_on_indices must reference earlier subtasks only."}
             ext_check = _extract_dep_ids(_b._normalize_depends_on(sub.get("depends_on")))
+            missing_deps = ext_check - existing_ids
+            if missing_deps:
+                return {"ok": False, "error": f"Unknown depends_on step_id(s): {sorted(missing_deps)}"}
             if ext_check & downstream_closure:
                 return {"ok": False, "error": "Cycle detected: split child cannot depend on the parent step or any of its downstream dependents."}
         default_child_role = pstep_role if (pstep_role and not _b._policies.is_coordinator_role(pstep_role)) else "coder"
@@ -510,7 +570,11 @@ def step_split(conn: sqlite3.Connection, scope_id: str, parent_step_id: int, sub
             wave_num=int(pstep.get("wave_num") or 1),
         )
         rewired: list[int] = []
-        for other in conn.execute("SELECT step_id, depends_on_json FROM steps WHERE scope_id=? AND step_id!=? AND status IN ('pending', 'active', 'waiting')", (scope_id, pid)).fetchall():
+        ph_rw = ",".join("?" * len(_b.STEP_NON_TERMINAL))
+        for other in conn.execute(
+            f"SELECT step_id, depends_on_json FROM steps WHERE scope_id=? AND step_id!=? AND status IN ({ph_rw})",
+            (scope_id, pid, *_b.STEP_NON_TERMINAL),
+        ).fetchall():
             oid = int(other["step_id"])
             if oid in created_ids:
                 continue

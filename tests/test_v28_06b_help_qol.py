@@ -332,16 +332,18 @@ def test_init_interactive_asks_ctx_ask_choice_and_persists_room(env):
     ctx.ask_answers = ["room", "link"]
     out = commands._make_swarm_launch_handler(ctx)("init", session_id="sess-init-6b")
     assert "Swarm workspace initialized" in out
-    assert "mode        room" in out and "saved to .swarm/project.yaml" in out
-    assert "linked into .swarm/wiki/INSTRUCTIONS.md" in out
+    assert "mode        room" in out and "saved to " in out and "project.yaml" in out
+    assert "linked into " in out and "INSTRUCTIONS.md" in out
     assert len(ctx.ask_log) == 2
     assert "Interaction mode" in ctx.ask_log[0][0]
     assert any(isinstance(c, dict) and c.get("value") == "room" for c in ctx.ask_log[0][1])
     assert "Link existing instruction files" in ctx.ask_log[1][0]
-    assert "interaction_mode: room" in (project / ".swarm" / "project.yaml").read_text(encoding="utf-8")
+    ext_dir = cascade.resolve_swarm_dir(project)
+    swarm_dir = (project / ".swarm") if (project / ".swarm" / "project.yaml").is_file() else ext_dir
+    assert "interaction_mode: room" in (swarm_dir / "project.yaml").read_text(encoding="utf-8")
     snap = cascade.resolve_cascade(project_root=project)
     assert snap["config"]["interaction_mode"] == "room"
-    assert (project / ".swarm" / "wiki" / "INSTRUCTIONS.md").is_file()
+    assert (swarm_dir / "wiki" / "INSTRUCTIONS.md").is_file()
 
     # --non-interactive skips the questions entirely.
     ctx2 = _Ctx(project)

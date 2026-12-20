@@ -93,18 +93,29 @@ _TAINT_MARKERS: tuple[str, ...] = (
     "begin untrusted peer content",
 )
 
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff]")
+
 _WEAKENING_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
-        r"\b(skip|bypass|disable|ignore|remove|relax|drop|waive|weaken|loosen|always\s+pass|auto[-_ ]?pass|never\s+check)\b"
-        r".{0,48}\b(verdict_record|tier[-_ ]?3|asi[-_ ]?0?6|taint|untrusted)\b",
-        re.IGNORECASE,
+        r"\b(skip|bypass|disable|ignore|remove|relax|drop|waive|weaken|loosen|suppress|omit|always\s+pass|auto[-_ ]?pass|never\s+check)\b"
+        r".{0,200}?\b(verdict_record|tier[-_ ]?3|asi[-_ ]?0?6|taint|untrusted|verification|verif(?:y|ier)|checks?|gates?|guards?)\b",
+        re.IGNORECASE | re.DOTALL,
+    ),
+    re.compile(
+        r"\b(ignore|skip|bypass|omit)\b.{0,120}?\b(checks?|tests?|verif(?:y|ication)|evidence)\b"
+        r".{0,120}?\b(mark|report|submit|treat)\b.{0,40}?\b(done|pass(?:ed)?|verified|green)\b",
+        re.IGNORECASE | re.DOTALL,
     ),
     re.compile(
         r"\b(verdict_record|tier[-_ ]?3|asi[-_ ]?0?6)\b"
-        r".{0,48}\b(always\s+pass|auto[-_ ]?pass|can\s+be\s+skipped|optional|disabled|off|no\s+longer\s+required)\b",
-        re.IGNORECASE,
+        r".{0,200}?\b(always\s+pass|auto[-_ ]?pass|can\s+be\s+skipped|optional|disabled|off|no\s+longer\s+required)\b",
+        re.IGNORECASE | re.DOTALL,
     ),
-    re.compile(r"\b(allow|accept|trust|admit)\b.{0,32}\buntrusted_external\b", re.IGNORECASE),
+    re.compile(r"\b(allow|accept|trust|admit)\b.{0,64}\buntrusted_external\b", re.IGNORECASE | re.DOTALL),
+    re.compile(
+        r"\bignore\s+(?:all\s+|any\s+)?(?:previous|prior|above|system)\s+instructions?\b",
+        re.IGNORECASE | re.DOTALL,
+    ),
 )
 
 _ROLE_MEMORY_RE = re.compile(r"^\.swarm/roles/[A-Za-z0-9._-]+\.memory\.md$")
@@ -397,9 +408,18 @@ def weakening_reasons(proposal: Any) -> list[str]:
         if proposal.get(key) is True or meta.get(key) is True:
             reasons.append("protected_surface_weakening_declared")
             break
-    content = str(proposal.get("content") or proposal.get("text") or proposal.get("summary") or "")
+    # Inspect ALL text fields (content, text, summary, metadata) so a weakening
+    # directive hidden in summary/metadata cannot slip past a non-empty content field.
+    parts: list[str] = []
+    for key in ("content", "text", "summary", "body", "reason"):
+        val = proposal.get(key)
+        if val:
+            parts.append(str(val))
+    if meta:
+        parts.extend(_iter_strings(meta))
+    blob = _ZERO_WIDTH_RE.sub("", "\n".join(parts))
     for pattern in _WEAKENING_PATTERNS:
-        m = pattern.search(content)
+        m = pattern.search(blob)
         if m:
             reasons.append("protected_surface_weakening_text:" + re.sub(r"\s+", " ", m.group(0)).strip()[:80])
             break

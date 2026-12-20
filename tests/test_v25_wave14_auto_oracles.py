@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -189,7 +190,7 @@ def test_preflight_reports_exact_commands_and_hard_cap(tmp_path, monkeypatch):
     assert manifest["schema"] == preflight.SCHEMA
     assert manifest["cap_ms"] == 200
     assert manifest["elapsed_ms"] >= 0 and manifest["capped"] is False
-    assert "python -m pytest -q" in manifest["commands"]
+    assert f"{sys.executable} -m pytest -q" in manifest["commands"] or "python -m pytest -q" in manifest["commands"]
     assert manifest["has_test_suite"] is True
     if shutil.which("node"):
         assert "npm test --silent" in manifest["commands"]
@@ -247,10 +248,10 @@ def test_scope_manifest_is_cached_persisted_and_renderable(env, monkeypatch):
     bus.scope_oracle_manifest(conn, sid)
     assert calls["n"] == 1
     cmds = bus.oracle_manifest_commands(conn, sid)
-    assert "python -m pytest -q" in cmds
+    assert f"{sys.executable} -m pytest -q" in cmds or "python -m pytest -q" in cmds
     lines = bus.oracle_packet_lines(conn, sid)
     assert lines[0].startswith("Available checks")
-    assert any("python -m pytest -q" in line for line in lines)
+    assert any(f"{sys.executable} -m pytest -q" in line or "python -m pytest -q" in line for line in lines)
 
     bus.scope_oracle_manifest(conn, sid, force=True)
     assert calls["n"] == 2

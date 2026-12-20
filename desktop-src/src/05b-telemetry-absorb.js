@@ -5,97 +5,97 @@ const ABSORB_CLASS_MS = 240
 const ABSORB_FLASH_COOLDOWN_MS = 220
 const _activeChips = new Set()
 const TONE_PALETTE = {
-  // 7 Distinct Semantic Metric Categories (translucent glass pills, zero #hex)
+  // 7 Distinct Semantic Metric Categories (theme-adaptive --hsw-* tokens; zero hardcoded dark hex)
   tokens: {
-    fg: 'rgb(252, 211, 77)',
-    glow: 'rgba(245, 158, 11, 0.42)',
-    bg: 'rgba(245, 158, 11, 0.16)',
-    pillBg: 'rgba(42, 30, 10, 0.58)',
-    border: 'rgba(251, 191, 36, 0.48)'
+    fg: 'var(--hsw-warn-fg)',
+    glow: 'color-mix(in srgb, var(--hsw-warn-fg) 42%, transparent)',
+    bg: 'color-mix(in srgb, var(--hsw-warn-fg) var(--hsw-tone-bg-mix, 14%), transparent)',
+    pillBg: 'color-mix(in srgb, var(--hsw-warn-fg) 14%, var(--hsw-chip-bg-mix, #0b0b0c))',
+    border: 'color-mix(in srgb, var(--hsw-warn-fg) var(--hsw-tone-bd-mix, 42%), transparent)'
   },
   tools: {
-    fg: 'rgb(56, 218, 255)',
-    glow: 'rgba(6, 182, 212, 0.44)',
-    bg: 'rgba(6, 182, 212, 0.16)',
-    pillBg: 'rgba(10, 32, 42, 0.58)',
-    border: 'rgba(56, 218, 255, 0.5)'
+    fg: 'var(--hsw-info-fg)',
+    glow: 'color-mix(in srgb, var(--hsw-info-fg) 44%, transparent)',
+    bg: 'color-mix(in srgb, var(--hsw-info-fg) var(--hsw-tone-bg-mix, 14%), transparent)',
+    pillBg: 'color-mix(in srgb, var(--hsw-info-fg) 14%, var(--hsw-chip-bg-mix, #0b0b0c))',
+    border: 'color-mix(in srgb, var(--hsw-info-fg) var(--hsw-tone-bd-mix, 44%), transparent)'
   },
   posts: {
-    fg: 'rgb(196, 155, 255)',
-    glow: 'rgba(168, 85, 247, 0.44)',
-    bg: 'rgba(168, 85, 247, 0.16)',
-    pillBg: 'rgba(30, 18, 48, 0.58)',
-    border: 'rgba(192, 132, 252, 0.5)'
+    fg: 'var(--hsw-violet-fg)',
+    glow: 'color-mix(in srgb, var(--hsw-violet-fg) 44%, transparent)',
+    bg: 'color-mix(in srgb, var(--hsw-violet-fg) var(--hsw-tone-bg-mix, 14%), transparent)',
+    pillBg: 'color-mix(in srgb, var(--hsw-violet-fg) 14%, var(--hsw-chip-bg-mix, #0b0b0c))',
+    border: 'color-mix(in srgb, var(--hsw-violet-fg) var(--hsw-tone-bd-mix, 44%), transparent)'
   },
   activated: {
-    fg: 'rgb(52, 232, 166)',
-    glow: 'rgba(16, 185, 129, 0.46)',
-    bg: 'rgba(16, 185, 129, 0.17)',
-    pillBg: 'rgba(10, 36, 28, 0.58)',
-    border: 'rgba(52, 211, 153, 0.52)'
+    fg: 'var(--hsw-good-fg)',
+    glow: 'color-mix(in srgb, var(--hsw-good-fg) 46%, transparent)',
+    bg: 'color-mix(in srgb, var(--hsw-good-fg) var(--hsw-tone-bg-mix, 15%), transparent)',
+    pillBg: 'color-mix(in srgb, var(--hsw-good-fg) 14%, var(--hsw-chip-bg-mix, #0b0b0c))',
+    border: 'color-mix(in srgb, var(--hsw-good-fg) var(--hsw-tone-bd-mix, 44%), transparent)'
   },
   standby: {
-    fg: 'rgb(147, 197, 253)',
-    glow: 'rgba(100, 149, 237, 0.36)',
-    bg: 'rgba(100, 116, 139, 0.18)',
-    pillBg: 'rgba(20, 29, 44, 0.58)',
-    border: 'rgba(148, 184, 235, 0.44)'
+    fg: 'var(--hsw-blue-fg)',
+    glow: 'color-mix(in srgb, var(--hsw-blue-fg) 36%, transparent)',
+    bg: 'color-mix(in srgb, var(--hsw-blue-fg) var(--hsw-tone-bg-mix, 14%), transparent)',
+    pillBg: 'color-mix(in srgb, var(--hsw-blue-fg) 14%, var(--hsw-chip-bg-mix, #0b0b0c))',
+    border: 'color-mix(in srgb, var(--hsw-blue-fg) var(--hsw-tone-bd-mix, 40%), transparent)'
   },
   retiring: {
-    fg: 'rgb(253, 164, 175)',
-    glow: 'rgba(244, 114, 146, 0.4)',
-    bg: 'rgba(244, 114, 146, 0.16)',
-    pillBg: 'rgba(44, 20, 28, 0.58)',
-    border: 'rgba(251, 133, 152, 0.48)'
+    fg: 'var(--hsw-rose-fg)',
+    glow: 'color-mix(in srgb, var(--hsw-rose-fg) 40%, transparent)',
+    bg: 'color-mix(in srgb, var(--hsw-rose-fg) var(--hsw-tone-bg-mix, 14%), transparent)',
+    pillBg: 'color-mix(in srgb, var(--hsw-rose-fg) 14%, var(--hsw-chip-bg-mix, #0b0b0c))',
+    border: 'color-mix(in srgb, var(--hsw-rose-fg) var(--hsw-tone-bd-mix, 42%), transparent)'
   },
   attention: {
-    fg: 'rgb(255, 122, 92)',
-    glow: 'rgba(239, 68, 68, 0.48)',
-    bg: 'rgba(239, 68, 68, 0.18)',
-    pillBg: 'rgba(48, 16, 16, 0.62)',
-    border: 'rgba(249, 115, 86, 0.56)'
+    fg: 'var(--hsw-bad-fg)',
+    glow: 'color-mix(in srgb, var(--hsw-bad-fg) 48%, transparent)',
+    bg: 'color-mix(in srgb, var(--hsw-bad-fg) var(--hsw-tone-bg-mix, 16%), transparent)',
+    pillBg: 'color-mix(in srgb, var(--hsw-bad-fg) 15%, var(--hsw-chip-bg-mix, #0b0b0c))',
+    border: 'color-mix(in srgb, var(--hsw-bad-fg) var(--hsw-tone-bd-mix, 48%), transparent)'
   },
   good: {
-    fg: 'rgb(52, 232, 166)',
-    glow: 'rgba(16, 185, 129, 0.46)',
-    bg: 'rgba(16, 185, 129, 0.17)',
-    pillBg: 'rgba(10, 36, 28, 0.58)',
-    border: 'rgba(52, 211, 153, 0.52)'
+    fg: 'var(--hsw-good-fg)',
+    glow: 'color-mix(in srgb, var(--hsw-good-fg) 46%, transparent)',
+    bg: 'color-mix(in srgb, var(--hsw-good-fg) var(--hsw-tone-bg-mix, 15%), transparent)',
+    pillBg: 'color-mix(in srgb, var(--hsw-good-fg) 14%, var(--hsw-chip-bg-mix, #0b0b0c))',
+    border: 'color-mix(in srgb, var(--hsw-good-fg) var(--hsw-tone-bd-mix, 44%), transparent)'
   },
   cyan: {
-    fg: 'rgb(56, 218, 255)',
-    glow: 'rgba(6, 182, 212, 0.44)',
-    bg: 'rgba(6, 182, 212, 0.16)',
-    pillBg: 'rgba(10, 32, 42, 0.58)',
-    border: 'rgba(56, 218, 255, 0.5)'
+    fg: 'var(--hsw-info-fg)',
+    glow: 'color-mix(in srgb, var(--hsw-info-fg) 44%, transparent)',
+    bg: 'color-mix(in srgb, var(--hsw-info-fg) var(--hsw-tone-bg-mix, 14%), transparent)',
+    pillBg: 'color-mix(in srgb, var(--hsw-info-fg) 14%, var(--hsw-chip-bg-mix, #0b0b0c))',
+    border: 'color-mix(in srgb, var(--hsw-info-fg) var(--hsw-tone-bd-mix, 44%), transparent)'
   },
   info: {
-    fg: 'rgb(147, 197, 253)',
-    glow: 'rgba(96, 165, 250, 0.4)',
-    bg: 'rgba(96, 165, 250, 0.16)',
-    pillBg: 'rgba(17, 28, 46, 0.58)',
-    border: 'rgba(96, 165, 250, 0.48)'
+    fg: 'var(--hsw-blue-fg)',
+    glow: 'color-mix(in srgb, var(--hsw-blue-fg) 40%, transparent)',
+    bg: 'color-mix(in srgb, var(--hsw-blue-fg) var(--hsw-tone-bg-mix, 14%), transparent)',
+    pillBg: 'color-mix(in srgb, var(--hsw-blue-fg) 14%, var(--hsw-chip-bg-mix, #0b0b0c))',
+    border: 'color-mix(in srgb, var(--hsw-blue-fg) var(--hsw-tone-bd-mix, 42%), transparent)'
   },
   warn: {
-    fg: 'rgb(252, 211, 77)',
-    glow: 'rgba(245, 158, 11, 0.42)',
-    bg: 'rgba(245, 158, 11, 0.16)',
-    pillBg: 'rgba(42, 30, 10, 0.58)',
-    border: 'rgba(251, 191, 36, 0.48)'
+    fg: 'var(--hsw-warn-fg)',
+    glow: 'color-mix(in srgb, var(--hsw-warn-fg) 42%, transparent)',
+    bg: 'color-mix(in srgb, var(--hsw-warn-fg) var(--hsw-tone-bg-mix, 14%), transparent)',
+    pillBg: 'color-mix(in srgb, var(--hsw-warn-fg) 14%, var(--hsw-chip-bg-mix, #0b0b0c))',
+    border: 'color-mix(in srgb, var(--hsw-warn-fg) var(--hsw-tone-bd-mix, 42%), transparent)'
   },
   bad: {
-    fg: 'rgb(255, 122, 92)',
-    glow: 'rgba(239, 68, 68, 0.48)',
-    bg: 'rgba(239, 68, 68, 0.18)',
-    pillBg: 'rgba(48, 16, 16, 0.62)',
-    border: 'rgba(249, 115, 86, 0.56)'
+    fg: 'var(--hsw-bad-fg)',
+    glow: 'color-mix(in srgb, var(--hsw-bad-fg) 48%, transparent)',
+    bg: 'color-mix(in srgb, var(--hsw-bad-fg) var(--hsw-tone-bg-mix, 16%), transparent)',
+    pillBg: 'color-mix(in srgb, var(--hsw-bad-fg) 15%, var(--hsw-chip-bg-mix, #0b0b0c))',
+    border: 'color-mix(in srgb, var(--hsw-bad-fg) var(--hsw-tone-bd-mix, 48%), transparent)'
   },
   neutral: {
-    fg: 'rgb(147, 197, 253)',
-    glow: 'rgba(100, 149, 237, 0.36)',
-    bg: 'rgba(100, 116, 139, 0.16)',
-    pillBg: 'rgba(20, 29, 44, 0.56)',
-    border: 'rgba(148, 184, 235, 0.42)'
+    fg: 'var(--hsw-blue-fg)',
+    glow: 'color-mix(in srgb, var(--hsw-blue-fg) 36%, transparent)',
+    bg: 'color-mix(in srgb, var(--hsw-blue-fg) var(--hsw-tone-bg-mix, 14%), transparent)',
+    pillBg: 'color-mix(in srgb, var(--hsw-blue-fg) 12%, var(--hsw-chip-bg-mix, #0b0b0c))',
+    border: 'color-mix(in srgb, var(--hsw-blue-fg) var(--hsw-tone-bd-mix, 40%), transparent)'
   }
 }
 

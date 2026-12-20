@@ -126,6 +126,11 @@ def atomic_write_text(path: str | os.PathLike[str], text: Any) -> bool:
         )
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(str(text))
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
         os.replace(tmp_path, target)
         return True
     except Exception:

@@ -83,12 +83,17 @@ from .work_packet import _clip, _steps_in_scope, compile_work_packet
 from . import proc_tree as _proc_tree
 from .cancel_steer import (
     _get_executor,
+    claim_leaf_sem_release,
     mark_launch_finished,
     mark_launch_started,
     register_active_child,
+    register_compact_timer,
     stamp_step_run_generation,
     unregister_active_child,
 )
+
+_QUOTA_RETRIED_SEATS: dict[tuple[str, str], float] = {}
+_QUOTA_RETRIED_MAX = 512
 
 
 def _host_extension_module(name: str) -> Any:
@@ -797,6 +802,7 @@ def _schedule_context_compact_rewake(
     with contextlib.suppress(Exception):
         timer = threading.Timer(max(0.5, float(delay_s or 2.5)), _fire)
         timer.daemon = True
+        register_compact_timer(scope_id, canon_sid, timer)
         timer.start()
 
 
@@ -1335,7 +1341,7 @@ def _submit_persistent_child_turn(
             if seat_driver == "acp":
                 acp_mod = _host_extension_module("acp_worker")
                 run_token = register_active_child(
-                    scope_id, canon_sid, None, subagent_id=subagent_id, run_token=wake_token
+                    scope_id, canon_sid, None, subagent_id=subagent_id, run_token=wake_token, leaf_sem_held=leaf_acq
                 )
                 run_context_token = RUN_TOKEN_CTX.set(int(run_token or 0))
                 with contextlib.suppress(Exception):
@@ -1637,12 +1643,12 @@ def _submit_persistent_child_turn(
                 history = []
                 _attach_child_stream_callbacks(active_child, root_swarm_id, scope_id, canon_sid)
                 run_token = register_active_child(
-                    scope_id, canon_sid, active_child, subagent_id=run_subagent_id, run_token=wake_token
+                    scope_id, canon_sid, active_child, subagent_id=run_subagent_id, run_token=wake_token, leaf_sem_held=leaf_acq
                 )
             else:
                 _attach_child_stream_callbacks(active_child, root_swarm_id, scope_id, canon_sid)
                 run_token = register_active_child(
-                    scope_id, canon_sid, active_child, subagent_id=subagent_id, run_token=wake_token
+                    scope_id, canon_sid, active_child, subagent_id=subagent_id, run_token=wake_token, leaf_sem_held=leaf_acq
                 )
 
             # The host may assign a rebuilt/continued child a session id that differs from the
@@ -1736,36 +1742,46 @@ def _submit_persistent_child_turn(
                     fb_spec = _resolve_model_tier_spec(ctx, "fast")
                     fb_mod = str(fb_spec.get("model") or "").strip() if fb_spec.get("model") != cur_mod else ""
                     fb_prov = str(fb_spec.get("provider") or "").strip() if fb_mod else ""
-                    if cur_mod and not _RECENT_WAKE_DISPATCH.get((scope_id, canon_sid), {}).get("quota_retried"):
+                    q_key = (scope_id, canon_sid)
+                    if cur_mod and fb_mod:
                         with _RUNNERS_LOCK:
-                            _RECENT_WAKE_DISPATCH[(scope_id, canon_sid)] = {
-                                "ts": time.monotonic(),
-                                "ticket": 0,
-                                "norm": "",
-                                "reason": "quota_fallback",
-                                "quota_retried": True,
-                            }
-                        _db_write(
-                            err_conn,
-                            lambda: err_conn.execute(
-                                "UPDATE roster SET model = ?, provider = ?, state = 'waiting', stopped_ts = NULL "
-                                "WHERE scope_id = ? AND child_session = ? AND state != 'retired'",
-                                (fb_mod, fb_prov, scope_id, canon_sid),
-                            ),
-                        )
-                        from . import wake_steer as _ws
-                        _ws.wake_teammate(
-                            root_swarm_id,
-                            scope_id,
-                            canon_sid,
-                            "Model hit rate/quota limit; switched to fallback model — continue your task.",
-                            ctx=ctx,
-                            conn=err_conn,
-                            by_session="system",
-                            reason="quota_fallback",
-                            bypass_breaker=True,
-                        )
-                        return
+                            already_retried = bool(
+                                _QUOTA_RETRIED_SEATS.get(q_key)
+                                or _RECENT_WAKE_DISPATCH.get(q_key, {}).get("quota_retried")
+                            )
+                            if not already_retried:
+                                if len(_QUOTA_RETRIED_SEATS) >= _QUOTA_RETRIED_MAX:
+                                    _QUOTA_RETRIED_SEATS.pop(next(iter(_QUOTA_RETRIED_SEATS)), None)
+                                _QUOTA_RETRIED_SEATS[q_key] = time.monotonic()
+                                _RECENT_WAKE_DISPATCH[q_key] = {
+                                    "ts": time.monotonic(),
+                                    "ticket": 0,
+                                    "norm": "",
+                                    "reason": "quota_fallback",
+                                    "quota_retried": True,
+                                }
+                        if not already_retried:
+                            _db_write(
+                                err_conn,
+                                lambda: err_conn.execute(
+                                    "UPDATE roster SET model = ?, provider = ?, state = 'waiting', stopped_ts = NULL "
+                                    "WHERE scope_id = ? AND child_session = ? AND state != 'retired'",
+                                    (fb_mod, fb_prov, scope_id, canon_sid),
+                                ),
+                            )
+                            from . import wake_steer as _ws
+                            _ws.wake_teammate(
+                                root_swarm_id,
+                                scope_id,
+                                canon_sid,
+                                "Model hit rate/quota limit; switched to fallback model — continue your task.",
+                                ctx=ctx,
+                                conn=err_conn,
+                                by_session="system",
+                                reason="quota_fallback",
+                                bypass_breaker=True,
+                            )
+                            return
                 rollback_fn = getattr(_bus, "roster_rollback_wake", None)
                 # Wave 2.3 provider freeze: an auth/payment/unreachable/unavailable outage
                 # is infrastructure, not the task failing — park in paused_provider, quiet
@@ -1851,6 +1867,13 @@ def _submit_persistent_child_turn(
             # registered so a later scope close/cancel can still terminate them).
             with contextlib.suppress(Exception):
                 _proc_tree.end_lane_run(scope_id, canon_sid, lease=lane_lease)
+            should_release_leaf = bool(
+                leaf_acq
+                and (
+                    run_token is None
+                    or claim_leaf_sem_release(scope_id, canon_sid, run_token=run_token)
+                )
+            )
             unregister_active_child(scope_id, canon_sid, run_token=run_token)
             _release_parked_child_ram(active_child)
             active_child = None
@@ -1864,7 +1887,7 @@ def _submit_persistent_child_turn(
                     stand_in_store.close()
             if scope_acq:
                 sem_scope.release()
-            if leaf_acq:
+            if should_release_leaf:
                 _LEAF_CONCURRENCY_SEM.release()
             if global_acq:
                 _GLOBAL_CONCURRENCY_SEM.release()

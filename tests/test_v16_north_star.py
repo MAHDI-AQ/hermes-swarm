@@ -48,8 +48,8 @@ watchdog = load("watchdog")
 board_state = load("board_state")
 plugin_api = load("dashboard.plugin_api")
 
-REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
-PLUGIN_DIR = REPO_ROOT / "packages" / "plugin"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+PLUGIN_DIR = REPO_ROOT
 DESKTOP_DIR = REPO_ROOT / "desktop"
 HERMES_AGENT_DIR = find_hermes_agent_dir()
 
@@ -276,6 +276,7 @@ def test_v16_root_first_toolsets_and_blind_visual_verdict_gate(v16_env, monkeypa
             conn, scope_id, "sess_fe", "ui_shot.png", type_value="screenshot",
             meta={"path": str(shot)}, mime_type="image/png", step_id=int(st_fe), attempt=1,
         )
+        bus.evidence_record(conn, scope_id, int(st_cr), 1, critic, "vision_analyze ui_shot.png", 0, git_tree_sha="sha-vis")
     finally:
         bus.close_pooled(db_file)
 

@@ -631,13 +631,18 @@ def _scan_process_cmdlines(*, timeout_s: float = 2.0) -> list[str]:
             try:
                 proc = subprocess.run(
                     ["powershell", "-NoProfile", "-Command", "Get-CimInstance Win32_Process | Select-Object -ExpandProperty CommandLine"],
-                    capture_output=True, text=True, timeout=timeout_s, check=False,
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    timeout=timeout_s, check=False,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
                 return [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
             except Exception:
                 return []
         try:
-            proc = subprocess.run(["ps", "-axo", "command"], capture_output=True, text=True, timeout=timeout_s, check=False)
+            proc = subprocess.run(
+                ["ps", "-axo", "command"], capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=timeout_s, check=False,
+            )
             return [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
         except Exception:
             return []

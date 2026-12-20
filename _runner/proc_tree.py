@@ -115,6 +115,8 @@ def _posix_state(pid: int) -> str:
             ["ps", "-o", "stat=", "-p", str(int(pid))],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
             check=False,
         )
@@ -219,20 +221,21 @@ def _win_process_rows() -> list[tuple[int, int]]:
                 ("szExeFile", wintypes.WCHAR * 260),
             ]
 
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32 = _win_kernel32()
         snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)  # TH32CS_SNAPPROCESS
-        if not snap or int(snap) == -1:
+        inv_handle = ctypes.c_void_p(-1).value
+        if not snap or int(snap) == int(inv_handle):
             return []
         rows: list[tuple[int, int]] = []
         try:
             entry = _PROCESSENTRY32W()
             entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
-            ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+            ok = k32.Process32FirstW(ctypes.c_void_p(int(snap)), ctypes.byref(entry))
             while ok:
                 rows.append((int(entry.th32ProcessID), int(entry.th32ParentProcessID)))
-                ok = k32.Process32NextW(snap, ctypes.byref(entry))
+                ok = k32.Process32NextW(ctypes.c_void_p(int(snap)), ctypes.byref(entry))
         finally:
-            k32.CloseHandle(snap)
+            k32.CloseHandle(ctypes.c_void_p(int(snap)))
         return rows
     except Exception:
         return []
@@ -266,6 +269,8 @@ def _posix_process_rows() -> list[tuple[int, int]]:
             ["ps", "-axo", "pid=,ppid="],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
             check=False,
         )
@@ -433,6 +438,8 @@ def _taskkill(pid: int, *, force: bool) -> tuple[bool, str]:
                 args,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=15,
                 creationflags=creationflags,
             )
@@ -1097,8 +1104,21 @@ def end_lane_run(scope_id: str, session_id: str, *, lease: str = "") -> dict[str
                 meta = dict(bucket.pop(pid, {}) or {})
                 _adopt_detached_children((sid, cs), pid, meta)
                 pruned += 1
-        if not bucket:
+        has_live = bool(bucket)
+        if not has_live:
             _LANE_PROCESSES.pop((sid, cs), None)
+    if not has_live and os.name == "nt":
+        lid = lane_id(sid, cs)
+        job_to_close = 0
+        with _SWEEP_LOCK:
+            tracked_pids = list(_WIN_LANE_PIDS.get(lid) or ())
+            if not any(pid_alive(p) for p in tracked_pids):
+                _WIN_LANE_PIDS.pop(lid, None)
+                job_to_close = _WIN_JOBS.pop(lid, 0)
+        if job_to_close:
+            _win_close_job(job_to_close)
+    if not has_live:
+        forget_lane_scratch(sid, cs)
     return {
         "lease": key,
         "scope_id": sid,
@@ -1201,6 +1221,10 @@ def _lane_scope_prefix(scope_id: str) -> str:
     return f"{sid}:" if sid else ""
 
 
+_LANE_SCRATCH_MAX = 4096
+_SCOPE_SCRATCH_MAX = 1024
+
+
 def register_lane_scratch(scope_id: str, session_id: str, path: str) -> bool:
     """Remember a lane scratch dir so a sweep can match a process by where it works."""
     sid = str(scope_id or "").strip()
@@ -1210,9 +1234,36 @@ def register_lane_scratch(scope_id: str, session_id: str, path: str) -> bool:
     cs = str(session_id or "").strip()
     with _SWEEP_LOCK:
         if cs:
+            if (sid, cs) not in _LANE_SCRATCH and len(_LANE_SCRATCH) >= _LANE_SCRATCH_MAX:
+                _LANE_SCRATCH.pop(next(iter(_LANE_SCRATCH)), None)
             _LANE_SCRATCH.setdefault((sid, cs), set()).add(clean)
+        if sid not in _SCOPE_SCRATCH and len(_SCOPE_SCRATCH) >= _SCOPE_SCRATCH_MAX:
+            _SCOPE_SCRATCH.pop(next(iter(_SCOPE_SCRATCH)), None)
         _SCOPE_SCRATCH.setdefault(sid, set()).add(clean)
     return True
+
+
+def forget_lane_scratch(scope_id: str, session_id: str) -> int:
+    """Drop cached scratch directories for a finished lane (LEAK-06)."""
+    sid = str(scope_id or "").strip()
+    cs = str(session_id or "").strip()
+    if not (sid and cs):
+        return 0
+    with _SWEEP_LOCK:
+        removed = _LANE_SCRATCH.pop((sid, cs), None)
+        return len(removed) if removed else 0
+
+
+def forget_scope_scratch(scope_id: str) -> int:
+    """Drop all cached scratch directories for a closed/cancelled scope (LEAK-06)."""
+    sid = str(scope_id or "").strip()
+    if not sid:
+        return 0
+    with _SWEEP_LOCK:
+        n = len(_SCOPE_SCRATCH.pop(sid, None) or ())
+        for k in [k for k in _LANE_SCRATCH if k[0] == sid]:
+            n += len(_LANE_SCRATCH.pop(k, None) or ())
+        return n
 
 
 def lane_scratch_dirs(scope_id: str, session_id: str = "") -> list[str]:
@@ -1224,10 +1275,64 @@ def lane_scratch_dirs(scope_id: str, session_id: str = "") -> list[str]:
         return sorted(_SCOPE_SCRATCH.get(sid, set()))
 
 
+_WIN_KERNEL32_CACHE: Any = None
+_WIN_NTDLL_CACHE: Any = None
+
+
+def _configure_win_kernel32(k32: Any) -> Any:
+    import ctypes
+    from ctypes import wintypes
+
+    for name, argtypes, restype in (
+        ("CreateToolhelp32Snapshot", [wintypes.DWORD, wintypes.DWORD], ctypes.c_void_p),
+        ("Process32FirstW", [ctypes.c_void_p, ctypes.c_void_p], wintypes.BOOL),
+        ("Process32NextW", [ctypes.c_void_p, ctypes.c_void_p], wintypes.BOOL),
+        ("CreateJobObjectW", [ctypes.c_void_p, wintypes.LPCWSTR], ctypes.c_void_p),
+        ("SetInformationJobObject", [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD], wintypes.BOOL),
+        ("AssignProcessToJobObject", [ctypes.c_void_p, ctypes.c_void_p], wintypes.BOOL),
+        ("TerminateJobObject", [ctypes.c_void_p, wintypes.UINT], wintypes.BOOL),
+        ("OpenProcess", [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD], ctypes.c_void_p),
+        ("GetExitCodeProcess", [ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD)], wintypes.BOOL),
+        ("CloseHandle", [ctypes.c_void_p], wintypes.BOOL),
+    ):
+        with contextlib.suppress(AttributeError, TypeError):
+            fn = getattr(k32, name)
+            fn.argtypes = argtypes
+            fn.restype = restype
+    return k32
+
+
 def _win_kernel32() -> Any:
+    global _WIN_KERNEL32_CACHE
+    if _WIN_KERNEL32_CACHE is not None:
+        return _WIN_KERNEL32_CACHE
     import ctypes
 
-    return ctypes.WinDLL("kernel32", use_last_error=True)
+    k32 = _configure_win_kernel32(ctypes.WinDLL("kernel32", use_last_error=True))
+    _WIN_KERNEL32_CACHE = k32
+    return k32
+
+
+def _win_ntdll() -> Any:
+    global _WIN_NTDLL_CACHE
+    if _WIN_NTDLL_CACHE is not None:
+        return _WIN_NTDLL_CACHE
+    import ctypes
+    from ctypes import wintypes
+
+    ntdll = ctypes.WinDLL("ntdll")
+    with contextlib.suppress(AttributeError, TypeError):
+        fn = ntdll.NtQueryInformationProcess
+        fn.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.ULONG,
+            ctypes.POINTER(wintypes.ULONG),
+        ]
+        fn.restype = ctypes.c_long
+    _WIN_NTDLL_CACHE = ntdll
+    return ntdll
 
 
 def _win_job_for_lane(lid: str) -> int:
@@ -1290,8 +1395,16 @@ def _win_job_for_lane(lid: str) -> int:
         with contextlib.suppress(Exception):
             k32.CloseHandle(ctypes.c_void_p(handle))
         return 0
+    duplicate_handle = 0
     with _SWEEP_LOCK:
-        _WIN_JOBS[lid] = handle
+        existing = _WIN_JOBS.get(lid, 0)
+        if existing:
+            duplicate_handle = handle
+            handle = existing
+        else:
+            _WIN_JOBS[lid] = handle
+    if duplicate_handle:
+        _win_close_job(duplicate_handle)
     return handle
 
 
@@ -1383,13 +1496,30 @@ def _win_read_process_memory(handle: int, address: int, size: int) -> bytes:
     return buf.raw[: int(read.value)]
 
 
-def _win_read_pages(handle: int, address: int, size: int) -> bytes:
+def _looks_like_utf16_env_block(block: bytes) -> bool:
+    """True when *block* begins with a plausible UTF-16LE ``NAME=value`` environment entry."""
+    if len(block) < 8:
+        return False
+    if not (0x20 <= block[0] < 0x7F and block[1] == 0x00):
+        return False
+    first_nul = -1
+    for i in range(0, min(len(block) - 1, 1024), 2):
+        if block[i] == 0 and block[i + 1] == 0:
+            first_nul = i
+            break
+    head = block[:first_nul] if first_nul > 0 else block[: min(len(block), 1024)]
+    return b"=\x00" in head
+
+
+def _win_read_pages(handle: int, address: int, size: int, *, stop_at_env_end: bool = False) -> bytes:
     """Read ``size`` bytes from another process without crossing a page boundary in one call.
 
     ``ReadProcessMemory`` fails (or short-reads) when a request straddles an unmapped page, and
     ``RTL_USER_PROCESS_PARAMETERS`` routinely ends exactly on one: a 0x100-byte struct read came
     back 0x88 bytes long, which zeroed the ``Environment`` pointer and made every lane marker
-    invisible. Reading page by page keeps each call inside one mapped page.
+    invisible. Reading page by page keeps each call inside one mapped page. When
+    ``stop_at_env_end=True``, stop immediately after a UTF-16LE ``\\x00\\x00\\x00\\x00``
+    environment-block terminator (handles terminators split across page boundaries).
     """
     out = b""
     addr = int(address or 0)
@@ -1401,7 +1531,15 @@ def _win_read_pages(handle: int, address: int, size: int) -> bytes:
         part = _win_read_process_memory(handle, addr, chunk)
         if not part:
             break
+        prev_len = len(out)
         out += part
+        if stop_at_env_end:
+            search_from = max(0, (prev_len - 4) & ~1)
+            pos = out.find(b"\x00\x00\x00\x00", search_from)
+            while pos >= 0:
+                if (pos & 1) == 0:
+                    return out[: pos + 4]
+                pos = out.find(b"\x00\x00\x00\x00", pos + 1)
         addr += len(part)
         remaining -= len(part)
         if len(part) < chunk:
@@ -1437,7 +1575,7 @@ def _win_lane_env_blocks(pid: int) -> list[bytes]:
     k32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
     k32.OpenProcess.restype = ctypes.c_void_p
     try:
-        ntdll = ctypes.WinDLL("ntdll")
+        ntdll = _win_ntdll()
     except Exception:
         return []
     handle = k32.OpenProcess(0x0400 | 0x0010, False, int(pid))  # QUERY_INFORMATION | VM_READ
@@ -1487,11 +1625,15 @@ def _win_lane_env_blocks(pid: int) -> list[bytes]:
             if ptr < 0x10000 or ptr in seen:
                 continue
             seen.add(ptr)
-            block = _win_read_pages(handle, ptr, _WIN_ENVIRON_READ_CAP)
+            block = _win_read_pages(handle, ptr, _WIN_ENVIRON_READ_CAP, stop_at_env_end=True)
             if len(block) < 16:
                 continue
             blocks.append(block)
             if any(_win_marker_bytes(name) in block for name in LANE_MARKER_NAMES):
+                break
+            # Fast path: on 64-bit Windows, 0x80 holds the real Environment block; once a valid
+            # UTF-16LE NAME=VALUE block is read, never scan bogus fallback pointer slots.
+            if off == 0x80 and _looks_like_utf16_env_block(block):
                 break
             if len(blocks) >= 2:
                 break
@@ -1618,8 +1760,11 @@ def _run_probe(argv: list[str]) -> str:
                 argv,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=_PROBE_TIMEOUT_S,
                 check=False,
+                creationflags=(getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0),
             )
     except (OSError, subprocess.SubprocessError, ValueError):
         return ""

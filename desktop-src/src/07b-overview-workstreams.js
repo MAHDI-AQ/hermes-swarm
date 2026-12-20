@@ -477,7 +477,15 @@ const WorkstreamCard = memo(function WorkstreamCard({
   const [localPaused, setLocalPaused] = useState(null)
   const [podBusy, setPodBusy] = useState(false)
   const [whisperOpen, setWhisperOpen] = useState(false)
-  const [whisperDraft, setWhisperDraft] = useState('')
+  const whisperKey = `${viewer || 'local'}|${scopeId || 'all'}|whisper|${ws.id || ws.title || ''}`
+  const [whisperDraft, setWhisperDraftState] = useState(() => getComposerDraft(whisperKey))
+  const setWhisperDraft = useCallback(val => {
+    setWhisperDraftState(prev => {
+      const next = typeof val === 'function' ? val(prev) : val
+      setComposerDraft(whisperKey, next)
+      return next
+    })
+  }, [whisperKey])
   const [whisperNote, setWhisperNote] = useState('')
   const isPodPaused = localPaused !== null ? localPaused : Boolean(podPaused)
   const podLabel = String(ws.title || ws.id || '').trim()

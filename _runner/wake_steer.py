@@ -545,8 +545,14 @@ def _cross_wake_peek(key: tuple[str, str], now: float) -> dict[str, Any] | None:
 
 
 def _cross_wake_record(key: tuple[str, str], *, now: float, sender: str, coalesced: bool) -> None:
-    """Open / extend the batch window for *key*."""
+    """Open / extend the batch window for *key* (bounded at _CROSS_WAKE_CAP, LEAK-13)."""
     with _CROSS_WAKE_LOCK:
+        if key not in _RECENT_CROSS_SENDER_WAKES and len(_RECENT_CROSS_SENDER_WAKES) >= _CROSS_WAKE_CAP:
+            horizon = now - COORD_WAKE_CROSS_SENDER_WINDOW_S * 8.0
+            for stale in [k for k, v in _RECENT_CROSS_SENDER_WAKES.items() if float(v.get("ts") or 0.0) < horizon]:
+                _RECENT_CROSS_SENDER_WAKES.pop(stale, None)
+            while len(_RECENT_CROSS_SENDER_WAKES) >= _CROSS_WAKE_CAP:
+                _RECENT_CROSS_SENDER_WAKES.pop(next(iter(_RECENT_CROSS_SENDER_WAKES)), None)
         rec = _RECENT_CROSS_SENDER_WAKES.get(key) or {"ts": now, "senders": [], "coalesced": 0}
         senders = {str(s) for s in (rec.get("senders") or ()) if str(s or "").strip()}
         if sender:
@@ -1683,6 +1689,26 @@ RESUMPTION_RETRY_DELAYS_S: tuple[float, ...] = (0.5, 2.0, 5.0, 15.0, 30.0)
 _RESUMPTION_LOCK = threading.RLock()
 _RESUMPTION_RETRIES: dict[str, dict[str, Any]] = {}
 _RESUMPTION_TIMERS: dict[str, threading.Timer] = {}
+_RESUMPTION_RETRIES_MAX = 512
+
+
+def _prune_resumption_retries_locked() -> None:
+    """Keep _RESUMPTION_RETRIES bounded, dropping oldest exhausted entries first (LEAK-13)."""
+    if len(_RESUMPTION_RETRIES) <= _RESUMPTION_RETRIES_MAX:
+        return
+    exhausted = sorted(
+        (k for k, v in _RESUMPTION_RETRIES.items() if v.get("exhausted")),
+        key=lambda k: float(_RESUMPTION_RETRIES[k].get("created_mono") or 0.0),
+    )
+    for k in exhausted:
+        if len(_RESUMPTION_RETRIES) <= _RESUMPTION_RETRIES_MAX:
+            break
+        _cancel_resumption_timer_locked(k)
+        _RESUMPTION_RETRIES.pop(k, None)
+    while len(_RESUMPTION_RETRIES) > _RESUMPTION_RETRIES_MAX:
+        oldest = next(iter(_RESUMPTION_RETRIES))
+        _cancel_resumption_timer_locked(oldest)
+        _RESUMPTION_RETRIES.pop(oldest, None)
 
 
 def resumption_retry_delays_s() -> tuple[float, ...]:
@@ -1731,7 +1757,9 @@ def _schedule_resumption_retry_locked(key: str) -> None:
     idx = int(entry.get("attempt") or 0)
     if idx >= len(RESUMPTION_RETRY_DELAYS_S):
         entry["exhausted"] = True
+        _prune_resumption_retries_locked()
         return
+    _prune_resumption_retries_locked()
     delay = float(RESUMPTION_RETRY_DELAYS_S[idx])
     timer = threading.Timer(delay, _run_resumption_retry, args=(key,))
     timer.daemon = True

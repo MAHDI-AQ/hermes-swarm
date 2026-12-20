@@ -1397,9 +1397,16 @@ def note_scope_budget_snapshot(scope_id: str, snapshot: Mapping[str, Any]) -> di
         return {}
     rec = dict(snapshot)
     with _BUDGET_RAM_LOCK:
-        if len(_BUDGET_RAM) > 512:
-            _BUDGET_RAM.clear()
-            _BUDGET_PHASE_RECORDED.clear()
+        if sid not in _BUDGET_RAM and len(_BUDGET_RAM) >= 512:
+            # LEAK-09: FIFO-evict oldest 128 entries instead of stampede .clear().
+            evicted = list(_BUDGET_RAM)[:128]
+            for old_sid in evicted:
+                _BUDGET_RAM.pop(old_sid, None)
+                _BUDGET_PHASE_RECORDED.pop(old_sid, None)
+                _BUDGET_WRAPUP_NOTIFIED.discard(old_sid)
+        if len(_BUDGET_WRAPUP_NOTIFIED) > 1024:
+            for _old_wn in list(_BUDGET_WRAPUP_NOTIFIED)[:256]:
+                _BUDGET_WRAPUP_NOTIFIED.discard(_old_wn)
         _BUDGET_RAM[sid] = rec
     return rec
 
@@ -1498,6 +1505,9 @@ def _notify_budget_wrapup(
     with _BUDGET_RAM_LOCK:
         if sid in _BUDGET_WRAPUP_NOTIFIED:
             return False
+        if len(_BUDGET_WRAPUP_NOTIFIED) >= 1024:
+            for _old_wn in list(_BUDGET_WRAPUP_NOTIFIED)[:256]:
+                _BUDGET_WRAPUP_NOTIFIED.discard(_old_wn)
         _BUDGET_WRAPUP_NOTIFIED.add(sid)
     ld_fn = getattr(_rs, "_loop_driver", None)
     ld = ld_fn() if callable(ld_fn) else None

@@ -260,24 +260,26 @@ def ensure_shadow_repos(conn: Any, bus_root: str, *, max_scopes: int = 8) -> dic
             scope_id = str(row["scope_id"] or "")
             if not scope_id:
                 continue
-            spec = {}
-            with contextlib.suppress(Exception):
-                spec = json.loads(str(row["loop_spec_json"] or "{}")) or {}
-            root = str((spec or {}).get("project_root") or (spec or {}).get("cwd") or "").strip()
-            if not root or not os.path.isdir(root):
-                skipped += 1
-                continue
-            with contextlib.suppress(Exception):
-                if sg.is_git_work_tree(root):
+            try:
+                parsed_spec = json.loads(str(row["loop_spec_json"] or "{}"))
+                if not isinstance(parsed_spec, dict):
+                    _state._log.warning("ensure_shadow_repos: non-dict loop_spec_json for %s", scope_id)
                     skipped += 1
                     continue
-            if os.path.isfile(os.path.join(sg.shadow_dir(bus_root, scope_id), "HEAD")):
-                skipped += 1
-                continue
-            res = sg.ensure_shadow_repo(root, bus_root, scope_id)
-            if res.get("ok"):
-                created.append(scope_id)
-            else:
+                root = str(parsed_spec.get("project_root") or parsed_spec.get("cwd") or "").strip()
+                if not root or not os.path.isdir(root) or sg.is_git_work_tree(root):
+                    skipped += 1
+                    continue
+                if os.path.isfile(os.path.join(sg.shadow_dir(bus_root, scope_id), "HEAD")):
+                    skipped += 1
+                    continue
+                res = sg.ensure_shadow_repo(root, bus_root, scope_id)
+                if res.get("ok"):
+                    created.append(scope_id)
+                else:
+                    skipped += 1
+            except Exception as exc:
+                _state._log.warning("ensure_shadow_repos: skipped %s (%s)", scope_id, exc)
                 skipped += 1
     return {"ok": True, "created": created, "skipped": skipped}
 

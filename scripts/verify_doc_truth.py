@@ -658,6 +658,12 @@ def run(root: Path, write: bool = False) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--root", type=Path, default=REPO_ROOT, help="checkout to verify (default: this repo)")
     parser.add_argument("--write", action="store_true", help="regenerate the docs/ARCHITECTURE.md §2 block")

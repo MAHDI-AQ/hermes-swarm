@@ -52,8 +52,8 @@ board_state = load("board_state")
 event_hub = load("event_hub")
 plugin_api = load("dashboard.plugin_api")
 
-REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
-PLUGIN_DIR = REPO_ROOT / "packages" / "plugin"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+PLUGIN_DIR = REPO_ROOT
 DESKTOP_DIR = REPO_ROOT / "desktop"
 
 

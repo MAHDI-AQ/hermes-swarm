@@ -19,14 +19,16 @@ function renderInlineMd(text, keyPrefix = 'in') {
         .filter(Boolean)
         .map((tok, j) => {
           const tk = `${k}-${j}`
-          if (tok.startsWith('@')) return jsx('span', { className: 'hsw-md-mention', children: tok }, tk)
-          if (tok.startsWith('#') && /^#\d+$/.test(tok)) return jsx('span', { className: 'hsw-md-seq', children: tok }, tk)
+          if (tok.startsWith('@')) return jsx('bdi', { dir: 'ltr', className: 'hsw-md-mention', children: tok }, tk)
+          if (tok.startsWith('#') && /^#\d+$/.test(tok)) return jsx('bdi', { dir: 'ltr', className: 'hsw-md-seq', children: tok }, tk)
           return tok
         })
     })
 }
 
 const _mdParseCache = new Map()
+const MD_CACHE_MAX_BYTES = 4 * 1024 * 1024
+let _mdParseCacheBytes = 0
 
 function parseMdBlocks(raw) {
   if (_mdParseCache.has(raw)) {
@@ -80,11 +82,18 @@ function parseMdBlocks(raw) {
     })
     flushList('end')
   })
-  if (_mdParseCache.size >= MD_CACHE_MAX) {
+  const entryBytes = raw.length * 2
+  while (
+    _mdParseCache.size > 0 &&
+    (_mdParseCache.size >= MD_CACHE_MAX || _mdParseCacheBytes + entryBytes > MD_CACHE_MAX_BYTES)
+  ) {
     const oldest = _mdParseCache.keys().next().value
-    if (oldest !== undefined) _mdParseCache.delete(oldest)
+    if (oldest === undefined) break
+    _mdParseCache.delete(oldest)
+    _mdParseCacheBytes = Math.max(0, _mdParseCacheBytes - oldest.length * 2)
   }
   _mdParseCache.set(raw, blocks)
+  _mdParseCacheBytes += entryBytes
   return blocks
 }
 
@@ -1251,18 +1260,7 @@ const MediaLightbox = memo(function MediaLightbox({ t, ctx, viewer = '', fxMode 
   const itemViewer = (item && item.viewer) || viewer || ''
   const content = useAttachmentContent(ctx, scopeId, att, Boolean(att), itemViewer)
 
-  useEffect(() => {
-    if (!att || typeof window === 'undefined') return undefined
-    const onKey = ev => {
-      if (ev.key === 'Escape') {
-        ev.stopPropagation()
-        if (typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation()
-        closeLightbox(mountId)
-      }
-    }
-    window.addEventListener('keydown', onKey, true)
-    return () => window.removeEventListener('keydown', onKey, true)
-  }, [att, mountId])
+  useModalFocusTrap(cardRef, Boolean(att), () => closeLightbox(mountId))
 
   useEffect(() => {
     const el = cardRef.current
@@ -1302,6 +1300,7 @@ const MediaLightbox = memo(function MediaLightbox({ t, ctx, viewer = '', fxMode 
     },
     children: jsxs('div', {
       ref: cardRef,
+      tabIndex: -1,
       className: 'hsw-lightbox-card',
       children: [
         jsxs(

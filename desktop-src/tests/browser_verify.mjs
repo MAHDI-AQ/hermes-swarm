@@ -634,11 +634,11 @@ window.__HSW_TEST = {
     }
     if (nextState !== undefined) {
       testState.stateData = nextState
-      SdkNs.queryClient.setQueryData(['hermes-swarm', 'state', 's-viewer', 'all'], nextState)
+      SdkNs.queryClient.setQueryData(['hermes-swarm', 'state', 's-viewer', 'all', 's-viewer'], nextState)
     }
     if (nextTelemetry !== undefined) {
       testState.telemetryData = nextTelemetry
-      SdkNs.queryClient.setQueryData(['hermes-swarm', 'telemetry', 's-viewer', 'all'], nextTelemetry)
+      SdkNs.queryClient.setQueryData(['hermes-swarm', 'telemetry', 's-viewer', 'all', 's-viewer'], nextTelemetry)
     }
     if (nextTranscripts !== undefined) {
       testState.transcriptByMember = nextTranscripts
@@ -5138,8 +5138,9 @@ try {
     clientW: document.querySelector('.hsw-panel')?.clientWidth || 0
   }))
   assertCheck(
-    'INV-F4: 100-worker + 20-WS Overview at 352px stays bounded (<2500 HTML nodes, zero overflow)',
+    'INV-F4: 100-worker + 20-WS Overview at 352px stays bounded (1..6 WS cards, <2500 HTML nodes, zero overflow)',
     megaStats352.domNodes < 2500 &&
+      megaStats352.wsCards >= 1 &&
       megaStats352.wsCards <= 6 &&
       megaStats352.teamCards <= 10 &&
       megaStats352.scrollW <= megaStats352.clientW + 2,
@@ -5156,9 +5157,11 @@ try {
     clientW: document.querySelector('.hsw-panel')?.clientWidth || 0
   }))
   assertCheck(
-    'INV-F4: 100-worker Members tab at 352px stays bounded (<=10 cards or <=36 matrix, <1500 total DOM nodes w/ Mascot Matrix LOD, zero overflow)',
+    'INV-F4: 100-worker Members tab at 352px stays bounded (1..36 matrix or 1..10 cards, <1500 total DOM nodes w/ Mascot Matrix LOD, zero overflow)',
     megaMembersStats.domNodes < 2500 &&
       megaMembersStats.totalDomNodes < 1500 &&
+      ((megaMembersStats.memberCards >= 1 && megaMembersStats.memberCards <= 10) ||
+        (megaMembersStats.matrixCells >= 1 && megaMembersStats.matrixCells <= 36)) &&
       megaMembersStats.memberCards <= 10 &&
       megaMembersStats.matrixCells <= 36 &&
       megaMembersStats.scrollW <= megaMembersStats.clientW + 2,
@@ -5168,6 +5171,182 @@ try {
     'INV-F4: zero console/page errors during 100-worker Chromium stress test',
     consoleErrors.length === megaErrStart && pageErrors.length === megaPageErrStart,
     [...consoleErrors.slice(megaErrStart), ...pageErrors.slice(megaPageErrStart)].join(' | ')
+  )
+
+  // ── Iter-4B EL-16: Light Mode WCAG contrast, RTL <bdi> isolation, and modal Tab-trap gates ──
+  await page.evaluate(() => {
+    window.__HSW_TEST.setLocale('en', 'ltr')
+    window.__HSW_TEST.setWidth(900)
+  })
+  if ((await ovTab.count()) > 0) await ovTab.click()
+  await page.waitForTimeout(100)
+
+  const lightContrast = await page.evaluate(() => {
+    const root = document.documentElement
+    const prevTheme = root.getAttribute('data-theme')
+    const tokens = {
+      '--ui-bg-base': '#ffffff',
+      '--ui-bg-chrome': '#f4f4f6',
+      '--ui-bg-elevated': '#ececef',
+      '--ui-bg-card': '#ffffff',
+      '--ui-bg-secondary': '#f7f7f9',
+      '--ui-bg-tertiary': '#ececf0',
+      '--ui-bg-quaternary': '#e2e2e8',
+      '--ui-row-hover-background': 'rgba(17, 17, 19, 0.05)',
+      '--ui-text-primary': '#111113',
+      '--ui-text-secondary': '#3a3a42',
+      '--ui-text-tertiary': '#5c5c66',
+      '--ui-text-quaternary': '#767680',
+      '--ui-stroke-primary': 'rgba(17, 17, 19, 0.22)',
+      '--ui-stroke-secondary': 'rgba(17, 17, 19, 0.14)',
+      '--ui-stroke-tertiary': 'rgba(17, 17, 19, 0.08)',
+      '--ui-accent': '#1d4ed8',
+      '--ui-green': '#15803d',
+      '--ui-yellow': '#b45309',
+      '--ui-red': '#b91c1c',
+      '--ui-cyan': '#0369a1',
+      '--ui-blue': '#1d4ed8',
+      '--ui-orange': '#c2410c',
+      '--ui-purple': '#6d28d9',
+      'color-scheme': 'light'
+    }
+    const prevVals = {}
+    const prevBodyBg = document.body.style.backgroundColor
+    const prevTransitionStyle = document.createElement('style')
+    prevTransitionStyle.textContent = '.hsw-panel, .hsw-panel * { transition: none !important; animation: none !important; }'
+    document.head.appendChild(prevTransitionStyle)
+    root.setAttribute('data-theme', 'light')
+    document.body.style.backgroundColor = '#ffffff'
+    for (const [k, v] of Object.entries(tokens)) {
+      prevVals[k] = root.style.getPropertyValue(k)
+      root.style.setProperty(k, v)
+    }
+    void root.offsetHeight
+    const parseRgb = s => {
+      const str = String(s || '')
+      const mSrgb = str.match(/color\(srgb\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)(?:\s*\/\s*([\d.]+))?\)/)
+      if (mSrgb) {
+        return [Number(mSrgb[1]) * 255, Number(mSrgb[2]) * 255, Number(mSrgb[3]) * 255, mSrgb[4] === undefined ? 1 : Number(mSrgb[4])]
+      }
+      const m = str.match(/rgba?\(([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,\s/]+([\d.]+))?\)/)
+      if (!m) return null
+      return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])]
+    }
+    const lin = c => {
+      const v = c / 255
+      return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4)
+    }
+    const lum = ([r, g, b]) => 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+    const contrast = (fg, bg) => {
+      const l1 = lum(fg)
+      const l2 = lum(bg)
+      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05)
+    }
+    const effectiveBg = el => {
+      let cur = el
+      while (cur && cur.nodeType === 1) {
+        const bg = parseRgb(getComputedStyle(cur).backgroundColor)
+        if (bg && bg[3] > 0.85) return bg
+        cur = cur.parentElement
+      }
+      return [255, 255, 255, 1]
+    }
+    const panel = document.querySelector('.hsw-panel')
+    let checked = 0
+    const fails = []
+    if (panel) {
+      for (const el of panel.querySelectorAll('*')) {
+        if (el.getAttribute('aria-hidden') === 'true' || el.closest('[aria-hidden="true"]')) continue
+        const directText = [...el.childNodes].filter(n => n.nodeType === 3 && n.textContent.trim()).map(n => n.textContent.trim()).join(' ')
+        if (!directText || /^[·|•/,()\-⌄⌃▸▾›‹↗↖→←✓⊘!]+$/.test(directText)) continue
+        const st = getComputedStyle(el)
+        if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) < 0.5) continue
+        const rect = el.getBoundingClientRect()
+        if (rect.width === 0 || rect.height === 0) continue
+        const fg = parseRgb(st.color)
+        if (!fg) continue
+        const bg = effectiveBg(el)
+        const ratio = contrast(fg, bg)
+        checked++
+        if (ratio < 4.5) {
+          fails.push({ text: directText.slice(0, 24), cls: String(el.className || '').slice(0, 32), ratio: Number(ratio.toFixed(2)) })
+        }
+      }
+    }
+    prevTransitionStyle.remove()
+    document.body.style.backgroundColor = prevBodyBg
+    if (prevTheme === null) root.removeAttribute('data-theme')
+    else root.setAttribute('data-theme', prevTheme)
+    for (const [k, v] of Object.entries(prevVals)) {
+      if (v) root.style.setProperty(k, v)
+      else root.style.removeProperty(k)
+    }
+    return { checked, failCount: fails.length, worst: fails.sort((a, b) => a.ratio - b.ratio).slice(0, 5) }
+  })
+  assertCheck(
+    'A11Y-01: Light Mode Overview meets WCAG AA 4.5:1 across visible text nodes',
+    lightContrast.checked > 0 && lightContrast.failCount === 0,
+    JSON.stringify(lightContrast)
+  )
+
+  // RTL <bdi> isolation check
+  await page.evaluate(() => {
+    window.__HSW_TEST.setLocale('ar', 'rtl')
+    window.__HSW_TEST.setWidth(352)
+  })
+  await page.waitForTimeout(100)
+  const rtlBdi = await page.evaluate(() => {
+    const bdis = [...document.querySelectorAll('.hsw-panel bdi[dir="ltr"]')]
+    const bad = bdis.filter(el => {
+      const st = getComputedStyle(el)
+      return st.direction !== 'ltr' || !st.unicodeBidi.includes('isolate')
+    })
+    return { count: bdis.length, badCount: bad.length }
+  })
+  assertCheck(
+    'A11Y-06: RTL Arabic cockpit wraps identifiers in <bdi dir="ltr"> with unicode-bidi: isolate',
+    rtlBdi.count > 0 && rtlBdi.badCount === 0,
+    JSON.stringify(rtlBdi)
+  )
+
+  // Modal Tab focus trap & Escape check (Palette dialog)
+  await page.evaluate(() => {
+    window.__HSW_TEST.setLocale('en', 'ltr')
+    window.__HSW_TEST.setWidth(900)
+  })
+  await page.waitForTimeout(100)
+  const trapResult = await page.evaluate(() => {
+    const trigger =
+      document.querySelector('.hsw-panel [aria-keyshortcuts="Meta+K"], .hsw-panel button[aria-label*="Palette" i], .hsw-panel button[title*="Palette" i]')
+    if (trigger) trigger.click()
+    return Boolean(trigger)
+  })
+  if (!trapResult) {
+    await page.keyboard.press('Control+k')
+  }
+  await page.waitForTimeout(100)
+  const dialogVisible = (await page.locator('[role="dialog"][aria-modal="true"]').count()) > 0
+  let escapedTrap = false
+  if (dialogVisible) {
+    for (let i = 0; i < 6; i++) {
+      await page.keyboard.press('Tab')
+      const inside = await page.evaluate(() => {
+        const dlg = document.querySelector('[role="dialog"][aria-modal="true"]')
+        return Boolean(dlg && dlg.contains(document.activeElement))
+      })
+      if (!inside) {
+        escapedTrap = true
+        break
+      }
+    }
+    await page.keyboard.press('Escape')
+    await page.waitForTimeout(100)
+  }
+  const dialogClosedAfterEsc = (await page.locator('[role="dialog"][aria-modal="true"]').count()) === 0
+  assertCheck(
+    'A11Y-03: modal dialog traps Tab focus inside aria-modal and closes on Escape',
+    dialogVisible && !escapedTrap && dialogClosedAfterEsc,
+    JSON.stringify({ dialogVisible, escapedTrap, dialogClosedAfterEsc })
   )
 } finally {
   await closeBrowserSafely(browser, browserPid)

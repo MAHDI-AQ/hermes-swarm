@@ -372,7 +372,7 @@ const TimelineCanvas = memo(function TimelineCanvas({
                           {
                             className: 'hsw-tl-actor-meta',
                             children: [
-                              jsx('span', { className: 'hsw-tl-name', children: `@${ln.label}` }, 'nm'),
+                              jsx('span', { className: 'hsw-tl-name', children: jsx('bdi', { dir: 'ltr', children: `@${ln.label}` }) }, 'nm'),
                               ln.role_profile ? jsx('span', { className: 'hsw-tl-role', children: ln.role_profile }, 'rl') : null
                             ]
                           },
@@ -766,9 +766,9 @@ const FlamegraphCanvas = memo(function FlamegraphCanvas({
                         row.depth > 0
                           ? jsx('span', { className: 'hsw-dim hsw-mono', 'aria-hidden': 'true', children: '└' }, 'br')
                           : null,
-                        jsx('span', { className: 'hsw-flame-name hsw-ellipsis', title: row.title, children: row.title }, 'nm'),
+                        jsx('span', { className: 'hsw-flame-name hsw-ellipsis', title: row.title, children: jsx('bdi', { dir: 'ltr', children: row.title }) }, 'nm'),
                         row.memberHandle && row.memberHandle !== row.title
-                          ? jsx('span', { className: 'hsw-dim hsw-mono hsw-ellipsis', children: `@${row.memberHandle}` }, 'mh')
+                          ? jsx('span', { className: 'hsw-dim hsw-mono hsw-ellipsis', children: jsx('bdi', { dir: 'ltr', children: `@${row.memberHandle}` }) }, 'mh')
                           : null,
                         row.critical ? jsx('span', { className: 'hsw-flame-crit-tag', children: t('v20.criticalTag') }, 'cr') : null,
                         jsx(

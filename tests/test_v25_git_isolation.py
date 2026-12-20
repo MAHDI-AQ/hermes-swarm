@@ -550,9 +550,11 @@ def test_git04_worker_worktree_initialises_submodules(env, tmp_path):
 
     repo = tmp_path / "repo-sub"
     _init_repo(repo)
+    empty_hooks = tmp_path / "empty-hooks"
+    empty_hooks.mkdir(exist_ok=True)
     add = _git(repo, "-c", "protocol.file.allow=always", "submodule", "add", str(sub_src), "vendor/sub")
     assert add.returncode == 0, add.stderr
-    assert _git(repo, "commit", "-m", "add submodule").returncode == 0
+    assert _git(repo, "-c", f"core.hooksPath={empty_hooks}", "commit", "-m", "add submodule").returncode == 0
     base_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
 
     wt = loop_driver.provision_worker_worktree(repo, tmp_path / "bus-sub", "sw-g04-sub", "lane-s", base_sha)

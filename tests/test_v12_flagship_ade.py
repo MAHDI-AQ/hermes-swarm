@@ -60,8 +60,8 @@ event_hub = load("event_hub")
 store_schema = load("store_schema")
 plugin_api = load("dashboard.plugin_api")
 
-REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
-PLUGIN_DIR = REPO_ROOT / "packages" / "plugin"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+PLUGIN_DIR = REPO_ROOT
 
 BANNED_LEAK_RE = re.compile(
     r"(?:Path\s+[1-4]\b"
@@ -176,9 +176,11 @@ class _V12FakeCtx:
 
 @pytest.fixture
 def v12_env(tmp_path, monkeypatch):
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    hh_dir = tmp_path / "hermes_home"
+    hh_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("HERMES_HOME", str(hh_dir))
     db = bus.db_path()
-    state_db = tmp_path / "state.db"
+    state_db = hh_dir / "state.db"
     monkeypatch.setattr(tools, "_db_path", lambda: db)
     monkeypatch.setattr(init, "_db_path", lambda: db)
     monkeypatch.setattr(plugin_api, "_bus_db", lambda: Path(db))
@@ -314,7 +316,8 @@ def test_v12_hive_memory_fact_lifecycle_and_cross_project_recall(v12_env):
     bus.scope_open(conn, root_swarm_id=s1_next, owner_session="prim_1", vision_anchor="Run 1 Followup", scope_id=s1_next)
     q_same_owner = json.loads(tools.hive_memory({"action": "query", "scope_id": s1_next, "project_key": "proj-alpha"}, session_id="prim_1"))
     assert q_same_owner["ok"] is True and [f["key"] for f in q_same_owner["facts"]] == ["test_cmd"]
-    assert q_same_owner["facts"][0]["value"] == "pytest -q tests/"
+    val = q_same_owner["facts"][0]["value"]
+    assert "<<<BEGIN UNTRUSTED PEER CONTENT" in val and "pytest -q tests/" in val
 
 
 def test_v12_hive_artifact_publish_slice_annotate_and_sha_stem_dedup(v12_env):
@@ -635,7 +638,7 @@ def test_v12_zero_slop_envelopes_board_state_api_and_hygiene(v12_env):
     prim = "prim_calm"
     init.mark_swarm_opt_in(prim)
 
-    opened = json.loads(tools.hive_scope({"action": "open", "goal": "Calm v12 UI"}, session_id=prim))
+    opened = json.loads(tools.hive_scope({"action": "open", "goal": "Calm v12 UI", "project_root": str(ws_dir), "cwd": str(ws_dir)}, session_id=prim))
     assert opened["ok"] is True
     sid = opened["scope_id"]
     for leaked in ("vision_anchor_json", "plan_json", "loop_spec_json", "watchdog_state_json", "watchdog_muted", "tier", "owner_session"):
@@ -772,7 +775,7 @@ def test_v12_wave35_cross_scope_idor_and_path_confinement(v12_env, monkeypatch):
     monkeypatch.chdir(ws_a)
 
     # P1-A setup: Two isolated swarms (A with child A:sub, and B)
-    bus.scope_open(conn, root_swarm_id="sw-idor-a", owner_session="prim_a", loop_spec={"cwd": str(ws_a)}, vision_anchor="A", scope_id="sw-idor-a")
+    bus.scope_open(conn, root_swarm_id="sw-idor-a", owner_session="prim_a", loop_spec={"cwd": str(ws_a), "project_root": str(ws_a)}, vision_anchor="A", scope_id="sw-idor-a")
     bus.roster_upsert(conn, "sw-idor-a", "coord_a", role_name="coordinator", role_profile="coordinator", parent_session="prim_a")
     bus.roster_upsert(conn, "sw-idor-a", "w_a", role_name="w-a", role_profile="coder", parent_session="coord_a")
     bus.scope_open(conn, root_swarm_id="sw-idor-a", parent_scope_id="sw-idor-a", owner_session="coord_a", vision_anchor="Child A", scope_id="sw-idor-a:sub")
@@ -807,7 +810,8 @@ def test_v12_wave35_cross_scope_idor_and_path_confinement(v12_env, monkeypatch):
 
     # Confirm private fact & review in sw-idor-a remained untouched
     q_a = json.loads(tools.hive_memory({"action": "query", "scope_id": "sw-idor-a"}, session_id="w_a"))
-    assert q_a["count"] == 1 and q_a["facts"][0]["value"] == "secret_v"
+    val_a = q_a["facts"][0]["value"]
+    assert q_a["count"] == 1 and "<<<BEGIN UNTRUSTED PEER CONTENT" in val_a and "secret_v" in val_a
     r_a = json.loads(tools.hive_review({"action": "status", "scope_id": "sw-idor-a", "review_id": rev_a["review_id"]}, session_id="w_a"))
     assert r_a["state"] == "open" and r_a["votes_cast_count"] == 0
 
@@ -848,8 +852,10 @@ def test_v12_wave35_cross_scope_idor_and_path_confinement(v12_env, monkeypatch):
     own_scratch_dir.mkdir(parents=True, exist_ok=True)
     scratch_ok = own_scratch_dir / "note.txt"
     scratch_ok.write_text("session-confined scratch artifact", encoding="utf-8")
-    assert json.loads(tools.hive_artifact({"action": "publish", "scope_id": "sw-idor-a", "kind": "report", "path": str(scratch_ok)}, session_id="w_a"))["ok"] is True
-    assert json.loads(tools.hive_artifact({"action": "publish", "scope_id": "sw-idor-a", "kind": "report", "path": "notes.md"}, session_id="w_a"))["ok"] is True
+    pub_ok = json.loads(tools.hive_artifact({"action": "publish", "scope_id": "sw-idor-a", "kind": "report", "path": str(scratch_ok)}, session_id="w_a"))
+    assert pub_ok["ok"] is True, pub_ok
+    pub_rel = json.loads(tools.hive_artifact({"action": "publish", "scope_id": "sw-idor-a", "kind": "report", "path": "notes.md"}, session_id="w_a"))
+    assert pub_rel["ok"] is True, pub_rel
 
 
 def test_v12_wave35_blinding_outsiders_split_and_validation(v12_env):

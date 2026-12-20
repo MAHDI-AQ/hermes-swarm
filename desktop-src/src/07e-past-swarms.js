@@ -514,6 +514,8 @@ const PastSwarmsPanel = memo(function PastSwarmsPanel({
 })
 
 function PastSwarmsDrawer({ t, ctx, viewer, storedSession, onClose, onMutate, initialRepo = 'current' }) {
+  const drawerRef = useRef(null)
+  useModalFocusTrap(drawerRef, true, onClose)
   return jsxs('div', {
     className: 'hsw-past-overlay',
     role: 'dialog',
@@ -524,6 +526,8 @@ function PastSwarmsDrawer({ t, ctx, viewer, storedSession, onClose, onMutate, in
     },
     children: [
       jsxs('div', {
+        ref: drawerRef,
+        tabIndex: -1,
         className: 'hsw-past-drawer',
         children: [
           jsxs('div', {

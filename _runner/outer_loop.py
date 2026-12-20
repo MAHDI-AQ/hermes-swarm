@@ -2241,7 +2241,11 @@ def _baton_verified_close(
     if not scope_id:
         return None
     scope = _bus.scope_get(conn, scope_id) or scope
-    if str(scope.get("state") or "") in ("closed", "closing") or scope.get("closed_ts"):
+    _sc_st = str(scope.get("state") or "").strip().lower()
+    if _sc_st in ("closed", "closing", "cancelled", "canceled", "retired") or scope.get("closed_ts"):
+        return None
+    _lp_chk = _json_loads(scope.get("loop_spec_json"), {})
+    if isinstance(_lp_chk, dict) and _lp_chk.get("user_stopped"):
         return None
     if _scope_suspended(conn, scope, scope_id):
         return None
@@ -2943,7 +2947,7 @@ def _on_step_completed_impl(ctx: Any, conn: Any, scope_id: str, step_id: int) ->
                                 (scope_id, cs),
                             ),
                         )
-                        wake_teammate(
+                        wres = wake_teammate(
                             str(scope.get("root_swarm_id") or scope_id),
                             scope_id,
                             cs,
@@ -2955,6 +2959,22 @@ def _on_step_completed_impl(ctx: Any, conn: Any, scope_id: str, step_id: int) ->
                             step_id=new_sid,
                             bypass_breaker=True,
                         )
+                        if isinstance(wres, dict) and not wres.get("ok"):
+                            _db_write(
+                                conn,
+                                lambda: conn.execute(
+                                    "UPDATE steps SET status = 'pending', child_session = NULL WHERE scope_id = ? AND step_id = ?",
+                                    (scope_id, new_sid),
+                                ),
+                            )
+                            return {
+                                "ok": False,
+                                "action": "cyclic_edge_wake_failed",
+                                "scope_id": scope_id,
+                                "from_step_id": int(step_id),
+                                "step_id": new_sid,
+                                "error": str(wres.get("error") or "wake_failed")[:200],
+                            }
                         return {
                             "ok": True,
                             "action": "cyclic_edge_reassigned",
@@ -3121,7 +3141,14 @@ def _on_step_completed_impl(ctx: Any, conn: Any, scope_id: str, step_id: int) ->
             if target_step_id:
                 _mark_step_terminal(conn, scope_id, int(step_id), "skipped")
                 target_step = _step_fetch(conn, scope_id, target_step_id)
-                max_v_attempts = max(1, int((target_step or {}).get("max_attempts") or 2))
+                if not target_step or str(target_step.get("status") or "").lower() in ("skipped", "cancelled", "canceled"):
+                    return {
+                        "ok": True,
+                        "action": "noop_missing_target_step",
+                        "scope_id": scope_id,
+                        "verified_step_id": target_step_id,
+                    }
+                max_v_attempts = max(1, int(target_step.get("max_attempts") or 2))
                 crashed_count = _crashed_verifier_count(conn, scope_id, target_step_id, target_attempt)
                 if crashed_count < max_v_attempts:
                     t_pkt = _json_loads((target_step or {}).get("work_packet_json"), {})
@@ -3184,9 +3211,10 @@ def _on_step_completed_impl(ctx: Any, conn: Any, scope_id: str, step_id: int) ->
             reason = ""
             if verdict_art:
                 meta = _json_loads(verdict_art.get("meta_json"), {})
-                verdict_val = str(meta.get("verdict") or verdict_art.get("name") or "").upper()
+                raw_v = str(meta.get("verdict") or "").strip().upper()
+                verdict_val = raw_v
                 reason = str(verdict_art.get("body") or "")
-            if "FAIL" in verdict_val:
+            if verdict_val == "FAIL":
                 # Wave 29.3: a Primary-direct graph whose verifier fails the same step twice is
                 # structurally under-planned — promote by spawning @coordinator with blocker state.
                 if _scope_is_primary_direct(scope) and _verifier_fail_count(conn, scope_id, target_step_id) >= 2:
@@ -3216,7 +3244,7 @@ def _on_step_completed_impl(ctx: Any, conn: Any, scope_id: str, step_id: int) ->
                     res.setdefault("baton_engine", True)
                     res.setdefault("owned_by_step_id", int(target_step_id))
                 return res
-            if "PASS" in verdict_val and status == "done":
+            if verdict_val == "PASS" and status == "done":
                 if _is_p3_pocket(scope) and not _scope_is_primary_direct(scope):
                     # Turn 3 of the pocket: an independent PASS on the builder's own tree is the
                     # whole close condition, so finalize without waking the coordinator.
@@ -3281,10 +3309,19 @@ def _on_step_completed_impl(ctx: Any, conn: Any, scope_id: str, step_id: int) ->
         ).fetchall()
         if pending_steps:
             all_st_rows = conn.execute(
-                "SELECT step_id, status FROM steps WHERE scope_id = ?",
+                "SELECT step_id, status, work_packet_json FROM steps WHERE scope_id = ?",
                 (scope_id,),
             ).fetchall()
-            st_by_id = {int(r["step_id"]): str(r["status"] or "").lower() for r in all_st_rows}
+            st_by_id: dict[int, str] = {}
+            for r in all_st_rows:
+                raw_st = str(r["status"] or "").lower()
+                if raw_st == "skipped":
+                    wp_r = _json_loads(r["work_packet_json"], {})
+                    if isinstance(wp_r, dict) and wp_r.get("cancelled"):
+                        raw_st = "cancelled"
+                elif raw_st == "canceled":
+                    raw_st = "cancelled"
+                st_by_id[int(r["step_id"])] = raw_st
             optimistic_nonfailed = {
                 k: (v if v in ("failed", "cancelled") else "done")
                 for k, v in st_by_id.items()
@@ -3303,6 +3340,17 @@ def _on_step_completed_impl(ctx: Any, conn: Any, scope_id: str, step_id: int) ->
                 if str(ps.get("status") or "").lower() == "waiting" and _has_open_escalation(ps):
                     continue
                 if str(ps.get("status") or "").lower() == "waiting" and not str(ps.get("child_session") or "").strip():
+                    continue
+                # Auto-skip unreachable on_fail recovery branches (FSM-15).
+                if (
+                    isinstance(ps_deps, dict)
+                    and set(ps_deps.keys()) == {"on_fail"}
+                    and dep_ids
+                    and all(st_by_id.get(d) in ("done", "skipped", "cancelled") for d in dep_ids)
+                    and not _deps_satisfied_compat(ps, st_by_id)
+                ):
+                    _update_step_packet(conn, scope_id, ps_id, {"reason": "on_fail_unreachable"})
+                    _mark_step_terminal(conn, scope_id, ps_id, "skipped")
                     continue
                 if failed_ids and (set(dep_ids) & failed_ids) and not _deps_satisfied_compat(ps, optimistic_nonfailed):
                     _update_step_packet(conn, scope_id, ps_id, {"upstream_failed": int(step_id)})

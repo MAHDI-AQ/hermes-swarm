@@ -171,13 +171,23 @@ def _fast_git_tracked_count(root: Path) -> int:
     if not (root / ".git").exists():
         return 0
     try:
-        proc = subprocess.run(
-            ["git", "-C", str(root), "ls-files"],
-            capture_output=True,
-            text=True,
-            timeout=1.5,
-            check=False,
-        )
+        import os as _os
+
+        _drop = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_PREFIX"}
+        _env = {str(k): str(v) for k, v in _os.environ.items() if str(k).upper() not in _drop}
+        _env["GIT_TERMINAL_PROMPT"] = "0"
+        kw: dict[str, Any] = {
+            "capture_output": True,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "timeout": 1.5,
+            "check": False,
+            "env": _env,
+        }
+        if _os.name == "nt":
+            kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = subprocess.run(["git", "-C", str(root), "ls-files"], **kw)
         if proc.returncode != 0:
             return 0
         # Count tracked files without reading every blob twice; LOC uses total_bytes // 40 proxy

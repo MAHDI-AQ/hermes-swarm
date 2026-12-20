@@ -194,9 +194,10 @@ def reshape_step_for_failure(
             wave_num=int(step.get("wave_num") or 1),
         )
         rewired: list[int] = []
+        ph_rw = ",".join("?" * len(_b.STEP_NON_TERMINAL))
         for other in conn.execute(
-            "SELECT step_id, depends_on_json FROM steps WHERE scope_id=? AND step_id!=? AND status IN ('pending', 'active', 'waiting')",
-            (scope_id, pid),
+            f"SELECT step_id, depends_on_json FROM steps WHERE scope_id=? AND step_id!=? AND status IN ({ph_rw})",
+            (scope_id, pid, *_b.STEP_NON_TERMINAL),
         ).fetchall():
             oid = int(other["step_id"])
             if oid in created_ids:

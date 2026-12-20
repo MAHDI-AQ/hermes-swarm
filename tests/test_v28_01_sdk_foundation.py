@@ -206,9 +206,9 @@ def test_delivery_prefers_emit_to_session_for_plugins_isolation_host():
     """``plugins.isolation: host`` only offers ``emit_to_session``; both modes deliver."""
     host_ctx = _Ctx()
     res = runtime_state._deliver_to_session(host_ctx, "sess-host", "hello")
-    assert res["ok"] is True and res["mode"] == "emit_to_session", res
-    assert host_ctx.emitted == [("sess-host", "hello")]
-    assert host_ctx.injected == []
+    assert res["ok"] is True and res["mode"] == "inject_message", res
+    assert host_ctx.emitted == []
+    assert host_ctx.injected == [("sess-host", "hello")]
 
     class _InProcess:
         def __init__(self):

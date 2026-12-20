@@ -606,7 +606,7 @@ def test_sec04_path_escape_corpus_is_confined(sec, tmp_path):
         created = False
     if created:
         reparse_ran = True
-        with pytest.raises(Exception):
+        with pytest.raises(ValueError):
             conf._resolve_confined_attachment_path(str(link), allowed, [root], allow_readonly_deps=False)
 
     # Directory junction / symlink inside the allowed root must not be followed either.
@@ -621,7 +621,7 @@ def test_sec04_path_escape_corpus_is_confined(sec, tmp_path):
             made = False
     if made:
         reparse_ran = True
-        with pytest.raises(Exception):
+        with pytest.raises(ValueError):
             conf._resolve_confined_attachment_path(
                 str(junction / "secret.txt"), allowed, [root], allow_readonly_deps=False
             )

@@ -46,14 +46,14 @@ EXPECTED_PROP_COUNTS = {
 # Actions honoured by handlers; a trim may never drop one.
 EXPECTED_ACTIONS = {
     "hive_memory": {
-        "query", "put", "verify", "retract", "list", "get", "read", "search",
+        "query", "put", "verify", "dispute", "retract", "list", "get", "read", "search",
         "set", "add", "store", "write", "delete", "remove",
     },
     "hive_artifact": {"publish", "list", "fetch", "get", "slice", "annotate"},
     "hive_task": {
         "dag", "claim", "split", "plan_steps", "cancel", "reparent",
         "skip", "requeue", "lease", "checkpoint", "adopt_winner",
-        "pause_step", "resume_step",
+        "pause_step", "resume_step", "request_helper",
     },
     "hive_review": {"open", "critique", "commit", "vote", "resolve", "status"},
     "hive_scope": {

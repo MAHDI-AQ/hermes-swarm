@@ -182,7 +182,7 @@ def test_legacy_host_armed_prompt_has_one_hop_tool_call_instruction(v25_env):
     assert "deferred" in prompt.lower()
     assert re.search(r"one\s+`tool_call`\s+hop", prompt, re.IGNORECASE)
     assert "tool_call(calls=" in prompt
-    assert "hive_spawn" in prompt
+    assert "hive_scope" in prompt
     # The instruction forbids tool_search; it never tells Primary to run it first.
     assert "tool_search" in prompt.lower()
     _assert_no_positive_tool_search_instruction(prompt)
@@ -269,7 +269,7 @@ def _context_text(out) -> str:
 
 def _assert_one_hop_instruction(text: str) -> None:
     assert "tool_call(calls=" in text, text
-    assert "hive_spawn" in text, text
+    assert "hive_scope" in text, text
     assert "tool_search" in text.lower(), text
     _assert_no_positive_tool_search_instruction(text)
 

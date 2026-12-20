@@ -91,12 +91,17 @@ def _is_git_worktree(root: Path) -> bool:
             return True
     except OSError:
         pass
+    git_env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_PREFIX", "GIT_ALTERNATE_OBJECT_DIRECTORIES")}
+    git_env["GIT_TERMINAL_PROMPT"] = "0"
+    cflags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0) or 0) if os.name == "nt" else 0
     try:
         proc = subprocess.run(
             ["git", "-C", str(root), "rev-parse", "--is-inside-work-tree"],
             capture_output=True,
             timeout=5,
             check=False,
+            env=git_env,
+            creationflags=cflags,
         )
         if proc.returncode == 0 and proc.stdout.decode("utf-8", errors="replace").strip().lower() == "true":
             return True
@@ -107,12 +112,17 @@ def _is_git_worktree(root: Path) -> bool:
 
 def _git_tracked(root: Path) -> set[str]:
     """Return repo-relative POSIX paths tracked by git, or empty on failure."""
+    git_env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_PREFIX", "GIT_ALTERNATE_OBJECT_DIRECTORIES")}
+    git_env["GIT_TERMINAL_PROMPT"] = "0"
+    cflags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0) or 0) if os.name == "nt" else 0
     try:
         proc = subprocess.run(
             ["git", "-C", str(root), "ls-files", "-z"],
             capture_output=True,
             timeout=5,
             check=False,
+            env=git_env,
+            creationflags=cflags,
         )
         if proc.returncode != 0 or not proc.stdout:
             return set()

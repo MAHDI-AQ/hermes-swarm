@@ -110,8 +110,9 @@ def test_compile_active_seat_capsule_honors_include_goal_trimming():
         allowed_paths=["a.py", "b.py", "c.py"],
         max_tokens=120,
     )
-    # Goal must be droppable under tight budget (previously ignored include_goal flag).
-    assert "Goal:" not in capsule or len(capsule) <= 120 * 4 + 80
+    # Goal must be dropped or capped strictly under tight budget (previously ignored include_goal flag).
+    assert len(capsule) <= 120 * 4 + 80, f"capsule exceeded budget: {len(capsule)}"
+    assert "G" * 180 not in capsule, "full untrimmed goal leaked into tight-budget capsule"
 
 
 # ── 3. Greenfield subfolder does not climb into parent git repo ───────────────

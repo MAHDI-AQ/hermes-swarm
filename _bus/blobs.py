@@ -186,16 +186,30 @@ def _write_cas_blob(raw_bytes: bytes, scope_or_root_id: str, *, mime: str, safe_
     vault.mkdir(parents=True, exist_ok=True)
     vault_res = vault.resolve()
     existing = blob_resolve(scope_or_root_id, sha256, db_path=db_path, owner_session=owner_session)
+    need_write = True
     if existing is not None:
         dest = existing
+        try:
+            if existing.stat().st_size == len(raw_bytes):
+                # Spot-verify SHA-256 on existing blobs to self-heal silent truncation/corruption.
+                if hashlib.sha256(existing.read_bytes()).hexdigest() == sha256:
+                    need_write = False
+        except OSError:
+            need_write = True
     else:
         dest = (vault_res / f"{sha256}{safe_ext}").resolve()
         if not dest.is_relative_to(vault_res):
             raise ValueError("invalid CAS target path")
+    if need_write:
         tmp = vault_res / f".tmp-{uuid.uuid4().hex}"
         try:
             with open(tmp, "wb") as fh:
                 fh.write(raw_bytes)
+                fh.flush()
+                try:
+                    os.fsync(fh.fileno())
+                except OSError:
+                    pass
             os.replace(tmp, dest)
         except Exception:
             try:
@@ -565,7 +579,10 @@ def _branch_merged(repo: str, branch: str, base: str) -> bool:
         return False
     for argv in tests:
         try:
-            proc = subprocess.run(argv, capture_output=True, timeout=_GIT_TIMEOUT_S, check=False)
+            git_env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_PREFIX", "GIT_ALTERNATE_OBJECT_DIRECTORIES")}
+            git_env["GIT_TERMINAL_PROMPT"] = "0"
+            cflags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0) or 0) if os.name == "nt" else 0
+            proc = subprocess.run(argv, capture_output=True, timeout=_GIT_TIMEOUT_S, check=False, env=git_env, creationflags=cflags)
         except Exception:
             continue
         if proc.returncode == 0:
@@ -724,6 +741,8 @@ def _prune_partition_blobs(part_db: Path, part_dir: Path, cutoff: float) -> int:
         for entry in entries:
             if _is_symlink_or_reparse(entry) or not entry.is_file():
                 continue
+            if entry.name.startswith(".tmp-"):
+                continue
             sha_head = entry.name.split(".", 1)[0].strip().lower()
             if sha_head in refs:
                 continue
@@ -738,16 +757,34 @@ def _prune_partition_blobs(part_db: Path, part_dir: Path, cutoff: float) -> int:
 
 
 def _vacuum_db(path: Path) -> bool:
-    """Compact a partition database we are not otherwise holding open."""
-    if not Path(path).is_file():
+    """Compact a partition database only when no thread holds a live pooled handle to it."""
+    p = Path(path)
+    if not p.is_file():
         return False
+    # Never close live pooled handles on other threads (CRASH-03).
+    pool_mod = _b._pool_map if hasattr(_b, "_pool_map") else None
+    key_fn = _b._pool_key if hasattr(_b, "_pool_key") else None
+    if callable(pool_mod) and callable(key_fn):
+        try:
+            tkey = key_fn(p)
+            active_tx = getattr(_b, "_TX_DEPTH", {})
+            if isinstance(active_tx, dict) and active_tx:
+                return False
+            conns = pool_mod()
+            if isinstance(conns, dict) and tkey in conns:
+                return False
+        except Exception:
+            pass
     try:
-        _b._close_pooled_everywhere(path)
-    except Exception:
-        pass
+        sz = p.stat().st_size
+        if shutil.disk_usage(p.parent).free < sz * 2:
+            return False
+    except OSError:
+        return False
     c: sqlite3.Connection | None = None
     try:
-        c = sqlite3.connect(str(path), timeout=5.0)
+        c = sqlite3.connect(str(p), timeout=5.0)
+        c.execute("PRAGMA busy_timeout=5000")
         freelist = int(c.execute("PRAGMA freelist_count").fetchone()[0] or 0)
         if freelist <= 0:
             return False
@@ -983,11 +1020,16 @@ def rematerialize_worktree(
         return {"ok": False, "rematerialized": False, "error": "no branch or base sha to restore from"}
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
+        git_env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_PREFIX", "GIT_ALTERNATE_OBJECT_DIRECTORIES")}
+        git_env["GIT_TERMINAL_PROMPT"] = "0"
+        cflags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0) or 0) if os.name == "nt" else 0
         proc = subprocess.run(
             ["git", "-C", project_root, "worktree", "add", str(path), ref],
             capture_output=True,
             timeout=_GIT_TIMEOUT_S,
             check=False,
+            env=git_env,
+            creationflags=cflags,
         )
     except Exception as exc:
         return {"ok": False, "rematerialized": False, "error": f"git worktree add failed: {exc}"}
@@ -1176,31 +1218,36 @@ def retention_pass(
             closed_old = [
                 str(r[0])
                 for r in conn.execute(
-                    "SELECT scope_id FROM scopes WHERE state='closed' AND closed_ts IS NOT NULL AND closed_ts < ?",
+                    "SELECT scope_id FROM scopes WHERE state IN ('closed', 'cancelled', 'canceled') AND closed_ts IS NOT NULL AND closed_ts < ?",
                     (cutoff,),
                 ).fetchall()
             ]
         except sqlite3.Error:
             closed_old = []
         if closed_old and time.monotonic() < deadline:
-            def _prune_tx() -> tuple[int, int]:
-                ph = ",".join("?" * len(closed_old))
-                ev_cur = conn.execute(
-                    f"DELETE FROM events WHERE scope_id IN ({ph}) AND ts < ?",
-                    (*closed_old, cutoff),
-                )
-                cl_cur = conn.execute(
-                    f"DELETE FROM claim_history WHERE scope_id IN ({ph}) AND ts < ?",
-                    (*closed_old, cutoff),
-                )
-                return int(ev_cur.rowcount or 0), int(cl_cur.rowcount or 0)
+            # Chunk IN(...) clauses <= 400 IDs to stay well below SQLITE_MAX_VARIABLE_NUMBER (LEAK-03).
+            for i in range(0, len(closed_old), 400):
+                if time.monotonic() >= deadline:
+                    break
+                batch = closed_old[i : i + 400]
+                def _prune_tx(b: list[str] = batch) -> tuple[int, int]:
+                    ph = ",".join("?" * len(b))
+                    ev_cur = conn.execute(
+                        f"DELETE FROM events WHERE scope_id IN ({ph}) AND ts < ?",
+                        (*b, cutoff),
+                    )
+                    cl_cur = conn.execute(
+                        f"DELETE FROM claim_history WHERE scope_id IN ({ph}) AND ts < ?",
+                        (*b, cutoff),
+                    )
+                    return int(ev_cur.rowcount or 0), int(cl_cur.rowcount or 0)
 
-            try:
-                ev_n, cl_n = _b._run_immediate(conn, _prune_tx)
-                events_pruned += ev_n
-                claims_pruned += cl_n
-            except sqlite3.Error:
-                pass
+                try:
+                    ev_n, cl_n = _b._run_immediate(conn, _prune_tx)
+                    events_pruned += ev_n
+                    claims_pruned += cl_n
+                except sqlite3.Error:
+                    break
 
     # 3. GC unreferenced CAS blobs under <bus_root>/blobs/<root_dir>/ older than cutoff (excluding open scopes)
     blobs_dir = base_dir / "blobs"

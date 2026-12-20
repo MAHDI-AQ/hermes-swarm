@@ -192,15 +192,35 @@ def _scrub_volatile(text: Any) -> str:
     return out
 
 
-def _read_shared_doc(path: Path, limit: int = 4000) -> str:
+def _read_shared_doc(path: Path, limit: int = 4000, *, allowed_root: Path | None = None) -> str:
     try:
-        if not path.is_file():
+        target = path
+        if allowed_root is not None:
+            real_root = allowed_root.resolve()
+            real_path = path.resolve()
+            if not real_path.is_relative_to(real_root):
+                return ""
+            target = real_path
+        if not target.is_file():
             return ""
-        raw = path.read_text(encoding="utf-8", errors="replace")
+        raw = target.read_text(encoding="utf-8-sig", errors="replace")
     except Exception:
         return ""
     text = raw.replace("\r\n", "\n").replace("\r", "\n").strip()
     return text[: max(0, int(limit))].rstrip()
+
+
+def _frame_untrusted_doc(text: str, label: str) -> str:
+    raw = str(text or "")
+    if not raw:
+        return ""
+    safe = re.sub(
+        r"</?\s*untrusted_repo_content\b[^>]*>",
+        lambda m: m.group(0).replace("<", "&lt;").replace(">", "&gt;"),
+        raw,
+        flags=re.IGNORECASE,
+    )
+    return f'<untrusted_repo_content source="{label}">\n{safe}\n</untrusted_repo_content>'
 
 
 def _project_shared_docs(project_root: str, limit: int = 4000) -> tuple[str, str]:
@@ -210,12 +230,12 @@ def _project_shared_docs(project_root: str, limit: int = 4000) -> tuple[str, str
     base = Path(root)
     pinned = ""
     for cand in (base / ".swarm" / "PINNED.md", base / "PINNED.md"):
-        pinned = _read_shared_doc(cand, limit)
+        pinned = _read_shared_doc(cand, limit, allowed_root=base)
         if pinned:
             break
     north = ""
     for cand in (base / ".swarm" / "brain" / "NORTH_STAR.md", base / "NORTH_STAR.md", base / "brain" / "NORTH_STAR.md"):
-        north = _read_shared_doc(cand, limit)
+        north = _read_shared_doc(cand, limit, allowed_root=base)
         if north:
             break
     return _scrub_volatile(pinned), _scrub_volatile(north)
@@ -235,9 +255,9 @@ def stratum1_block(
     if project_root and not pinned and not north_star:
         pinned, north_star = _project_shared_docs(project_root)
     if pinned:
-        lines.append("## PINNED — Project Constitution\n" + _scrub_volatile(pinned))
+        lines.append("## PINNED — Project Constitution\n" + _frame_untrusted_doc(_scrub_volatile(pinned), "PINNED.md"))
     if north_star:
-        lines.append("## NORTH_STAR — Shared Vision Anchor\n" + _scrub_volatile(north_star))
+        lines.append("## NORTH_STAR — Shared Vision Anchor\n" + _frame_untrusted_doc(_scrub_volatile(north_star), "NORTH_STAR.md"))
     if scope_vision:
         lines.append("## Shared Scope Vision\n" + _scrub_volatile(scope_vision))
     if include_workspace_pack and shared_pack:

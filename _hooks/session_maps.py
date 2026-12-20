@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import time
 import json
 import os
@@ -805,7 +806,7 @@ def _on_session_delete(
     deleted_ids: Any = None,
     **_: Mapping,
 ) -> None:
-    """``on_session_delete``: instant tombstone for single or bulk ``deleted_ids`` deletes."""
+    """``on_session_delete``: cancel live scopes/runners & tombstone RAM for single/bulk deletes."""
     try:
         ids: list[str] = []
         primary = str(session_id or "").strip()
@@ -816,16 +817,43 @@ def _on_session_delete(
                 s = str(item or "").strip()
                 if s and s not in ids:
                     ids.append(s)
-        if not ids:
+        conv = str(conversation_id or "").strip()
+        if not ids and not conv:
             return
+        # RACE-03: halt any active scopes/runners/timers owned by deleted session(s) before purging RAM.
+        try:
+            from . import lifecycle as _lc  # type: ignore[import-not-found]
+        except Exception:
+            _lc = None
+        try:
+            from . import activity as _act  # type: ignore[import-not-found]
+        except Exception:
+            _act = None
+        halt_fn = getattr(_lc, "halt_owner_scopes_on_user_stop", None) if _lc is not None else None
+        clear_act_fn = getattr(_act, "_clear_live_activity", None) if _act is not None else None
+        pop_coords_fn = getattr(_act, "_session_coords_pop", None) if _act is not None else None
         for sid in ids:
+            if callable(halt_fn):
+                with contextlib.suppress(Exception):
+                    halt_fn(sid, reason="session_deleted")
+            if callable(clear_act_fn):
+                with contextlib.suppress(Exception):
+                    clear_act_fn(sid, reason="session_deleted")
+            if callable(pop_coords_fn):
+                with contextlib.suppress(Exception):
+                    pop_coords_fn(sid)
+            with contextlib.suppress(Exception):
+                with _TIP_ALIAS_LOCK:
+                    _TIP_ALIAS_MAP.pop(sid, None)
             _clear_opt_in(sid)
             _clear_seen_steers(sid)
             _clear_rearm(sid)
             _clear_non_swarm_seen(sid)
             _nudged_turn_clear(sid)
             _turn_mut_clear(sid)
-            _forget_session_bindings(sid, conversation_id=conversation_id if sid == primary else "")
+            _forget_session_bindings(sid, conversation_id=conv if (sid == primary or not primary) else "")
+        if not ids and conv:
+            _forget_session_bindings("", conversation_id=conv)
     except Exception:
         return
 

@@ -54,6 +54,7 @@ from .worktrees_git import (
     _HANDBACK_SKIP_DIRS,
     _SECRET_INCLUDE_RE,
     _add_worktree_native,
+    _apply_worktreeinclude,
     _classify_handback_kind,
     _ensure_submodules,
     _git_error_is_lock_contention,
@@ -66,6 +67,7 @@ from .worktrees_git import (
     _remove_worktree_dir_force,
     _run_git,
     _safe_wt_slug,
+    _unborn_head,
     _worktree_dir_for_lane,
     _write_wt_sidecar,
 )
@@ -139,11 +141,8 @@ def _git_changed_rel_paths(wt_abs: str, base_sha: str = "") -> tuple[bool, list[
 def _hydrate_inspection_deps(proj: str, wt_abs: str) -> list[str]:
     """Hydrate an inspection worktree with the project's dependency caches (never secrets).
 
-    Mirrors the builder-worktree hydration (junction/symlink ``node_modules`` + ``.venv`` so a
-    judge's suite actually runs, plus a ``.worktreeinclude`` copy for test env files). Copying the
-    code instead of calling the builder provisioning is deliberate: builder worktrees own a
-    writable ``swarm/<scope>/<lane>`` branch, an inspection tree is detached and must never move
-    one. The secret filter is imported from the builder path so both stay identical.
+    Reuses ``_apply_worktreeinclude`` from the builder path so secret filtering, symlink
+    rejection, and test-env read-only protection stay identical (GIT-05).
     """
     hydrated: list[str] = []
     for dep_name in ("node_modules", ".venv"):
@@ -156,25 +155,23 @@ def _hydrate_inspection_deps(proj: str, wt_abs: str) -> list[str]:
         ):
             with contextlib.suppress(Exception):
                 if os.name == "nt":
-                    subprocess.run(["cmd", "/c", "mklink", "/J", dst_dep, src_dep], capture_output=True, check=False)
+                    mk = subprocess.run(
+                        ["cmd", "/c", "mklink", "/J", dst_dep, src_dep],
+                        capture_output=True,
+                        check=False,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                    if mk.returncode == 0 and os.path.exists(dst_dep):
+                        hydrated.append(dep_name)
                 else:
                     os.symlink(src_dep, dst_dep)
-                hydrated.append(dep_name)
-    inc_file = os.path.join(proj, ".worktreeinclude")
-    if os.path.isfile(inc_file):
-        with contextlib.suppress(Exception):
-            for raw_ln in open(inc_file, encoding="utf-8", errors="ignore"):
-                rel = raw_ln.strip()
-                if not rel or rel.startswith("#") or ".." in rel.replace("\\", "/").split("/"):
-                    continue
-                if _SECRET_INCLUDE_RE.search(rel) or _path_utils.has_ntfs_ads_or_trailing_junk(rel):
-                    continue
-                src_p = os.path.join(proj, rel)
-                dst_p = os.path.join(wt_abs, rel)
-                if os.path.isfile(src_p) and not os.path.exists(dst_p):
-                    os.makedirs(os.path.dirname(dst_p), exist_ok=True)
-                    shutil.copy2(src_p, dst_p)
-                    hydrated.append(rel)
+                    if os.path.exists(dst_dep):
+                        hydrated.append(dep_name)
+    with contextlib.suppress(Exception):
+        inc = _apply_worktreeinclude(proj, wt_abs)
+        if isinstance(inc, dict):
+            hydrated.extend(str(x) for x in (inc.get("copied") or ()))
+            hydrated.extend(str(x) for x in (inc.get("linked") or ()))
     return hydrated
 
 
@@ -1374,7 +1371,6 @@ def integrate_scope_worktrees(
                                     conflict_files=cfiles,
                                     resolution_summary=f"Conflict merging {br} onto {int_branch} (native git merge)",
                                 )
-                            merged.append({**item, "landed": False, "state": "conflict", "conflict_files": cfiles})
                             conflicts.append(
                                 {
                                     "queue_id": item.get("queue_id", 0),
@@ -1430,9 +1426,12 @@ def integrate_scope_worktrees(
                 # tree is green (all-or-nothing).
                 if not conflicts and not apply_error and not combined_failed and (landed_now or pending):
                     chk_int = _run_git(proj, ["rev-parse", "--verify", int_branch])
+                    is_unborn = False
+                    with contextlib.suppress(Exception):
+                        is_unborn = bool(_unborn_head(proj))
                     if chk_int.returncode != 0:
                         apply_error = "integrate branch missing"
-                    elif _is_ancestor(proj, int_branch):
+                    elif (not is_unborn) and _is_ancestor(proj, int_branch):
                         applied = True
                         apply_method = "already_up_to_date"
                     else:
@@ -1444,20 +1443,45 @@ def integrate_scope_worktrees(
                         # is the operator's uncommitted work, not a reason to reject the whole repo.
                         human_dirty = set(dirty_owner["human"]) | set(dirty_owner["unknown"])
                         human_edit_paths = sorted(human_dirty)
-                        diff_int = _run_git(proj, ["diff", "--name-only", "-z", f"HEAD...{int_branch}"], text=False)
+                        if is_unborn:
+                            diff_int = _run_git(proj, ["ls-tree", "-r", "--name-only", "-z", int_branch], text=False)
+                            tracked_head: set[str] = set()
+                        else:
+                            diff_int = _run_git(proj, ["diff", "--name-only", "-z", f"HEAD...{int_branch}"], text=False)
+                            ls_hd = _run_git(proj, ["ls-tree", "-r", "--name-only", "-z", "HEAD"], text=False)
+                            tracked_head = {
+                                p.replace("\\", "/").lstrip("./")
+                                for p in (ls_hd.stdout or b"").decode("utf-8", errors="replace").split("\x00")
+                                if p.strip()
+                            }
                         int_changed = {
                             p.replace("\\", "/").lstrip("./")
                             for p in (diff_int.stdout or b"").decode("utf-8", errors="replace").split("\x00")
                             if p.strip()
                         }
-                        overlapping = sorted(dirty_set & int_changed)
+                        # Case-insensitive overlap check on Windows + ignored-file clobber guard (GIT-09).
+                        if os.name == "nt":
+                            dirty_cmp = {p.lower(): p for p in dirty_set}
+                            overlapping_set = {p for p in int_changed if p.lower() in dirty_cmp}
+                            tracked_cmp = {p.lower() for p in tracked_head}
+                        else:
+                            overlapping_set = set(dirty_set & int_changed)
+                            tracked_cmp = tracked_head
+                        for rel_c in int_changed:
+                            rel_key = rel_c.lower() if os.name == "nt" else rel_c
+                            if (not is_unborn) and rel_key not in tracked_cmp and os.path.lexists(os.path.join(proj, rel_c)):
+                                overlapping_set.add(rel_c)
+                        overlapping = sorted(overlapping_set)
                         if overlapping:
                             # Only a true file-level overlap escalates: the same path has both the
-                            # human's uncommitted bytes and a swarm delta, so neither side can land
+                            # human's uncommitted/ignored bytes and a swarm delta, so neither side can land
                             # without losing the other.
                             apply_error = "dirty_project_root_conflict"
                             apply_conflict_files = overlapping
-                            human_overlap = [p for p in overlapping if p in human_dirty]
+                            human_overlap = [
+                                p for p in overlapping
+                                if (p in human_dirty or (os.name == "nt" and any(p.lower() == h.lower() for h in human_dirty)))
+                            ]
                             conflicts.append(
                                 {
                                     "queue_id": 0,
@@ -1466,10 +1490,26 @@ def integrate_scope_worktrees(
                                     "conflict_files": overlapping,
                                     "edited_by": _root_latch_mod().HUMAN_HOLDER,
                                     "human_overlap": human_overlap,
-                                    "error": "project_root has uncommitted changes overlapping integrated files",
+                                    "error": "project_root has uncommitted/ignored changes overlapping integrated files",
                                 }
                             )
                             _post_human_overlap_escalation(c, scope_id, proj, overlapping, int_branch)
+                        elif is_unborn:
+                            # Unborn HEAD integration (GIT-10): point HEAD's branch ref at int_branch
+                            # and update the index/working tree without losing untouched user files.
+                            sym = _run_git(proj, ["symbolic-ref", "--quiet", "HEAD"], timeout=10)
+                            head_ref = str(sym.stdout or "").strip()
+                            int_sha = str(chk_int.stdout or "").strip()
+                            if head_ref and int_sha:
+                                ur = _run_git(proj, ["update-ref", head_ref, int_sha], timeout=20)
+                                rt = _run_git(proj, ["read-tree", "-u", "-m", int_sha], timeout=60) if ur.returncode == 0 else ur
+                                if ur.returncode == 0 and rt.returncode == 0:
+                                    applied = True
+                                    apply_method = "unborn-init"
+                                else:
+                                    apply_error = (rt.stderr or rt.stdout or "unborn repo init failed").strip()[:300]
+                            else:
+                                apply_error = "unborn HEAD symbolic ref unavailable"
                         else:
                             ff = _run_git(proj, ["merge", "--ff-only", int_branch])
                             if ff.returncode == 0:

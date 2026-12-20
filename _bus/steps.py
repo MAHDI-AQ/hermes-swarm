@@ -1,11 +1,37 @@
 """Swarm bus submodule: steps."""
 from __future__ import annotations
 
-import json, os, sqlite3
+import json, logging, os, sqlite3
 from collections.abc import Mapping
 from typing import Any
 
 from ._ref import bus_ref as _b
+
+_log = logging.getLogger(__name__)
+
+
+def step_is_cancelled(step: Mapping[str, Any] | sqlite3.Row | None) -> bool:
+    """True when a step row represents an explicit cancellation (not a normal skip)."""
+    if step is None:
+        return False
+    st = str(step["status"] if "status" in step.keys() else "" if hasattr(step, "keys") else "").strip().lower() if hasattr(step, "keys") else str((step or {}).get("status") or "").strip().lower()
+    if st in ("cancelled", "canceled"):
+        return True
+    raw_pkt = step["work_packet_json"] if hasattr(step, "keys") and "work_packet_json" in step.keys() else (step.get("work_packet_json") if isinstance(step, Mapping) else None)
+    if raw_pkt:
+        pkt = _b._parse_meta(raw_pkt)
+        if isinstance(pkt, dict) and pkt.get("cancelled"):
+            return True
+    return False
+
+
+def _step_dep_status_map(rows: list[Any]) -> dict[int, str]:
+    """Build step_id -> dependency status map, distinguishing cancelled from normal skip."""
+    smap: dict[int, str] = {}
+    for r in rows:
+        sid_i = int(r["step_id"])
+        smap[sid_i] = "cancelled" if step_is_cancelled(r) else str(r["status"] or "")
+    return smap
 
 def _normalize_depends_on(depends_on: Any) -> Any:
     """Normalize depends_on into compact JSON-serializable int list or predicate dict."""
@@ -264,6 +290,17 @@ def _resume_step_tx(
         restore = "pending"
     if restore == "active" and not str(step.get("child_session") or "").strip():
         restore = "pending"
+    cs = str(step.get("child_session") or "").strip()
+    clear_retired_cs = False
+    if restore == "active" and cs:
+        m_chk = conn.execute(
+            "SELECT state FROM roster WHERE scope_id=? AND child_session=? LIMIT 1",
+            (scope_id, cs),
+        ).fetchone()
+        if m_chk is not None and str(m_chk["state"] or "").strip().lower() == _b.STATE_RETIRED:
+            restore = "pending"
+            clear_retired_cs = True
+            cs = ""
     ts = float(now if now is not None else _b._now())
     pkt = _b._parse_meta(step.get("work_packet_json"))
     if not isinstance(pkt, dict):
@@ -273,9 +310,16 @@ def _resume_step_tx(
     pkt["pause"] = record
     # ``ended_ts`` stays untouched: a resumed step that was active (or a retry) must not look
     # terminal, and a resumed pending step was never terminal in the first place.
-    set_sql = "UPDATE steps SET status=?, work_packet_json=?, ended_ts=NULL WHERE scope_id=? AND step_id=?"
-    conn.execute(set_sql, (restore, json.dumps(pkt, ensure_ascii=False), scope_id, sid_i))
-    cs = str(step.get("child_session") or "").strip()
+    if clear_retired_cs:
+        conn.execute(
+            "UPDATE steps SET status=?, work_packet_json=?, ended_ts=NULL, child_session=NULL, subagent_id=NULL WHERE scope_id=? AND step_id=?",
+            (restore, json.dumps(pkt, ensure_ascii=False), scope_id, sid_i),
+        )
+    else:
+        conn.execute(
+            "UPDATE steps SET status=?, work_packet_json=?, ended_ts=NULL WHERE scope_id=? AND step_id=?",
+            (restore, json.dumps(pkt, ensure_ascii=False), scope_id, sid_i),
+        )
     if cs and restore in ("active", "pending", "waiting"):
         # Re-arm the same persistent teammate instead of spawning a replacement: a pause is a
         # sequencing change, not a lost lane.
@@ -501,7 +545,7 @@ def step_siblings_in_race_group(conn: sqlite3.Connection, scope_id: str, race_gr
 
 def step_ready(conn: sqlite3.Connection, scope_id: str) -> list[dict[str, Any]]:
     rows = conn.execute("SELECT * FROM steps WHERE scope_id=? ORDER BY step_id ASC", (scope_id,)).fetchall()
-    smap = {int(r["step_id"]): str(r["status"]) for r in rows}
+    smap = _step_dep_status_map(rows)
     return [dict(r) for r in rows if r["status"] == "pending" and _deps_satisfied(r, smap)]
 
 def step_claim_cas(conn: sqlite3.Connection, scope_id: str, child_session: str, role_name: str = "",
@@ -512,7 +556,7 @@ def step_claim_cas(conn: sqlite3.Connection, scope_id: str, child_session: str, 
     wanted, target_step = (role_name or "").strip().lower(), int(step_id) if (step_id is not None and int(step_id) > 0) else 0
     def _op() -> dict[str, Any] | None:
         rows = conn.execute("SELECT * FROM steps WHERE scope_id=? ORDER BY step_id ASC", (scope_id,)).fetchall()
-        smap = {int(r["step_id"]): str(r["status"]) for r in rows}
+        smap = _step_dep_status_map(rows)
         ready = [r for r in rows if r["status"] == "pending" and _deps_satisfied(r, smap)]
         if not ready:
             return None
@@ -572,7 +616,7 @@ def step_reassign_warm(
             return {"ok": False, "error": f"member {m.get('role_name') or raw_ref!r} has no warm session"}
         lane_name = str(m.get("role_name") or clean_ref).strip()[:128]
         open_st = conn.execute(
-            "SELECT step_id, status FROM steps WHERE scope_id=? AND status IN ('pending', 'active', 'waiting')"
+            "SELECT step_id, status FROM steps WHERE scope_id=? AND status IN ('pending', 'active', 'waiting', 'paused')"
             " AND (child_session=? OR lower(trim(COALESCE(lane_key, '')))=lower(?) OR lower(trim(COALESCE(name, '')))=lower(?))"
             " ORDER BY step_id DESC LIMIT 1",
             (scope_id, cs, lane_name, lane_name),
@@ -764,6 +808,12 @@ def step_reactivate_blocked_for_member(conn: sqlite3.Connection, scope_id: str, 
     if not (scope_id and session_id):
         return 0
     def _op() -> int:
+        scope = _b.scope_get(conn, scope_id)
+        if scope is None or str(scope.get("state") or "").strip().lower() != "open" or scope.get("closed_ts"):
+            return 0
+        lp = _b._parse_meta(scope.get("loop_spec_json"))
+        if isinstance(lp, dict) and lp.get("user_stopped"):
+            return 0
         m = _b.member_row(conn, scope_id, session_id)
         ids = tuple(dict.fromkeys(x for x in (session_id, str(m["child_session"]) if m else "", str(m.get("tip_session_id") or "") if m else "") if x))
         if not ids:
@@ -778,7 +828,9 @@ def step_reactivate_blocked_for_member(conn: sqlite3.Connection, scope_id: str, 
             esc_raw = r["escalation_json"]
             if esc_raw:
                 esc = _b._parse_meta(esc_raw)
-                if esc.get("state") == "open" and str(esc.get("audience") or "").lower() != "human":
+                if esc.get("state") == "open" and str(esc.get("audience") or "").lower() == "human":
+                    continue
+                if esc.get("state") == "open":
                     esc.update({"state": "resolved", "resolved_by": "reactivated", "resolved_ts": now, "updated_ts": now})
                     esc_raw = json.dumps(esc, ensure_ascii=False)
             cur = conn.execute(
@@ -804,6 +856,15 @@ def step_submit(conn: sqlite3.Connection, scope_id: str, step_id: int, producer_
                 git_tree_sha: str = "", *, attempt_override: int | None = None, escalation_reason: str = "",
                 enforce_evidence_gate: bool = False) -> dict[str, Any]:
     def _op() -> dict[str, Any]:
+        scope_chk = _b.scope_get(conn, scope_id)
+        if scope_chk is None or str(scope_chk.get("state") or "").strip().lower() != "open" or scope_chk.get("closed_ts"):
+            return {
+                "ok": False,
+                "scope_id": scope_id,
+                "step_id": int(step_id),
+                "error_code": "scope_not_open",
+                "error": f"scope {scope_id!r} is closed or cancelled; cannot submit step #{step_id}",
+            }
         step = step_get(conn, scope_id, step_id)
         if step is None:
             raise ValueError(f"no step {step_id} in scope {scope_id!r}")
@@ -996,12 +1057,24 @@ def step_retry_or_freeze(conn: sqlite3.Connection, scope_id: str, step_id: int, 
     if scope is None:
         raise ValueError(f"no such scope {scope_id!r}")
     def _op() -> dict[str, Any]:
+        scope_chk = _b.scope_get(conn, scope_id)
+        if scope_chk is None or str(scope_chk.get("state") or "").strip().lower() != "open" or scope_chk.get("closed_ts"):
+            return {
+                "ok": False,
+                "scope_id": scope_id,
+                "step_id": int(step_id),
+                "error_code": "scope_not_open",
+                "error": f"scope {scope_id!r} is closed or cancelled; cannot submit step #{step_id}",
+            }
         step = step_get(conn, scope_id, step_id)
         if step is None:
             raise ValueError(f"no step {step_id} in scope {scope_id!r}")
         attempt, max_att = int(step["attempt"] or 1), int(step["max_attempts"] or 2)
-        if str(step.get("status") or "") in ("blocked", "waiting"):
-            return {"ok": True, "action": "hold", "scope_id": scope_id, "step_id": int(step_id), "attempt": attempt, "max_attempts": max_att, "status": str(step.get("status") or "waiting"), "reason": reason}
+        st_cur = str(step.get("status") or "").strip().lower()
+        if st_cur in ("blocked", "waiting", "paused", "skipped", "cancelled", "canceled"):
+            return {"ok": True, "action": "hold", "scope_id": scope_id, "step_id": int(step_id), "attempt": attempt, "max_attempts": max_att, "status": st_cur or "waiting", "reason": reason}
+        if str(scope.get("state") or "").strip().lower() != "open" or scope.get("closed_ts"):
+            return {"ok": True, "action": "hold", "scope_id": scope_id, "step_id": int(step_id), "attempt": attempt, "max_attempts": max_att, "status": st_cur, "reason": "scope_not_open"}
         if attempt < max_att:
             nxt = attempt + 1
             pkt = _b._parse_meta(step["work_packet_json"])

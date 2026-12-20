@@ -335,16 +335,26 @@ def is_symlink_or_reparse(p: str | os.PathLike[str]) -> bool:
     return False
 
 
+def _strip_win_verbatim_prefix(raw: str) -> str:
+    """Strip Windows verbatim path prefixes (``\\\\?\\`` / ``\\\\?\\UNC\\``) before prefix matching."""
+    if raw.startswith("\\\\?\\UNC\\") or raw.startswith("//?/UNC/"):
+        return "\\\\" + raw[8:]
+    if raw.startswith("\\\\?\\") or raw.startswith("//?/"):
+        return raw[4:]
+    return raw
+
+
 def _is_dangerous_symlink_target(resolved: Path) -> bool:
     """Reject exempted dep junctions that point to system directories or HERMES_HOME internals."""
     try:
-        norm = fold_path_case(str(resolved).replace("\\", "/").rstrip("/")) + "/"
+        stripped = _strip_win_verbatim_prefix(str(resolved))
+        norm = fold_path_case(stripped.replace("\\", "/").rstrip("/")) + "/"
         if any(norm.startswith(sp) for sp in _POSIX_SYSTEM_PREFIXES):
             return True
         if any(norm.startswith(wp) for wp in _WIN_SYSTEM_PREFIXES):
             return True
         hh = hermes_home()
-        if is_within_root(resolved, hh, resolve_symlinks=True):
+        if is_within_root(Path(stripped), hh, resolve_symlinks=True):
             return True
     except Exception:
         return True

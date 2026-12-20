@@ -13,13 +13,25 @@ import stat
 import subprocess
 import threading
 import time
+import weakref
 from pathlib import Path
 from typing import Any
 
 from .state import _bus, _json_loads, _path_utils, logger
 
 
-_SECRET_INCLUDE_RE = re.compile(r"(?:^|[\\/])(?:\.env(?:\.|$)|\.git(?:[\\/]|$)|.*(?:secret|credential|private_key).*|\S+\.(?:pem|key|pfx|p12)$)", re.IGNORECASE)
+_SECRET_INCLUDE_RE = re.compile(
+    r"(?:^|[\\/])(?:"
+    r"\.env(?:\.|$)"
+    r"|\.git(?:[\\/]|$)"
+    r"|id_(?:rsa|ed25519|ecdsa|dsa)(?:\.|$)"
+    r"|\.(?:npmrc|netrc|pypirc)$"
+    r"|[^\\/]*\.(?:pem|key|pfx|p12)$"
+    r"|[^\\/]*\.(?:db|sqlite|sqlite3)(?:-(?:wal|shm|journal))?$"
+    r"|.*(?:secret|credential|private_key).*"
+    r")",
+    re.IGNORECASE,
+)
 
 
 def _safe_wt_slug(val: str, fallback: str = "lane") -> str:
@@ -30,7 +42,7 @@ def _safe_wt_slug(val: str, fallback: str = "lane") -> str:
 _GIT_LOCKS_GUARD = threading.Lock()
 
 
-_GIT_REPO_RLOCKS: dict[str, threading.RLock] = {}
+_GIT_REPO_RLOCKS: weakref.WeakValueDictionary[str, threading.RLock] = weakref.WeakValueDictionary()
 
 
 _GIT_LOCK_DEPTH = threading.local()
@@ -219,19 +231,24 @@ def _run_git(
     input_data: str | bytes | None = None,
     text: bool = True,
 ) -> subprocess.CompletedProcess[Any]:
-    cmd: list[str] = ["git"]
+    cmd: list[str] = ["git", "-c", "core.quotepath=false"]
     if os.name == "nt":
         cmd.extend(["-c", "core.longpaths=true"])
     cmd.extend(["-C", str(cwd), *args])
-    return subprocess.run(
-        cmd,
-        input=input_data,
-        capture_output=True,
-        text=text,
-        timeout=timeout,
-        check=False,
-        env=_git_exec_env(),
-    )
+    kw: dict[str, Any] = {
+        "input": input_data,
+        "capture_output": True,
+        "text": text,
+        "timeout": timeout,
+        "check": False,
+        "env": _git_exec_env(),
+    }
+    if text:
+        kw["encoding"] = "utf-8"
+        kw["errors"] = "replace"
+    if os.name == "nt":
+        kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return subprocess.run(cmd, **kw)
 
 
 def _git_identity_fallback_args(cwd: str | os.PathLike[str]) -> list[str]:
@@ -437,12 +454,21 @@ def _unlink_worktree_junctions(wt_dir: str | os.PathLike[str]) -> list[str]:
         _try_detach(root / dep_name)
 
     top_dirs: list[Path] = []
-    # Walk up to depth 4 (followlinks=False) for nested monorepo junctions (e.g. apps/web/node_modules),
+    # Walk up to depth 16 (followlinks=False) for nested monorepo junctions (e.g. apps/web/node_modules),
     # pruning .git and every detached symlink/reparse point so targets are NEVER traversed or deleted.
     root_depth = len(root.parts)
+    visited_dirs: set[tuple[int, int]] = set()
     with contextlib.suppress(OSError):
         for cur_root, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
             cur_p = Path(cur_root)
+            with contextlib.suppress(OSError):
+                st = os.lstat(cur_root)
+                sig = (int(st.st_dev), int(st.st_ino))
+                if sig != (0, 0):
+                    if sig in visited_dirs:
+                        dirnames[:] = []
+                        continue
+                    visited_dirs.add(sig)
             depth = len(cur_p.parts) - root_depth
             keep_dirs: list[str] = []
             for dname in dirnames:
@@ -452,7 +478,7 @@ def _unlink_worktree_junctions(wt_dir: str | os.PathLike[str]) -> list[str]:
                 if _path_utils.is_symlink_or_reparse(cand):
                     _try_detach(cand)
                     continue  # never descend into a junction/symlink
-                if depth < 4:
+                if depth < 16:
                     keep_dirs.append(dname)
             dirnames[:] = keep_dirs
             for fname in filenames:
@@ -559,16 +585,31 @@ def _run_git_env(
     *,
     extra_env: dict[str, str] | None = None,
     timeout: int = 20,
+    input_data: str | bytes | None = None,
+    text: bool = True,
 ) -> subprocess.CompletedProcess[Any]:
     """``_run_git`` with an explicit environment overlay (a private index file, for example)."""
-    cmd: list[str] = ["git"]
+    cmd: list[str] = ["git", "-c", "core.quotepath=false"]
     if os.name == "nt":
         cmd.extend(["-c", "core.longpaths=true"])
     cmd.extend(["-C", str(cwd), *args])
     env = _git_exec_env()
     if extra_env:
         env.update({str(k): str(v) for k, v in extra_env.items()})
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False, env=env)
+    kw: dict[str, Any] = {
+        "input": input_data,
+        "capture_output": True,
+        "text": text,
+        "timeout": timeout,
+        "check": False,
+        "env": env,
+    }
+    if text:
+        kw["encoding"] = "utf-8"
+        kw["errors"] = "replace"
+    if os.name == "nt":
+        kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return subprocess.run(cmd, **kw)
 
 
 def _unborn_head(repo: str | os.PathLike[str]) -> bool:
@@ -597,6 +638,21 @@ def _unborn_baseline_commit(repo: str) -> dict[str, Any]:
         add = _run_git_env(repo, ["add", "-A"], extra_env=env, timeout=180)
         if add.returncode != 0:
             return {"ok": False, "error": (add.stderr or add.stdout or "git add failed").strip()[:300]}
+        # Strip secrets/credentials from the private index before minting the unborn baseline commit (GIT-02).
+        ls = _run_git_env(repo, ["ls-files", "-z"], extra_env=env, timeout=60, text=False)
+        if ls.returncode == 0 and ls.stdout:
+            tracked = [p.decode("utf-8", errors="replace") for p in ls.stdout.split(b"\x00") if p]
+            secret_paths = [p for p in tracked if _SECRET_INCLUDE_RE.search(p)]
+            if secret_paths:
+                rm_payload = ("\x00".join(secret_paths) + "\x00").encode("utf-8")
+                _run_git_env(
+                    repo,
+                    ["rm", "--cached", "--ignore-unmatch", "--pathspec-from-file=-", "--pathspec-file-nul"],
+                    extra_env=env,
+                    input_data=rm_payload,
+                    text=False,
+                    timeout=60,
+                )
         tree = _run_git_env(repo, ["write-tree"], extra_env=env, timeout=60)
         tree_sha = str(tree.stdout or "").strip()
         if tree.returncode != 0 or not tree_sha:
@@ -766,8 +822,20 @@ def _apply_worktreeinclude(project_root: str, wt_dir: str) -> dict[str, Any]:
                 continue
             src = os.path.join(project_root, rel)
             dst = os.path.join(wt_dir, rel)
+            if _path_utils.is_symlink_or_reparse(src) or _path_utils.has_reparse_or_symlink_ancestor(src):
+                out["refused"].append(rel)
+                continue
+            try:
+                root_real = os.path.realpath(project_root)
+                src_real = os.path.realpath(src)
+                if os.path.commonpath([os.path.normcase(src_real), os.path.normcase(root_real)]) != os.path.normcase(root_real):
+                    out["refused"].append(rel)
+                    continue
+            except (OSError, ValueError):
+                out["refused"].append(rel)
+                continue
             if os.path.isdir(src):
-                if not os.path.exists(dst) and not _path_utils.has_reparse_or_symlink_ancestor(src) and _link_dir(src, dst):
+                if not os.path.exists(dst) and _link_dir(src, dst):
                     out["linked"].append(rel)
                 continue
             if not os.path.isfile(src) or os.path.exists(dst):
@@ -905,6 +973,8 @@ def _copy_pre_dirty_edits(project_root: str, wt_dir: str, *, base_sha: str = "",
     if add.returncode != 0:
         out["error"] = (add.stderr or add.stdout or b"git add failed").decode("utf-8", errors="replace")[:200]
         return out
+    reset_to = str(base_sha or "").strip() or "HEAD"
+    fingerprints = {k: v for k, v in ((rel, _file_sha256(os.path.join(wt_dir, rel))) for rel in copied) if v}
     id_args = _git_identity_fallback_args(wt_dir)
     commit = _run_git(
         wt_dir,
@@ -912,14 +982,18 @@ def _copy_pre_dirty_edits(project_root: str, wt_dir: str, *, base_sha: str = "",
     )
     if commit.returncode != 0:
         out["error"] = (commit.stderr or commit.stdout or "git commit failed").strip()[:200]
+        # Never leave human edits staged in the worker index after a blocked hook (GIT-04).
+        with contextlib.suppress(Exception):
+            _run_git(wt_dir, ["reset", "--mixed", reset_to], timeout=60)
+        out["fingerprints"] = fingerprints
+        _write_pre_dirty_sidecar(wt_dir, fingerprints, "")
         return out
     sha = _run_git(wt_dir, ["rev-parse", "HEAD"])
     baseline = str(sha.stdout or "").strip()
     out["baseline_commit"] = baseline
-    fingerprints = {rel: _file_sha256(os.path.join(wt_dir, rel)) for rel in copied}
-    out["fingerprints"] = {k: v for k, v in fingerprints.items() if v}
-    reset_to = str(base_sha or "").strip() or "HEAD~1"
-    reset = _run_git(wt_dir, ["reset", "--mixed", reset_to], timeout=60)
+    out["fingerprints"] = fingerprints
+    reset_target = str(base_sha or "").strip() or "HEAD~1"
+    reset = _run_git(wt_dir, ["reset", "--mixed", reset_target], timeout=60)
     if reset.returncode != 0:
         out["error"] = (reset.stderr or reset.stdout or "git reset failed").strip()[:200]
         return out
@@ -1662,8 +1736,9 @@ def _reap_stale_index_lock(
 ) -> dict[str, Any]:
     """Delete ``.git/index.lock`` only when it is old enough to belong to a dead git process.
 
-    Returns ``{reaped, path, age_s, reason}``; never raises. ``force=True`` skips the age
-    check and is only used after git itself reported that the lock exists.
+    Returns ``{reaped, path, age_s, reason}``; never raises. Even when ``force=True``, a fresh
+    lock younger than *min_age_s* is NEVER deleted (protects concurrent IDE/user git commands,
+    GIT-03).
     """
     git_dir = _git_dir_for(repo_root)
     if git_dir is None:
@@ -1675,7 +1750,8 @@ def _reap_stale_index_lock(
         age = max(0.0, time.time() - float(lock_path.stat().st_mtime))
     except OSError as exc:
         return {"reaped": False, "path": str(lock_path), "reason": "stat_failed", "error": str(exc)[:200]}
-    if not force and age < max(0.0, float(min_age_s)):
+    effective_min_age = max(0.0, float(min_age_s if min_age_s is not None else _INDEX_LOCK_STALE_S))
+    if age < effective_min_age:
         return {"reaped": False, "path": str(lock_path), "age_s": round(age, 3), "reason": "fresh_lock"}
     try:
         os.unlink(str(lock_path))
@@ -1791,10 +1867,26 @@ def _rmtree_clear_readonly(wt_dir: str) -> None:
         shutil.rmtree(wt_dir, onerror=lambda fn, p, _ei: _on_exc(fn, p, OSError()))
 
 
-def _remove_worktree_dir_force(wt_dir: str) -> None:
-    _unlink_worktree_junctions(wt_dir)
-    with contextlib.suppress(OSError):
-        _rmtree_clear_readonly(wt_dir)
+def _remove_worktree_dir_force(wt_dir: str, *, retries: int = 4) -> bool:
+    """Remove *wt_dir* with bounded exponential backoff for transient AV/Defender locks (GIT-12)."""
+    delays = (0.1, 0.25, 0.5, 1.0)
+    attempts = max(1, int(retries))
+    for i in range(attempts):
+        if not os.path.isdir(wt_dir):
+            return True
+        _unlink_worktree_junctions(wt_dir)
+        try:
+            _rmtree_clear_readonly(wt_dir)
+        except OSError:
+            if i + 1 < attempts:
+                time.sleep(delays[min(i, len(delays) - 1)])
+                continue
+            return False
+        if not os.path.isdir(wt_dir):
+            return True
+        if i + 1 < attempts:
+            time.sleep(delays[min(i, len(delays) - 1)])
+    return not os.path.isdir(wt_dir)
 
 
 def _add_worktree_native(project_root: str, wt_dir: str, *args: str) -> subprocess.CompletedProcess[Any]:
@@ -1840,14 +1932,15 @@ def _remove_single_worktree(project_root: str, wt_dir: str, branch_name: str = "
                 if reap.get("reaped"):
                     rm = _run_git(project_root, ["worktree", "remove", "--force", wt_dir])
             _unlink_worktree_junctions(wt_dir)
-            with contextlib.suppress(OSError):
-                _rmtree_clear_readonly(wt_dir)
-            prune = _run_git(project_root, ["worktree", "prune"])
-            result["pruned"] = prune.returncode == 0
             if os.path.isdir(wt_dir):
-                # Last resort: a locked/corrupt worktree dir must not wedge cleanup forever.
+                # Retry bounded backoff for transient AV/Defender WinError-32 locks before pruning (GIT-12).
                 _remove_worktree_dir_force(wt_dir)
                 result["fallback_rmtree"] = True
+            if not os.path.isdir(wt_dir):
+                prune = _run_git(project_root, ["worktree", "prune"])
+                result["pruned"] = prune.returncode == 0
+            else:
+                result["pruned"] = False
             result["removed"] = not os.path.isdir(wt_dir)
             sidecar = f"{os.path.abspath(wt_dir)}.meta.json"
             if os.path.isfile(sidecar):

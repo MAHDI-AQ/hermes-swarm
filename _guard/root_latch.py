@@ -86,9 +86,12 @@ def _run_git(root: str, args: list[str], *, timeout: float = 8.0) -> subprocess.
             [*_git_prefix(), "-C", str(root), *args],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             check=False,
             env=_git_env(),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
         )
     except Exception:
         return None

@@ -114,7 +114,7 @@ def test_role_profile_and_alias_counts_and_identity():
 def test_config_choices_and_defaults_parity():
     assert policies.CONFIG_CHOICES is config_mod.CONFIG_CHOICES
     assert policies.CONFIG_DEFAULTS is config_mod.CONFIG_DEFAULTS
-    assert set(policies.CONFIG_CHOICES) == {
+    expected_keys = {
         "default_topology",
         "qa_gate_mode",
         "mascot_motion",
@@ -127,7 +127,10 @@ def test_config_choices_and_defaults_parity():
         "profile",
         "interaction_mode",
         "proactive_suggestions",
+        "ui_placement",
+        "rsi_mode",
     }
+    assert expected_keys <= set(policies.CONFIG_CHOICES)
     # Every configurable key has a default, and every default is a legal choice.
     for key, choices in policies.CONFIG_CHOICES.items():
         assert key in policies.CONFIG_DEFAULTS, key

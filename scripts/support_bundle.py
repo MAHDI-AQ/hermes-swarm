@@ -15,7 +15,7 @@ The bundle contains, and nothing else:
   bodies, no goal text, no member names;
 * ``doctor.txt`` — ``hermes plugins doctor hermes-swarm --ci`` when the CLI exists;
 * ``logs/gateway-tail.log`` — the last ``--log-lines`` lines of the host gateway log;
-* ``verify.txt`` — only with ``--verify`` (runs ``install.py --verify``);
+* ``verify.txt`` — only with ``--verify`` (runs ``dev-link.py --verify``);
 * ``README.txt`` — what was collected and what was deliberately left out.
 
 Every text member passes through :func:`redact`: the home path, the user name,
@@ -162,7 +162,7 @@ def _meta(home: Path) -> dict:
         "plugin": ID,
         "hermes_home": "$HERMES_HOME",
         "installed_version": _read_yaml_version(plugin_dir / "plugin.yaml"),
-        "checkout_version": _read_yaml_version(REPO_ROOT / "packages" / "plugin" / "plugin.yaml"),
+        "checkout_version": _read_yaml_version(REPO_ROOT / "plugin.yaml"),
         "desktop_installed": desktop_dir.is_dir(),
         "plugin_installed": plugin_dir.is_dir(),
         "installed_skills": skills,
@@ -186,7 +186,7 @@ def _health(home: Path) -> dict:
         return out
     conn = None
     try:
-        uri = f"file:{db.as_posix()}?mode=ro"
+        uri = f"{db.resolve().as_uri()}?mode=ro"
         conn = sqlite3.connect(uri, uri=True, timeout=5)
         conn.execute("PRAGMA busy_timeout=3000")
         integrity = conn.execute("PRAGMA integrity_check").fetchone()
@@ -265,9 +265,11 @@ def _tail(path: Path, lines: int) -> str:
 
 
 def _verify(home: Path) -> str:
-    script = REPO_ROOT / "scripts" / "install.py"
+    script = REPO_ROOT / "scripts" / "dev-link.py"
     if _prereq.missing_requirements():
         return "verify: skipped (PyYAML missing)\n"
+    if not script.is_file():
+        return "verify: skipped (scripts/dev-link.py missing)\n"
     try:
         proc = subprocess.run(
             [sys.executable, str(script), "--verify", "--hermes-home", str(home)],
@@ -329,7 +331,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", default="", help="Output zip path (default: ./hermes-swarm-support-<utc>.zip)")
     parser.add_argument("--log-lines", type=int, default=200, help="Gateway log lines to include (default 200)")
     parser.add_argument("--no-doctor", action="store_true", help="Skip `hermes plugins doctor`")
-    parser.add_argument("--verify", action="store_true", help="Also run install.py --verify (slower)")
+    parser.add_argument("--verify", action="store_true", help="Also run dev-link.py --verify (slower)")
     args = parser.parse_args(argv)
 
     home = resolve_home(args.hermes_home)

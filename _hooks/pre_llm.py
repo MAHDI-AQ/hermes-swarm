@@ -734,8 +734,18 @@ def _on_pre_llm_call(
                     if eff_sc:
                         _mark_final_notice_delivered(session_id, eff_sc, notice_details[1])
 
+            u_msg_low = _extract_message_text(user_msg, 256).strip().lower() if "user_message" in kwargs else ""
+            explicit_resume_swarm = bool(
+                re.match(r"^(?:resume|continue)\s+(?:the\s+)?swarm\b", u_msg_low)
+            )
             session_armed_for_replay = bool(
-                (was_armed_before_hook or explicit_opt_in or _rs._is_opted_in_ram(session_id) or _rs._is_user_armed(session_id))
+                (
+                    was_armed_before_hook
+                    or explicit_opt_in
+                    or explicit_resume_swarm
+                    or _rs._is_opted_in_ram(session_id)
+                    or _rs._is_user_armed(session_id)
+                )
                 and not _rs._is_opted_out(session_id)
             )
             if not is_subagent and session_armed_for_replay:
@@ -1269,6 +1279,19 @@ def _on_post_compaction(
                 _rs._tip_alias_set(session_id, _rs._tip_alias_get(old_session_id) or old_session_id)
                 if _rs._is_opted_in_ram(old_session_id):
                     _rs.mark_swarm_opt_in(session_id, slash_or_skill=_rs._is_slash_or_skill_opted_in(old_session_id), user_armed=True)
+                # RACE-10: preserve RAM opt_out, _TURN_STATUS_ONLY, _REARM, and _CONVERSATION_ROOMS on rotation.
+                if _rs._is_opted_out_ram(old_session_id):
+                    _rs.mark_swarm_opt_out(session_id, persist=False)
+                if _rs._is_turn_status_only(old_session_id):
+                    _rs._mark_turn_status_only(session_id, True)
+                with _rs._REARM_LOCK:
+                    old_rearm = _rs._REARM.get(old_session_id)
+                    if old_rearm and session_id not in _rs._REARM:
+                        _rs._REARM[session_id] = old_rearm
+                with contextlib.suppress(Exception):
+                    old_room = _rs._room_key_for_session(old_session_id)
+                    if old_room and old_room != old_session_id:
+                        _rs._bind_conversation_room(session_id, old_room)
                 with _rs._OPT_IN_LOCK:
                     if old_session_id in _rs._STICKY_PROMPT_MODE and session_id not in _rs._STICKY_PROMPT_MODE:
                         _rs._STICKY_PROMPT_MODE[session_id] = _rs._STICKY_PROMPT_MODE[old_session_id]
@@ -1276,6 +1299,7 @@ def _on_post_compaction(
                         while len(_rs._STICKY_PROMPT_MODE) > _rs._TELEMETRY_CAP:
                             _rs._STICKY_PROMPT_MODE.popitem(last=False)
 
+            handover_written: set[str] = set()
             for sid in dict.fromkeys(targets):
                 scope_id = _rs._resolve_scope_for_session(conn, sid, prefer_owned=True)
                 if not scope_id:
@@ -1320,7 +1344,15 @@ def _on_post_compaction(
                             )
                         except Exception:
                             pass
-                if str(scope.get("state") or "") == "closed":
+                scope_state = str(scope.get("state") or "").strip().lower()
+                closed_by = str(scope.get("closed_by") or "").strip().lower()
+                # RACE-02: never re-arm closed/closing/cancelled/suspended/user-stopped scopes.
+                if (
+                    scope_state in ("closed", "closing", "cancelled", "canceled", "suspended")
+                    or scope.get("closed_ts")
+                    or closed_by in ("user_stop", "user_cancel", "cancelled", "canceled")
+                    or _rs.is_scope_suspended(scope)
+                ):
                     continue
                 if not _rs._is_explicit_swarm_scope(conn, scope):
                     continue
@@ -1344,7 +1376,12 @@ def _on_post_compaction(
                 if goal:
                     parts.append(f"goal: {goal}")
 
-                worker_bits = _compaction_worker_rearm_lines(conn, scope_id, sid, member, scope, bus_m)
+                # RACE-02: never send worker edit/hive_submit instructions to the Vision-Only Primary.
+                worker_bits = (
+                    _compaction_worker_rearm_lines(conn, scope_id, sid, member, scope, bus_m)
+                    if member is not None
+                    else []
+                )
                 if worker_bits:
                     # Placed before plan/claims so a long plan can never truncate the exact
                     # paths and acceptance command the worker needs after compaction.
@@ -1383,22 +1420,24 @@ def _on_post_compaction(
 
                 digest = f"{_rs.DATA_PREFIX} Context summary after compaction: " + " · ".join(parts)
                 _rearm_put(sid, _rs._flat(digest, _rs.REARM_MAX_CHARS))
-                with contextlib.suppress(Exception):
-                    _shift_comp = _brain_focus_module("shift_ritual")
-                    if _shift_comp is not None:
-                        _proj_comp = _shift_comp.resolve_project_root(conn, scope_id, scope)
-                        if _proj_comp:
-                            _shift_comp.write_handover_entry(
-                                project_root=_proj_comp,
-                                event="post_compaction",
-                                scope_id=scope_id,
-                                summary=str(digest)[:1200],
-                                state=(
-                                    f"session={sid} kind={kind or ''} reason={reason or ''} "
-                                    f"messages_removed={messages_removed or 0}"
-                                ),
-                                next_priority="Continue the active lane from the post-compaction digest.",
-                            )
+                if scope_id not in handover_written:
+                    with contextlib.suppress(Exception):
+                        _shift_comp = _brain_focus_module("shift_ritual")
+                        if _shift_comp is not None:
+                            _proj_comp = _shift_comp.resolve_project_root(conn, scope_id, scope)
+                            if _proj_comp:
+                                _shift_comp.write_handover_entry(
+                                    project_root=_proj_comp,
+                                    event="post_compaction",
+                                    scope_id=scope_id,
+                                    summary=str(digest)[:1200],
+                                    state=(
+                                        f"session={sid} kind={kind or ''} reason={reason or ''} "
+                                        f"messages_removed={messages_removed or 0}"
+                                    ),
+                                    next_priority="Continue the active lane from the post-compaction digest.",
+                                )
+                                handover_written.add(scope_id)
         finally:
             _rs._close_conn(conn, force_close=must_close)
     except Exception as exc:

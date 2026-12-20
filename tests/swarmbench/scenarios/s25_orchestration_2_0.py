@@ -13,7 +13,6 @@ profiles = load("_bus.profiles")
 shared_context = load("_runner.shared_context")
 work_packet_mod = load("_runner.work_packet")
 chore_crew = load("_runner.chore_crew")
-bounty = load("_protocols.bounty_board")
 outer_loop = load("_runner.outer_loop")
 event_hub = load("event_hub")
 board_state = load("board_state")
@@ -247,73 +246,6 @@ def run(room, case: Case) -> None:
         as_json({"section_chars": len(section), "heading": shared_context.PACK_HEADING})[:400],
     )
 
-    # ── Open Bounty Board: first proof cancels siblings instantly ────────────
-    opened = bounty.open_bounty(
-        room.conn,
-        room.scope_id,
-        "find auth token verifier",
-        strategies=["direct_scan", "symbol_search", "dependency_trace"],
-        created_by=room.owner,
-    )
-    bounty_steps = opened.get("steps") or []
-    case.check(
-        "open_bounty_opens_race",
-        bool(opened.get("ok"))
-        and 2 <= int(opened.get("racer_count") or 0) <= 4
-        and str(opened.get("race_group") or "").startswith("bounty:")
-        and len(bounty_steps) == 3
-        and len({s.get("strategy") for s in bounty_steps}) == 3
-        and all(
-            str((next((r for r in room.step_rows() if int(r.get("step_id") or 0) == int(s.get("step_id") or 0)), {}) or {}).get("race_group") or "")
-            == opened.get("race_group")
-            for s in bounty_steps
-        ),
-        as_json(opened)[:500],
-    )
-    for idx, s in enumerate(bounty_steps):
-        with room.conn:
-            room.conn.execute(
-                "UPDATE steps SET child_session=?, status='active' WHERE scope_id=? AND step_id=?",
-                (f"racer-{idx}", room.scope_id, int(s["step_id"])),
-            )
-            room.conn.commit()
-    hub = event_hub.EVENT_HUB
-    sub_id, sync_ev = hub.subscribe_sync(root, event_types={"step.cancelled", "bounty.cancelled"})
-    cancelled_hook: list[tuple[str, str]] = []
-    winner_step = int(bounty_steps[0]["step_id"])
-    try:
-        proof = bounty.claim_bounty_proof(
-            room.conn,
-            room.scope_id,
-            opened["bounty_id"],
-            winner_step,
-            "src/auth.py:10 verify_token() proves it",
-            verified=True,
-            by_session="racer-0",
-            canceller=lambda scope_id, cs, item: cancelled_hook.append((scope_id, cs)),
-        )
-    finally:
-        hub.unsubscribe_sync(sub_id)
-    live = {int(s.get("step_id") or 0): str(s.get("status") or "") for s in room.step_rows()}
-    state = bounty.bounty_state(room.conn, room.scope_id, opened["bounty_id"])
-    case.check(
-        "open_bounty_cancels_siblings_instantly",
-        bool(proof.get("ok"))
-        and proof.get("accepted") is True
-        and proof.get("state") == "won"
-        and int(proof.get("winner_step_id") or 0) == winner_step
-        and int(proof.get("cancelled_count") or 0) == 2
-        and proof.get("instant") is True
-        and sync_ev.is_set()
-        and sorted(cs for _scope, cs in cancelled_hook) == ["racer-1", "racer-2"]
-        and live.get(winner_step) == "done"
-        and all(live.get(int(s["step_id"])) == "skipped" for s in bounty_steps[1:])
-        and state.get("state") == "won"
-        and int(state.get("cancelled_count") or 0) == 2
-        and [b.get("bounty_id") for b in bounty.bounty_board(room.conn, room.scope_id)] == [opened["bounty_id"]],
-        as_json({"proof": {k: proof.get(k) for k in ("state", "cancelled_count", "instant")}, "live": live, "state": state})[:500],
-    )
-
     # ── First-class workstream + single-workstream [Land Workstream Now] ─────
     ws_repo = _make_workstream_repo(room)
     ui_ws = bus.workstream_create(
@@ -370,7 +302,7 @@ def run(room, case: Case) -> None:
         and api_sha != ui_sha,
         as_json({"land": land, "manifest": manifest, "ui_state": (bus.workstream_get(room.conn, room.scope_id, "ui") or {}).get("state")})[:600],
     )
-    desktop_src = (REPO_ROOT / "packages" / "desktop" / "src" / "07b-overview-workstreams.js").read_text(encoding="utf-8")
+    desktop_src = (REPO_ROOT / "desktop-src" / "src" / "07b-overview-workstreams.js").read_text(encoding="utf-8")
     case.check(
         "workstream_land_ui_contract_present",
         "Land Workstream Now" in desktop_src

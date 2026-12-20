@@ -92,15 +92,29 @@ def _bounded_env(root: str) -> dict[str, str]:
     return env
 
 
+def _win_flags() -> int:
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+
+
+def _git_cmd_prefix() -> list[str]:
+    cmd = [_git_bin(), "-c", "core.quotepath=false"]
+    if os.name == "nt":
+        cmd.extend(["-c", "core.longpaths=true"])
+    return cmd
+
+
 def _tracked_under(base: str) -> bool:
     """True when an enclosing repository already tracks files under *base* (a real subdir)."""
     top = subprocess.run(
-        [_git_bin(), "-C", base, "rev-parse", "--show-toplevel"],
+        [*_git_cmd_prefix(), "-C", base, "rev-parse", "--show-toplevel"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=_GIT_TIMEOUT_S,
         check=False,
         env=shadow_env(),
+        creationflags=_win_flags(),
     )
     toplevel = str(top.stdout or "").strip()
     if top.returncode != 0 or not toplevel:
@@ -109,12 +123,15 @@ def _tracked_under(base: str) -> bool:
     if rel in (".", ""):
         return True
     res = subprocess.run(
-        [_git_bin(), "-C", toplevel, "ls-files", "-z", "--", rel.rstrip("/") + "/"],
+        [*_git_cmd_prefix(), "-C", toplevel, "ls-files", "-z", "--", rel.rstrip("/") + "/"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=_GIT_TIMEOUT_S,
         check=False,
         env=shadow_env(),
+        creationflags=_win_flags(),
     )
     return res.returncode == 0 and bool(str(res.stdout or "").strip("\x00").strip())
 
@@ -135,12 +152,15 @@ def is_git_work_tree(root: Any) -> bool:
         return True
     try:
         res = subprocess.run(
-            [_git_bin(), "-C", base, "rev-parse", "--show-toplevel"],
+            [*_git_cmd_prefix(), "-C", base, "rev-parse", "--show-toplevel"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=_GIT_TIMEOUT_S,
             check=False,
             env=_bounded_env(base),
+            creationflags=_win_flags(),
         )
         if res.returncode == 0:
             toplevel = str(res.stdout or "").strip()
@@ -169,16 +189,19 @@ def _git(
     timeout_s: float = _GIT_TIMEOUT_S,
     cwd: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    cmd = [_git_bin(), f"--git-dir={git_dir}", f"--work-tree={work_tree}", *args]
+    cmd = [*_git_cmd_prefix(), f"--git-dir={git_dir}", f"--work-tree={work_tree}", *args]
     try:
         return subprocess.run(
             cmd,
             cwd=(str(cwd) if cwd else None),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=float(timeout_s),
             check=False,
             env=shadow_env(),
+            creationflags=_win_flags(),
         )
     except Exception as exc:  # git missing, timeout, permission — never raise into a hook
         return subprocess.CompletedProcess(cmd, 127, "", str(exc))
@@ -204,10 +227,13 @@ def _write_registry(bus_root: str, project_root: str, scope_id: str, git_dir: st
 
 
 def _write_excludes(git_dir: str) -> None:
-    """Seed ``info/exclude`` so a shadow snapshot never walks build/vendor trees."""
+    """Seed ``info/exclude`` so a shadow snapshot never walks build/vendor trees or secrets (GIT-02)."""
     body = (
         "node_modules/\n.venv/\nvenv/\ndist/\nbuild/\n__pycache__/\n"
         "*.pyc\n.pytest_cache/\n.next/\ncoverage/\n.swarm/\n.DS_Store\n"
+        ".env\n.env.*\n*.pem\n*.key\n*.pfx\n*.p12\n"
+        "id_rsa\nid_rsa.*\nid_ed25519\nid_ed25519.*\nid_ecdsa\nid_dsa\n"
+        ".npmrc\n.netrc\n.pypirc\n*.db\n*.db-wal\n*.db-shm\n*.sqlite\n*.sqlite3\n"
     )
     with contextlib.suppress(Exception):
         path = Path(git_dir) / "info" / "exclude"
@@ -274,6 +300,10 @@ def ensure_shadow_repo(
     if commit_baseline and not _has_head(git_dir, work_tree):
         snap = snapshot(git_dir, work_tree, message=f"shadow baseline for {scope_id}")
         out["head"] = str(snap.get("sha") or "")
+        if not snap.get("ok") or not out["head"]:
+            out["ok"] = False
+            out["error"] = str(snap.get("error") or "shadow baseline snapshot failed")[:200]
+            return out
     else:
         out["head"] = _head(git_dir, work_tree)
     out["ok"] = True
@@ -320,7 +350,11 @@ def snapshot(git_dir: str, work_tree: str, *, message: str = "shadow snapshot") 
     add = _git(git_dir, work_tree, ["add", "-A"])
     if add.returncode != 0:
         return {"ok": False, "sha": "", "tree": "", "error": (add.stderr or "git add failed").strip()[:200]}
-    commit = _git(git_dir, work_tree, ["commit", "--quiet", "--no-gpg-sign", "-m", str(message or "shadow snapshot")])
+    commit = _git(
+        git_dir,
+        work_tree,
+        ["commit", "--quiet", "--no-gpg-sign", "--no-verify", "-m", str(message or "shadow snapshot")],
+    )
     # "nothing to commit" is a success for our purposes: the tree is already captured.
     if commit.returncode != 0 and "nothing to commit" not in (commit.stdout + commit.stderr).lower():
         return {"ok": False, "sha": "", "tree": "", "error": (commit.stderr or "git commit failed").strip()[:200]}
@@ -393,21 +427,47 @@ def _prune_empty_parents(removed: Iterable[str], root: str) -> None:
             parent = os.path.dirname(parent)
 
 
-def remove_added_paths(git_dir: str, work_tree: str) -> list[str]:
+def _is_kept_rel(rel: str, keep_norm: set[str]) -> bool:
+    if not keep_norm:
+        return False
+    r = rel.replace("\\", "/").strip("/")
+    if not r:
+        return False
+    r_low = os.path.normcase(r)
+    for k in keep_norm:
+        if r_low == k or r_low.startswith(k + "/"):
+            return True
+    return False
+
+
+def remove_added_paths(
+    git_dir: str,
+    work_tree: str,
+    *,
+    keep_paths: Iterable[str] = (),
+) -> list[str]:
     """Delete paths the working tree gained since the shadow baseline (project root only).
 
     ``git reset --hard`` restores tracked content but leaves *untracked* files alone, so an
     undo that only resets is approximate: everything the swarm created survives. This removes
     exactly those additions — untracked **and not ignored** (the shadow ``info/exclude`` keeps
-    vendor/build caches out), always inside the work tree — then prunes the directories they
-    left behind, which is what makes the restore byte-exact.
+    vendor/build caches out), always inside the work tree, respecting *keep_paths* (GIT-15) —
+    then prunes the directories they left behind.
     """
     root = os.path.abspath(work_tree)
+    keep_norm = {
+        os.path.normcase(str(p).replace("\\", "/").strip().strip("/"))
+        for p in (keep_paths or ())
+        if str(p or "").strip()
+    }
     res = _git(git_dir, work_tree, ["ls-files", "--others", "--exclude-standard", "-z"], cwd=root)
     if res.returncode != 0:
         return []
     removed: list[str] = []
     for rel in [t for t in str(res.stdout or "").split("\x00") if t]:
+        rel_clean = rel.replace("\\", "/")
+        if _is_kept_rel(rel_clean, keep_norm):
+            continue
         target = os.path.abspath(os.path.join(root, rel))
         if os.path.normcase(target) == os.path.normcase(root) or not _within(target, root):
             continue
@@ -418,25 +478,51 @@ def remove_added_paths(git_dir: str, work_tree: str) -> list[str]:
                 os.remove(target)
         except OSError:
             continue
-        removed.append(rel.replace("\\", "/"))
+        removed.append(rel_clean)
     _prune_empty_parents(removed, root)
     return removed
 
 
-def undo(git_dir: str, work_tree: str, *, sha: str = "", prune_untracked: bool = True) -> dict[str, Any]:
+def undo(
+    git_dir: str,
+    work_tree: str,
+    *,
+    sha: str = "",
+    prune_untracked: bool = True,
+    keep_paths: Iterable[str] = (),
+) -> dict[str, Any]:
     """Restore the shadow work tree to *sha* (default: HEAD) — the ``/swarm undo`` primitive.
 
-    A reset alone is not a restore: tracked content comes back, but files the swarm *added*
-    are untracked in the shadow repository and survive. ``prune_untracked`` closes that — the
-    working tree ends up byte-identical to the target tree, within the project root only.
+    Respects *keep_paths* directly without deleting or copying kept files >4 MB (GIT-15).
     """
     target = str(sha or "").strip() or _head(git_dir, work_tree)
     if not target:
         return {"ok": False, "sha": "", "removed": [], "error": "no shadow commit to restore"}
-    res = _git(git_dir, work_tree, ["reset", "--hard", "--quiet", target])
-    if res.returncode != 0:
-        return {"ok": False, "sha": target, "removed": [], "error": (res.stderr or "git reset failed").strip()[:200]}
-    removed = remove_added_paths(git_dir, work_tree) if prune_untracked else []
+    keep_list = [str(p).replace("\\", "/").strip().strip("/") for p in (keep_paths or ()) if str(p or "").strip()]
+    keep_norm = {os.path.normcase(p) for p in keep_list}
+    if keep_norm:
+        ls = _git(git_dir, work_tree, ["ls-tree", "-r", "--name-only", "-z", target])
+        if ls.returncode == 0:
+            tracked = [t.replace("\\", "/") for t in str(ls.stdout or "").split("\x00") if t]
+            to_restore = [t for t in tracked if not _is_kept_rel(t, keep_norm)]
+            if to_restore:
+                for i in range(0, len(to_restore), 200):
+                    chunk = to_restore[i : i + 200]
+                    res = _git(git_dir, work_tree, ["checkout", target, "--", *chunk])
+                    if res.returncode != 0:
+                        return {
+                            "ok": False,
+                            "sha": target,
+                            "removed": [],
+                            "error": (res.stderr or "git checkout failed").strip()[:200],
+                        }
+        else:
+            return {"ok": False, "sha": target, "removed": [], "error": (ls.stderr or "git ls-tree failed").strip()[:200]}
+    else:
+        res = _git(git_dir, work_tree, ["reset", "--hard", "--quiet", target])
+        if res.returncode != 0:
+            return {"ok": False, "sha": target, "removed": [], "error": (res.stderr or "git reset failed").strip()[:200]}
+    removed = remove_added_paths(git_dir, work_tree, keep_paths=keep_list) if prune_untracked else []
     return {"ok": True, "sha": target, "removed": removed, "error": ""}
 
 

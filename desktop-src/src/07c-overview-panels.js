@@ -1572,7 +1572,7 @@ const Overview = memo(function Overview({
                 className: cn('hsw-details-summary', auditAnomaly && 'is-warn'),
                 children: [
                   auditAnomaly ? jsx('span', { className: 'hsw-details-dot', 'aria-hidden': 'true' }, 'dot') : null,
-                  jsx('span', { className: 'hsw-details-title', children: 'Details' }, 'ttl'),
+                  jsx('span', { className: 'hsw-details-title', children: (() => { const lbl = t('overview.detailsTitle'); return lbl && lbl !== 'overview.detailsTitle' ? lbl : 'Details' })() }, 'ttl'),
                   drawerBits.length
                     ? jsx('span', { className: 'hsw-mono hsw-dim hsw-details-meta', children: `· ${drawerBits.join(' · ')}` }, 'meta')
                     : null

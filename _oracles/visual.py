@@ -519,11 +519,24 @@ def _git_base_copy(root: str, path: str, dest: Path, *, timeout_s: float = 15.0)
         rel = Path(path).resolve().relative_to(Path(work).resolve()).as_posix()
     except Exception:
         return {"ok": False, "reason": "page lives outside the project root"}
+    scrubbed_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in (
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        )
+    }
     kwargs: dict[str, Any] = {
         "capture_output": True,
         "text": True,
         "encoding": "utf-8",
         "errors": "replace",
+        "env": scrubbed_env,
         "timeout": max(3.0, timeout_s),
     }
     if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):

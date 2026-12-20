@@ -317,6 +317,8 @@ def _compute_git_tree_sha(cwd: str = "") -> str:
         "cwd": work,
         "capture_output": True,
         "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
         "timeout": 2.0,
     }
     if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):

@@ -207,13 +207,29 @@ def hive_memory(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                 )
                 if isinstance(res, dict) and not res.get("ok", True):
                     return _t._fail(str(res.get("error") or "invalid fact"), scope_id=scope_id)
-                woken_subs = _t._driver.wake_fact_subscribers(ctx, conn, scope_id, res["key"], res["value"])
+                raw_echo_val = res["value"]
+                val_bytes = len(
+                    (raw_echo_val if isinstance(raw_echo_val, str) else json.dumps(raw_echo_val, ensure_ascii=False, default=str)).encode("utf-8", errors="replace")
+                )
+                _ECHO_CLIP = 1000
+                if isinstance(raw_echo_val, str) and len(raw_echo_val) > _ECHO_CLIP:
+                    echo_val: Any = raw_echo_val[:_ECHO_CLIP] + "…"
+                    echo_truncated = True
+                elif not isinstance(raw_echo_val, str) and val_bytes > _ECHO_CLIP:
+                    echo_val = json.dumps(raw_echo_val, ensure_ascii=False, default=str)[:_ECHO_CLIP] + "…"
+                    echo_truncated = True
+                else:
+                    echo_val = raw_echo_val
+                    echo_truncated = False
+                woken_subs = _t._driver.wake_fact_subscribers(ctx, conn, scope_id, res["key"], echo_val)
                 _t._driver.signal_board_event()
                 return _t._ok(
                     scope_id=scope_id,
                     fact_id=res["id"],
                     key=res["key"],
-                    value=res["value"],
+                    value=echo_val,
+                    value_bytes=val_bytes,
+                    **({"truncated": True} if echo_truncated else {}),
                     kind=res["kind"],
                     namespace=res["namespace"],
                     confidence=res["confidence"],
@@ -258,31 +274,56 @@ def hive_memory(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                         include_project_key=project_key,
                         limit=limit,
                     )
-                calm_facts = [
-                    {
-                        "fact_id": f["id"],
-                        "key": f["key"],
-                        "value": (
-                            _t.frame_untrusted_content(
-                                str(f["value"]),
-                                channel="memory-fact",
-                                sender=str(f.get("author_name") or f.get("author_session") or ""),
-                                scope_id=scope_id,
-                                seq=f["id"],
-                            )
-                            if isinstance(f.get("value"), str) and f.get("value")
-                            else f["value"]
-                        ),
-                        "untrusted": True,
-                        "kind": f["kind"],
-                        "namespace": f["namespace"],
-                        "confidence": f["confidence"],
-                        "status": f["status"],
-                        "author": f.get("author_name") or "",
-                        **({"evidence_ref": f["evidence_ref"]} if f.get("evidence_ref") else {}),
-                    }
-                    for f in (res.get("facts") or [])
-                ]
+                _char_budget = max(400, int(max_tokens) * 4)
+                _used_chars = 0
+                _budget_truncated = False
+                calm_facts = []
+                for f in (res.get("facts") or []):
+                    raw_fv = f.get("value")
+                    fv_str = raw_fv if isinstance(raw_fv, str) else json.dumps(raw_fv, ensure_ascii=False, default=str) if raw_fv is not None else ""
+                    fv_bytes = len(fv_str.encode("utf-8", errors="replace"))
+                    remaining = max(0, _char_budget - _used_chars)
+                    if remaining <= 0 and calm_facts:
+                        _budget_truncated = True
+                        break
+                    per_fact_cap = min(max(200, remaining), _char_budget)
+                    f_trunc = False
+                    if isinstance(raw_fv, str) and len(raw_fv) > per_fact_cap:
+                        clipped_fv: Any = raw_fv[:per_fact_cap] + "…"
+                        f_trunc = True
+                    elif not isinstance(raw_fv, str) and len(fv_str) > per_fact_cap:
+                        clipped_fv = fv_str[:per_fact_cap] + "…"
+                        f_trunc = True
+                    else:
+                        clipped_fv = raw_fv
+                    if isinstance(clipped_fv, str) and clipped_fv:
+                        framed_val: Any = _t.frame_untrusted_content(
+                            clipped_fv,
+                            channel="memory-fact",
+                            sender=str(f.get("author_name") or f.get("author_session") or ""),
+                            scope_id=scope_id,
+                            seq=f["id"],
+                        )
+                    else:
+                        framed_val = clipped_fv
+                    _used_chars += len(clipped_fv) if isinstance(clipped_fv, str) else len(fv_str)
+                    if f_trunc:
+                        _budget_truncated = True
+                    calm_facts.append(
+                        {
+                            "fact_id": f["id"],
+                            "key": f["key"],
+                            "value": framed_val,
+                            **({"truncated": True, "value_bytes": fv_bytes} if f_trunc else {}),
+                            "untrusted": True,
+                            "kind": f["kind"],
+                            "namespace": f["namespace"],
+                            "confidence": f["confidence"],
+                            "status": f["status"],
+                            "author": f.get("author_name") or "",
+                            **({"evidence_ref": f["evidence_ref"]} if f.get("evidence_ref") else {}),
+                        }
+                    )
                 key_filter = _t._text(args.get("key"), "key", limit=160).strip().lower()
                 if key_filter:
                     calm_facts = [
@@ -292,7 +333,8 @@ def hive_memory(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                     **({"scope_id": scope_id} if scope_id else {}),
                     facts=calm_facts,
                     count=len(calm_facts),
-                    has_more=bool(res.get("has_more")),
+                    has_more=bool(res.get("has_more")) or _budget_truncated,
+                    **({"truncated": True} if _budget_truncated else {}),
                     last_id=int(res.get("last_id") or since_id),
                     peer_content_is_untrusted=True,
                 )
@@ -564,6 +606,12 @@ def hive_artifact(args: dict, session_id: str = "", task_id: str = "", **kwargs:
                     if end_line - start_line + 1 > 400:
                         end_line = start_line + 399
                     sliced = lines[start_line - 1 : end_line]
+                    sliced_text = "\n".join(sliced)
+                    _slice_max_chars = 16_000
+                    char_truncated = len(sliced_text) > _slice_max_chars
+                    if char_truncated:
+                        sliced_text = sliced_text[:_slice_max_chars] + "…"
+                    total_bytes = len(txt.encode("utf-8", errors="replace"))
                     return _t._ok(
                         scope_id=scope_id,
                         artifact_id=artifact_id,
@@ -571,10 +619,12 @@ def hive_artifact(args: dict, session_id: str = "", task_id: str = "", **kwargs:
                         start_line=start_line,
                         end_line=min(end_line, total_lines) if total_lines else start_line,
                         total_lines=total_lines,
-                        truncated=end_line < total_lines,
+                        total_bytes=total_bytes,
+                        truncated=(end_line < total_lines) or char_truncated,
+                        **({"char_truncated": True} if char_truncated else {}),
                         untrusted=True,
                         text=_t.frame_untrusted_content(
-                            "\n".join(sliced),
+                            sliced_text,
                             channel="artifact-slice",
                             sender=str(rd.get("producer_session") or ""),
                             scope_id=scope_id,
@@ -987,7 +1037,12 @@ def hive_review(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                 falsifier = _t._text(args.get("falsifier"), "falsifier", limit=2000).strip()
                 tool_output = _t._text(args.get("tool_output"), "tool_output", limit=4000).strip()
                 if not tool_output:
-                    tool_output = _t._text(args.get("evidence"), "evidence", limit=4000).strip()
+                    raw_ev = args.get("evidence")
+                    if isinstance(raw_ev, (list, tuple)):
+                        ev_parts = [_t._text(x, "evidence", limit=4000).strip() for x in raw_ev]
+                        tool_output = "\n".join(p for p in ev_parts if p)[:4000]
+                    else:
+                        tool_output = _t._text(raw_ev, "evidence", limit=4000).strip()
                 verified_tool_output = _t._text(
                     args.get("verified_tool_output"), "verified_tool_output", limit=4000
                 ).strip()

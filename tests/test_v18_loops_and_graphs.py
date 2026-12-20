@@ -45,8 +45,9 @@ class _DummyCtx:
     def register_skill(self, *_a, **_kw):
         return None
 
-    def post_card(self, **kw):
-        self.cards.append(kw)
+    def post_card(self, card: dict, *, session_key=None, origin=None):
+        self.cards.append({"card": card, "session_key": session_key, "origin": origin})
+        return {"ok": True}
 
 
 def _call_tool(ctx: _DummyCtx, name: str, args: dict) -> dict:

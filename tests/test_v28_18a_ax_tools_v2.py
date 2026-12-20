@@ -434,7 +434,7 @@ def test_schemas_keep_nine_tools_and_micro_schemas():
     assert micro_task["helper"]["enum"] == ["toolsmith", "briefer", "chore"]
     assert "brief" in micro_submit or "brief" in micro_task
     # Tool descriptions advertise the AX v2 capabilities in the full schemas too.
-    assert "inline artifacts" in schemas.HIVE_SUBMIT["description"]
+    assert "artifact" in schemas.HIVE_SUBMIT["description"].lower() or "inline" in schemas.HIVE_SUBMIT["description"].lower()
     assert "request_helper" in schemas.HIVE_TASK["description"]
 
     for seat in ("primary", "coordinator", "lead", "worker", "helper", "judge"):

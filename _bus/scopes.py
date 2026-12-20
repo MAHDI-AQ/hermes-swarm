@@ -537,9 +537,22 @@ def scope_mark_closing(conn: sqlite3.Connection, scope_id: str, *, force: bool =
         scope = scope_get(conn, scope_id)
         if scope is None:
             raise ValueError(f"no such scope {scope_id!r}")
-        if scope.get("closed_ts") or scope.get("state") == "closed":
+        cur_state = str(scope.get("state") or "open").strip().lower()
+        cur_cb = str(scope.get("closed_by") or "").strip().lower()
+        is_cancelled_sc = cur_state in ("cancelled", "canceled") or cur_cb in _b.CANCELLED_CLOSED_BY
+        if is_cancelled_sc:
+            return {
+                "ok": True,
+                "already": True,
+                "closed": True,
+                "cancelled": True,
+                "closing": False,
+                "scope_id": scope_id,
+                "closed_by": str(scope.get("closed_by") or "cancelled"),
+                "descendants": [],
+            }
+        if scope.get("closed_ts") or cur_state == "closed":
             return {"ok": True, "already": True, "closed": True, "closing": False, "scope_id": scope_id, "descendants": []}
-        cur_state = str(scope.get("state") or "open")
         recovered_stuck: list[str] = []
         if cur_state == "closing":
             if _is_closing_mark_active(conn, scope_id):
@@ -588,7 +601,15 @@ def scope_mark_closing(conn: sqlite3.Connection, scope_id: str, *, force: bool =
             if conn.execute("UPDATE scopes SET state='closing' WHERE scope_id=? AND state='open'", (scope_id,)).rowcount != 1:
                 return {"ok": False, "already": False, "closed": False, "closing": False, "scope_id": scope_id, "error": "scope is already closing"}
         elif cur_state != "closing":
-            return {"ok": False, "already": False, "closed": False, "closing": False, "scope_id": scope_id, "error": "scope is already closing"}
+            return {
+                "ok": False,
+                "already": False,
+                "closed": False,
+                "closing": False,
+                "scope_id": scope_id,
+                "state": cur_state,
+                "error": f"scope cannot transition to closing from state {cur_state!r}",
+            }
         for d in open_desc:
             conn.execute("UPDATE scopes SET state='closing' WHERE scope_id=? AND state='open'", (str(d["scope_id"]),))
         _set_closing_mark(conn, scope_id, True)
@@ -1301,10 +1322,13 @@ def scope_close(
         scope = scope_get(conn, scope_id)
         if scope is None:
             raise ValueError(f"no such scope {scope_id!r}")
-        if scope["closed_ts"] or scope.get("state") == "closed":
+        cur_state_c = str(scope.get("state") or "open").strip().lower()
+        cur_cb_c = str(scope.get("closed_by") or "").strip().lower()
+        if scope["closed_ts"] or cur_state_c in ("closed", "cancelled", "canceled"):
+            is_canc = cur_state_c in ("cancelled", "canceled") or cur_cb_c in _b.CANCELLED_CLOSED_BY
             local_sess = _scope_member_sessions(conn, [scope_id])
             conn.execute("UPDATE scopes SET watchdog_muted=1 WHERE scope_id=? AND COALESCE(watchdog_muted, 0)=0", (scope_id,))
-            return {"ok": True, "closed": True, "already": True, "scope_id": scope_id,
+            return {"ok": True, "closed": True, "already": True, "cancelled": is_canc, "scope_id": scope_id,
                     "scope_ids": [scope_id], "session_ids": local_sess,
                     "closed_ts": float(scope["closed_ts"] or 0.0), "closed_by": scope["closed_by"] or "", "summary": scope["summary"] or ""}
         child_scope_ids: list[str] = []
@@ -1347,11 +1371,15 @@ def scope_close(
             )
             if qa_missing or bool(unverified):
                 verified = False
-                if eff_closed_by.strip().lower() != "cancelled":
+                if eff_closed_by.strip().lower() not in _b.CANCELLED_CLOSED_BY:
                     eff_closed_by = "forced"
         now, resolver = _b._now(), (eff_closed_by or "scope_closed")
         if force:
-            conn.execute("UPDATE steps SET status='skipped', ended_ts=COALESCE(ended_ts, ?) WHERE scope_id=? AND status IN ('pending', 'waiting', 'active', 'failed', 'blocked')", (now, scope_id))
+            ph_nt = ",".join("?" * len(_b.STEP_NON_TERMINAL))
+            conn.execute(
+                f"UPDATE steps SET status='skipped', ended_ts=COALESCE(ended_ts, ?) WHERE scope_id=? AND status IN ({ph_nt})",
+                (now, scope_id, *_b.STEP_NON_TERMINAL),
+            )
             steps = _b.step_list(conn, scope_id)
         sum_arg = (summary or digest_summary or "").strip()
         digest = _b._compile_scope_digest(scope, steps, sum_arg or scope.get("summary") or "", verified)
@@ -1386,7 +1414,7 @@ def scope_close(
                 write_close_capsule(conn, cap)
         except Exception:
             capsules = {}
-        close_roster_state = _b.STATE_RETIRED if eff_closed_by.strip().lower() == "cancelled" else _b.STATE_DORMANT
+        close_roster_state = _b.STATE_RETIRED if eff_closed_by.strip().lower() in _b.CANCELLED_CLOSED_BY else _b.STATE_DORMANT
         conn.execute(
             "UPDATE roster SET state=?, pending_wake=0, stopped_ts=?, last_seen_ts=? WHERE scope_id=? AND state!='retired'",
             (close_roster_state, now, now, scope_id),
@@ -1434,13 +1462,31 @@ def scope_close(
                 pass
     return res
 
-def scope_cancel(conn: sqlite3.Connection, scope_id: str, *, reason: str = "cancelled") -> dict[str, Any]:
+def scope_cancel(conn: sqlite3.Connection, scope_id: str, *, reason: str = "cancelled", force: bool = False) -> dict[str, Any]:
     """Atomically cancel and close scope + descendants, skip non-done steps, resolve all escalations, retire roster, clear claims, mute watchdog."""
     clean_reason = (reason or "cancelled").strip()[:1000]
     def _op() -> dict[str, Any]:
         scope = scope_get(conn, scope_id)
         if scope is None:
             raise ValueError(f"no such scope {scope_id!r}")
+        cur_sc_st = str(scope.get("state") or "open").strip().lower()
+        cur_sc_cb = str(scope.get("closed_by") or "").strip().lower()
+        if (cur_sc_st in ("closed", "cancelled", "canceled") or scope.get("closed_ts")) and not force:
+            if cur_sc_st in ("cancelled", "canceled") or cur_sc_cb in _b.CANCELLED_CLOSED_BY:
+                return {
+                    "ok": True, "already": True, "cancelled": True, "closed": True, "scope_id": scope_id,
+                    "root_swarm_id": str(scope.get("root_swarm_id") or scope_id),
+                    "reason": clean_reason, "scope_ids": [scope_id], "session_ids": _scope_member_sessions(conn, [scope_id]),
+                    "skipped_steps": 0, "resolved_escalations": 0, "retired_members": 0,
+                    "capsule_scopes": 0, "capsule_members": 0,
+                }
+            return {
+                "ok": False, "already_closed": True, "cancelled": False, "closed": True,
+                "error_code": "already_closed",
+                "error": f"scope {scope_id!r} is already closed (closed_by={scope.get('closed_by') or ''!r}); refusing to overwrite with cancel",
+                "scope_id": scope_id,
+                "closed_by": str(scope.get("closed_by") or ""),
+            }
         desc = _b._scope_descendants_bottom_up(conn, scope_id)
         target_scopes = list(dict.fromkeys([*[str(d["scope_id"]) for d in desc], scope_id]))
         session_ids = _scope_member_sessions(conn, target_scopes)
@@ -1463,11 +1509,12 @@ def scope_cancel(conn: sqlite3.Connection, scope_id: str, *, reason: str = "canc
         except Exception:
             capsules = {}
         ph = ",".join("?" * len(target_scopes))
+        ph_nt = ",".join("?" * len(_b.STEP_NON_TERMINAL))
         skipped_steps = 0
         for st in conn.execute(
             f"SELECT scope_id, step_id, status, work_packet_json, escalation_json FROM steps"
-            f" WHERE scope_id IN ({ph}) AND status IN ('pending', 'active', 'waiting', 'failed', 'blocked')",
-            tuple(target_scopes),
+            f" WHERE scope_id IN ({ph}) AND status IN ({ph_nt})",
+            (*target_scopes, *_b.STEP_NON_TERMINAL),
         ).fetchall():
             pkt = _b._parse_meta(st["work_packet_json"])
             pkt["cancelled"] = True
@@ -1504,6 +1551,12 @@ def scope_cancel(conn: sqlite3.Connection, scope_id: str, *, reason: str = "canc
             f" WHERE scope_id IN ({ph})",
             (now, clean_reason, *target_scopes),
         )
+        for tid in target_scopes:
+            scope_patch_loop_spec(
+                conn,
+                tid,
+                {"user_stopped": True, "user_stopped_reason": clean_reason, "suspended": True, "suspended_ts": now},
+            )
         return {
             "ok": True, "cancelled": True, "closed": True, "scope_id": scope_id,
             "root_swarm_id": str(scope.get("root_swarm_id") or scope_id),
@@ -1513,6 +1566,8 @@ def scope_cancel(conn: sqlite3.Connection, scope_id: str, *, reason: str = "canc
             "capsule_members": sum(len((c or {}).get("members") or []) for c in capsules.values()),
         }
     res = _b._run_immediate(conn, _op)
+    if not res.get("ok", True) or res.get("already"):
+        return res
     for sid in (res.get("scope_ids") or [scope_id]):
         _set_closing_mark(conn, sid, False)
     r_id = str(res.get("root_swarm_id") or scope_id)

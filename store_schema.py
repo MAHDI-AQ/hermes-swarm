@@ -493,15 +493,37 @@ def _strip_claim_trailing_wildcards(raw: str) -> str:
 def normalize_claim_item(item: str) -> str:
     """Canonicalize a claim path/glob so dir, dir/, dir/*, and dir/** produce identical keys.
 
-    Canonical Unicode (NFC) is applied so an NFD spelling typed on macOS and an NFC
-    spelling captured elsewhere compare equal.  Casing is deliberately *preserved* here:
-    the stored claim row keeps the holder's display spelling, and case folding happens
-    only in the comparison keys (``path_utils.path_compare_key``).
+    Canonical Unicode (NFC) and POSIX forward slashes (``/``) are applied so an NFD spelling
+    typed on macOS, a Windows backslash spelling, and an NFC spelling elsewhere compare equal.
+    Casing is deliberately *preserved* here: the stored claim row keeps the holder's display
+    spelling, and case folding happens only in comparison keys (``path_utils.path_compare_key``).
     """
+    import posixpath
+    import re as _re
+
     cleaned = _strip_claim_trailing_wildcards(item)
     if not cleaned:
         return ""
-    return os.path.normcase(os.path.normpath(unicodedata.normalize("NFC", cleaned)))
+    s = unicodedata.normalize("NFC", cleaned).replace("\\", "/")
+    # Strip Win32 verbatim extended-length prefixes (//?/UNC/server/share or //?/C:/...).
+    if s.lower().startswith("//?/unc/"):
+        s = "//" + s[8:]
+    elif s.startswith("//?/") and len(s) >= 6 and s[4].isalpha() and s[5] == ":":
+        s = s[4:]
+    # Normalize MSYS/Git-Bash drive prefix /c/foo -> C:/foo.
+    m_msys = _re.match(r"^/([a-zA-Z])(/.*)?$", s)
+    if m_msys and os.name == "nt":
+        s = f"{m_msys.group(1).upper()}:{m_msys.group(2) or '/'}"
+    # Preserve drive prefix / UNC root while collapsing '.' / '..' / duplicate slashes.
+    m_drv = _re.match(r"^([a-zA-Z]:)(/.*)?$", s)
+    if m_drv:
+        drv = m_drv.group(1)
+        rest = posixpath.normpath(m_drv.group(2) or "/")
+        return drv + (rest if rest.startswith("/") else "/" + rest)
+    if s.startswith("//"):
+        normed = "//" + posixpath.normpath(s[2:].lstrip("/"))
+        return normed
+    return posixpath.normpath(s)
 
 
 def _cols(conn: sqlite3.Connection, table: str) -> set[str]:
@@ -517,7 +539,7 @@ def _objects(conn: sqlite3.Connection) -> dict[str, set[str]]:
 
 def _begin_immediate(conn: sqlite3.Connection, attempts: int = 16) -> None:
     if conn.in_transaction:
-        conn.commit()
+        conn.rollback()
     last: Exception | None = None
     for i in range(max(1, int(attempts or 1))):
         try:

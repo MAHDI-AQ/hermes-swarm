@@ -33,8 +33,8 @@ policies = load("policies")
 watchdog = load("watchdog")
 board_state = load("board_state")
 
-REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
-PLUGIN_DIR = REPO_ROOT / "packages" / "plugin"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+PLUGIN_DIR = REPO_ROOT
 
 BANNED_LEAK_RE = re.compile(
     r"(?:Path\s+[1-4]\b"

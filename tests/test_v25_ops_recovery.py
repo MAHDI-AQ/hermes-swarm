@@ -354,10 +354,8 @@ def test_pre_llm_binds_the_session_for_correlation():
     logs = importlib.import_module(f"{package}._hooks.logs")
     logs.clear()
     try:
-        try:
-            pre_llm._on_pre_llm_call(session_id="sess-wire", user_message="plain chat", platform="gateway")
-        except Exception:
-            pass  # the binding must survive a hook that bails out on a cold session
+        res = pre_llm._on_pre_llm_call(session_id="sess-wire", user_message="plain chat", platform="gateway")
+        assert res is None or isinstance(res, dict)
         corr = logs.get_correlation()
     finally:
         logs.clear()

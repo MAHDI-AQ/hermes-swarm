@@ -493,7 +493,8 @@ def test_cancelled_stuck_thread_is_detached_and_releases_slot(w33_env, monkeypat
 
     def _wedged_turn() -> None:
         worker_ident.append(threading.get_ident())
-        cancel_steer.register_active_child(scope_id, coder, SimpleNamespace(session_id=coder), subagent_id="sa-w33")
+        cancel_steer._LEAF_CONCURRENCY_SEM.acquire()  # noqa: SLF001
+        cancel_steer.register_active_child(scope_id, coder, SimpleNamespace(session_id=coder), subagent_id="sa-w33", leaf_sem_held=True)
         registered.set()
         release.wait(15)  # blocking I/O we cannot interrupt: the "stuck" thread
 

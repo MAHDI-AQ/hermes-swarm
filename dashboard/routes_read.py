@@ -1993,7 +1993,25 @@ def outbox(
     conn = None
     try:
         conn = _auth._open_ro(bus_path)
-        proj = str(project_root or "").strip() or _room_project_root_ro(conn, target_scope or root_id)
+        # RT-04: use DB room project_root; never accept arbitrary caller-supplied project_root override.
+        proj = _room_project_root_ro(conn, target_scope or root_id)
+        caller_proj = str(project_root or "").strip()
+        if caller_proj and proj:
+            try:
+                rp_o = Path(proj).expanduser().resolve()
+                cp_o = Path(caller_proj).expanduser().resolve()
+                if cp_o != rp_o and rp_o not in cp_o.parents:
+                    return _auth._refused_payload(
+                        "forbidden", "project_root does not match this swarm room", response=response
+                    )
+            except Exception:
+                return _auth._refused_payload(
+                    "forbidden", "project_root does not match this swarm room", response=response
+                )
+        elif caller_proj and not proj:
+            return _auth._refused_payload(
+                "forbidden", "room has no bound project_root", response=response
+            )
         cards = fn(conn, target_scope or root_id, project_root=proj, include_resolved=bool(inc_flag))
         return {
             "ok": True,
@@ -2046,7 +2064,8 @@ def room_settings(
     ref = (swarm or "").strip()
     req_scope = (scope_id or "").strip()
     explicit_mode = ""
-    proj = str(project_root or "").strip()
+    # RT-04: ignore unverified caller project_root until matched against resolved room.
+    proj = ""
     conn = None
     resolved_scope = req_scope
     try:

@@ -89,7 +89,14 @@ LIVE_STATES = frozenset({STATE_SPAWNING, STATE_ACTIVE, STATE_WAITING, STATE_IDLE
 
 AUDIENCES = frozenset({"", "coordinator", "lead", "primary", "human"})
 
-STEP_OPEN, STEP_STATES = ("pending", "active", "waiting"), ("pending", "active", "waiting", "done", "failed", "blocked", "skipped")
+STEP_OPEN, STEP_STATES = (
+    ("pending", "active", "waiting", "paused"),
+    ("pending", "active", "waiting", "paused", "done", "failed", "blocked", "skipped", "cancelled"),
+)
+
+STEP_NON_TERMINAL = ("pending", "active", "waiting", "paused", "failed", "blocked")
+
+CANCELLED_CLOSED_BY = frozenset({"cancelled", "canceled", "user_stop", "user_cancel", "aborted"})
 
 DONE_STATUSES = frozenset({"done", "completed", "complete", "ok", "success", "passed"})
 
@@ -399,9 +406,13 @@ def compute_git_commit_sha(cwd: str = "") -> str:
             return hit[1]
     sha = ""
     try:
+        git_env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_PREFIX", "GIT_ALTERNATE_OBJECT_DIRECTORIES")}
+        git_env["GIT_TERMINAL_PROMPT"] = "0"
+        cflags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0) or 0) if os.name == "nt" else 0
         res = subprocess.run(
             ["git", "--no-optional-locks", "-C", work, "rev-parse", "--verify", "HEAD"],
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, check=False,
+            env=git_env, creationflags=cflags,
         )
         if res.returncode == 0:
             cand = (res.stdout or "").strip().splitlines()
@@ -429,9 +440,9 @@ def _pool_key(path: str | os.PathLike[str]) -> str:
     if p.startswith("file:"):
         return p
     try:
-        return str(Path(p).resolve())
+        return os.path.normcase(str(Path(p).resolve()))
     except Exception:
-        return p
+        return os.path.normcase(os.path.abspath(p))
 
 def _db_file_sig(path: str | os.PathLike[str] | None) -> tuple[int, int] | None:
     if path is None:
@@ -490,7 +501,7 @@ def _release_idle_snapshot(conn: sqlite3.Connection) -> None:
         depth = _TX_DEPTH.get(tx_key, 0)
     if depth == 0 and getattr(conn, "in_transaction", False):
         try:
-            conn.commit()
+            conn.rollback()
         except sqlite3.Error:
             pass
 
@@ -1047,7 +1058,20 @@ def _run_immediate_locked(conn: sqlite3.Connection, fn: Any, attempts: int = _TX
         _release_tx_conn_lock_ref(raw_cid)
 
 def _to_json(val: Any, default: str = "{}") -> str:
-    return default if val is None else ((val.strip() or default) if isinstance(val, str) else json.dumps(val, ensure_ascii=False))
+    if val is None:
+        return default
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return default
+        if s[0] in "{[":
+            try:
+                json.loads(s)
+                return s
+            except Exception:
+                return default
+        return s
+    return json.dumps(val, ensure_ascii=False)
 
 def _parse_meta(raw: str | None) -> dict[str, Any]:
     try:

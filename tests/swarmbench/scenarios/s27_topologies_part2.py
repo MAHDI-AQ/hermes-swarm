@@ -18,7 +18,6 @@ from ..harness import git, write_text
 from .base import Case, as_json
 
 topo = load("_protocols.topologies")
-ledger = load("_protocols.magentic_ledger")
 
 BASE_JS = "export const value = 1;\n"
 LANDED_JS = "export const value = 2;\n"
@@ -98,24 +97,7 @@ def run(room, case: Case) -> None:
     relevant = topo.select_speaker(peers, 2, strategy="relevance", relevance={"@a": 5.0, "@b": 4.0, "@c": 1.0}, history=["@a", "@b"])
     case.check("group_chat_avoids_recent_speakers", relevant == "@c", relevant)
 
-    # ── magentic: dual ledger, stall detection, replan ──
-    mission_root = room.tmp / "missions"
-    mission_root.mkdir(parents=True, exist_ok=True)
-    led = ledger.MagenticLedger(str(mission_root), "scope-27", "solve unknown environment", stall_rounds=2)
-    led.update_task(plan=["try A"], facts=["baseline measured"])
-    r1 = led.record_round(specialist="@a", outcome="ok", verified=True, next_specialist="@b")
-    c1 = (bool(r1.get("stalled")), int(r1.get("stall_count") or 0))
-    led.record_round(specialist="@b", outcome="no change", next_specialist="@b")
-    c2 = (bool(led.progress.get("stalled")), int(led.progress.get("stall_count") or 0))
-    r3 = led.record_round(specialist="@b", outcome="still stuck", next_specialist="@b")
-    c3 = (bool(r3.get("stalled")), int(r3.get("stall_count") or 0))
-    case.check("magentic_progress_then_stall", c1 == (False, 0) and c2 == (False, 1) and c3 == (True, 2) and r3["replan_required"] is True, as_json({"c1": c1, "c2": c2, "c3": c3, "replan_required": r3.get("replan_required")}))
-    replanned = led.replan(["try B", "try C"], reason="stall", next_specialist="@c", facts=["environment is flaky"])
-    case.check("magentic_replan_archives_plan", replanned["task"]["plan"] == ["try B", "try C"] and replanned["task"]["plan_version"] == 2 and replanned["task"]["replans"][0]["previous_plan"] == ["try A"] and replanned["stall"]["stalled"] is False, as_json(replanned["task"]["replans"])[:300])
-    on_disk = mission_root / "missions" / "scope-27" / "coordinator"
-    case.check("magentic_dual_ledger_files", (on_disk / "task_ledger.json").is_file() and (on_disk / "progress_ledger.json").is_file(), str(on_disk))
-    reloaded = ledger.MagenticLedger(str(mission_root), "scope-27", stall_rounds=2)
-    case.check("magentic_replan_survives_reload", reloaded.task["plan_version"] == 2 and reloaded.task["plan"] == ["try B", "try C"] and reloaded.stalled is False and "environment is flaky" in reloaded.task["facts"], as_json(reloaded.snapshot())[:300])
+    # ── magentic plan shape (magentic_ledger module retired in Phase D) ──
     mag_plan = topo.build_magentic_plan(specialists=["@researcher", "@builder"], stall_rounds=3, max_rounds=4)
     case.check("magentic_plan_dual_ledgers", mag_plan["options"]["dual_ledger"] is True and mag_plan["options"]["stall_rounds"] == 3 and mag_plan["feedback"][0]["until"] == "stall_replan" and "ledger-task" in [n["id"] for n in mag_plan["nodes"]] and "ledger-progress" in [n["id"] for n in mag_plan["nodes"]], as_json(mag_plan["options"])[:200])
 

@@ -131,6 +131,9 @@ def _record_audit_event(
             now = time.monotonic()
             skey = f"{scope_id}:{session_id}"
             with _BLOCK_SPIKE_LOCK:
+                if skey not in _BLOCK_SPIKE_TS and len(_BLOCK_SPIKE_TS) >= 512:
+                    for _old_k in list(_BLOCK_SPIKE_TS)[:128]:
+                        _BLOCK_SPIKE_TS.pop(_old_k, None)
                 dq = _BLOCK_SPIKE_TS.setdefault(skey, deque(maxlen=16))
                 dq.append(now)
                 while dq and (now - dq[0]) > 60.0:

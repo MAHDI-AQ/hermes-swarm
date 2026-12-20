@@ -194,7 +194,7 @@ function useCockpitSessionData({ ctx, viewer, storedSessionId, uiKey, expanded }
 
   const onScopeReopened = useCallback(
     payload => {
-      const stateKey = [ID, 'state', viewer, scopeId || '']
+      const stateKey = stateQueryKey(viewer, scopeId, storedSessionId)
       committedRef.current = { ...committedRef.current, liveRev: -1, rev: '' }
       if (SdkQueryClient && typeof SdkQueryClient.setQueryData === 'function') {
         SdkQueryClient.setQueryData(stateKey, prev => applyOptimisticReopenState(prev, payload))
@@ -223,8 +223,8 @@ function useCockpitSessionData({ ctx, viewer, storedSessionId, uiKey, expanded }
   const onPushPatch = useCallback(
     msg => {
       if (!msg || typeof msg !== 'object') return
-      const stateKey = [ID, 'state', viewer, scopeId || '']
-      const teleKey = [ID, 'telemetry', viewer, scopeId || '']
+      const stateKey = stateQueryKey(viewer, scopeId, storedSessionId)
+      const teleKey = telemetryQueryKey(viewer, scopeId, storedSessionId)
       if (msg.type === 'hello') {
         const nextSt = msg.state
         if (nextSt && typeof nextSt === 'object') {
@@ -632,7 +632,7 @@ export function SwarmCompanionPill({ ctx, controller = null }) {
   const refetchProbeRef = useRef(null)
 
   const probe = useQuery({
-    queryKey: [ID, 'state', viewer, 'all'],
+    queryKey: stateQueryKey(viewer, 'all', storedSid),
     queryFn: () => ctx.rest(`/state?viewer=${encodeURIComponent(viewer)}&scope_id=all${storedParam}&board_limit=100`),
     enabled: Boolean(viewer && ctx && typeof ctx.rest === 'function' && !knownSummary && !knownStatus),
     refetchInterval: false,
@@ -904,6 +904,7 @@ function SwarmChatOverlayInner({ ctx }) {
   const locale = localeState.locale || 'en'
   const t = makeCockpitTranslator(hostT, locale, localeState.override)
   const focusedStored = useSafeAtomValue(host && host.state ? host.state.focusedStoredSessionId : null)
+  const focusedSid = useSafeAtomValue(host && host.state ? host.state.focusedSessionId : null)
   const fxMode = useFxMode()
   const ui = useValue($ui)
 
@@ -912,7 +913,11 @@ function SwarmChatOverlayInner({ ctx }) {
   const [clearancePx, setClearancePx] = useState(0)
   const overlay = SdkNs.useChatOverlay(clearancePx)
   const viewer = (overlay && overlay.sessionId) || ''
-  const storedSessionId = focusedStored || ''
+  // RACE-01: keep split-screen overlay strictly pane-local — never pair this pane's sessionId
+  // with another focused tile's storedSessionId or uiKey.
+  const overlayStored = (overlay && (overlay.storedSessionId || overlay.stored_session_id)) || ''
+  const isFocusedPane = !viewer || !focusedSid || viewer === focusedSid
+  const storedSessionId = overlayStored || (isFocusedPane ? focusedStored || '' : '')
   const uiKey = storedSessionId || viewer
   const expanded = Boolean(uiKey && uiAt(ui, uiKey, 'expanded'))
 
@@ -1179,13 +1184,37 @@ export function createPlacementController({ ctx, getTitle = () => 'Swarm' }) {
     }
   }
 
+  let syncingPlacement = false
+
+  const applyPlacementSync = () => {
+    if (disposed || syncingPlacement) return
+    syncingPlacement = true
+    try {
+      const eff = resolveEffectivePlacement(getCurrentPlacement())
+      if (eff === 'sidecar') {
+        writeSidecarOpen(true)
+        openSidecar()
+      } else {
+        closeSidecar()
+      }
+    } finally {
+      syncingPlacement = false
+    }
+  }
+
   const setPlacement = (next, opts = {}) => {
-    const normalized = applyPlacementChoice(next, ctx, opts)
-    if (resolveEffectivePlacement(normalized) === 'sidecar') {
-      writeSidecarOpen(true)
-      openSidecar()
-    } else {
-      closeSidecar()
+    syncingPlacement = true
+    let normalized
+    try {
+      normalized = applyPlacementChoice(next, ctx, opts)
+      if (resolveEffectivePlacement(normalized) === 'sidecar') {
+        writeSidecarOpen(true)
+        openSidecar()
+      } else {
+        closeSidecar()
+      }
+    } finally {
+      syncingPlacement = false
     }
     return normalized
   }
@@ -1199,16 +1228,7 @@ export function createPlacementController({ ctx, getTitle = () => 'Swarm' }) {
 
   const unsubPlacement =
     typeof $placement !== 'undefined' && $placement && typeof $placement.subscribe === 'function'
-      ? $placement.subscribe(() => {
-          if (disposed) return
-          const eff = resolveEffectivePlacement(getCurrentPlacement())
-          if (eff === 'sidecar') {
-            writeSidecarOpen(true)
-            openSidecar()
-          } else {
-            closeSidecar()
-          }
-        })
+      ? $placement.subscribe(applyPlacementSync)
       : () => {}
 
   const notifyRoomAvailable = () => {

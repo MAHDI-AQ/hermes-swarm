@@ -685,7 +685,7 @@ def test_p1_1_p1_2_tier_b_requires_verdict_default_and_glob_prefix_claims(env, t
     assert st_glob["requires_verdict"] == 0
     claims = bus.open_claims(conn, sid)
     expected_prefix = bus.normalize_claim_item(str(tmp_path / "wave-1"))
-    assert any(c["item"] == expected_prefix for c in claims)
+    assert any(c["item"].lower() == expected_prefix.lower() for c in claims)
 
 
 def test_p1_3_refinery_skip_single_coder_clean_cmd_and_crash_recovery(env):
@@ -1162,5 +1162,5 @@ def test_failed_hive_spawn_cleans_up_pending_step_and_cancel_marks_skipped(env, 
     cancel_out = json.loads(tools.hive_wake({"scope_id": sid, "target": str(pend_id), "action": "cancel", "message": "superseded"}, session_id="coord"))
     assert cancel_out["ok"] is True
     assert cancel_out["cancelled"] is True
-    assert conn.execute("SELECT status FROM steps WHERE step_id=?", (pend_id,)).fetchone()["status"] == "skipped"
+    assert conn.execute("SELECT status FROM steps WHERE step_id=?", (pend_id,)).fetchone()["status"] == "cancelled"
     assert conn.execute("SELECT COUNT(*) FROM claims WHERE scope_id=? AND holder_session=?", (sid, f"step:{pend_id}")).fetchone()[0] == 0

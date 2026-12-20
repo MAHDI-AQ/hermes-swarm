@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import importlib, importlib.util
-import ast, base64, contextlib, hashlib, inspect, json, logging, os, re, socket, subprocess, sys, threading, time
+import ast, base64, contextlib, hashlib, inspect, json, logging, math, os, re, socket, subprocess, sys, threading, time
 from pathlib import Path
 from typing import Any
 
@@ -624,8 +624,26 @@ def frame_untrusted_content(
     )
 
 
+def _sanitize_json_value(value: Any) -> Any:
+    """Replace non-finite floats (NaN/Infinity) so tool JSON stays strict RFC 8259."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: _sanitize_json_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_json_value(v) for v in value]
+    return value
+
+
+def _dumps_strict(payload: dict[str, Any]) -> str:
+    try:
+        return json.dumps(payload, allow_nan=False)
+    except ValueError:
+        return json.dumps(_sanitize_json_value(payload), allow_nan=False)
+
+
 def _ok(**fields: Any) -> str:
-    return json.dumps({"ok": True, **fields})
+    return _dumps_strict({"ok": True, **fields})
 
 _ERROR_CODE_RULES: tuple[tuple[str, str, bool], ...] = (
     ("already belongs to another session", "scope_id_conflict", False),
@@ -771,11 +789,23 @@ def _fail(error: str, **extra: Any) -> str:
             payload["hint"] = "Transient condition; retry the same call shortly."
     # Wave 28.18: 100% of error payloads carry a concrete JSON fix_example string.
     payload["fix_example"] = _fix_example_for(clean, str(payload.get("error_code") or code), extra)
-    return json.dumps(payload)
+    return _dumps_strict(payload)
 
-#: Lenient literal decoding: strict JSON first, then Python literals (single quotes, True/None),
-#: then a de-fenced copy (a model sometimes wraps arguments in ```json ... ```).
-_FENCE_RE = re.compile(r"^\s*```(?:json|python|py)?\s*(.*?)\s*```\s*$", re.DOTALL)
+
+def _strip_code_fence(text: str) -> str:
+    """Linear O(n) stripper for optional ```[json|python|py] ... ``` fences (zero backtracking)."""
+    if not text.startswith("```"):
+        return text
+    rest = text[3:]
+    low = rest.lower()
+    for tag in ("python", "json", "py"):
+        if low.startswith(tag) and (len(rest) == len(tag) or rest[len(tag)].isspace()):
+            rest = rest[len(tag):]
+            break
+    rest = rest.lstrip()
+    if not rest.endswith("```"):
+        return text
+    return rest[:-3].strip()
 
 
 def _loads_lenient(raw: Any) -> Any:
@@ -785,9 +815,7 @@ def _loads_lenient(raw: Any) -> Any:
     text = raw.strip()
     if not text:
         return None
-    match = _FENCE_RE.match(text)
-    if match:
-        text = match.group(1).strip()
+    text = _strip_code_fence(text)
     for loader in (json.loads, ast.literal_eval):
         try:
             return loader(text)
@@ -909,6 +937,8 @@ def _parse_bool(value: Any, default: bool | None = None, *, field: str = "value"
     if isinstance(value, bool):
         return value
     if isinstance(value, (int, float)):
+        if isinstance(value, float) and not math.isfinite(value):
+            return default
         return bool(value)
     if isinstance(value, str):
         low = value.strip().lower()
@@ -951,7 +981,7 @@ def _int(
     elif isinstance(value, int):
         out = value
     elif isinstance(value, float):
-        out = int(value)
+        out = int(value) if math.isfinite(value) else None
     elif value is not None:
         text = str(value).strip().replace(",", "").replace("_", "")
         if text:
@@ -962,12 +992,13 @@ def _int(
                     text = text[:-1].strip()
                     break
             try:
-                out = int(float(text) * mult)
+                fval = float(text) * mult
+                out = int(fval) if math.isfinite(fval) else None
             except (TypeError, ValueError, OverflowError):
                 out = None
     if out is None:
         if strict and value not in (None, ""):
-            raise ValueError(f"{field} must be an integer (got {value!r}); pass {field}=3")
+            raise ValueError(f"{field} must be a finite integer (got {value!r}); pass {field}=3")
         out = default
     if low is not None:
         out = max(low, out)
@@ -1244,6 +1275,26 @@ def _resolve_scope_id(conn: Any, args: dict, session_id: str, *, prefer_owned: b
         return _scope_id_via_alias_route(conn, session_id)
     return None
 
+_AMBIENT_GIT_OVERRIDE_KEYS: tuple[str, ...] = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_PREFIX",
+)
+
+
+def _clean_git_env() -> dict[str, str]:
+    """Return a subprocess env with ambient repo-redirect GIT_* vars scrubbed."""
+    env = dict(os.environ)
+    for k in _AMBIENT_GIT_OVERRIDE_KEYS:
+        env.pop(k, None)
+    env.update({"GIT_TERMINAL_PROMPT": "0", "GIT_PAGER": "cat", "GIT_OPTIONAL_LOCKS": "0"})
+    return env
+
+
 def _git_tree_sha(cwd: str = "") -> str:
     """Canonical repo state fingerprint (delegates to bus.compute_git_tree_sha)."""
     work = cwd or resolve_agent_cwd()
@@ -1254,19 +1305,23 @@ def _git_tree_sha(cwd: str = "") -> str:
         except Exception as exc:
             logger.debug("bus.compute_git_tree_sha fallback: %s", exc)
     try:
+        git_env = _clean_git_env()
         head = subprocess.run(
             ["git", "--no-optional-locks", "-C", work, "rev-parse", "HEAD"],
-            capture_output=True, text=True, timeout=2, check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=2, check=False, env=git_env,
         )
         if head.returncode != 0:
             return ""
         status = subprocess.run(
-            ["git", "--no-optional-locks", "-C", work, "status", "--porcelain"],
-            capture_output=True, text=True, timeout=2, check=False,
+            ["git", "--no-optional-locks", "-c", "core.quotepath=false", "-C", work, "status", "--porcelain"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=2, check=False, env=git_env,
         )
         diff = subprocess.run(
-            ["git", "--no-optional-locks", "-C", work, "diff", "HEAD"],
-            capture_output=True, text=True, timeout=2, check=False,
+            ["git", "--no-optional-locks", "-c", "core.quotepath=false", "-C", work, "diff", "HEAD"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=2, check=False, env=git_env,
         )
         payload = (head.stdout or "").strip() + "\n" + (status.stdout or "") + "\n" + (diff.stdout or "")
         return hashlib.sha256(payload.encode("utf-8", errors="replace")).hexdigest()[:16]
@@ -1954,6 +2009,7 @@ def reap_lane_dev_servers(
     for pid in targets:
         with contextlib.suppress(Exception):
             out["reaped"].append(dict(kill_fn(pid, grace_s=grace) or {"pid": pid}))
+        unregister_scope_dev_server_pid(sc, pid)
     out["ok"] = not any(not r.get("ok") for r in out["reaped"])
     out["reason"] = "reaped" if out["ok"] else "partial"
     out["survivors"] = [int(r.get("pid") or 0) for r in out["reaped"] if not r.get("ok")]
@@ -2026,6 +2082,7 @@ def reap_scope_dev_servers(
             continue
         with contextlib.suppress(Exception):
             out["reaped"].append(dict(_dev_server_kill_one(pid, grace_s=grace_s if grace_s is not None else _DEV_SERVER_REAP_GRACE_S) or {"pid": pid}))
+        unregister_scope_dev_server_pid(sc, pid)
         seen_pids.add(pid)
         out["pids"].append(pid)
     if not lanes and not tracked_pids:

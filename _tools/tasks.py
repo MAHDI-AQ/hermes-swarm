@@ -1480,6 +1480,12 @@ def _hive_task_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "", 
             return _t._ok(scope_id=scope_id, action="skip", step_id=target_sid, status="skipped", skipped=True, changed=True)
 
         if action == "reparent":
+            if "depends_on" not in args or args.get("depends_on") is None:
+                return _t._fail(
+                    "depends_on is required for action='reparent' (pass depends_on=[] to clear dependencies explicitly)",
+                    error_code="missing_param",
+                    next="Pass depends_on=[step_id, ...] or depends_on=[] to clear.",
+                )
             raw_deps_rp = args.get("depends_on")
             new_deps: list[int] = []
             for dep in _t._str_list(raw_deps_rp):

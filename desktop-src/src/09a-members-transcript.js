@@ -1202,7 +1202,7 @@ function buildLiveTurnEntries(rawItems, liveStream, member, showTools, showThink
   return entries
 }
 
-function LaneSay({ t, ctx, viewer, scopeId, member, closed, onMutate, onTranscriptMutate }) {
+function LaneSay({ t, ctx, viewer, scopeId, member, closed, offline = false, onMutate, onTranscriptMutate }) {
   const [text, setText] = useState('')
   const [state, setState] = useState('')
   const name = label(member)
@@ -1273,6 +1273,7 @@ function LaneSay({ t, ctx, viewer, scopeId, member, closed, onMutate, onTranscri
             if (state && state !== 'sending' && state !== 'waking') setState('')
           },
           onKeyDown: event => {
+            if (isImeComposing(event)) return
             if (event.key === 'Enter' && !event.shiftKey) {
               event.preventDefault()
               send()
@@ -1287,12 +1288,12 @@ function LaneSay({ t, ctx, viewer, scopeId, member, closed, onMutate, onTranscri
           type: 'button',
           className: cn('hsw-say-send', parked && 'is-wake'),
           onClick: send,
-          disabled: state === 'sending' || state === 'waking' || !text.trim(),
+          disabled: offline || state === 'sending' || state === 'waking' || !text.trim(),
           children: parked ? t('say.wakeSend') : t('say.steer')
         },
         'send'
       ),
-      statusText ? jsx('span', { className: 'hsw-say-state', children: statusText }, 'state') : null
+      statusText ? jsx('span', { className: 'hsw-say-state', role: 'status', 'aria-live': 'polite', children: statusText }, 'state') : null
     ]
   })
 }

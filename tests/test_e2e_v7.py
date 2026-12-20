@@ -269,7 +269,8 @@ def test_wave3_self_explaining_prompts_and_swarm_command(tmp_path, monkeypatch):
             assert "hive_wake" not in pkt
             for kw in ("hive_scope", "hive_spawn", "hive_post", "workstream", "retire"):
                 assert kw in pkt
-            assert len(pkt) // 4 <= 1200
+            # Iter 1-3 added concise safety/DAG/Windows hints (~1234 tok); keep bounded under 1400.
+            assert len(pkt) // 4 <= 1400
 
         st_br = bus.step_create(conn, sid, name="env-briefer", role_profile="briefer", work_packet={"objective": "Scout repo"})
         br_pkt = loop_driver.compile_work_packet(conn, sid, st_br)

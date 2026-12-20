@@ -583,9 +583,28 @@ def park_for_quota_timer(
     return res
 
 
+def _extract_http_status_code(exc: Any) -> int:
+    if exc is None or isinstance(exc, str):
+        return 0
+    for obj in (exc, getattr(exc, "response", None)):
+        if obj is None:
+            continue
+        for attr in ("status_code", "status", "code"):
+            with contextlib.suppress(Exception):
+                val = getattr(obj, attr, None)
+                if val is not None and not isinstance(val, bool):
+                    iv = int(val)
+                    if 100 <= iv <= 599:
+                        return iv
+    return 0
+
+
 def _is_quota_or_rate_error(exc: Any) -> bool:
-    low = str(exc or "").lower()
-    return any(tok in low for tok in ("429", "quota", "rate_limit", "rate limit", "insufficient_quota", "capacity"))
+    status = _extract_http_status_code(exc)
+    if status == 429:
+        return True
+    blob = str(exc or "")
+    return bool(_PROVIDER_QUOTA_RE.search(blob))
 
 
 # ── Wave 2.3: host internals canary ───────────────────────────────────────────
@@ -681,15 +700,18 @@ def reset_host_internals_cache_for_tests() -> None:
 # permanent freeze, so outages are classified separately and never counted.
 
 _PROVIDER_AUTH_RE = re.compile(
-    r"\b401\b|unauthori[sz]ed|invalid[_ ]api[_ ]key|authentication[_ ]error|invalid[_ ]token|no api key",
+    r"(?:http\s*401\b|\bstatus(?:\s*code)?\s*[:=]?\s*401\b|\b401\s+unauthori[sz]ed\b)"
+    r"|\bunauthori[sz]ed\b|invalid[_ ]api[_ ]key|authentication[_ ]error|invalid[_ ]token|no api key",
     re.IGNORECASE,
 )
 _PROVIDER_PAYMENT_RE = re.compile(
-    r"\b402\b|payment[_ ]required|insufficient[_ ](?:credit|funds|balance)|billing|out of credits",
+    r"(?:http\s*402\b|\bstatus(?:\s*code)?\s*[:=]?\s*402\b|\b402\s+payment[_ ]required\b)"
+    r"|payment[_ ]required|insufficient[_ ](?:credit|funds|balance)|billing\s+(?:error|limit|disabled|required|issue|not\s+active)|out of credits",
     re.IGNORECASE,
 )
 _PROVIDER_QUOTA_RE = re.compile(
-    r"\b429\b|quota|rate[_ ]?limit|insufficient_quota|too many requests|capacity",
+    r"(?:http\s*429\b|\bstatus(?:\s*code)?\s*[:=]?\s*429\b|\b429\s+too many requests\b)"
+    r"|insufficient[_ ]quota|quota\s+(?:exceeded|exhausted|limit|error)|rate[_ ]?limit(?:ed)?|too many requests|server\s+at\s+capacity|model\s+at\s+capacity|over\s+capacity",
     re.IGNORECASE,
 )
 _PROVIDER_UNREACHABLE_RE = re.compile(
@@ -698,7 +720,8 @@ _PROVIDER_UNREACHABLE_RE = re.compile(
     re.IGNORECASE,
 )
 _PROVIDER_UNAVAILABLE_RE = re.compile(
-    r"\b50[234]\b|service unavailable|overloaded|temporarily unavailable|bad gateway|gateway timeout",
+    r"(?:http\s*50[0234]\b|\bstatus(?:\s*code)?\s*[:=]?\s*50[0234]\b|\b500\s+(?:internal\s+)?server\s+error\b|\b50[234]\b)"
+    r"|service unavailable|overloaded|temporarily unavailable|bad gateway|gateway timeout",
     re.IGNORECASE,
 )
 
@@ -730,10 +753,7 @@ def classify_provider_outage(exc: Any) -> dict[str, Any] | None:
         text = repr(exc)
     type_name = type(exc).__name__ if not isinstance(exc, str) else ""
     blob = f"{type_name} {text}"
-    status = 0
-    with contextlib.suppress(Exception):
-        raw_status = getattr(exc, "status_code", None) or getattr(exc, "status", None) or getattr(exc, "code", None)
-        status = int(raw_status or 0)
+    status = _extract_http_status_code(exc)
     kind = ""
     if _CONTEXT_OVERFLOW_RE.search(blob):
         # Checked first: a 400 "context length exceeded" must never be read as an auth error.
@@ -1650,32 +1670,9 @@ def _promote_direct_hive_tools(
     return list(permitted)
 
 
-_RESTRICTED_HIVE_ROLES = frozenset({"judge", "verifier", "critic", "auditor", "breaker", "helper"})
-_SWARM_TOOLSET_NAMES = frozenset({"swarm-leaf", "swarm-collab", "swarm-manage"})
 _STRATUM0_SCHEMAS_SECTION_RE = re.compile(
     r"\n\nCanonical hive_\* tool schemas \(byte-identical[^\n]*\):\n\[[^\n]*\]",
 )
-
-
-def _child_has_restricted_hive_tools(
-    *,
-    role: str = "leaf",
-    toolsets: list[str] | tuple[str, ...] | None = None,
-    disabled_toolsets: list[str] | tuple[str, ...] | None = None,
-) -> bool:
-    """True when a child seat must NOT receive all 9 canonical hive_* tool JSON schemas in Stratum 0."""
-    disabled = {str(t or "").strip().lower() for t in (disabled_toolsets or ()) if str(t or "").strip()}
-    if disabled & _SWARM_TOOLSET_NAMES:
-        return True
-    role_norm = str(role or "").strip().lower()
-    if toolsets:
-        granted = {str(t or "").strip().lower() for t in toolsets if str(t or "").strip()}
-        has_full_hive = {"swarm-manage", "swarm-collab"}.issubset(granted)
-        if not has_full_hive:
-            return True
-    if role_norm in _RESTRICTED_HIVE_ROLES:
-        return True
-    return False
 
 
 def _strip_stratum0_schemas(text: str) -> str:

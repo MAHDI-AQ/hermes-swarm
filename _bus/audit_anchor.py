@@ -298,6 +298,10 @@ def rotate_receipt(receipt_path: str | os.PathLike[str] | None, generation: int)
             return None
         suffix = f".gen{int(generation or 0)}-{int(time.time())}"
         target = p.with_name(p.name + suffix)
+        idx = 1
+        while target.exists():
+            target = p.with_name(f"{p.name}{suffix}-{idx}")
+            idx += 1
         p.replace(target)
         return target
     except OSError:

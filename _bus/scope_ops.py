@@ -91,7 +91,7 @@ def scope_reopen(
                 "coordinator_session": coord_sess,
                 "reopened_children": [],
             }
-        if st != "closed" or closed_by.lower() == "cancelled":
+        if st != "closed" or closed_by.lower() in _b.CANCELLED_CLOSED_BY:
             return {
                 "ok": False,
                 "error": "cannot_reopen_cancelled_or_invalid",
@@ -102,6 +102,12 @@ def scope_reopen(
         conn.execute(
             "UPDATE scopes SET state='open', closed_ts=NULL, closed_by='', summary='', watchdog_muted=0 WHERE scope_id=?",
             (scope_id,),
+        )
+        _b.scope_patch_loop_spec(
+            conn,
+            scope_id,
+            {"suspended": False, "user_stopped": False, "resumed_ts": now},
+            delete_keys=("user_stopped_reason", "user_stopped_ts", "suspend_reason", "suspended_by", "suspended_ts"),
         )
         # Transition dormant members -> waiting while strictly preserving explicitly retired members!
         conn.execute(
@@ -114,25 +120,34 @@ def scope_reopen(
                 (now, scope_id, coord_sess),
             )
             st_row = conn.execute(
-                "SELECT step_id FROM steps WHERE scope_id=? AND (child_session=? OR (?!='' AND lower(name)=lower(?))) ORDER BY step_id DESC LIMIT 1",
+                "SELECT step_id, status, work_packet_json FROM steps WHERE scope_id=? AND (child_session=? OR (?!='' AND lower(name)=lower(?))) ORDER BY step_id DESC LIMIT 1",
                 (scope_id, coord_sess, coord_name, coord_name),
             ).fetchone()
             if st_row is not None:
-                conn.execute(
-                    "UPDATE steps SET status='active', ended_ts=NULL WHERE scope_id=? AND step_id=?",
-                    (scope_id, int(st_row["step_id"])),
-                )
+                st_cur = str(st_row["status"] or "").strip().lower()
+                st_pkt = _b._parse_meta(st_row["work_packet_json"])
+                if st_cur not in ("paused", "cancelled", "canceled") and not st_pkt.get("cancelled"):
+                    conn.execute(
+                        "UPDATE steps SET status='active', ended_ts=NULL WHERE scope_id=? AND step_id=?",
+                        (scope_id, int(st_row["step_id"])),
+                    )
         reopened_children: list[str] = []
         if include_children:
             for desc in _scope_descendants_bottom_up(conn, scope_id):
                 d_sid = str(desc.get("scope_id") or "").strip()
                 d_st = str(desc.get("state") or "").strip().lower()
                 d_cb = str(desc.get("closed_by") or "").strip().lower()
-                if not d_sid or d_sid == scope_id or d_st != "closed" or d_cb == "cancelled":
+                if not d_sid or d_sid == scope_id or d_st != "closed" or d_cb in _b.CANCELLED_CLOSED_BY:
                     continue
                 conn.execute(
                     "UPDATE scopes SET state='open', closed_ts=NULL, closed_by='', summary='', watchdog_muted=0 WHERE scope_id=?",
                     (d_sid,),
+                )
+                _b.scope_patch_loop_spec(
+                    conn,
+                    d_sid,
+                    {"suspended": False, "user_stopped": False, "resumed_ts": now},
+                    delete_keys=("user_stopped_reason", "user_stopped_ts", "suspend_reason", "suspended_by", "suspended_ts"),
                 )
                 conn.execute(
                     "UPDATE roster SET state='waiting', pending_wake=0, stopped_ts=NULL, last_seen_ts=? WHERE scope_id=? AND state='dormant'",
@@ -243,9 +258,9 @@ def scope_claim_refinery(conn: sqlite3.Connection, scope_id: str, *, work_packet
         if scope is None or scope.get("state") != "open":
             return None
         steps = _b.step_list(conn, scope_id)
-        if (any(s["status"] in ("pending", "active", "waiting", "failed", "blocked") for s in steps)
+        if (any(s["status"] in _b.STEP_NON_TERMINAL for s in steps)
             or any(str(s.get("role_profile") or "").lower() == "refinery" for s in steps)
-            or any(not _b.gate_eval(conn, scope_id, int(s["step_id"]))["ok"] for s in steps)):
+            or any(s["status"] not in ("skipped", "cancelled", "canceled") and not _b.gate_eval(conn, scope_id, int(s["step_id"]))["ok"] for s in steps)):
             return None
         mut_rows = conn.execute(
             "SELECT DISTINCT a.step_id, s.role_profile FROM artifacts a JOIN steps s ON a.scope_id=s.scope_id AND a.step_id=s.step_id"
@@ -616,8 +631,18 @@ def scope_pause(
         scope = _b.scope_get(conn, scope_id)
         if scope is None:
             return {"ok": False, "error": f"no such scope {scope_id!r}"}
-        if str(scope.get("state") or "").strip().lower() == "closed" or scope.get("closed_ts"):
-            return {"ok": False, "error": f"scope {scope_id!r} is closed; nothing to pause"}
+        cur_state_r = str(scope.get("state") or "").strip().lower()
+        if cur_state_r != "open" or scope.get("closed_ts"):
+            return {
+                "ok": False,
+                "error_code": "cannot_resume_closed_or_cancelled",
+                "error": f"scope {scope_id!r} is {cur_state_r or 'closed'}; cannot resume",
+                "state": scope.get("state"),
+                "closed_by": str(scope.get("closed_by") or ""),
+            }
+        cur_state_p = str(scope.get("state") or "").strip().lower()
+        if cur_state_p in ("closed", "cancelled", "canceled", "retired") or scope.get("closed_ts"):
+            return {"ok": False, "error": f"scope {scope_id!r} is {cur_state_p or 'closed'}; nothing to pause"}
         # TOPO-07 precedence: the suspension flag is written here unconditionally. A caller that
         # already persisted its own ``loop_spec_json`` (``mark_spec=False``, e.g. the
         # ``hive_scope(action='suspend')`` path) only loses the extra reason/actor fields — it can
@@ -684,6 +709,15 @@ def scope_resume(
         scope = _b.scope_get(conn, scope_id)
         if scope is None:
             return {"ok": False, "error": f"no such scope {scope_id!r}"}
+        cur_state_r = str(scope.get("state") or "").strip().lower()
+        if cur_state_r != "open" or scope.get("closed_ts"):
+            return {
+                "ok": False,
+                "error_code": "cannot_resume_closed_or_cancelled",
+                "error": f"scope {scope_id!r} is {cur_state_r or 'closed'}; cannot resume",
+                "state": scope.get("state"),
+                "closed_by": str(scope.get("closed_by") or ""),
+            }
         # TOPO-07 precedence: clearing the flag is unconditional for the same reason the pause
         # writes it unconditionally — a resumed scope must never keep reading as suspended, and a
         # caller that wrote its own loop_spec first must not be able to desynchronise the two.
@@ -822,10 +856,13 @@ def _git_out(cwd: str, *args: str, timeout: float = 8.0) -> tuple[int, str]:
     if not str(cwd or "").strip():
         return (-1, "")
     try:
+        git_env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_PREFIX", "GIT_ALTERNATE_OBJECT_DIRECTORIES")}
+        git_env["GIT_TERMINAL_PROMPT"] = "0"
+        cflags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0) or 0) if os.name == "nt" else 0
         res = subprocess.run(
             ["git", "--no-optional-locks", "-C", str(cwd), *args],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=timeout, check=False,
+            timeout=timeout, check=False, env=git_env, creationflags=cflags,
         )
         return (int(res.returncode), str(res.stdout or "").strip())
     except Exception:

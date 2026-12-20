@@ -352,7 +352,25 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
             return {**res, "swarm": root_id, "room": root_id, "scope_id": target_scope, "viewer": eff_viewer}
 
         if action in ("outbox_list", "outbox_batch_approve", "outbox_batch_reject", "outbox_stage"):
-            project_root = str(payload.get("project_root") or "").strip() or _room_project_root(conn, target_scope or root_id)
+            # RT-04: derive project_root strictly from the DB room; never let caller override target root.
+            project_root = _room_project_root(conn, target_scope or root_id)
+            caller_root = str(payload.get("project_root") or "").strip()
+            if caller_root and project_root:
+                try:
+                    rp = Path(project_root).expanduser().resolve()
+                    cp = Path(caller_root).expanduser().resolve()
+                    if cp != rp and rp not in cp.parents:
+                        return _auth._refused_payload(
+                            "forbidden", "project_root does not match this swarm room", response=response
+                        )
+                except Exception:
+                    return _auth._refused_payload(
+                        "forbidden", "project_root does not match this swarm room", response=response
+                    )
+            elif caller_root and not project_root:
+                return _auth._refused_payload(
+                    "forbidden", "room has no bound project_root", response=response
+                )
             res = _handle_outbox_action(conn, bus_mod, root_id, target_scope, say_actor, action, payload, project_root)
             if not res.get("ok"):
                 return _auth._error_payload(
@@ -627,14 +645,20 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
                 "retired_members": int(res.get("retired_members") or 0),
             }
 
-        if sc_row is not None and (sc_row["state"] == "closed" or sc_row["closed_ts"] is not None):
+        if sc_row is not None and (sc_row["state"] in ("closed", "closing", "cancelled", "canceled") or sc_row["closed_ts"] is not None):
             return _auth._error_payload(
                 "scope_closed", "this scope is closed — a closed scope takes no new mail", response=response
             )
-        if sc_row is None and root_row and (root_row["state"] == "closed" or root_row["closed_ts"] is not None):
+        if sc_row is None and root_row and (root_row["state"] in ("closed", "closing", "cancelled", "canceled") or root_row["closed_ts"] is not None):
             return _auth._error_payload(
                 "scope_closed", "this wave is closed — a closed room takes no new mail", response=response
             )
+
+        idem_key = str(payload.get("client_msg_id") or payload.get("idempotency_key") or "").strip()[:128]
+        if action == "say" and idem_key:
+            cached_res = _say_idemp_get(root_id, idem_key)
+            if cached_res is not None:
+                return cached_res
 
         to = str(payload.get("to") or payload.get("target") or payload.get("member") or "").strip()
         raw_kind = str(payload.get("kind") or "steer").strip().lower()
@@ -722,7 +746,7 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
                     "attachments": len(room_atts),
                 }
             )
-            return {
+            room_res = {
                 "ok": True,
                 "message_id": raw_room_id,
                 "db_id": raw_room_id,
@@ -741,6 +765,9 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
                 "attachments": room_atts,
                 "room_wide": True,
             }
+            if idem_key:
+                _say_idemp_put(root_id, idem_key, room_res)
+            return room_res
 
         has_tip = "tip_session_id" in _auth._table_columns(conn, "roster")
         tip_match = " OR (r.tip_session_id!='' AND r.tip_session_id=?)" if has_tip else ""
@@ -1759,6 +1786,59 @@ def _find_coder_session(conn: Any, root_id: str) -> tuple[str, str]:
     return "", root_id
 
 
+_SAY_IDEMP_LOCK = __import__("threading").Lock()
+_SAY_IDEMP_CACHE: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+_SAY_IDEMP_TTL_S = 300.0
+_SAY_IDEMP_MAX = 1024
+
+
+def _say_idemp_get(room_id: str, idem_key: str) -> dict[str, Any] | None:
+    if not idem_key:
+        return None
+    now = time.monotonic()
+    with _SAY_IDEMP_LOCK:
+        hit = _SAY_IDEMP_CACHE.get((room_id, idem_key))
+        if hit is not None and (now - hit[0]) < _SAY_IDEMP_TTL_S:
+            return dict(hit[1])
+        return None
+
+
+def _say_idemp_put(room_id: str, idem_key: str, res: dict[str, Any]) -> None:
+    if not idem_key or not isinstance(res, dict) or not res.get("ok"):
+        return
+    now = time.monotonic()
+    with _SAY_IDEMP_LOCK:
+        _SAY_IDEMP_CACHE[(room_id, idem_key)] = (now, dict(res))
+        if len(_SAY_IDEMP_CACHE) > _SAY_IDEMP_MAX:
+            stale = [k for k, (ts, _) in _SAY_IDEMP_CACHE.items() if (now - ts) >= _SAY_IDEMP_TTL_S]
+            for k in stale:
+                _SAY_IDEMP_CACHE.pop(k, None)
+            if len(_SAY_IDEMP_CACHE) > _SAY_IDEMP_MAX:
+                oldest = sorted(_SAY_IDEMP_CACHE.items(), key=lambda kv: kv[1][0])[: len(_SAY_IDEMP_CACHE) - _SAY_IDEMP_MAX]
+                for k, _ in oldest:
+                    _SAY_IDEMP_CACHE.pop(k, None)
+
+
+def _atomic_write_text(target: Path, content: str) -> None:
+    import tempfile
+
+    fd, tmp_name = tempfile.mkstemp(prefix=".hsw-inline-", suffix=".tmp", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+            fh.write(content)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(str(tmp_path), str(target))
+    except Exception:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        raise
+
+
 def _escape_like(text: str) -> str:
     return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
@@ -2033,7 +2113,26 @@ def _handle_inline_edit_payload(
     if art is not None and not artifact_id:
         artifact_id = int(art.get("id") or 0)
     scope_for_root = str(payload.get("scope_id") or art_scope or target_scope or root_id)
-    project_root = str(payload.get("project_root") or "").strip() or _room_project_root(conn, art_scope or scope_for_root or root_id)
+    # RT-01: NEVER trust caller-supplied project_root over the DB room's bound root.
+    bound_root = _room_project_root(conn, art_scope or scope_for_root or root_id)
+    caller_root = str(payload.get("project_root") or "").strip()
+    if caller_root:
+        if not bound_root:
+            return _auth._refused_payload(
+                "forbidden", "room has no bound project_root for inline edit", response=response
+            )
+        try:
+            rp_chk = Path(bound_root).expanduser().resolve()
+            cp_chk = Path(caller_root).expanduser().resolve()
+            if cp_chk != rp_chk and rp_chk not in cp_chk.parents:
+                return _auth._refused_payload(
+                    "forbidden", "project_root does not match this swarm room", response=response
+                )
+        except Exception:
+            return _auth._refused_payload(
+                "forbidden", "project_root does not match this swarm room", response=response
+            )
+    project_root = bound_root
     if not path and art is not None:
         path = str(art.get("name") or "").strip()
     disk_target: Path | None = None
@@ -2097,7 +2196,9 @@ def _handle_inline_edit_payload(
             "no edits provided: pass old_text/new_text, a line replacement, or content",
             response=response,
         )
-    new_sha = hashlib.sha256(new_content.encode("utf-8", errors="replace")).hexdigest()
+    # CRASH-06: normalize CRLF -> LF before SHA-256 so Windows/POSIX edits agree consistently.
+    norm_new_content = new_content.replace("\r\n", "\n").replace("\r", "\n")
+    new_sha = hashlib.sha256(norm_new_content.encode("utf-8", errors="replace")).hexdigest()
     new_bytes = len(new_content.encode("utf-8", errors="replace"))
     file_written = False
     if disk_target is not None:
@@ -2109,9 +2210,7 @@ def _handle_inline_edit_payload(
             else:
                 return _auth._error_payload("not_found", f"parent folder for {path!r} does not exist", response=response)
         try:
-            tmp = disk_target.with_suffix(disk_target.suffix + ".hsw-inline.tmp")
-            tmp.write_text(new_content, encoding="utf-8")
-            tmp.replace(disk_target)
+            _atomic_write_text(disk_target, new_content)
             file_written = True
         except Exception as exc:
             return _auth._error_payload("internal", f"inline edit write failed: {_auth._redact_error_text(exc)}", response=response)

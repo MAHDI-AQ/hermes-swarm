@@ -105,9 +105,33 @@ def check_reference(
     result: dict[str, Any] = {"ref": str(ref or ""), "clean_ref": raw}
     if not raw:
         return {**result, "status": "skipped", "reason": "empty"}
+    raw_orig = str(ref or "").strip().strip("<>").strip()
+    if len(raw_orig) >= 2 and raw_orig[0] == raw_orig[-1] and raw_orig[0] in "\"'`":
+        raw_orig = raw_orig[1:-1].strip()
+    if raw_orig and "#" in raw_orig:
+        root_chk = Path(project_root).expanduser()
+        lit_cand = Path(raw_orig).expanduser()
+        if not lit_cand.is_absolute():
+            lit_cand = (root_chk if root_chk.is_absolute() else (Path.cwd() / root_chk).resolve()) / raw_orig
+        try:
+            if lit_cand.exists():
+                return {"ref": str(ref or ""), "clean_ref": raw_orig, "status": "alive", "resolved": str(lit_cand.resolve()), "reason": ""}
+        except OSError:
+            pass
     if _URL_RE.match(raw):
         return {**result, "status": "skipped", "reason": "url"}
-    if any(tok in raw for tok in ("$", "%", "{", "}", "<", ">", "...")):
+    if any(tok in raw for tok in ("$", "{", "}", "<", ">", "...")):
+        return {**result, "status": "skipped", "reason": "unresolved-variable-or-placeholder"}
+    if "%" in raw:
+        root_chk_p = Path(project_root).expanduser()
+        pct_cand = Path(raw).expanduser()
+        if not pct_cand.is_absolute():
+            pct_cand = (root_chk_p if root_chk_p.is_absolute() else (Path.cwd() / root_chk_p).resolve()) / raw
+        try:
+            if pct_cand.exists():
+                return {**result, "status": "alive", "resolved": str(pct_cand.resolve()), "reason": ""}
+        except OSError:
+            pass
         return {**result, "status": "skipped", "reason": "unresolved-variable-or-placeholder"}
     if raw.startswith("~"):
         candidate = Path(raw).expanduser()
@@ -192,10 +216,6 @@ def quarantine_rules(
     directory = Path(quarantine_dir)
     directory.mkdir(parents=True, exist_ok=True)
     target = directory / f"quarantine-{stamp}.jsonl"
-    counter = 1
-    while target.exists():
-        target = directory / f"quarantine-{stamp}-{counter}.jsonl"
-        counter += 1
     lines: list[str] = []
     for entry in rows:
         if isinstance(entry, dict):
@@ -205,7 +225,25 @@ def quarantine_rules(
         payload.setdefault("quarantined_at", _common.utc_iso(now))
         payload.setdefault("reason", reason)
         lines.append(json.dumps(payload, ensure_ascii=False, sort_keys=True))
-    ok = _common.atomic_write_text(target, "\n".join(lines) + "\n")
+    body = "\n".join(lines) + "\n"
+    ok = False
+    counter = 1
+    while counter <= 1000:
+        try:
+            with open(target, "x", encoding="utf-8", newline="\n") as fh:
+                fh.write(body)
+                fh.flush()
+                try:
+                    os.fsync(fh.fileno())
+                except OSError:
+                    pass
+            ok = True
+            break
+        except FileExistsError:
+            target = directory / f"quarantine-{stamp}-{counter}.jsonl"
+            counter += 1
+        except OSError:
+            break
     return {"ok": ok, "path": str(target), "count": len(lines)}
 
 

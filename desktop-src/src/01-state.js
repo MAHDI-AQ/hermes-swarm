@@ -522,9 +522,6 @@ const payloadMatchesBinding = (binding, evtName, payload, { isStream = false } =
   if (evSess) {
     if (myOwners.has(evSess)) return true
     if (binding.memberSessions && binding.memberSessions.has(evSess)) return true
-    if (isStream) {
-      return Boolean(binding.rootSwarmId && (!binding.memberSessions || binding.memberSessions.size === 0))
-    }
     return false
   }
   return Boolean(binding.rootSwarmId && !isStream)
@@ -757,10 +754,16 @@ export const compareStatePatchOrder = (prev, patch) => {
   const prevSeq = stateBoardSeq(prev)
   const patchSeq = stateBoardSeq(patch.data) || Number(patch.board_head_seq ?? patch.head_seq ?? 0) || 0
   if (patchSeq > 0 && prevSeq > 0 && patchSeq < prevSeq) return 'stale'
-  if (patchSeq > 0) return 'apply'
   const prevRev = numericStateRev(patch.prev_rev ?? prev.rev)
   const nextRev = numericStateRev(patch.rev)
-  if (prevRev !== null && nextRev !== null && nextRev < prevRev) return 'stale'
+  if (prevRev !== null && nextRev !== null && nextRev < prevRev && (patchSeq === 0 || patchSeq === prevSeq)) return 'stale'
+  if ((patchSeq === 0 || patchSeq === prevSeq) && (prevRev === null || nextRev === null)) {
+    const prevLiveRev = Number(prev.live_rev)
+    const nextLiveRev = Number(patch.live_rev ?? patch.data.live_rev)
+    if (Number.isFinite(prevLiveRev) && Number.isFinite(nextLiveRev) && nextLiveRev > 0 && prevLiveRev > 0 && nextLiveRev < prevLiveRev) {
+      return 'stale'
+    }
+  }
   return 'apply'
 }
 
@@ -927,9 +930,10 @@ const clearedGenBySid = new Map()
 
 const markStreamCleared = (sid, tsSec = 0, streamGen = 0) => {
   if (!sid) return
+  const cap = Math.max(256, getLiveStreamCap())
   const numTs = Number(tsSec) || 0
   if (numTs > 0) {
-    if (clearedTsBySid.size >= 64) {
+    if (clearedTsBySid.size >= cap && !clearedTsBySid.has(sid)) {
       const oldest = clearedTsBySid.keys().next().value
       if (oldest !== undefined) clearedTsBySid.delete(oldest)
     }
@@ -937,7 +941,7 @@ const markStreamCleared = (sid, tsSec = 0, streamGen = 0) => {
   }
   const numGen = Number(streamGen) || 0
   if (numGen > 0) {
-    if (clearedGenBySid.size >= 64) {
+    if (clearedGenBySid.size >= cap && !clearedGenBySid.has(sid)) {
       const oldest = clearedGenBySid.keys().next().value
       if (oldest !== undefined) clearedGenBySid.delete(oldest)
     }
@@ -1094,6 +1098,8 @@ const syncLiveActivitiesFromMembers = members => {
 const isSettledStreamEntry = entry =>
   Boolean(entry && (String(entry.phase || '').toLowerCase() === 'settled' || Number(entry._settledClientTs) > 0 || Number(entry.settled_ts) > 0))
 
+const ACTIVITY_MAX_IDLE_S = 1800
+
 const pruneMapObj = (obj, maxEntries) => {
   const keys = Object.keys(obj)
   if (keys.length <= maxEntries) return obj
@@ -1108,7 +1114,30 @@ const pruneMapObj = (obj, maxEntries) => {
     delete out[k]
     dropped += 1
   }
-  // Never drop active streaming sessions when settled eviction satisfied or no settled sessions remain
+  // Hard ceiling so orphaned non-settled streams never leak indefinitely.
+  const hardMax = Math.max(maxEntries * 4, 64)
+  const remKeys = Object.keys(out)
+  if (remKeys.length > hardMax) {
+    const oldest = remKeys.sort((a, b) => Number((out[a] && out[a].updated_ts) || 0) - Number((out[b] && out[b].updated_ts) || 0))
+    for (let i = 0; i < remKeys.length - hardMax; i++) delete out[oldest[i]]
+  }
+  return out
+}
+
+const pruneActivityMapObj = (obj, maxEntries) => {
+  const nowSec = Date.now() / 1000
+  const out = {}
+  const fresh = []
+  for (const [k, v] of Object.entries(obj || {})) {
+    const ts = Number((v && (v._clientTs || v.updated_ts)) || 0)
+    if (ts > 0 && nowSec - ts > ACTIVITY_MAX_IDLE_S) continue
+    fresh.push([k, v, ts])
+  }
+  if (fresh.length > maxEntries) {
+    fresh.sort((a, b) => a[2] - b[2])
+    fresh.splice(0, fresh.length - maxEntries)
+  }
+  for (const [k, v] of fresh) out[k] = v
   return out
 }
 
@@ -1414,7 +1443,7 @@ const applyLiveActivityEvent = (evtName, payload) => {
   const p = payload && typeof payload === 'object' ? payload : {}
   const nowSec = Number(p.ts) || Date.now() / 1000
   const cur = $liveActivities.get()
-  if (evtName === 'scope.closed' || evtName === 'scope_closed') {
+  if (evtName === 'scope.closed' || evtName === 'scope_closed' || evtName === 'scope.cancelled' || evtName === 'scope_cancelled') {
     const scopeId = String(p.scope_id || '').trim()
     const rootId = String(p.root_swarm_id || p.root_id || '').trim()
     let changed = false
@@ -1509,7 +1538,7 @@ const applyLiveActivityEvent = (evtName, payload) => {
     updated_ts: nowSec,
     _clientTs: Date.now() / 1000
   }
-  $liveActivities.set(pruneMapObj({ ...cur, [sid]: nextEntry }, getLiveStreamCap()))
+  $liveActivities.set(pruneActivityMapObj({ ...cur, [sid]: nextEntry }, getLiveStreamCap()))
 }
 
 function projectStreamPhaseSig(s) {
@@ -1688,17 +1717,109 @@ function useMemberLiveActivity(m, fallbackStream = null) {
 // Older persisted blobs may predate a key; read through defaults, never index raw.
 const uiAt = (ui, key, field) => (ui && ui[field] && ui[field][key]) || undefined
 
+const COMPOSER_DRAFT_CAP = 64
+const _composerDrafts = new Map()
+const getComposerDraft = key => {
+  const k = String(key || '')
+  return k && _composerDrafts.has(k) ? _composerDrafts.get(k) : ''
+}
+const setComposerDraft = (key, value) => {
+  const k = String(key || '')
+  if (!k) return
+  const v = String(value || '')
+  if (!v) {
+    _composerDrafts.delete(k)
+    return
+  }
+  if (_composerDrafts.has(k)) _composerDrafts.delete(k)
+  else if (_composerDrafts.size >= COMPOSER_DRAFT_CAP) {
+    const oldest = _composerDrafts.keys().next().value
+    if (oldest !== undefined) _composerDrafts.delete(oldest)
+  }
+  _composerDrafts.set(k, v)
+}
+const clearComposerDraft = key => {
+  const k = String(key || '')
+  if (k) _composerDrafts.delete(k)
+}
+
+/** Shared WCAG 2.2 AA modal focus trap + Escape (IME-safe) + return-focus hook. */
+function useModalFocusTrap(ref, open, onClose) {
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
+  useEffect(() => {
+    if (!open || typeof document === 'undefined') return undefined
+    const root = ref && ref.current
+    const prevFocus = document.activeElement && typeof document.activeElement.focus === 'function' ? document.activeElement : null
+    const getFocusables = () => {
+      if (!root || typeof root.querySelectorAll !== 'function') return []
+      return [...root.querySelectorAll('a[href],button:not([disabled]),textarea:not([disabled]),input:not([disabled]),select:not([disabled]),[tabindex]:not([tabindex="-1"])')].filter(
+        el => el && el.offsetParent !== null
+      )
+    }
+    if (root) {
+      const f = getFocusables()
+      if (f.length) {
+        try { f[0].focus() } catch { /* ignore */ }
+      } else if (typeof root.focus === 'function') {
+        try { root.focus() } catch { /* ignore */ }
+      }
+    }
+    const onKey = ev => {
+      if (!ev || ev.isComposing || ev.keyCode === 229) return
+      if (ev.key === 'Escape') {
+        ev.stopPropagation()
+        if (typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation()
+        if (typeof onCloseRef.current === 'function') onCloseRef.current()
+        return
+      }
+      if (ev.key !== 'Tab' || !root) return
+      const focusables = getFocusables()
+      if (!focusables.length) {
+        ev.preventDefault()
+        return
+      }
+      const first = focusables[0]
+      const last = focusables[focusables.length - 1]
+      const cur = document.activeElement
+      if (ev.shiftKey) {
+        if (cur === first || !root.contains(cur)) {
+          ev.preventDefault()
+          last.focus()
+        }
+      } else if (cur === last || !root.contains(cur)) {
+        ev.preventDefault()
+        first.focus()
+      }
+    }
+    document.addEventListener('keydown', onKey, true)
+    return () => {
+      document.removeEventListener('keydown', onKey, true)
+      if (prevFocus && prevFocus.isConnected && typeof prevFocus.focus === 'function') {
+        try { prevFocus.focus() } catch { /* ignore */ }
+      }
+    }
+  }, [ref, open])
+}
+
 const prune = state => {
   const keys = Object.keys((state && state.expanded) || {})
-  if (keys.length <= UI_CAP) return state
-  const keep = new Set(keys.slice(-UI_CAP))
+  const openStepSrc = (state && state.openSteps) || {}
+  const stepKeys = Object.keys(openStepSrc)
+  const maxOpenSteps = UI_CAP * 4
+  if (keys.length <= UI_CAP && stepKeys.length <= maxOpenSteps) return state
+  const keep = keys.length <= UI_CAP ? new Set(keys) : new Set(keys.slice(-UI_CAP))
   const grab = src => Object.fromEntries(Object.entries(src || {}).filter(([k]) => keep.has(k)))
+  const nextOpenSteps =
+    stepKeys.length <= maxOpenSteps
+      ? openStepSrc
+      : Object.fromEntries(stepKeys.slice(-maxOpenSteps).map(k => [k, openStepSrc[k]]))
   return {
     expanded: grab(state.expanded),
     tab: grab(state.tab),
     height: grab(state.height),
     scopeId: grab(state.scopeId),
-    openSteps: state.openSteps || {},
+    openSteps: nextOpenSteps,
     pastSwarm: grab(state.pastSwarm)
   }
 }

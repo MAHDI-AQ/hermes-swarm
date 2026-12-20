@@ -1770,7 +1770,7 @@ const MentionsCanvas = memo(function MentionsCanvas({
                         },
                         'avw'
                       ),
-                      jsx('span', { className: 'hsw-mnode-label', children: n.label }, 'lbl')
+                      jsx('span', { className: 'hsw-mnode-label', children: jsx('bdi', { dir: 'ltr', children: n.label }) }, 'lbl')
                     ]
                   })
                 },

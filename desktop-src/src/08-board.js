@@ -39,7 +39,18 @@ function boardRoomText(dir) {
 
 const RoomComposer = memo(function RoomComposer({ t, ctx, viewer = '', scopeId, members = [], dir = 'ltr', onMutate = null }) {
   const copy = boardRoomText(dir)
-  const [text, setText] = useState('')
+  const draftKey = `${viewer || 'local'}|${scopeId || 'all'}|room`
+  const [text, setTextState] = useState(() => getComposerDraft(draftKey))
+  const setText = useCallback(val => {
+    setTextState(prev => {
+      const next = typeof val === 'function' ? val(prev) : val
+      setComposerDraft(draftKey, next)
+      return next
+    })
+  }, [draftKey])
+  useEffect(() => {
+    setTextState(getComposerDraft(draftKey))
+  }, [draftKey])
   const [target, setTarget] = useState('all')
   const [sending, setSending] = useState(false)
   const [status, setStatus] = useState('')
@@ -72,6 +83,7 @@ const RoomComposer = memo(function RoomComposer({ t, ctx, viewer = '', scopeId, 
       if (target && target !== 'all') payload.to = target
       const res = await ctx.rest('/say', { method: 'POST', body: payload })
       if (res && res.ok) {
+        clearComposerDraft(draftKey)
         setText('')
         setStatus(copy.sent)
         if (typeof onMutate === 'function') onMutate()
@@ -449,8 +461,8 @@ const BoardCard = memo(function BoardCard({
               {
                 className: 'hsw-feed-meta',
                 children: [
-                  jsx('span', { className: 'hsw-feed-from', children: `@${senderLabel}` }, 'from'),
-                  toLabel ? jsx('span', { className: 'hsw-feed-to', children: `→ @${toLabel}` }, 'to') : null,
+                  jsx('bdi', { dir: 'ltr', className: 'hsw-feed-from', children: `@${senderLabel}` }, 'from'),
+                  toLabel ? jsx('bdi', { dir: 'ltr', className: 'hsw-feed-to', children: `→ @${toLabel}` }, 'to') : null,
                   m.reply_to_seq ? jsx('span', { className: 'hsw-chip hsw-mono', children: `↩ #${m.reply_to_seq}` }, 'rep') : null,
                   kind && kind !== 'info'
                     ? jsx('span', { className: cn('hsw-chip', `is-kind-${kind}`), children: boardKindLabel(t, kind, dir) }, 'kind')

@@ -104,7 +104,226 @@ _CLOUD_MUTATE_VERBS = {
 }
 
 
-_VALID_DRY_RUN_VALUES: frozenset[str] = frozenset({"client", "server", "true", "1", "yes"})
+_VALID_DRY_RUN_VALUES: frozenset[str] = frozenset({"client", "true", "1", "yes"})
+_AWS_DRY_RUN_SERVICES: frozenset[str] = frozenset({
+    "ec2", "cloudformation", "elasticbeanstalk", "autoscaling", "ssm", "eks",
+})
+_AWS_VALUE_FLAGS: frozenset[str] = frozenset({
+    "--profile", "--region", "--output", "--endpoint-url", "--query",
+    "--cli-read-timeout", "--cli-connect-timeout", "--cli-binary-format",
+    "--color", "--ca-bundle",
+})
+_KUBECTL_VALUE_FLAGS: frozenset[str] = frozenset({
+    "-n", "--namespace", "--context", "--kubeconfig", "--cluster", "--user",
+    "-s", "--server", "--token", "--as", "--as-group", "--as-uid", "--cache-dir",
+    "--certificate-authority", "--client-certificate", "--client-key",
+    "--tls-server-name", "--request-timeout", "-l", "--selector", "-o", "--output",
+    "-v", "--v", "--log-file", "--profile", "--profile-output",
+})
+_CLOUD_VALUE_FLAGS: frozenset[str] = frozenset({
+    "--subscription", "--project", "--configuration", "--account",
+    "--impersonate-service-account", "--resource-group", "-g", "--name", "-n",
+    "--location", "-l", "--output", "-o", "--query", "--scope", "--tenant",
+    "--billing-scope", "--management-group", "--region", "--zone", "--format",
+    "--verbosity", "--filter", "--sort-by", "--limit", "--page-size", "--flatten",
+    "--billing-project", "--ids", "--template-file", "--parameters", "--mode",
+    "--tags", "--sku",
+})
+_SHELL_WRAPPER_NAMES: frozenset[str] = frozenset({
+    "bash", "sh", "zsh", "dash", "ksh", "mksh", "ash", "fish",
+    "powershell", "pwsh", "cmd",
+})
+_INTERP_NAMES: frozenset[str] = frozenset({"python", "python3", "py", "node"})
+_INTERP_EXEC_RE = re.compile(
+    r"\b(?:subprocess|os\.system|os\.popen|popen|check_call|check_output|execsync|execfile|spawn|spawnsync|child_process)\b",
+    re.IGNORECASE,
+)
+_IAC_TOOL_WORD_RE = re.compile(
+    r"\b(?:" + "|".join(re.escape(k) for k in sorted(_TOOL_RULES.keys(), key=len, reverse=True)) + r")\b",
+    re.IGNORECASE,
+)
+_PS_ENCODED_FLAG_RE = re.compile(
+    r"^[-/]{1,2}(?:e|ec|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)(?::(.*))?$",
+    re.IGNORECASE,
+)
+_PS_COMMAND_FLAG_RE = re.compile(r"^[-/]{1,2}(?:c|command)(?::(.*))?$", re.IGNORECASE)
+_MAX_RECURSION_DEPTH = 4
+
+
+def _decode_ps_encoded_via_shell_lex(command: str) -> list[str]:
+    """Reuse ``_guard.shell_lex._decode_ps_encoded_commands`` when available."""
+    try:
+        from .._guard import shell_lex as _sl  # type: ignore
+    except Exception:
+        try:
+            from _guard import shell_lex as _sl  # type: ignore
+        except Exception:
+            return []
+    fn = getattr(_sl, "_decode_ps_encoded_commands", None)
+    if not callable(fn):
+        return []
+    try:
+        res = fn(command)
+        return [str(x) for x in res if str(x or "").strip()] if isinstance(res, list) else []
+    except Exception:
+        return []
+
+
+def _strip_obfuscation_escapes(text: str) -> str:
+    """Remove cmd caret (``^``) and PowerShell backtick (`` ` ``) escapes outside single quotes."""
+    if not text or ("^" not in text and "`" not in text):
+        return text
+    out: list[str] = []
+    in_single = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "'":
+            in_single = not in_single
+            out.append(ch)
+            i += 1
+            continue
+        if not in_single and ch in ("^", "`") and i + 1 < n:
+            nxt = text[i + 1]
+            if (ch == "^" and nxt not in ("\r", "\n")) or (
+                ch == "`" and (nxt.isalnum() or nxt in "_.-/:=+")
+            ):
+                i += 1
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _extract_command_substitutions(text: str) -> list[str]:
+    """Extract ``$(...)`` and command-like `` `...` `` bodies outside single quotes."""
+    subs: list[str] = []
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and in_double and i + 1 < n:
+            i += 2
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            i += 1
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            i += 1
+            continue
+        if not in_single and ch == "$" and i + 1 < n and text[i + 1] == "(":
+            depth = 1
+            j = i + 2
+            while j < n and depth > 0:
+                cj = text[j]
+                if cj == "(":
+                    depth += 1
+                elif cj == ")":
+                    depth -= 1
+                j += 1
+            inner = text[i + 2 : j - 1].strip() if depth == 0 else text[i + 2 :].strip()
+            if inner:
+                subs.append(inner)
+            i = j
+            continue
+        if not in_single and ch == "`":
+            j = text.find("`", i + 1)
+            if j > i + 1:
+                inner = text[i + 1 : j].strip()
+                # Distinguish POSIX backtick command substitution from PS char escapes (e.g. p`w`s`h).
+                if inner and (any(c.isspace() for c in inner) or _IAC_TOOL_WORD_RE.search(inner)):
+                    subs.append(inner)
+                    i = j + 1
+                    continue
+        i += 1
+    return subs
+
+
+def _extract_wrapper_payload(tokens: list[str], raw_segment: str) -> tuple[list[str], bool]:
+    """Extract nested shell/interpreter payloads. Returns ``(payloads, force_outbox)``."""
+    if not tokens:
+        return [], False
+    head = _basename(_strip_obfuscation_escapes(tokens[0]))
+    args = tokens[1:]
+    if head == "eval" and args:
+        return [" ".join(args)], False
+    if head in _SHELL_WRAPPER_NAMES:
+        if head in ("powershell", "pwsh"):
+            decoded = _decode_ps_encoded_via_shell_lex(raw_segment)
+            if decoded:
+                return decoded, False
+            idx = 0
+            while idx < len(args):
+                tok = _strip_obfuscation_escapes(args[idx])
+                m_enc = _PS_ENCODED_FLAG_RE.match(tok)
+                if m_enc:
+                    # Undecodable/unparsed encoded PowerShell command wrapping an IaC check fails closed.
+                    return [], bool(_IAC_TOOL_WORD_RE.search(raw_segment)) or True
+                m_cmd = _PS_COMMAND_FLAG_RE.match(tok)
+                if m_cmd:
+                    inline = (m_cmd.group(1) or "").strip()
+                    if inline:
+                        rest = [inline, *args[idx + 1 :]]
+                    else:
+                        rest = args[idx + 1 :]
+                    return ([" ".join(rest)] if rest else []), False
+                if tok.startswith("-") and "=" not in tok and ":" not in tok and tok.lower() in (
+                    "-executionpolicy", "-windowstyle", "-inputformat", "-outputformat",
+                    "-workingdirectory", "-configurationname", "-version", "-file", "-f",
+                ):
+                    idx += 2
+                    continue
+                if tok.startswith("-"):
+                    idx += 1
+                    continue
+                return [" ".join(args[idx:])], False
+            return [], False
+        if head == "cmd":
+            for idx, raw_tok in enumerate(args):
+                tok = _strip_obfuscation_escapes(raw_tok).lower()
+                if tok in ("/c", "/k"):
+                    rest = args[idx + 1 :]
+                    return ([" ".join(rest)] if rest else []), False
+                if tok.startswith(("/c", "/k")) and len(tok) > 2:
+                    rest = [raw_tok[2:], *args[idx + 1 :]]
+                    return [" ".join(rest)], False
+            return [], False
+        # POSIX shells (bash/sh/zsh/...)
+        idx = 0
+        while idx < len(args):
+            tok = args[idx]
+            if tok in ("-o", "-O", "+o", "--rcfile", "--init-file"):
+                idx += 2
+                continue
+            if tok == "--command" or (
+                tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:] and len(tok) <= 6
+            ):
+                rest = args[idx + 1 :]
+                return ([rest[0]] if rest else []), False
+            if tok.startswith("--command="):
+                return [tok.split("=", 1)[1]], False
+            if tok.startswith("-"):
+                idx += 1
+                continue
+            break
+        return [], False
+    if head in _INTERP_NAMES:
+        body = ""
+        for idx, tok in enumerate(args):
+            if (head.startswith("py") and tok == "-c") or (
+                head == "node" and tok in ("-e", "--eval", "-p", "--print")
+            ):
+                if idx + 1 < len(args):
+                    body = " ".join(args[idx + 1 :])
+                break
+        if body and _IAC_TOOL_WORD_RE.search(body) and _INTERP_EXEC_RE.search(body):
+            return [], True
+    return [], False
 
 
 def _has_effective_dry_run(args: list[str], *, allow_bare_flags: tuple[str, ...] = ("--dry-run",)) -> bool:
@@ -266,11 +485,11 @@ def _kubectl_like(tokens: list[str], tool: str) -> dict[str, Any]:
     verb = ""
     subverb = ""
     idx = 0
-    # skip global flags before verb (e.g. -n ns, --context ctx, -A)
+    # skip global flags (including value-taking ones like --server / -s / --token) before verb
     while idx < len(args):
         t = args[idx]
         if t.startswith("-"):
-            if t in ("-n", "--namespace", "--context", "--kubeconfig", "--cluster", "--user") and idx + 1 < len(args):
+            if "=" not in t and t in _KUBECTL_VALUE_FLAGS and idx + 1 < len(args):
                 idx += 2
             else:
                 idx += 1
@@ -318,9 +537,11 @@ def _helm_like(tokens: list[str]) -> dict[str, Any]:
             continue
         break
     verb = args[idx].lower() if idx < len(args) else ""
-    # `helm repo add/update` only edits local repo cache; keep everything under `repo` allowed.
     if verb == "repo":
-        return {"tool": "helm", "verb": "repo", "subverb": "", "decision": _ALLOW, "reason": "helm repo cache management is local"}
+        sub = args[idx + 1].lower() if idx + 1 < len(args) else ""
+        allowed = sub in ("list", "ls")
+        decision = _ALLOW if allowed else _MUTATE
+        return {"tool": "helm", "verb": "repo", "subverb": sub, "decision": decision, "reason": f"helm repo {sub or '?'} is {'read-only' if allowed else 'config-mutating'}"}
     if verb == "dependency":
         sub = args[idx + 1].lower() if idx + 1 < len(args) else ""
         allowed = sub in ("list", "ls", "build", "update")
@@ -350,14 +571,29 @@ def _ansible_like(tokens: list[str], tool: str) -> dict[str, Any]:
 
 def _classify_aws(tokens: list[str]) -> dict[str, Any]:
     args = tokens[1:]
-    dry_run = _has_effective_dry_run(args)
-    words = [a.lower() for a in args if not a.startswith("-")]
+    words: list[str] = []
+    idx = 0
+    while idx < len(args):
+        t = args[idx]
+        if t.startswith("-"):
+            if "=" not in t and t.lower() in _AWS_VALUE_FLAGS and idx + 1 < len(args):
+                idx += 2
+            else:
+                idx += 1
+            continue
+        words.append(t.lower())
+        idx += 1
     if not words:
         return {"tool": "aws", "verb": "", "subverb": "", "decision": _MUTATE, "reason": "aws invocation without service/operation"}
     service = words[0]
     op = words[1] if len(words) > 1 else ""
-    has_mutate_flag = any(a.lower() in ("--no-cli-pager",) for a in args)
-    _ = has_mutate_flag
+    if service == "s3":
+        # AWS CLI S3 commands use `--dryrun` and silently ignore `--dry-run`.
+        dry_run = _has_effective_dry_run(args, allow_bare_flags=("--dryrun",))
+    elif service in _AWS_DRY_RUN_SERVICES:
+        dry_run = _has_effective_dry_run(args)
+    else:
+        dry_run = False
     if not op:
         # e.g. `aws configure list` / `aws s3 ls`
         if service in ("configure", "sts", "help", "--version"):
@@ -378,13 +614,28 @@ def _classify_aws(tokens: list[str]) -> dict[str, Any]:
 def _classify_cloud(tokens: list[str], tool: str) -> dict[str, Any]:
     args = tokens[1:]
     dry_run = _has_effective_dry_run(args, allow_bare_flags=("--dry-run", "--what-if", "--validate-only"))
-    words = [a.lower() for a in args if not a.startswith("-")]
+    words: list[str] = []
+    idx = 0
+    while idx < len(args):
+        t = args[idx]
+        if t.startswith("-"):
+            if "=" not in t and t.lower() in _CLOUD_VALUE_FLAGS and idx + 1 < len(args):
+                idx += 2
+            else:
+                idx += 1
+            continue
+        words.append(t.lower())
+        idx += 1
     verb = ""
+    first_read = ""
     for w in words:
-        if w in _CLOUD_READ_VERBS or w in _CLOUD_MUTATE_VERBS:
+        if w in _CLOUD_MUTATE_VERBS:
             verb = w
-            if w in _CLOUD_READ_VERBS and w != "list":
-                break
+            break
+        if not first_read and w in _CLOUD_READ_VERBS:
+            first_read = w
+    if not verb:
+        verb = first_read
     if not verb:
         if tool == "gcloud" and any(w in ("config", "version", "info") for w in words):
             return {"tool": tool, "verb": words[0] if words else "", "subverb": "", "decision": _ALLOW, "reason": f"{tool} {words[0]} is read-only"}
@@ -396,15 +647,47 @@ def _classify_cloud(tokens: list[str], tool: str) -> dict[str, Any]:
     return {"tool": tool, "verb": verb, "subverb": "", "decision": decision, "reason": f"{tool} {verb} is {'read-only' if decision == _ALLOW else 'cloud-mutating'}"}
 
 
-def classify_segment(segment: str) -> dict[str, Any]:
+def classify_segment(segment: str, *, _depth: int = 0) -> dict[str, Any]:
     """Classify one shell segment; returns {tool, verb, subverb, decision, reason, segment, is_iac}."""
     raw = str(segment or "").strip()
-    tokens = _strip_wrappers(_split_tokens(raw)) if raw else []
-    if not tokens:
+    if not raw:
         return {"segment": raw, "is_iac": False, "tool": "", "verb": "", "subverb": "", "decision": DECISION_PASS, "reason": "empty"}
+    nested_results: list[dict[str, Any]] = []
+    subs = _extract_command_substitutions(raw)
+    if subs:
+        if _depth >= _MAX_RECURSION_DEPTH and _IAC_TOOL_WORD_RE.search(raw):
+            return {
+                "segment": raw, "is_iac": True, "tool": "shell", "verb": "nested",
+                "subverb": "", "decision": _MUTATE, "allowed": False,
+                "requires_approval": True, "reason": "nested command substitution depth exceeded",
+            }
+        for sub in subs:
+            nested_results.extend(_classify_command_inner(sub, _depth=_depth + 1))
+    norm_raw = _strip_obfuscation_escapes(raw)
+    tokens = _strip_wrappers(_split_tokens(norm_raw))
+    if not tokens:
+        return _pick_nested_or_pass(raw, nested_results)
+    payloads, force_outbox = _extract_wrapper_payload(_strip_wrappers(_split_tokens(raw)), raw)
+    if force_outbox:
+        return {
+            "segment": raw, "is_iac": True, "tool": _basename(_strip_obfuscation_escapes(tokens[0])),
+            "verb": "exec", "subverb": "", "decision": _MUTATE, "allowed": False,
+            "requires_approval": True, "reason": "opaque interpreter/encoded wrapper invoking IaC tool",
+        }
+    if payloads:
+        if _depth >= _MAX_RECURSION_DEPTH:
+            if _IAC_TOOL_WORD_RE.search(" ".join(payloads)):
+                return {
+                    "segment": raw, "is_iac": True, "tool": _basename(_strip_obfuscation_escapes(tokens[0])),
+                    "verb": "nested", "subverb": "", "decision": _MUTATE, "allowed": False,
+                    "requires_approval": True, "reason": "nested wrapper depth exceeded for IaC command",
+                }
+        else:
+            for p in payloads:
+                nested_results.extend(_classify_command_inner(p, _depth=_depth + 1))
     tool = _basename(tokens[0])
     if tool not in _TOOL_RULES:
-        return {"segment": raw, "is_iac": False, "tool": tool, "verb": "", "subverb": "", "decision": DECISION_PASS, "reason": "not an IaC/cloud command"}
+        return _pick_nested_or_pass(raw, nested_results)
     if tool in ("terraform", "tofu"):
         info = _terraform_like(tokens, tool)
     elif tool in ("kubectl", "oc"):
@@ -436,14 +719,33 @@ def classify_segment(segment: str) -> dict[str, Any]:
     }
     out["allowed"] = out["decision"] == _ALLOW
     out["requires_approval"] = out["decision"] == _MUTATE
+    if out["decision"] != _MUTATE and any(r.get("decision") == _MUTATE for r in nested_results):
+        return _pick_nested_or_pass(raw, nested_results)
     return out
+
+
+def _pick_nested_or_pass(raw: str, nested_results: list[dict[str, Any]]) -> dict[str, Any]:
+    mutating = [r for r in nested_results if r.get("is_iac") and r.get("decision") == _MUTATE]
+    if mutating:
+        return dict(mutating[0])
+    iac = [r for r in nested_results if r.get("is_iac")]
+    if iac:
+        return dict(iac[0])
+    tokens = _strip_wrappers(_split_tokens(_strip_obfuscation_escapes(raw)))
+    tool = _basename(tokens[0]) if tokens else ""
+    return {"segment": raw, "is_iac": False, "tool": tool, "verb": "", "subverb": "", "decision": DECISION_PASS, "reason": "not an IaC/cloud command"}
+
+
+def _classify_command_inner(command: str, *, _depth: int = 0) -> list[dict[str, Any]]:
+    text = str(command or "")
+    segments = split_command_segments(text)
+    return [classify_segment(seg, _depth=_depth) for seg in segments]
 
 
 def classify_command(command: str) -> dict[str, Any]:
     """Classify a (possibly compound) command for IaC execution guarding."""
     text = str(command or "")
-    segments = split_command_segments(text)
-    results = [classify_segment(seg) for seg in segments]
+    results = _classify_command_inner(text, _depth=0)
     iac = [r for r in results if r.get("is_iac")]
     mutating = [r for r in iac if r.get("decision") == _MUTATE]
     if mutating:
@@ -537,10 +839,21 @@ def stage_iac_outbox(
     cmd = str(command or analysis.get("command") or "")
     ts = time.time() if now is None else float(now)
     digest = hashlib.sha256(cmd.encode("utf-8", errors="replace")).hexdigest()
-    action = str(analysis.get("verb") or "iac").replace(" ", "-")[:32] or "iac"
+    raw_action = re.sub(r"[^A-Za-z0-9_-]+", "-", str(analysis.get("verb") or "iac").strip()).strip("-_")
+    action = raw_action[:32] or "iac"
     stem = f"iac-{action}-{_utc_stamp(ts)}-{digest[:8]}"
     outbox_dir = _resolve_outbox_dir(root)
     outbox_dir.mkdir(parents=True, exist_ok=True)
+    resolved_outbox = outbox_dir.resolve()
+
+    def _safe_outbox_child(name: str) -> Path:
+        cand = outbox_dir / name
+        if cand.is_symlink():
+            raise ValueError(f"refusing symlink in outbox: {name}")
+        if cand.resolve().parent != resolved_outbox:
+            raise ValueError(f"outbox path escapes outbox_dir: {name}")
+        return cand
+
     diff_text = str(plan_diff or "")
     summary = str(plan_summary or "")
     if not summary and str(plan_output or "").strip():
@@ -551,7 +864,7 @@ def stage_iac_outbox(
     attachments: list[dict[str, Any]] = []
     diff_path: Path | None = None
     if diff_text:
-        diff_path = outbox_dir / f"{stem}.diff"
+        diff_path = _safe_outbox_child(f"{stem}.diff")
         diff_path.write_text(diff_text, encoding="utf-8")
         attachments.append(
             {
@@ -583,8 +896,8 @@ def stage_iac_outbox(
         "attachments": attachments,
         "context": dict(context or {}),
     }
-    json_path = outbox_dir / f"{stem}.json"
-    tmp = json_path.with_suffix(".json.tmp")
+    json_path = _safe_outbox_child(f"{stem}.json")
+    tmp = _safe_outbox_child(f"{stem}.json.tmp")
     tmp.write_text(json.dumps(record, indent=2, sort_keys=True, ensure_ascii=False), encoding="utf-8")
     tmp.replace(json_path)
     return {

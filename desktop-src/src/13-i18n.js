@@ -151,6 +151,7 @@ const EN = {
     tryCount: (attempt, max) => `Try ${attempt}/${max}`
   },
   overview: {
+    detailsTitle: 'Details',
     empty: 'No goal or active workstreams in this scope yet.',
     goal: 'GOAL',
     threads: 'Workstreams',
@@ -836,7 +837,7 @@ const AR = {
     open: 'فتح',
     pillLabel: (room, active, total) =>
       `سرب الجيب ${room}: ${active} من ${total} وكلاء نشطون. وسّع مركز التحكم للوحة الكاملة.`,
-    statusAvatars: (shown, total) => `${shown} من ${total} teammates`,
+    statusAvatars: (shown, total) => `${shown} من ${total} زملاء`,
     statusDiff: (diffs, checks) => `${diffs} فرق · ${checks} فحص`,
     statusDiffTitle: (diffs, checks, claims) => `حيّ: ${diffs} فرق، ${checks} فحص، ${claims} حجز`,
     expand: 'وسّع مركز التحكم',
@@ -965,10 +966,11 @@ const AR = {
   scope: {
     all: 'كل الفرق',
     breadcrumbs: 'تسلسل الفرق',
-    open: 'فتح الفريق ↗',
+    open: 'فتح الفريق ↖',
     tryCount: (attempt, max) => `محاولة ${attempt}/${max}`
   },
   overview: {
+    detailsTitle: 'التفاصيل',
     empty: 'لا أهداف أو مسارات عمل في هذا النطاق بعد.',
     goal: 'الهدف',
     threads: 'مسارات العمل',
@@ -1409,7 +1411,7 @@ const AR = {
     forkFromSeq: n => `تفريع من #${n}`,
     forkPlaceholder: 'ملاحظة توجيه اختيارية للتفريع…',
     forkConfirm: 'إنشاء فرع',
-    forkCreated: id => `تم التفريع → ${id}`,
+    forkCreated: id => `تم التفريع ← ${id}`,
     forkSuccess: n => `تم التفريع من #${n}`,
     flamegraph: 'خريطة اللهب',
     flameEmpty: 'لا توجد مقاطع مسجلة بعد',
@@ -1541,7 +1543,7 @@ const AR = {
     sent: 'تم الإرسال إلى الغرفة',
     failed: 'تعذّر الإرسال إلى الغرفة',
     needViewer: 'افتح هذه الدردشة بصفتك مالكها للتحدث في الغرفة',
-    pyramidNote: 'الدردشة المباشرة متوقفة في وضع الهرم — تحدّث مع Primary.'
+    pyramidNote: 'الدردشة المباشرة متوقفة في وضع الهرم — تحدّث مع الرئيسي.'
   },
   boardV2: {
     logView: 'عرض سجل اللوحة',
@@ -1574,7 +1576,7 @@ const AR = {
     discoveryHold: 'توقّف لحظة!',
     discoveryHint: 'تغيّرت فرضية مشتركة — أعد التحقق قبل المتابعة.',
     handoff: 'تسليم',
-    handoffTo: to => `العصا → @${to}`,
+    handoffTo: to => `العصا ← @${to}`,
     handoffFiles: 'الملفات',
     handoffArtifacts: 'المخرجات',
     contract: 'عقد',
@@ -1623,7 +1625,7 @@ const AR = {
     chat: 'داخل المحادثة (طبقة عائمة)',
     chatShort: 'داخل الدردشة',
     chatDesc: 'شارة وبطاقة عائمة غير معطِّلة داخل مساحة المحادثة.',
-    openInSidecar: 'فتح في الشريط الجانبي ↗',
+    openInSidecar: 'فتح في الشريط الجانبي ↖',
     emptyTitle: 'لا يوجد سرب نشط في هذه المحادثة',
     emptyDesc: 'اكتب ‎/swarm <الهدف> في المحادثة لإطلاق فريق.',
     viewPast: 'عرض الأسراب السابقة',

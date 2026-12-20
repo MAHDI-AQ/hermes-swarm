@@ -49,37 +49,37 @@ The block below is generated from this checkout, not transcribed, and it is chec
 CRLF checkout measures exactly like an LF one.
 
 <!-- BEGIN GENERATED INVENTORY (scripts/verify_doc_truth.py — do not edit by hand) -->
-**Measured inventory, `git rev-parse --short HEAD` = `51c8b66`.** This block is generated from the
+**Measured inventory, `git rev-parse --short HEAD` = `78ba18d`.** This block is generated from the
 tree it is committed in; `python scripts/verify_doc_truth.py --write` regenerates it and CI fails
 when it disagrees with the checkout. Line counts are bytes-counted `\n`, so a CRLF checkout
 measures the same as an LF one.
 
 | Area | Files | LOC |
 |---|---:|---:|
-| `*.py` (top level) | 19 | 11,238 |
+| `*.py` (top level) | 19 | 11,288 |
 | `_board/` | 14 | 12,701 |
 | `_brain/` | 8 | 6,669 |
-| `_bus/` | 26 | 32,660 |
-| `_devops/` | 3 | 1,361 |
-| `_guard/` | 9 | 7,120 |
-| `_hooks/` | 19 | 22,111 |
+| `_bus/` | 26 | 33,266 |
+| `_devops/` | 3 | 1,676 |
+| `_guard/` | 9 | 7,153 |
+| `_hooks/` | 19 | 22,245 |
 | `_host/` | 6 | 4,854 |
-| `_hub/` | 5 | 3,018 |
-| `_hygiene/` | 7 | 3,126 |
-| `_oracles/` | 14 | 10,120 |
+| `_hub/` | 5 | 3,056 |
+| `_hygiene/` | 7 | 3,179 |
+| `_oracles/` | 14 | 10,136 |
 | `_policies/` | 7 | 4,014 |
 | `_protocols/` | 4 | 2,416 |
-| `_runner/` | 32 | 34,240 |
+| `_runner/` | 32 | 35,069 |
 | `_se/` | 3 | 937 |
 | `_spaces/` | 10 | 6,679 |
-| `_stewards/` | 10 | 5,356 |
-| `_tools/` | 13 | 21,856 |
-| `_watchdog/` | 7 | 5,249 |
-| `dashboard/` | 7 | 8,168 |
-| `scripts/` | 9 | 3,615 |
-| `desktop-src/src/` | 32 | 33,275 |
-| `tests/` | 254 | 114,211 |
-| **runtime Python (no tests)** | **223** | **203,893** |
+| `_stewards/` | 10 | 5,407 |
+| `_tools/` | 13 | 22,290 |
+| `_watchdog/` | 7 | 5,273 |
+| `dashboard/` | 7 | 8,292 |
+| `scripts/` | 9 | 3,630 |
+| `desktop-src/src/` | 32 | 33,748 |
+| `tests/` | 261 | 116,744 |
+| **runtime Python (no tests)** | **223** | **206,600** |
 
 `store_schema.py`: `SCHEMA_VERSION = 12`, `LINEAGE_SCHEMA_VERSION = 2`, `26` tables in `ALL_TABLES` (measured by import, not transcribed).
 <!-- END GENERATED INVENTORY -->

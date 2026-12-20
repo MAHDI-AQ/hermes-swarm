@@ -39,7 +39,7 @@ class LiveMemberStreamStore:
         self._local_seqs: collections.OrderedDict[str, int] = collections.OrderedDict()
         self._local_cleared: set[str] = set()
         self._bus_dir: str = ""
-        self._root_bus_dirs: dict[str, str] = {}
+        self._root_bus_dirs: collections.OrderedDict[str, str] = collections.OrderedDict()
         # dkey -> {root_swarm_id: (cached_ts, active_turns, streams)}; keeps a shard
         # carrying every room this writer published into that bus dir.
         self._sidecar_roots: dict[str, dict[str, tuple[float, dict[str, Any], dict[str, Any]]]] = {}
@@ -51,6 +51,9 @@ class LiveMemberStreamStore:
             if rid:
                 if dkey:
                     self._root_bus_dirs[rid] = dkey
+                    self._root_bus_dirs.move_to_end(rid)
+                    while len(self._root_bus_dirs) > 256:
+                        self._root_bus_dirs.popitem(last=False)
                 else:
                     self._root_bus_dirs.pop(rid, None)
             else:
@@ -207,9 +210,22 @@ class LiveMemberStreamStore:
         return max(self._max, 256, len(self._active_turns) * 2)
 
     def _evict_settled_locked(self) -> None:
+        # LEAK-02: TTL-evict crashed/abandoned unsettled turns older than 30 min so they can never pin RAM forever.
+        now_ev = time.time()
+        stale_cutoff = now_ev - 1800.0
+        stale_sids = [
+            sid
+            for sid, ent in list(self._active_turns.items())
+            if max(float(ent.get("updated_ts") or 0.0), float(ent.get("turn_started_ts") or 0.0)) < stale_cutoff
+        ]
+        for sid in stale_sids:
+            self._active_turns.pop(sid, None)
+            ent = self._entries.get(sid)
+            if isinstance(ent, dict):
+                ent["phase"] = "settled"
         cap = self._dynamic_entries_cap_locked()
         if len(self._entries) > cap:
-            # Evict ONLY phase == "settled" entries oldest-first; never evict active turns.
+            # Evict ONLY phase == "settled" entries oldest-first; never evict live active turns.
             settled_keys = [k for k, v in self._entries.items() if v.get("phase") == "settled"]
             for k in settled_keys:
                 if len(self._entries) <= cap:

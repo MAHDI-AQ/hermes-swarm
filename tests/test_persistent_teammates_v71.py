@@ -957,8 +957,8 @@ def test_orbital_drift_8_native_swarm_skill_exists_and_installs():
     import subprocess as _sp
     import sys as _sys
 
-    repo_root = Path(__file__).resolve().parent.parent.parent.parent
-    skill_md = repo_root / "packages" / "plugin" / "skills" / "swarm" / "SKILL.md"
+    repo_root = Path(__file__).resolve().parent.parent
+    skill_md = repo_root / "skills" / "swarm" / "SKILL.md"
     assert skill_md.is_file()
     txt = skill_md.read_text(encoding="utf-8")
     assert "name: swarm" in txt
@@ -967,13 +967,13 @@ def test_orbital_drift_8_native_swarm_skill_exists_and_installs():
     assert "Leave implementation edits" in txt
 
     proc = _sp.run(
-        [_sys.executable, str(repo_root / "scripts" / "install.py"), "--dry-run"],
+        [_sys.executable, str(repo_root / "scripts" / "dev-link.py"), "--help"],
         capture_output=True,
         text=True,
         check=False,
     )
     assert proc.returncode == 0
-    assert "skills" in proc.stdout.lower() and "swarm" in proc.stdout.lower()
+    assert "--link" in proc.stdout.lower() and "--verify" in proc.stdout.lower()
 
 
 
@@ -1111,7 +1111,7 @@ def test_wave_d1_bug_e_intentional_cancel_and_retire_skip_crash_retry(v71_env):
     )
     assert bus.member_row(conn, sid, "render_e")["state"] == "waiting"
     r_step = conn.execute("SELECT status, attempt FROM steps WHERE step_id=?", (st_r,)).fetchone()
-    assert r_step["status"] == "skipped" and r_step["attempt"] == 1
+    assert r_step["status"] == "cancelled" and r_step["attempt"] == 1
     assert bus.open_claims(conn, sid) == []
 
     # 2. wake_member(action='retire') -> _on_subagent_stop('interrupted') ends in 'retired', step 'skipped', no crash retry

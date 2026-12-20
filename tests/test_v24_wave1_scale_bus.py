@@ -506,9 +506,9 @@ def test_retention_pass_keeps_expired_partition_when_host_store_is_absent(tmp_pa
     conn = bus.connect(central_db, pooled=False)
     try:
         bus.scope_open(conn, root_swarm_id="sw-central-old", owner_session="owner-absent")
+        bus.claim_upsert(conn, "sw-central-old", "a.py", "w1")
         bus.scope_close(conn, "sw-central-old", summary="done", closed_by="owner-absent")
         bus.event_append(conn, "sw-central-old", "step.done", actor="w1", payload={"k": 1})
-        bus.claim_upsert(conn, "sw-central-old", "a.py", "w1")
         bus.audit_append(conn, "sw-central-old", actor_session="w1", event_type="retention.audit", decision="allow", ts=old_ts)
         conn.execute("UPDATE scopes SET closed_ts=?, created_ts=? WHERE scope_id='sw-central-old'", (old_ts, old_ts))
         conn.execute("UPDATE events SET ts=? WHERE scope_id='sw-central-old'", (old_ts,))

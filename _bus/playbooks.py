@@ -172,7 +172,11 @@ def promote_reflexion_rules(
     try:
         if not target.parent.exists():
             target.parent.mkdir(parents=True, exist_ok=True)
-        ensure_rules_schema(connect(target))
+        tmp_c = connect(target)
+        try:
+            ensure_rules_schema(tmp_c)
+        finally:
+            tmp_c.close()
         return int(promote_fn(str(target)) or 0)
     except Exception:
         return 0
@@ -186,7 +190,9 @@ def connect(db_path: str | os.PathLike[str] | None = None) -> sqlite3.Connection
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
-    conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA busy_timeout=15000")
+    conn.execute("PRAGMA journal_size_limit=33554432")
     ensure_schema(conn)
     ensure_rules_schema(conn)
     return conn

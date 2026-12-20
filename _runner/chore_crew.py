@@ -62,15 +62,19 @@ def _which_default(tool: str) -> str:
 
 def _default_runner(cmd: list[str], cwd: str, timeout: int = 60) -> tuple[int, str, str]:
     try:
-        res = subprocess.run(
-            list(cmd),
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-        )
+        import os as _os
+
+        kw: dict[str, Any] = {
+            "cwd": cwd,
+            "capture_output": True,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "timeout": timeout,
+        }
+        if _os.name == "nt":
+            kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        res = subprocess.run(list(cmd), **kw)
         return int(res.returncode or 0), str(res.stdout or ""), str(res.stderr or "")
     except FileNotFoundError as exc:
         return 127, "", str(exc)

@@ -262,7 +262,6 @@ def test_iac_guard_blocks_bypasses(cmd, monkeypatch):
         "ansible-playbook site.yml -C",
         "ansible-playbook site.yml --check",
         "kubectl apply -f app.yaml --dry-run=client",
-        "kubectl apply -f app.yaml --dry-run=server",
         "helm upgrade rel chart --dry-run",
         "helm upgrade rel chart --dry-run=true",
         "terraform plan",

@@ -322,12 +322,21 @@ def _attach_child_stream_callbacks(
                         if not sq:
                             pending_syn_tids.pop(tid_key, None)
             is_err = bool(kw.get("is_error")) or ("error" in ev)
+            raw_dur = kw.get("duration")
+            if raw_dur is None:
+                raw_dur = kw.get("duration_s")
+            try:
+                dur_s = float(raw_dur) if raw_dur is not None and raw_dur != "" else 0.0
+                if dur_s != dur_s:  # NaN check
+                    dur_s = 0.0
+            except (TypeError, ValueError):
+                dur_s = 0.0
             with contextlib.suppress(Exception):
                 _event_hub.stream_tool_end(
                     canon_sid,
                     tid,
                     ok=not is_err,
-                    duration_s=float(kw.get("duration") or kw.get("duration_s") or 0.0),
+                    duration_s=dur_s,
                     root_swarm_id=root_swarm_id,
                     scope_id=scope_id,
                 )

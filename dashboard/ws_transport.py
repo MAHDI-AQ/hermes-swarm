@@ -797,6 +797,7 @@ async def ws_events(
 
                 relevant_any = False
                 saw_resync_ev = False
+                saw_critical_ev = False
                 for ev in batch:
                     if not isinstance(ev, dict):
                         continue
@@ -812,6 +813,8 @@ async def ws_events(
                         continue
                     if ev.get("resync") is True:
                         saw_resync_ev = True
+                    if ev_type.startswith(("scope.", "lifecycle.", "escalation.")):
+                        saw_critical_ev = True
                     relevant_any = True
                     if (
                         cur_watched
@@ -819,10 +822,10 @@ async def ws_events(
                         and (not ev.get("session_id") or ev.get("session_id") in watched_aliases)
                     ):
                         saw_lane_hub_ev = True
-                if saw_resync_ev and not force_hello and not force_lane:
+                # RACE-07: never drop critical scope/lifecycle/escalation events inside resync debounce.
+                if saw_resync_ev and not saw_critical_ev and not force_hello and not force_lane:
                     now_r = time.monotonic()
                     if (now_r - last_resync_ts) < _WS_RESYNC_DEBOUNCE_S:
-                        # Debounce bursty resync stamps per client so 100-worker storms coalesce cleanly.
                         relevant_any = False
                     else:
                         last_resync_ts = now_r
@@ -849,6 +852,8 @@ async def ws_events(
                     need_catchup = False
             if saw_hub_event or force_lane or need_catchup:
                 last_catchup = now
+                # RACE-07: capture lightweight sig BEFORE computing the bundle so concurrent writes during compute trigger next catchup.
+                _refresh_ws_light_sig(last_room)
                 st, tele, lane, lane_aliases = await asyncio.to_thread(
                     _ws_compute_bundle,
                     board,
@@ -864,7 +869,8 @@ async def ws_events(
                     watched_aliases = lane_aliases
                 resolved_room = str((st.get("root_swarm") or {}).get("id") or last_room)
                 _sync_ws_hub_root(resolved_room)
-                _refresh_ws_light_sig(resolved_room)
+                if resolved_room != last_room:
+                    _refresh_ws_light_sig(resolved_room)
 
                 if st.get("ok"):
                     new_slices = dict(st.get("slice_revs") or {})

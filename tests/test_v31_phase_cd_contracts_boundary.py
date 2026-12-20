@@ -81,7 +81,7 @@ def test_primary_prompts_and_skills_match_v31_single_launch_contract():
     assert "coordinator_opt_in=True" in skill_txt
 
     coop_txt = (PLUGIN_DIR / "skills" / "swarm-cooperation" / "SKILL.md").read_text(encoding="utf-8")
-    assert "hive_submit outcome=done" in coop_txt
+    assert 'hive_submit(outcome="done"' in coop_txt or "hive_submit outcome=done" in coop_txt
     assert "hive_submit status=done" not in coop_txt
 
 
@@ -145,7 +145,7 @@ def test_packets_and_hooks_have_zero_contradictions_with_schemas():
     # Schema alignment within cold-chat budgets.
     assert "blocked" in schemas.HIVE_SUBMIT["parameters"]["properties"]["outcome"]["description"]
     assert "need_decision" in schemas.HIVE_POST["parameters"]["properties"]["kind"]["description"]
-    assert "toolsmith/briefer/chore" in schemas.HIVE_TASK["description"]
+    assert "helper='toolsmith'|'briefer'|'chore'" in schemas.HIVE_TASK["description"] or "toolsmith/briefer/chore" in schemas.HIVE_TASK["description"]
     assert "coordinator_opt_in" in schemas.HIVE_SCOPE["parameters"]["properties"]["mode"]["description"]
     assert "launch" in schemas.MICRO_SCOPE["parameters"]["properties"]["action"]["enum"]
     assert "resume" in schemas.MICRO_SCOPE["parameters"]["properties"]["action"]["enum"]

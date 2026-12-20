@@ -670,6 +670,9 @@ def review_vote(
     else:
         raise ValueError(f"invalid review decision {decision!r}")
     def _op() -> dict[str, Any]:
+        scope_chk = _b.scope_get(conn, scope_id)
+        if scope_chk is None or str(scope_chk.get("state") or "").strip().lower() != "open" or scope_chk.get("closed_ts"):
+            return {"ok": False, "error_code": "scope_not_open", "error": f"scope {scope_id!r} is closed or cancelled; cannot vote on review #{review_id}"}
         row = conn.execute("SELECT * FROM reviews WHERE scope_id=? AND id=?", (scope_id, int(review_id))).fetchone()
         if row is None:
             raise ValueError(f"review #{review_id} not found in scope {scope_id!r}")
@@ -847,9 +850,14 @@ def review_resolve(
     if not scope_id or int(review_id or 0) <= 0:
         raise ValueError("scope_id and review_id are required")
     def _op() -> dict[str, Any]:
+        scope_chk = _b.scope_get(conn, scope_id)
+        if scope_chk is None or str(scope_chk.get("state") or "").strip().lower() != "open" or scope_chk.get("closed_ts"):
+            return {"ok": False, "error_code": "scope_not_open", "error": f"scope {scope_id!r} is closed or cancelled; cannot resolve review #{review_id}"}
         row = conn.execute("SELECT * FROM reviews WHERE scope_id=? AND id=?", (scope_id, int(review_id))).fetchone()
         if row is None:
             raise ValueError(f"review #{review_id} not found in scope {scope_id!r}")
+        if str(row["state"] or "") in ("converged", "escalated"):
+            return _format_review(conn, row, viewer_session=actor_session)
         if not _review_can_resolve(conn, scope_id, row, actor_session):
             return {"ok": False, "error": "Only the review author, a listed reviewer, or a coordinator may resolve this review."}
         cur_round = int(row["round"] or 1)

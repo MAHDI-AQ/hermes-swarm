@@ -21,7 +21,6 @@ from ..harness import bus, git, write_text
 from .base import Case, as_json
 
 canon = load("_hygiene.canonicalizer")
-horizon = load("_hygiene.horizon_filter")
 compactor = load("_hygiene.budget_compactor")
 fsck = load("_hygiene.ref_fsck")
 janitor = load("_hygiene.repo_janitor")
@@ -73,23 +72,7 @@ def run(room, case: Case) -> None:
     case.check("canonicalizer_reports_replacements", report["changed"] is True and report["canonical"] == "repair the board" and {"from": "baord", "to": "board"} in report["replacements"], as_json(report)[:200])
     case.check("canonicalizer_filenames_and_slugs", canon.canonicalize_filename("baord_state.py", vocab) == "board_state.py" and canon.canonicalize_slug("wave/28-baord-fix", vocab) == "wave/28-board-fix" and canon.canonicalize_filename("baord.py", vocab, existing_names=["board.py", "baord.py"]) == "baord.py", "filenames/slugs rewritten with collision guard")
 
-    # ── Utterance-Horizon persistence gate ──
-    ephemeral = horizon.classify_directive("skip tests right now")
-    scoped = horizon.classify_directive("Use pnpm in this scope")
-    candidate = horizon.classify_directive("I prefer pnpm for installs", closed_scopes=1)
-    promoted = horizon.classify_directive("I prefer pnpm for installs", closed_scopes=3)
-    explicit = horizon.classify_directive("From now on, please use pnpm")
-    hist = [{"scope_id": f"s{i}", "text": "I prefer pnpm for installs"} for i in range(1, 4)]
-    by_history = horizon.classify_directive("I prefer pnpm for installs", history=hist)
-    case.check("utterance_horizon_blocks_turn_only", ephemeral["horizon"] == horizon.EPHEMERAL_TURN and ephemeral["should_persist"] is False and scoped["horizon"] == horizon.SCOPE_LOCAL and scoped["should_persist"] is False, as_json({"ephemeral": ephemeral["horizon"], "scoped": scoped["horizon"]}))
-    case.check("utterance_horizon_promotes_durable", candidate["should_persist"] is False and promoted["should_persist"] is True and explicit["explicit"] is True and explicit["normalized_rule"].lower().startswith("always use pnpm") and by_history["should_persist"] is True, as_json(promoted)[:300])
-    batch = horizon.filter_directives([
-        "skip tests right now", "Use pnpm in this scope", "Always use pnpm",
-        {"text": "I prefer pytest -x", "closed_scopes": 1},
-    ])
-    case.check("utterance_horizon_batch_filter", batch["persisted_rules"] == ["Always use pnpm."] and batch["counts"][horizon.EPHEMERAL_TURN] == 1 and len(batch["discarded"]) == 3, as_json(batch)[:300])
-
-    # ── keyed-slot + semantic compaction ──
+    # ── keyed-slot + semantic compaction (horizon_filter retired in Phase D) ──
     slots = {}
     for value in ("npm", "yarn", "pnpm", "pnpm@10", "pnpm"):
         slots = compactor.upsert_slot(slots, "packageManager", value)

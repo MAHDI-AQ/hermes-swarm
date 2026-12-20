@@ -47,8 +47,8 @@ event_hub = load("event_hub")
 wake_steer = load("_runner.wake_steer")
 runtime_kv = load("_runner.runtime_kv")
 
-REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
-PLUGIN_DIR = REPO_ROOT / "packages" / "plugin"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+PLUGIN_DIR = REPO_ROOT
 DESKTOP_DIR = REPO_ROOT / "desktop"
 HERMES_AGENT_DIR = find_hermes_agent_dir()
 
@@ -1060,7 +1060,12 @@ def test_v14_live_plugin_manager_skill_descriptions_and_hygiene(tmp_path, monkey
         prev_ctx = init._PLUGIN_CTX  # noqa: SLF001
         prev_tools_ctx = tools.get_ctx()
         try:
-            import hermes_cli.plugins as hp
+            try:
+                import hermes_cli.plugins as hp
+            except ModuleNotFoundError as exc:
+                if "ruamel" in str(exc):
+                    pytest.skip("hermes_cli.plugins requires optional ruamel.yaml in pytest env")
+                raise
 
             manifest = hp.parse_manifest_file(PLUGIN_DIR / "plugin.yaml", PLUGIN_DIR, "user", "")
             pm = hp.PluginManager(owner_home=tmp_path)

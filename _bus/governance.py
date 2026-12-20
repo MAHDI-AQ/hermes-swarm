@@ -485,6 +485,29 @@ def _compute_audit_hash(
 _RECEIPT_LOCK = threading.Lock()
 
 
+def _atomic_write_utf8(target: Path, content: str) -> None:
+    """Atomic UTF-8 LF write with short unique temp suffix, fsync, and cleanup on failure."""
+    import secrets as _secrets
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{os.getpid():x}-{_secrets.token_hex(3)}.tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(content)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(tmp, target)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def write_epoch_receipt(receipt_path: str | os.PathLike[str], payload: dict[str, Any]) -> str:
     """Append a tamper-evident JSONL receipt entry and return its payload SHA-256."""
     p = Path(receipt_path)
@@ -497,8 +520,13 @@ def write_epoch_receipt(receipt_path: str | os.PathLike[str], payload: dict[str,
     line = json.dumps(record, sort_keys=True, ensure_ascii=False) + "\n"
     # Audit appends happen from concurrent workers; a line must stay one line.
     with _RECEIPT_LOCK:
-        with open(p, "a", encoding="utf-8") as fh:
+        with open(p, "a", encoding="utf-8", newline="\n") as fh:
             fh.write(line)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
     return digest
 
 def audit_append(
@@ -1218,12 +1246,10 @@ def outbox_stage(
                 "requires_approval": True,
             }
             jpath = outbox_dir / f"{stem}.json"
-            tmp = jpath.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(document, indent=2, sort_keys=True, ensure_ascii=False), encoding="utf-8")
-            tmp.replace(jpath)
+            _atomic_write_utf8(jpath, json.dumps(document, indent=2, sort_keys=True, ensure_ascii=False))
             if plan_diff:
                 dpath = outbox_dir / f"{stem}.diff"
-                dpath.write_text(plan_diff, encoding="utf-8")
+                _atomic_write_utf8(dpath, plan_diff)
                 document["outbox_diff_path"] = str(dpath.relative_to(root).as_posix())
                 outbox_path = str(jpath.relative_to(root).as_posix())
                 card["outbox_diff_path"] = document["outbox_diff_path"]
@@ -1445,9 +1471,7 @@ def outbox_batch_approve(
             record["approved_ts"] = _b._now()
             if execute:
                 record["executed_ts"] = _b._now()
-            tmp = path.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(record, indent=2, sort_keys=True, ensure_ascii=False), encoding="utf-8")
-            tmp.replace(path)
+            _atomic_write_utf8(path, json.dumps(record, indent=2, sort_keys=True, ensure_ascii=False))
             refreshed = _outbox_card_from_file(record, path, proj) if proj is not None else card
             refreshed["status"] = str(record["status"])
             approved.append(refreshed)
@@ -1537,9 +1561,7 @@ def outbox_batch_reject(
                 record = json.loads(cand.read_text(encoding="utf-8"))
                 record["status"] = "rejected"
                 record["rejected_ts"] = _b._now()
-                tmp = cand.with_suffix(".json.tmp")
-                tmp.write_text(json.dumps(record, indent=2, sort_keys=True, ensure_ascii=False), encoding="utf-8")
-                tmp.replace(cand)
+                _atomic_write_utf8(cand, json.dumps(record, indent=2, sort_keys=True, ensure_ascii=False))
                 rejected.append({**card, "status": "rejected"})
             except Exception as exc:
                 skipped.append({"card_id": card.get("card_id"), "reason": f"unreadable outbox card: {exc}"})
@@ -1642,9 +1664,7 @@ def outbox_mark_compensated(
                 rec = json.loads(cand.read_text(encoding="utf-8"))
                 rec["status"] = "compensated"
                 rec["compensated_ts"] = now
-                tmp = cand.with_suffix(".json.tmp")
-                tmp.write_text(json.dumps(rec, indent=2, sort_keys=True, ensure_ascii=False), encoding="utf-8")
-                tmp.replace(cand)
+                _atomic_write_utf8(cand, json.dumps(rec, indent=2, sort_keys=True, ensure_ascii=False))
             except Exception:
                 pass
     return {

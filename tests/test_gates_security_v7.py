@@ -158,11 +158,11 @@ def test_verifier_write_block_safe_shell_and_independent_verdict(env):
     bus.step_submit(conn, root, st, "coder_1", "done", summary="done", files_changed=["foo.py"], git_tree_sha="sha1")
 
     # Author self-verdict rejected
-    with pytest.raises(Exception):
+    with pytest.raises(ValueError, match="author|owner"):
         bus.verdict_record(conn, root, st, 1, "coder_1", "PASS", "self pass")
 
     # Coordinator verdict rejected
-    with pytest.raises(Exception):
+    with pytest.raises(ValueError, match="cannot judge|coordinator|owner_session"):
         bus.verdict_record(conn, root, st, 1, "coord", "PASS", "coord pass")
 
     # Independent verifier passes

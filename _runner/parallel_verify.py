@@ -880,18 +880,37 @@ def _spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int) -> dict[str, A
 # ---------------------------------------------------------------------------
 
 
+def _scrubbed_git_env() -> dict[str, str]:
+    drop = {
+        "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_PREFIX",
+        "GIT_IMPLICIT_WORK_TREE", "GIT_SUPER_PREFIX",
+    }
+    env = {str(k): str(v) for k, v in os.environ.items() if str(k).upper() not in drop}
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
 def _git(cwd: str, args: list[str], *, timeout: float = DEFAULT_GIT_TIMEOUT_S) -> tuple[int, str, str]:
     if not cwd:
         return -1, "", "no cwd"
     exe = shutil.which("git") or "git"
+    cmd = [exe, "-c", "core.quotepath=false"]
+    if os.name == "nt":
+        cmd.extend(["-c", "core.longpaths=true"])
+    cmd.extend(["-C", str(cwd), *args])
+    kw: dict[str, Any] = {
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": max(1.0, float(timeout)),
+        "env": _scrubbed_git_env(),
+    }
+    if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+        kw["creationflags"] = subprocess.CREATE_NO_WINDOW
     try:
-        proc = subprocess.run(
-            [exe, "-C", str(cwd), *args],
-            capture_output=True,
-            text=True,
-            timeout=max(1.0, float(timeout)),
-            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
-        )
+        proc = subprocess.run(cmd, **kw)
         return int(proc.returncode), proc.stdout or "", proc.stderr or ""
     except subprocess.TimeoutExpired:
         return 124, "", f"git timeout after {timeout}s"
@@ -1000,12 +1019,20 @@ def _run_builder_tests(cmd: str, candidate_dir: str, timeout_s: float) -> tuple[
     if shutil.which("python") is None:
         repl = _quote_exe(sys.executable) if sys.executable else "python3"
         exec_cmd = re.sub(r"(^|[;&|]\s*)python(?=\s|$)", lambda m: f"{m.group(1)}{repl}", exec_cmd)
-    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "CI": "1", "PYTHONUNBUFFERED": "1"}
+    env = {
+        **os.environ,
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "CI": "1",
+        "PYTHONUNBUFFERED": "1",
+        "PYTHONUTF8": "1",
+    }
     run_kw: dict[str, Any] = {
         "shell": True,
         "cwd": str(candidate_dir),
         "capture_output": True,
         "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
         "timeout": max(1.0, float(timeout_s)),
         "env": env,
     }
@@ -1051,18 +1078,23 @@ def _run_obligation_probe(probe_path: str, candidate_dir: str, timeout_s: float)
     env = {
         **os.environ,
         "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONUTF8": "1",
         "SWARM_OBLIGATION_PROBE": "1",
         "SWARM_CANDIDATE_DIR": str(candidate_dir),
     }
     try:
-        proc = subprocess.run(
-            [sys.executable, "-B", str(probe_path), str(candidate_dir)],
-            cwd=str(candidate_dir),
-            capture_output=True,
-            text=True,
-            timeout=max(1.0, float(timeout_s)),
-            env=env,
-        )
+        p_kw: dict[str, Any] = {
+            "cwd": str(candidate_dir),
+            "capture_output": True,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "timeout": max(1.0, float(timeout_s)),
+            "env": env,
+        }
+        if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+            p_kw["creationflags"] = subprocess.CREATE_NO_WINDOW
+        proc = subprocess.run([sys.executable, "-B", str(probe_path), str(candidate_dir)], **p_kw)
         out = (proc.stdout or "") + (("\n" + proc.stderr) if proc.stderr else "")
         return int(proc.returncode), _bounded_output(out, MAX_PROBE_OUTPUT_CHARS)
     except subprocess.TimeoutExpired as exc:

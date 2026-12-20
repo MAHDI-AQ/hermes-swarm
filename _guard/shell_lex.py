@@ -146,7 +146,7 @@ _PS_ENCODED_FLAGS: frozenset[str] = frozenset(
 )
 _PS_ENCODED_FLAG_TOKEN_RE = re.compile(r"^[-/]{1,2}([A-Za-z][\w-]*)(?::(.*))?$")
 _PS_ENCODED_CMD_RE = re.compile(
-    r"(?:^|[\s;|&(/\\])(?:powershell|pwsh)(?:\.exe)?\s+(?:[^\r\n]*?\s)?-(?:ec|e|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)\s+(['\"]?)([A-Za-z0-9+/=]{8,})\1",
+    r"(?:^|[\s;|&(/\\])(?:powershell|pwsh)(?:\.exe)?\s+(?:[^\r\n]*?\s)?-(?:ec|e|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)(?:\s+|:)(['\"]?)([A-Za-z0-9+/=]{8,})\1",
     re.IGNORECASE,
 )
 _PYTHON_INLINE_RE = re.compile(
@@ -384,7 +384,13 @@ def _terminal_command(args: Any) -> str:
     return ""
 
 
-def _read_shell_word(s: str, pos: int) -> tuple[str, int]:
+_POSIX_INLINE_HEAD_RE = re.compile(
+    r"(?:^|[\s;|&(])(?:bash|sh|zsh|dash|ksh|mksh|ash|fish)\s+(?:-[A-Za-z-]+\s+)*(?:-[A-Za-z]*c[A-Za-z]*|--command)\b",
+    re.IGNORECASE,
+)
+
+
+def _read_shell_word(s: str, pos: int, *, posix_quotes: bool = False) -> tuple[str, int]:
     n = len(s)
     if pos >= n:
         return "", pos
@@ -395,7 +401,7 @@ def _read_shell_word(s: str, pos: int) -> tuple[str, int]:
         buf: list[str] = []
         while i < n:
             c = s[i]
-            if os.name != "nt" and q == '"' and c == "\\" and i + 1 < n and s[i + 1] in ('"', "\\"):
+            if (posix_quotes or os.name != "nt") and q == '"' and c == "\\" and i + 1 < n and s[i + 1] in ('"', "\\"):
                 buf.append(s[i + 1])
                 i += 2
                 continue
@@ -412,6 +418,7 @@ def _read_shell_word(s: str, pos: int) -> tuple[str, int]:
 
 def _analyze_shell(cmd: str) -> dict[str, Any]:
     s = str(cmd or "")
+    posix_quotes = bool(_POSIX_INLINE_HEAD_RE.search(s))
     n = len(s)
     skel: list[str] = []
     targets: list[str] = []
@@ -441,7 +448,7 @@ def _analyze_shell(cmd: str) -> dict[str, Any]:
             continue
 
         if ch in ("'", '"'):
-            val, end = _read_shell_word(s, i)
+            val, end = _read_shell_word(s, i, posix_quotes=posix_quotes)
             quoted_literals.append(val)
             skel.append(" ")
             i = end
@@ -492,38 +499,54 @@ def _analyze_shell(cmd: str) -> dict[str, Any]:
     }
 
 
+def _strip_shell_char_escapes(text: str) -> str:
+    """Strip cmd.exe caret (``^``) and PowerShell backtick (`` ` ``) char escapes for head/flag inspection."""
+    if not text or ("^" not in text and "`" not in text):
+        return text
+    out = re.sub(r"\^(?=[^\r\n])", "", text)
+    out = re.sub(r"`(?=[A-Za-z0-9_.\-/:=+])", "", out)
+    return out
+
+
 def _decode_ps_encoded_commands(cmd: str) -> list[str]:
     out: list[str] = []
-    if not cmd or ("powershell" not in cmd.lower() and "pwsh" not in cmd.lower()):
+    if not cmd:
+        return out
+    norm = _strip_shell_char_escapes(cmd)
+    if "powershell" not in norm.lower() and "pwsh" not in norm.lower():
         return out
     import base64
 
-    for m in _PS_ENCODED_CMD_RE.finditer(cmd):
-        b64_tok = str(m.group(2) or "").strip()
-        if not b64_tok:
-            continue
-        pad = (-len(b64_tok)) % 4
-        if pad:
-            b64_tok += "=" * pad
-        try:
-            raw_bytes = base64.b64decode(b64_tok, validate=False)
-        except Exception:
-            continue
-        if not raw_bytes:
-            continue
-        decoded = ""
-        if b"\x00" in raw_bytes or (len(raw_bytes) % 2 == 0):
+    seen_b64: set[str] = set()
+    candidates = [cmd] if norm == cmd else [cmd, norm]
+    for cand in candidates:
+        for m in _PS_ENCODED_CMD_RE.finditer(cand):
+            b64_tok = str(m.group(2) or "").strip()
+            if not b64_tok or b64_tok in seen_b64:
+                continue
+            seen_b64.add(b64_tok)
+            pad = (-len(b64_tok)) % 4
+            if pad:
+                b64_tok += "=" * pad
             try:
-                decoded = raw_bytes.decode("utf-16-le", errors="ignore").strip("\x00\r\n ")
+                raw_bytes = base64.b64decode(b64_tok, validate=False)
             except Exception:
-                decoded = ""
-        if not decoded or any(ord(ch) < 9 for ch in decoded[:32]):
-            try:
-                decoded = raw_bytes.decode("utf-8", errors="ignore").strip("\x00\r\n ")
-            except Exception:
-                decoded = ""
-        if decoded:
-            out.append(decoded[:16384])
+                continue
+            if not raw_bytes:
+                continue
+            decoded = ""
+            if b"\x00" in raw_bytes or (len(raw_bytes) % 2 == 0):
+                try:
+                    decoded = raw_bytes.decode("utf-16-le", errors="ignore").strip("\x00\r\n ")
+                except Exception:
+                    decoded = ""
+            if not decoded or any(ord(ch) < 9 for ch in decoded[:32]):
+                try:
+                    decoded = raw_bytes.decode("utf-8", errors="ignore").strip("\x00\r\n ")
+                except Exception:
+                    decoded = ""
+            if decoded and decoded[:16384] not in out:
+                out.append(decoded[:16384])
     return out
 
 
@@ -1101,7 +1124,9 @@ def _is_mutating_terminal_text(cmd: str, *, _depth: int = 0) -> bool:
     if any(pat.search(skel) for pat in _MUTATING_SHELL_PATTERNS):
         return True
     inline_chunks = [*analyzed["quoted_literals"], *analyzed["heredoc_bodies"]]
-    if _depth < 3 and inline_chunks and _INLINE_SHELL_DISPATCH_RE.search(skel):
+    if inline_chunks and _INLINE_SHELL_DISPATCH_RE.search(skel):
+        if _depth >= 3:
+            return True
         # `bash -c '…'` / `cmd /c "…"` / `powershell -Command "…"` hide the payload in quotes.
         if any(_is_mutating_terminal_text(chunk, _depth=_depth + 1) for chunk in inline_chunks if str(chunk or "").strip()):
             return True
@@ -1703,12 +1728,15 @@ def _shell_inline_bodies(analyzed: Mapping[str, Any]) -> list[str]:
 def _shell_text_mutation_unresolved(text: str, *, _depth: int = 0) -> bool:
     """Unresolved-target test for one shell text (see ``_shell_path_mutation_unresolved``)."""
     for cand in _shell_candidate_texts(text):
-        if not _is_mutating_terminal_text(cand):
+        if not _is_mutating_terminal_text(cand, _depth=_depth):
             continue
         analyzed = _analyze_shell(cand)
-        if _depth < 3:
+        bodies = _shell_inline_bodies(analyzed)
+        if bodies:
+            if _depth >= 3:
+                return True
             # `cmd /c "…"` / `bash -c "…"`: the payload is the command that runs.
-            for body in _shell_inline_bodies(analyzed):
+            for body in bodies:
                 if _shell_text_mutation_unresolved(body, _depth=_depth + 1):
                     return True
         handled = False
@@ -1719,7 +1747,9 @@ def _shell_text_mutation_unresolved(text: str, *, _depth: int = 0) -> bool:
             prev_seg = seg
             if expanded:
                 handled = True
-                if _depth < 3 and any(
+                if _depth >= 3:
+                    return True
+                if any(
                     _shell_text_mutation_unresolved(body, _depth=_depth + 1) for body in expanded
                 ):
                     return True

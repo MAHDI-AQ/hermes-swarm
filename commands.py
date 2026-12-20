@@ -1442,6 +1442,11 @@ def _init_text(ctx: Any, session: str, rest: str) -> str:
     if not res.get("ok"):
         return f"hermes-swarm: init failed — {_rs._flat(res.get('error') or 'refused', 160)}."
     swarm_dir = Path(str(res.get("swarm_dir") or (Path(str(res.get("space_path") or cwd)) / ".swarm")))
+    space_path = Path(str(res.get("space_path") or cwd))
+    try:
+        is_in_repo_swarm = swarm_dir.resolve() == (space_path / ".swarm").resolve()
+    except Exception:
+        is_in_repo_swarm = False
     mode_saved = ""
     if chosen_mode and _write_project_interaction_mode(swarm_dir, chosen_mode):
         mode_saved = chosen_mode
@@ -1452,13 +1457,15 @@ def _init_text(ctx: Any, session: str, rest: str) -> str:
         f"  control     {res.get('swarm_dir')}",
     ]
     if mode_saved:
+        mode_dest = ".swarm/project.yaml" if is_in_repo_swarm else str(swarm_dir / "project.yaml")
         note = " (Room: direct @agent chat is on)" if mode_saved == "room" else " (Pyramid: you talk to Primary)"
-        lines.append(f"  mode        {mode_saved} · saved to .swarm/project.yaml{note}")
+        lines.append(f"  mode        {mode_saved} · saved to {mode_dest}{note}")
     if res.get("hidden"):
         lines.append("  storage     hidden_in_bus (zero files written to the project root)")
     detected = list(res.get("detected_instructions") or [])
     if detected:
-        note = " · linked into .swarm/wiki/INSTRUCTIONS.md" if res.get("linked") else " · optional: /swarm init --link"
+        wiki_dest = ".swarm/wiki/INSTRUCTIONS.md" if is_in_repo_swarm else str(swarm_dir / "wiki" / "INSTRUCTIONS.md")
+        note = f" · linked into {wiki_dest}" if res.get("linked") else " · optional: /swarm init --link"
         lines.append("  detected    " + ", ".join(detected) + note)
     else:
         lines.append("  detected    none (AGENTS.md / CLAUDE.md / .claude / .cursorrules optional)")
@@ -4881,6 +4888,8 @@ def _pr_github_api_call(method: str, path: str) -> Any:
         ["gh", "api", str(path), "--method", str(method or "GET")],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=20,
         check=False,
     )
@@ -4903,12 +4912,21 @@ def _watch_pr_fetcher() -> Any:
 
 def _git_origin_slug(cwd: Path) -> str:
     try:
+        git_env = dict(os.environ)
+        for _k in (
+            "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_PREFIX",
+        ):
+            git_env.pop(_k, None)
         proc = subprocess.run(
             ["git", "-C", str(cwd), "remote", "get-url", "origin"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
             check=False,
+            env=git_env,
         )
     except Exception:
         return ""

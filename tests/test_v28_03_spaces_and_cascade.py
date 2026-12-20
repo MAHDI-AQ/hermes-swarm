@@ -450,15 +450,20 @@ def test_init_detects_instruction_files_and_writes_standard_tree(home_env, monke
     for name in ("AGENTS.md", "CLAUDE.md", ".claude", ".cursorrules"):
         assert name in out, out
     assert "optional: /swarm init --link" in out
-    swarm_dir = project / ".swarm"
-    for sub in cascade.SWARM_SUBDIRS:
-        assert (swarm_dir / sub).is_dir()
+    # EL-13: clean repos default to external plugin-data state unless in-repo state is configured.
+    assert "project.yaml" in out and "local.yaml" in out and "PINNED.md" in out
+    ext_swarm_dir = cascade.resolve_swarm_dir(project, home=home_env["home"])
+    if (project / ".swarm").is_dir():
+        swarm_dir = project / ".swarm"
+    else:
+        swarm_dir = ext_swarm_dir
+    assert swarm_dir.is_dir(), f"neither {project / '.swarm'} nor {ext_swarm_dir} exists"
     assert (swarm_dir / "project.yaml").is_file()
     assert (swarm_dir / "local.yaml").is_file()
     assert (swarm_dir / "PINNED.md").is_file()
     # Optional linking writes the wiki link file.
     out_linked = commands._init_text(None, "sess-init-283", "--link")
-    assert "linked into .swarm/wiki/INSTRUCTIONS.md" in out_linked, out_linked
+    assert "linked into " in out_linked and "INSTRUCTIONS.md" in out_linked, out_linked
     linked = swarm_dir / "wiki" / "INSTRUCTIONS.md"
     assert linked.is_file()
     text = linked.read_text(encoding="utf-8")

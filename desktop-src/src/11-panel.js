@@ -311,7 +311,7 @@ const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, on
                             title: rawLockPath || dispLockPath,
                             children: [
                               jsx('span', { 'aria-hidden': 'true', children: '🔒' }, 'ico'),
-                              jsx('span', { className: 'hsw-mono', children: dispLockPath }, 'it'),
+                              jsx('span', { className: 'hsw-mono', children: jsx('bdi', { dir: 'ltr', children: dispLockPath }) }, 'it'),
                               holder
                                 ? sid && onSelectMember
                                   ? jsx(
@@ -320,11 +320,11 @@ const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, on
                                         type: 'button',
                                         className: 'hsw-link hsw-mono',
                                         onClick: () => onSelectMember(sid),
-                                        children: `@${holder}`
+                                        children: jsx('bdi', { dir: 'ltr', children: `@${holder}` })
                                       },
                                       'hl'
                                     )
-                                  : jsx('span', { className: 'hsw-muted', children: `@${holder}` }, 'hl')
+                                  : jsx('span', { className: 'hsw-muted', children: jsx('bdi', { dir: 'ltr', children: `@${holder}` }) }, 'hl')
                                 : null
                             ]
                           },
@@ -533,9 +533,9 @@ const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, on
                                     'data-hsw-rename': rename.from,
                                     children: [
                                       jsx('span', { className: 'hsw-chip', children: t('files.renamed') }, 'tp'),
-                                      jsx('span', { className: 'hsw-rename-from hsw-mono', title: rename.from, children: shortPath(rename.from) }, 'fr'),
+                                      jsx('span', { className: 'hsw-rename-from hsw-mono', title: rename.from, children: jsx('bdi', { dir: 'ltr', children: shortPath(rename.from) }) }, 'fr'),
                                       jsx('span', { className: 'hsw-rename-arrow', 'aria-hidden': 'true', children: '→' }, 'ar'),
-                                      jsx('span', { className: 'hsw-rename-to hsw-mono', title: rename.to, children: shortPath(rename.to) }, 'to'),
+                                      jsx('span', { className: 'hsw-rename-to hsw-mono', title: rename.to, children: jsx('bdi', { dir: 'ltr', children: shortPath(rename.to) }) }, 'to'),
                                       renameDetail(item, rename)
                                         ? jsx('span', { className: 'hsw-mono hsw-dim', children: renameDetail(item, rename) }, 'pct')
                                         : null
@@ -667,6 +667,31 @@ const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, on
   })
 })
 
+const _useModalFocusTrap = (open, dialogRef) => {
+  const prevFocusRef = useRef(null)
+  useEffect(() => {
+    if (!open) return undefined
+    prevFocusRef.current = typeof document !== 'undefined' ? document.activeElement : null
+    return () => {
+      const prev = prevFocusRef.current
+      prevFocusRef.current = null
+      if (prev && typeof prev.focus === 'function' && (!('isConnected' in prev) || prev.isConnected)) {
+        try {
+          prev.focus()
+        } catch {
+          /* focus target gone */
+        }
+      }
+    }
+  }, [open])
+  return useCallback(
+    ev => {
+      if (typeof trapDialogTabKey === 'function') trapDialogTabKey(ev, dialogRef.current)
+    },
+    [dialogRef]
+  )
+}
+
 const CommandPalette = memo(function CommandPalette({
   t,
   open,
@@ -686,6 +711,8 @@ const CommandPalette = memo(function CommandPalette({
   const [query, setQuery] = useState('')
   const [activeIdx, setActiveIdx] = useState(0)
   const inputRef = useRef(null)
+  const dialogRef = useRef(null)
+  const onTrapTab = _useModalFocusTrap(open, dialogRef)
 
   const allItems = useMemo(() => {
     const d = data || {}
@@ -819,6 +846,7 @@ const CommandPalette = memo(function CommandPalette({
       if (e.target === e.currentTarget) onClose()
     },
     children: jsxs('div', {
+      ref: dialogRef,
       className: 'hsw-palette-dialog',
       role: 'dialog',
       'aria-modal': 'true',
@@ -826,6 +854,11 @@ const CommandPalette = memo(function CommandPalette({
       'aria-label': t('palette.label'),
       dir: dir === 'rtl' ? 'rtl' : 'ltr',
       onKeyDown: ev => {
+        if (ev.key === 'Tab') {
+          onTrapTab(ev)
+          return
+        }
+        if (isImeComposing(ev)) return
         if (ev.key === 'Escape') {
           ev.stopPropagation()
           onClose()
@@ -921,6 +954,8 @@ const CapabilityExplorer = memo(function CapabilityExplorer({
   const [query, setQuery] = useState('')
   const [intentId, setIntentId] = useState('all')
   const inputRef = useRef(null)
+  const dialogRef = useRef(null)
+  const onTrapTab = _useModalFocusTrap(open, dialogRef)
 
   useEffect(() => {
     if (!open) return undefined
@@ -958,12 +993,18 @@ const CapabilityExplorer = memo(function CapabilityExplorer({
       if (ev.target === ev.currentTarget) onClose()
     },
     children: jsxs('div', {
+      ref: dialogRef,
       className: 'hsw-palette-dialog hsw-explorer',
       role: 'dialog',
       'aria-modal': 'true',
       'aria-label': copy.explorerTitle,
       dir: dir === 'rtl' ? 'rtl' : 'ltr',
       onKeyDown: ev => {
+        if (ev.key === 'Tab') {
+          onTrapTab(ev)
+          return
+        }
+        if (isImeComposing(ev)) return
         if (ev.key === 'Escape') {
           ev.stopPropagation()
           onClose()
@@ -1092,7 +1133,7 @@ const BrainLeaseRow = memo(function BrainLeaseRow({ data }) {
     children: [
       jsx('span', { className: 'hsw-chip', children: '🧠 Brain' }, 'lbl'),
       projectDir
-        ? jsx('span', { className: 'hsw-dim hsw-ellipsis', title: projectDir, children: `brain: ${shortPath(projectDir)}` }, 'pd')
+        ? jsx('span', { className: 'hsw-dim hsw-ellipsis', title: projectDir, children: ['brain: ', jsx('bdi', { dir: 'ltr', children: shortPath(projectDir) }, 'p')] }, 'pd')
         : null,
       displayLeases > 0
         ? jsx(
@@ -1107,7 +1148,7 @@ const BrainLeaseRow = memo(function BrainLeaseRow({ data }) {
         : null,
       ledgerTotal > 0 ? jsx('span', { className: 'hsw-dim', children: `ledger ${ledgerPassed}/${ledgerTotal}` }, 'ld') : null,
       missionDir
-        ? jsx('span', { className: 'hsw-dim hsw-ellipsis', title: missionDir, children: `mission: ${shortPath(missionDir)}` }, 'ms')
+        ? jsx('span', { className: 'hsw-dim hsw-ellipsis', title: missionDir, children: ['mission: ', jsx('bdi', { dir: 'ltr', children: shortPath(missionDir) }, 'm')] }, 'ms')
         : null
     ]
   })
@@ -1140,6 +1181,7 @@ const Panel = memo(function Panel({
   surface = 'cockpit',
   dir = 'ltr',
   locale = 'en',
+  offline = false,
   onToggleLocale = null,
   onRefresh = null
 }) {
@@ -1222,11 +1264,10 @@ const Panel = memo(function Panel({
       const isSinglePane = _mountedPanes.size <= 1
       const isLastActive = Boolean(_lastActivePaneId && _lastActivePaneId === mountId)
       const canHandle = isFocusedHere || isSinglePane || isLastActive
+      if (isImeComposing(event)) return
       // Wave 28.6B: `?` opens the Recipe Palette (Ctrl+K does the same); never while typing.
       if (event.key === '?' && !event.ctrlKey && !event.metaKey && !event.altKey) {
-        const target = event.target
-        const typing = target && (/INPUT|TEXTAREA|SELECT/.test(target.tagName || '') || target.isContentEditable)
-        if (typing) return
+        if (isEditableTarget(event.target)) return
         if (!canHandle) return
         event.preventDefault()
         event.stopPropagation()
@@ -1234,7 +1275,7 @@ const Panel = memo(function Panel({
         return
       }
       if ((event.ctrlKey || event.metaKey) && String(event.key || '').toLowerCase() === 'k') {
-        if (!canHandle) return
+        if (!isFocusedHere) return
         event.preventDefault()
         event.stopPropagation()
         setPaletteOpen(v => !v)
@@ -1248,13 +1289,18 @@ const Panel = memo(function Panel({
           : null
       if (!action) return
       if (action.type === 'escape') {
+        const hasOpenModal = Boolean(
+          getMascotInspectorFor(mountId) || getLightboxFor(mountId) || pastOpen || explorerOpen || paletteOpen
+        )
+        if (!hasOpenModal && !isFocusedHere) return
         event.preventDefault()
         event.stopPropagation()
-        if (explorerOpen) setExplorerOpen(false)
-        else if (pastOpen) setPastOpen(false)
-        else if (paletteOpen) setPaletteOpen(false)
-        else if (getMascotInspectorFor(mountId)) closeMascotInspector(mountId)
+        // Close topmost z-index layer first (Studio 10010 -> Lightbox 9999 -> Past 9020 -> Explorer/Palette 9010).
+        if (getMascotInspectorFor(mountId)) closeMascotInspector(mountId)
         else if (getLightboxFor(mountId)) closeLightbox(mountId)
+        else if (pastOpen) setPastOpen(false)
+        else if (explorerOpen) setExplorerOpen(false)
+        else if (paletteOpen) setPaletteOpen(false)
         else if (selectedMember) onSelectMember(null)
         else if (activeWorkstreamId) setActiveWorkstreamId(null)
         else {
@@ -1325,22 +1371,7 @@ const Panel = memo(function Panel({
 
   useEffect(() => {
     const onKey = event => {
-      if (event.key !== 'Escape') return
-      if (explorerOpen) {
-        event.stopPropagation()
-        setExplorerOpen(false)
-        return
-      }
-      if (pastOpen) {
-        event.stopPropagation()
-        setPastOpen(false)
-        return
-      }
-      if (paletteOpen) {
-        event.stopPropagation()
-        setPaletteOpen(false)
-        return
-      }
+      if (event.key !== 'Escape' || isImeComposing(event)) return
       if (getMascotInspectorFor(mountId)) {
         event.stopPropagation()
         closeMascotInspector(mountId)
@@ -1349,6 +1380,26 @@ const Panel = memo(function Panel({
       if (getLightboxFor(mountId)) {
         event.stopPropagation()
         closeLightbox(mountId)
+        return
+      }
+      if (pastOpen) {
+        event.stopPropagation()
+        setPastOpen(false)
+        return
+      }
+      if (explorerOpen) {
+        event.stopPropagation()
+        setExplorerOpen(false)
+        return
+      }
+      if (paletteOpen) {
+        event.stopPropagation()
+        setPaletteOpen(false)
+        return
+      }
+      if (isEditableTarget(event.target)) {
+        event.stopPropagation()
+        if (typeof event.target.blur === 'function') event.target.blur()
         return
       }
       if (selectedMember) {
@@ -1502,6 +1553,7 @@ const Panel = memo(function Panel({
               data,
               telemetry,
               wsLive,
+              offline,
               selected: selectedMember,
               onSelect: m => onSelectMember(m ? m.session : null),
               onSelectScope,
@@ -1571,6 +1623,7 @@ const Panel = memo(function Panel({
     'data-hsw-lazy-budget': String(LAZY_TAB_BOOT_BUDGET_BYTES),
     'data-hsw-hydrated-tabs': String(hydratedCount),
     'data-hsw-a11y': 'shortcuts+aria',
+    'data-hsw-offline': offline ? '1' : '0',
     lang: locale,
     dir,
     onPointerDownCapture: () => {
@@ -1795,7 +1848,7 @@ function SwarmSurface({ ctx }) {
 
   const onScopeReopened = useCallback(
     payload => {
-      const stateKey = [ID, 'state', viewer, scopeId || '']
+      const stateKey = stateQueryKey(viewer, scopeId, effStoredSession)
       committedRef.current = { ...committedRef.current, liveRev: -1, rev: '' }
       if (SdkQueryClient && typeof SdkQueryClient.setQueryData === 'function') {
         SdkQueryClient.setQueryData(stateKey, prev => applyOptimisticReopenState(prev, payload))
@@ -1824,8 +1877,8 @@ function SwarmSurface({ ctx }) {
   const onPushPatch = useCallback(
     msg => {
       if (!msg || typeof msg !== 'object') return
-      const stateKey = [ID, 'state', viewer, scopeId || '']
-      const teleKey = [ID, 'telemetry', viewer, scopeId || '']
+      const stateKey = stateQueryKey(viewer, scopeId, effStoredSession)
+      const teleKey = telemetryQueryKey(viewer, scopeId, effStoredSession)
       if (msg.type === 'hello') {
         const nextSt = msg.state
         if (nextSt && typeof nextSt === 'object') {
@@ -2277,6 +2330,7 @@ function SwarmSurface({ ctx }) {
                   surface,
                   dir,
                   locale,
+                  offline: Boolean(query.isError),
                   onToggleLocale: localeState.toggleLocale,
                   onRefresh: () => {
                     if (typeof refetchRef.current === 'function') refetchRef.current()
@@ -2332,10 +2386,11 @@ function SwarmActionButton({ ctx }) {
   const known = (viewer && swarmStatus[viewer]) || (storedSid && swarmStatus[storedSid]) || null
   const cachedState =
     !known && viewer && SdkQueryClient && typeof SdkQueryClient.getQueryData === 'function'
-      ? SdkQueryClient.getQueryData([ID, 'state', viewer, 'all']) || SdkQueryClient.getQueryData([ID, 'state', viewer, ''])
+      ? SdkQueryClient.getQueryData(stateQueryKey(viewer, 'all', storedSid)) ||
+        SdkQueryClient.getQueryData(stateQueryKey(viewer, '', storedSid))
       : null
   const query = useQuery({
-    queryKey: [ID, 'state', viewer, 'all'],
+    queryKey: stateQueryKey(viewer, 'all', storedSid),
     queryFn: () => ctx.rest(`/state?viewer=${encodeURIComponent(viewer)}&scope_id=all${storedParam}`),
     enabled: Boolean(viewer) && !known && !cachedState,
     refetchInterval: false,

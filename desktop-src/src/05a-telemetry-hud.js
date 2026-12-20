@@ -440,18 +440,7 @@ const MascotStudioModal = memo(function MascotStudioModal({ t, data, telemetry, 
     setPreviewIdle('auto')
   }, [itemSession, itemName])
 
-  useEffect(() => {
-    if (!item || typeof window === 'undefined') return undefined
-    const onKey = ev => {
-      if (ev.key === 'Escape') {
-        ev.stopPropagation()
-        if (typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation()
-        closeMascotInspector(mountId)
-      }
-    }
-    window.addEventListener('keydown', onKey, true)
-    return () => window.removeEventListener('keydown', onKey, true)
-  }, [item, mountId])
+  useModalFocusTrap(cardRef, Boolean(item), () => closeMascotInspector(mountId))
 
   useEffect(() => {
     const el = cardRef.current

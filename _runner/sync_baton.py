@@ -1759,6 +1759,21 @@ def run_scope_until_settled_or_blocked(
             if outcome is not None:
                 state["elapsed"] = time.monotonic() - started
                 return outcome
+            if first and int(state.get("drive_count") or 0) == 0:
+                with contextlib.suppress(Exception):
+                    n_steps = int(
+                        conn.execute("SELECT COUNT(*) FROM steps WHERE scope_id = ?", (sid,)).fetchone()[0] or 0
+                    )
+                    n_live = int(
+                        conn.execute(
+                            "SELECT COUNT(*) FROM roster WHERE scope_id = ? AND state IN ('active', 'spawning', 'waiting')",
+                            (sid,),
+                        ).fetchone()[0]
+                        or 0
+                    )
+                    if n_steps == 0 and n_live == 0:
+                        state["elapsed"] = time.monotonic() - started
+                        return _paused_payload(conn, sid, _scope_get(conn, sid) or scope0 or {"scope_id": sid}, reason="empty_scope", state=state)
             now = time.monotonic()
             if deadline:
                 remaining = deadline - now

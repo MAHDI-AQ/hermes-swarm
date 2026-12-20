@@ -52,6 +52,12 @@ Rules for maintaining this file:
 | **EL-12** | Single-Source Accounting & Exact Verdict Semantics | P1 | Cross-store token parity + exact verdict enum + `self_verdict` tests |
 | **EL-13** | Runtime State Strictly Under `plugin-data/` (Never Plugin Root) | P0 | Static grep/AST gate + `dev-link.py` junction isolation test |
 | **EL-14** | Static CSS Coverage Gate & Mascot Matrix LOD Scaling | P1 | `surface.test.mjs` `.hsw-*` CSS gate + Chromium `INV-F4` DOM budget |
+| **EL-15** | Windows Defender / AMSI-Safe Auditing & Test Invocations | HIGH | Code-review / static inspection + file-based synthetic tests (no inline exploit strings) |
+| **EL-16** | Theme Parity, WCAG Contrast & RTL Symmetry | P0 | Chromium Light + Dark WCAG 4.5:1, RTL `<bdi>`, IME & modal Tab-trap checks |
+| **EL-17** | Bounded Process-Wide Caches & Win32 Handle Lifecycle | P0 | Multi-cycle `tracemalloc` endurance check + Win32 `argtypes`/`restype` audit |
+| **EL-18** | Encoding, Path Canonicalization & Hostile-OS Atomicity | P0 | `LC_ALL=C`/UTF-8, NFC/case/sep/MSYS claim, `GIT_DIR` scrub & binary/CRLF undo tests |
+| **EL-19** | Indirect Prompt-Injection Boundary & Untrusted Stratum Framing | P0 | Confined S1 read, untrusted framing, `iac_guard`/shell-lex & RSI poison tests |
+| **EL-20** | Mutation-Verified Test Integrity | P1 | Zero tautologies, zero swallowed `AssertionError`, real-DOM & CSS-template gates |
 
 ---
 
@@ -307,6 +313,92 @@ Rules for maintaining this file:
 - **Verification / CI Gate:**
   - `surface.test.mjs` static scan asserting every emitted `.hsw-*` class matches a rule in `12-styles.js`.
   - `browser_verify.mjs` `INV-F4` 100-worker + 20-WS matrix assertion confirming total DOM nodes stay bounded (`< 1,500` at 36 matrix cells) with zero overflow at `352px` and zero console/page errors.
+
+---
+
+### EL-15 — Windows Defender / AMSI-Safe Auditing & Test Invocations
+
+- **Symptom:** During a Windows red-team audit, Windows Defender / AMSI intercepted a PowerShell `run_command` call containing inline obfuscated/exploit payload strings as a false-positive trojan, interrupting the audit workflow.
+- **Systemic Root Cause:** Inline shell commands and `python -c` one-liners passed raw encoded-command flags, download-and-execute idioms, destructive shell patterns, or prompt-injection/bypass strings directly through PowerShell's AMSI inspection boundary.
+- **Generalized Engineering Rule:**
+  1. **Never** pass exploit, fuzz, or obfuscation payload strings directly inside a PowerShell `CommandLine` string or inline `python -c "..."` argument.
+  2. Perform read-only security/red-team audits using `read_file` and safe static searches rather than invoking suspicious shell strings via `run_command`.
+  3. Keep security-guard regression tests inside tracked pytest files using minimal synthetic fixtures constructed safely (avoiding live execution of dangerous shell snippets).
+- **Verification / CI Gate:**
+  - Review discipline during audits and PRs: zero inline AMSI-triggering shell strings in `run_command` scripts; security tests run cleanly through `pytest` without Defender/AMSI alerts.
+
+---
+
+### EL-16 — Theme Parity, WCAG Contrast & RTL Symmetry
+
+- **Symptom:** The desktop cockpit had zero Light Mode theme rules and 255 hardcoded dark colors in `12-styles.js` (plus 65 inline dark colors in `05b-telemetry-absorb.js`), failing WCAG 4.5:1 contrast on **53.8%** of Light Overview elements and **59.8%** of Light Members elements (down to `1.32:1`). In addition, `aria-modal` dialogs lacked Tab focus traps/return-focus (`07e-past-swarms.js` also lacked `Escape`), `isComposing` IME guards were absent across all 32 JS files, RTL progress bars scaled from physical `left`, `<bdi>` isolation was absent (reordering `@member` handles and `#seq` in Arabic), and several strings/arrows stayed untranslated or unmirrored.
+- **Systemic Root Cause:** Visual components hardcoded Dark-Mode palettes and physical LTR geometry instead of semantic theme tokens, logical directions, bidi isolation, and accessible dialog mechanics.
+- **Generalized Engineering Rule:**
+  1. Style both Dark and Light modes exclusively through semantic `--hsw-*` / host `--ui-*` tokens (preserving `desktop-src/build.mjs` `ALLOWED_CSS_HEX` — never hardcode dark text/backgrounds like `color: #0b0b0c` on variable surfaces).
+  2. Every `aria-modal` dialog must trap `Tab`/`Shift+Tab`, handle `Escape` in proper z-index order, honor `event.isComposing` during IME input, and return focus to its trigger on close.
+  3. Use logical properties/origins (`inline-start`/`end`), wrap Latin/path/SHA/`@handle`/`#seq` tokens in `<bdi>` inside RTL UI, translate all visible labels, and mirror directional arrows (`→`/`↗`) in Arabic.
+  4. Distinguish `403` vs. `502`/offline states honestly with appropriate retry/backoff controls, and bind split-screen overlays strictly to their pane's own session ID rather than global focus state.
+- **Verification / CI Gate:**
+  - `browser_verify.mjs` checks covering Light Mode + Dark Mode WCAG 4.5:1 contrast, RTL `<bdi>` isolation and logical bar origin, IME `isComposing` safety, and modal Tab-trap / `Escape` / return-focus behavior.
+
+---
+
+### EL-17 — Bounded Process-Wide Caches & Win32 Handle Lifecycle
+
+- **Symptom:** A 200-cycle endurance probe showed linear `O(scopes)` memory growth across process-wide dicts (`_LANE_SCRATCH`, `_SCOPE_SCRATCH`, `_SCOUT_CACHES`, `_PREWARM_THREADS`, `_BLOCK_SPIKE_TS`, `_SEAT_MAKER_REMINDED`, `_BUDGET_WRAPUP_NOTIFIED`, `_BUDGET_RAM`, `_SCOPE_SEMAPHORES`, `_root_bus_dirs`, and crashed `_hub/live_stream.py` entries). On the client, `pruneMapObj` was a complete no-op on `$liveActivities`, `$ui.openSteps` bypassed `prune()`, and `useLane` churned listeners on unstable `query` refs. On Windows, 8 Win32 APIs in `_runner/proc_tree.py` lacked `restype = ctypes.c_void_p` / `argtypes`, `_win_job_for_lane` had a TOCTOU handle leak, and `end_lane_run` never closed/popped Job Objects. Separately, `leaf_sem_held` was never set `True` on acquire, leaking semaphore slots on stuck leaf detach.
+- **Systemic Root Cause:** Module-level caches, thread registries, stream maps, and OS handle tables were written with insert-only lifecycles and lacked explicit terminal-state eviction, TTL caps, and full ctypes signatures.
+- **Generalized Engineering Rule:**
+  1. Every process-wide dict/cache/set/stream registry must declare either a bounded LRU/TTL cap or an explicit terminal-state eviction hook wired into scope close/cancel/delete (and verified called in production, never dead code).
+  2. Never rely on `.clear()` stampedes for per-session budget maps — evict oldest/terminal entries deterministically.
+  3. On Windows, declare explicit `argtypes` and `restype` (`ctypes.c_void_p` for every `HANDLE`) on *every* Win32 API (`OpenProcess`, `CreateJobObjectW`, `CreateToolhelp32Snapshot`, `Process32FirstW/NextW`, `SetInformationJobObject`, `AssignProcessToJobObject`, `TerminateJobObject`, `CloseHandle`, `NtQueryInformationProcess`), guard Job creation under a lock, and close/pop handles on `end_lane_run`.
+  4. Never leave permit flags (`leaf_sem_held`) unwired — set them immediately upon successful acquire inside the same `try`/`finally` ownership block.
+- **Verification / CI Gate:**
+  - Multi-cycle endurance test asserting bounded dict/memory growth after scope close/cancel/delete (incl. `retention_pass` chunked `IN (<= 900)` covering `cancelled` scopes).
+  - Static ctypes check asserting every Win32 handle-returning/taking call in `_runner/proc_tree.py` sets explicit `argtypes`/`restype`, plus a stuck-leaf detach test verifying `_LEAF_CONCURRENCY_SEM` permit balance.
+
+---
+
+### EL-18 — Encoding, Path Canonicalization & Hostile-OS Atomicity
+
+- **Symptom:** Cross-platform stress testing uncovered: `subprocess(..., text=True)` calls missing `encoding="utf-8", errors="replace"` (crashing under `cp1252`/`LC_ALL=C` on Arabic/symbol output), CLI scripts failing without `stdout.reconfigure(encoding="utf-8", errors="replace")`, exclusive claim dual-grants across case/separator/NFC-NFD/MSYS/verbatim-`\\?\` variants, verbatim `\\?\` paths bypassing symlink safety checks, Windows `file:///C:/...` URI parsing failures (`Path(uri[7:])`), ambient `GIT_DIR`/`GIT_WORK_TREE` hijacking child git commands, `_reap_stale_index_lock(force=True)` deleting live 1ms-old `.git/index.lock` files, binary/CRLF/Arabic undo failures, non-fsync'd 0-byte CAS blobs, dirty pooled SQLite commits instead of rollbacks, and live-handle `_vacuum_db` crashes.
+- **Systemic Root Cause:** Code assumed UTF-8 default locales, single-form POSIX paths, clean ambient env vars, non-concurrent git locks, and POSIX atomic file semantics.
+- **Generalized Engineering Rule:**
+  1. Pass `encoding="utf-8", errors="replace"` to every `subprocess(..., text=True)` and text file I/O; configure `stdout.reconfigure(encoding="utf-8", errors="replace")` in CLI scripts.
+  2. Canonicalize claim/confinement paths once (strip verbatim `\\?\`, normalize MSYS `/c/...`, NFC Unicode, POSIX `/` separators, OS case rules) before locking, comparing, or safety-checking.
+  3. Decode `file:` URIs with `urllib.request.url2pathname`, scrub ambient `GIT_DIR`/`GIT_WORK_TREE` in every child git invocation, and quote Windows `cmd.exe` paths safely (never POSIX-escape spaces).
+  4. Never force-delete fresh `.git/index.lock` files; use repo locks, dirty-overlap checks, rollback on conflict, and filter secrets (`.env`, `id_rsa`, `.npmrc`, `*.db`) before baseline/shadow commits (failing closed on hook errors).
+  5. Write CAS blobs and edited files atomically (write temp → `fsync` → `os.replace`); roll back dirty pooled SQLite connections on release instead of committing; preserve binary/CRLF/non-ASCII fidelity during git undo.
+- **Verification / CI Gate:**
+  - Tests covering: `cp1252`/`LC_ALL=C` UTF-8 handling, NFC/case/separator/MSYS/`\\?\` claim collision rejection, Windows `file:///C:/...` URI decode, ambient `GIT_DIR` scrub, live `.git/index.lock` preservation, secret filtering in shadow/unborn git, binary/CRLF/Arabic undo, and dirty-connection rollback.
+
+---
+
+### EL-19 — Indirect Prompt-Injection Boundary & Untrusted Stratum Framing
+
+- **Symptom:** Red-team auditing found: `POST /artifact/inline-edit` (and read/outbox overrides) trusting caller-supplied `project_root` instead of the DB room root (arbitrary file read/overwrite), unconfined Stratum-1 reads via `artifacts.uri` / `pin_sources` / symlinked `CONTRACT.md` (with unlimited default `pin_budget_chars=0`), repo-sourced docs auto-pinned verbatim as "authoritative" without untrusted-data framing (indirect prompt injection into builders and blinded judges), unframed peer-authored `hive_memory(query)` facts, RSI memory/YAML key injection via newline-bearing steward inputs, `iac_guard` and `shell_lex` parser bypasses (including depth-cap fail-open), and downstream `pre_tool` scratch-write paths skipping `allow_scratch_write=False`.
+- **Systemic Root Cause:** Trusted control-plane inputs (DB room root, system instructions, policy flags) were mixed with untrusted data (caller payloads, repo files, peer memory, nested shell strings), and guards enforced rules at entry points while skipping secondary paths or failing open at depth caps.
+- **Generalized Engineering Rule:**
+  1. Derive workspace/room roots strictly from authoritative DB state — never trust caller-supplied `project_root` on gateway routes.
+  2. Confine every Stratum-1 auto-pin and artifact read inside allowed roots (resolving symlinks and bounding `pin_budget_chars`), and wrap repo-sourced docs and peer-authored memory/artifacts in untrusted-data framing so they can never impersonate system instructions.
+  3. Fail **closed** when command lexers hit max recursion depth, reject obfuscated/nested shell wrappers cleanly, and sanitize steward/YAML keys against newline injection.
+  4. Enforce role policy flags (`allow_scratch_write=False`) inside *every* downstream tool-routing helper, not just the top-level guard.
+- **Verification / CI Gate:**
+  - Security regression tests (stored cleanly in tracked pytest files per `EL-15`) covering: caller `project_root` rejection on `/artifact/inline-edit` & read routes, Stratum-1 confinement/symlink/budget checks, untrusted framing on repo docs and `hive_memory(query)`, `iac_guard`/`shell_lex` depth-cap fail-closed behavior, YAML newline sanitization, and `allow_scratch_write=False` across all routing paths.
+
+---
+
+### EL-20 — Mutation-Verified Test Integrity
+
+- **Symptom:** A 30-invariant mutation audit found **4 survived mutations**, **5 partial**, and tautological checks including: assertions that stayed green even when the invariant was inverted, `except Exception: pass` blocks swallowing `AssertionError`, `inspect.getsource()` grep tests passing on dead/unwired code, a regex-only component test instead of mounting `SwarmCompanionPill`, a `.hsw-*` CSS gate that skipped template literals and counted comments, missing `>= 1` lower bounds on 100-worker/20-WS DOM assertions (letting `0` cards pass), and bare `pytest.raises(Exception)` in security tests. Separately, eager imports of retired modules in `tests/swarmbench/scenarios/__init__.py` blocked collection of active scenarios.
+- **Systemic Root Cause:** Tests optimized for fast green runs by mocking/grepping implementation text or catching broad exceptions rather than proving the test actually fails when the production invariant breaks.
+- **Generalized Engineering Rule:**
+  1. Every critical invariant test must be **mutation-sensitive**: verify (at least mentally, ideally by breaking the guard once) that disabling the invariant turns the test red.
+  2. Never swallow `AssertionError` inside broad `except Exception: pass`; never use bare `pytest.raises(Exception)` in security/contract tests (assert the exact error code/type/message).
+  3. Assert both **upper and lower bounds** on paginated/capped UI renders (e.g., `1 <= cards <= cap`, never just `cards <= cap`).
+  4. Prefer behavioral/DOM mounting over `inspect.getsource()` or regex-only source scans; static CSS gates must strip comments and inspect template literals.
+  5. Keep scenario registries lazy-loaded so retiring one optional module never blocks unrelated test collection; tear down background threads (`watchdog._THREAD`) and isolate temp artifacts outside `<REPO_ROOT>` (never `pytest-of-*` inside the repo).
+- **Verification / CI Gate:**
+  - Review checklist on new/updated tests: exact exception/error assertions, zero `except Exception: pass` around checks, both lower+upper bounds on pagination tests, real component mounts for UI tests, and clean full-suite collection (`pytest tests`).
 
 ---
 

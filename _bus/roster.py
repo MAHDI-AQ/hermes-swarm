@@ -644,11 +644,14 @@ def roster_park(
 ) -> dict[str, Any]:
     """Atomically park a teammate in waiting/error, release claims, and return tail unread mentions."""
     def _op() -> dict[str, Any]:
+        scope = _b.scope_get(conn, scope_id)
+        if scope is None or str(scope.get("state") or "").strip().lower() != "open" or scope.get("closed_ts"):
+            return {"parked": False, "roster": None, "unread_mentions": []}
         m = member_row(conn, scope_id, child_session)
         if m is None:
             return {"parked": False, "roster": None, "unread_mentions": []}
         cs = str(m["child_session"])
-        if m.get("state") == _b.STATE_RETIRED:
+        if m.get("state") in (_b.STATE_RETIRED, _b.STATE_DORMANT):
             return {"parked": False, "roster": m, "unread_mentions": []}
         now = _b._now()
         st = next_state if next_state in (_b.STATE_WAITING, _b.STATE_IDLE, _b.STATE_SLEEPING, _b.STATE_ERROR) else _b.STATE_WAITING
@@ -761,7 +764,8 @@ def reconcile_stale_active_on_boot(conn: sqlite3.Connection, boot_ts: float, *, 
             if r["state"] == "waiting" and not (is_prior_epoch or is_dead_other_pid or pid == 0):
                 continue
             has_active_step = False
-            if str(r["scope_state"] or "") == "open":
+            sc_state_boot = str(r["scope_state"] or "").strip().lower()
+            if sc_state_boot == "open":
                 has_active_step = conn.execute(
                     "SELECT 1 FROM steps WHERE scope_id=? AND status='active' AND child_session IN (?, ?) LIMIT 1",
                     (sid, cs, tip or cs),
@@ -769,7 +773,16 @@ def reconcile_stale_active_on_boot(conn: sqlite3.Connection, boot_ts: float, *, 
             if r["state"] == "waiting" and not has_active_step:
                 continue
             is_unborn_spawning = bool(r["state"] == "spawning" and (has_active_step or cs.startswith("spawning:")))
-            if is_unborn_spawning:
+            if sc_state_boot and sc_state_boot != "open":
+                sc_row_boot = _b.scope_get(conn, sid) or {}
+                cb_boot = str(sc_row_boot.get("closed_by") or "").strip().lower()
+                closed_target = _b.STATE_RETIRED if (sc_state_boot in ("cancelled", "canceled") or cb_boot in _b.CANCELLED_CLOSED_BY) else _b.STATE_DORMANT
+                conn.execute(
+                    "UPDATE roster SET state=?, pending_wake=0, orphaned=0, stopped_ts=COALESCE(stopped_ts, ?), last_seen_ts=?"
+                    " WHERE scope_id=? AND child_session=? AND state IN ('spawning','active','waiting')",
+                    (closed_target, now, now, sid, cs),
+                )
+            elif is_unborn_spawning:
                 conn.execute(
                     "UPDATE roster SET state='retired', pending_wake=0, orphaned=1, stopped_ts=COALESCE(stopped_ts, ?), last_seen_ts=?"
                     " WHERE scope_id=? AND child_session=? AND state='spawning'",
@@ -874,7 +887,7 @@ def roster_retire(conn: sqlite3.Connection, scope_id: str, child_session: str, s
         ph = ",".join("?" * len(rel_ids))
         conn.execute("UPDATE roster SET state='retired', pending_wake=0, stopped_ts=?, last_seen_ts=? WHERE scope_id=? AND child_session=?", (now, now, scope_id, cs))
         conn.execute(f"DELETE FROM claims WHERE scope_id=? AND holder_session IN ({ph})", (scope_id, *rel_ids))
-        step_cond = "status IN ('active', 'waiting')" if fail_waiting else "status='active'"
+        step_cond = "status IN ('active', 'waiting', 'paused')" if fail_waiting else "status IN ('active', 'paused')"
         conn.execute(f"UPDATE steps SET status='failed', ended_ts=? WHERE scope_id=? AND child_session IN ({ph}) AND {step_cond}", (now, scope_id, *rel_ids))
         _b._resolve_non_human_escalations_tx(conn, scope_id, target_sessions=rel_ids, by_session="retired", now=now, unwait=False)
         scope = _b.scope_get(conn, scope_id)
@@ -884,6 +897,47 @@ def roster_retire(conn: sqlite3.Connection, scope_id: str, child_session: str, s
             if esc.get("state") == "open" and esc.get("holder") in rel_ids:
                 esc.update({"holder": new_holder, "updated_ts": now})
                 conn.execute("UPDATE steps SET escalation_json=? WHERE scope_id=? AND step_id=?", (json.dumps(esc, ensure_ascii=False), scope_id, int(st["step_id"])))
+        # Escalate open reviews whose quorum becomes unreachable after retiring a required reviewer.
+        try:
+            open_revs = conn.execute(
+                "SELECT id, reviewers_json, quorum_json, votes_json, round FROM reviews WHERE scope_id=? AND state='open'",
+                (scope_id,),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            open_revs = []
+        rel_set = {x.lower() for x in rel_ids if x}
+        role_nm_low = str(m.get("role_name") or "").strip().lower()
+        if role_nm_low:
+            rel_set.add(role_nm_low)
+        for rv in open_revs:
+            try:
+                rev_list = json.loads(rv["reviewers_json"] or "[]")
+            except Exception:
+                rev_list = []
+            if not isinstance(rev_list, list) or not rev_list:
+                continue
+            try:
+                qd = json.loads(rv["quorum_json"] or "{}")
+            except Exception:
+                qd = {}
+            need_app = max(1, int((qd if isinstance(qd, dict) else {}).get("approve") or (qd if isinstance(qd, dict) else {}).get("k") or len(rev_list)))
+            alive_revs = 0
+            touches_retired = False
+            for entry in rev_list:
+                ek = str(entry or "").strip().lstrip("@").strip()
+                if not ek:
+                    continue
+                em = _b.resolve_member(conn, scope_id, ek) or member_row(conn, scope_id, ek)
+                if ek.lower() in rel_set or (em is not None and str(em.get("child_session") or "") in rel_ids):
+                    touches_retired = True
+                    continue
+                if em is None or str(em.get("state") or "").strip().lower() != _b.STATE_RETIRED:
+                    alive_revs += 1
+            if touches_retired and alive_revs < need_app:
+                conn.execute(
+                    "UPDATE reviews SET state='escalated', updated_ts=? WHERE id=? AND state='open'",
+                    (now, int(rv["id"])),
+                )
         return True
     ok = bool(_b._run_immediate(conn, _op))
     if ok:
@@ -915,6 +969,9 @@ def roster_revive(
         return {"ok": False, "error": "scope_id and child_session are required"}
 
     def _op() -> dict[str, Any]:
+        scope = _b.scope_get(conn, sid)
+        if scope is None or str(scope.get("state") or "").strip().lower() != "open" or scope.get("closed_ts"):
+            return {"ok": False, "error_code": "scope_not_open", "error": f"scope {sid!r} is closed or cancelled; cannot revive member"}
         m = member_row(conn, sid, cs_in)
         if m is None:
             return {"ok": False, "error": f"member {cs_in!r} not found in scope {sid!r}"}

@@ -675,7 +675,7 @@ def _snapshot_process() -> dict[str, Any]:
 
 
 def _reset_runner_timer_state() -> None:
-    """Cancel deferred runner timers (Wave 29.1 resumption queue, idle-exit notice)."""
+    """Cancel deferred runner timers (Wave 29.1 resumption queue, idle-exit notice) and watchdog thread."""
     for pkg in _PLUGIN_PKGS:
         ws = sys.modules.get(f"{pkg}._runner.wake_steer")
         reset_fn = getattr(ws, "reset_resumption_retries_for_tests", None) if ws is not None else None
@@ -685,6 +685,26 @@ def _reset_runner_timer_state() -> None:
         notice_fn = getattr(nudges, "reset_idle_exit_notice_for_tests", None) if nudges is not None else None
         if callable(notice_fn):
             notice_fn()
+        wd = sys.modules.get(f"{pkg}.watchdog")
+        if wd is not None:
+            stop_fn = getattr(wd, "stop", None)
+            if callable(stop_fn):
+                with contextlib.suppress(Exception):
+                    stop_fn(timeout_s=2.0)
+        wd_svc = sys.modules.get(f"{pkg}._watchdog.service")
+        if wd_svc is not None:
+            stop_fn = getattr(wd_svc, "stop", None)
+            if callable(stop_fn):
+                with contextlib.suppress(Exception):
+                    stop_fn(timeout_s=2.0)
+    # Also stop any bare watchdog module if imported directly.
+    for mod_name in ("watchdog", "_watchdog.service"):
+        wd_bare = sys.modules.get(mod_name)
+        if wd_bare is not None:
+            stop_fn = getattr(wd_bare, "stop", None)
+            if callable(stop_fn):
+                with contextlib.suppress(Exception):
+                    stop_fn(timeout_s=2.0)
 
 
 def _restore_process(snap: dict[str, Any]) -> None:

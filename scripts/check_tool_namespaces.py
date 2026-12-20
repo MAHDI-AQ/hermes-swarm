@@ -64,6 +64,12 @@ def provides_tools(manifest: Path) -> list[str]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--ours", type=Path, default=DEFAULT_OURS)
     ap.add_argument("--theirs", type=Path, default=None)

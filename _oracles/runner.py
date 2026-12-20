@@ -121,7 +121,11 @@ def shell_plan(command: str) -> dict[str, Any]:
         exec_cmd = _resolve_python_cmd(cmd, for_cmd=True)
         exec_stripped = _strip_masking_sink(exec_cmd)
         comspec = os.environ.get("COMSPEC") or "cmd.exe"
-        return {"argv": [comspec, "/d", "/s", "/c", exec_stripped], "recorded": stripped, "shell": "cmd",
+        # Always wrap exec_stripped in outer quotes: cmd.exe /d /s /c strips the
+        # first and last quote pair unconditionally, even when the command itself
+        # starts with a quoted exe path and ends with a quoted argument (OS-07).
+        cmd_line = f'{subprocess.list2cmdline([comspec])} /d /s /c "{exec_stripped}"'
+        return {"argv": cmd_line, "recorded": stripped, "shell": "cmd",
                 "pipefail": False, "stripped_sink": stripped != cmd}
     exec_cmd = _resolve_python_cmd(cmd, for_cmd=False)
     exec_stripped = _strip_masking_sink(exec_cmd)
@@ -156,12 +160,11 @@ def run_command(
         "cwd": work,
         "capture_output": True,
         "text": True,
+        "encoding": "utf-8",
         "errors": "replace",
         "timeout": timeout,
         "env": env,
     }
-    if plan["shell"] == "bash":
-        kwargs["encoding"] = "utf-8"
     if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
         kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
     started = time.monotonic()

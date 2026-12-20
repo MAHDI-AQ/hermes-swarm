@@ -331,9 +331,9 @@ check('INV-B4: default sidecar placement does NOT auto-open an empty pane on col
   recordedWorkspaceOpens.length === 0,
   JSON.stringify(recordedWorkspaceOpens.map(w => ({ id: w.id, surface: w.opts && w.opts.surface })))
 )
-// Simulate scope.opened event -> auto-opens Portal tool-panel beside native Overview!
+// Simulate scope.opened event for the focused session -> auto-opens Portal tool-panel beside native Overview!
 const starEventEntry = recordedEventListeners.find(e => e.pattern === '*')
-if (starEventEntry) starEventEntry.handler({ type: 'plugin.hermes-swarm.scope.opened', payload: { scope_id: 'sw-init' } })
+if (starEventEntry) starEventEntry.handler({ type: 'plugin.hermes-swarm.scope.opened', payload: { scope_id: 'sw-init', session_id: 'rt-1' } })
 check('default placement opens Portal sidecar via host.openWorkspace with surface=tool-panel when room appears',
   recordedWorkspaceOpens.length === 1 &&
   recordedWorkspaceOpens[0].id === 'hermes-swarm:cockpit' &&
@@ -1737,7 +1737,7 @@ check('v15 RoleAvatar renders 64x64 crispEdges true pixel-art mascots across all
 const v11Tones = ['tokens', 'tools', 'posts', 'activated', 'standby', 'retiring', 'attention']
 const v11ToneColors = new Set(
   v11Tones.map(tn => {
-    const m = css.match(new RegExp(`\\.hsw-absorb-chip\\.is-tone-${tn}\\{color:(rgb\\([^)]+\\))`))
+    const m = css.match(new RegExp(`\\.hsw-absorb-chip\\.is-tone-${tn}\\{color:((?:rgb\\([^)]+\\)|var\\(--hsw-[^)]+\\)))`))
     return m ? m[1] : ''
   }).filter(Boolean)
 )
@@ -3021,12 +3021,99 @@ const classicCtx = {
 }
 plugin.register(classicCtx)
 const classicStar = classicListeners.find(e => e.pattern === '*')
-if (classicStar) classicStar.handler({ type: 'plugin.hermes-swarm.scope.opened', payload: { scope_id: 'sw-classic' } })
+// RACE-09: foreign or unlabelled scope.opened must NOT open the Sidecar on this focused session
+if (classicStar) classicStar.handler({ type: 'plugin.hermes-swarm.scope.opened', payload: { scope_id: 'sw-foreign', session_id: 'foreign-999' } })
+if (classicStar) classicStar.handler({ type: 'plugin.hermes-swarm.scope.opened', payload: { scope_id: 'sw-unlabelled' } })
+const classicHijacked = classicRegistered.some(c => c.area === 'panes')
+check('RACE-09: foreign and unlabelled scope.opened events do not hijack focused chat Sidecar',
+  !classicHijacked
+)
+if (classicStar) classicStar.handler({ type: 'plugin.hermes-swarm.scope.opened', payload: { scope_id: 'sw-classic', session_id: 'rt-1' } })
 sdk.host.openWorkspace = savedOpenWs
 portalShellFlag = true
 check('Pillar 5: Classic shell falls back to PANES_AREA (placement=right) when openWorkspace unavailable',
   classicRegistered.some(c => c.area === 'panes' && c.data && c.data.placement === 'right' && c.data.dock && c.data.dock.pane === 'workspace')
 )
+
+// RACE-01: split-screen SwarmChatOverlayInner never pairs pane-B sessionId with focused pane-A storedSessionId
+{
+  const raceRestPaths = []
+  const raceRegs = []
+  const raceCtx = {
+    ...ctx,
+    rest: p => {
+      raceRestPaths.push(String(p || ''))
+      return Promise.resolve({ ok: true })
+    },
+    register: c => {
+      raceRegs.push(c)
+      return () => {}
+    },
+    registerMany: cs => {
+      raceRegs.push(...cs)
+      return () => {}
+    },
+    onEvent: () => () => {}
+  }
+  plugin.register(raceCtx)
+  const raceChatReg = raceRegs.find(c => c.area === 'chat.overlay')
+  const raceCmdChat = raceRegs.find(c => c.area === 'palette' && c.data && c.data.id === 'hermes-swarm.placement.chat')
+  const prevOverlay = overlayContextState
+  overlayContextState = { ...overlayContextState, sessionId: 'pane-b', storedSessionId: '' }
+  if (raceCmdChat) raceCmdChat.data.run()
+  renderToStaticMarkup(h(raceChatReg.render))
+  overlayContextState = prevOverlay
+  const statePath = raceRestPaths.find(p => p.startsWith('/state?')) || ''
+  check('RACE-01: split-screen SwarmChatOverlayInner does not send focused stored-1 for foreign pane-b',
+    statePath.includes('viewer=pane-b') && !statePath.includes('stored_session=stored-1'),
+    `statePath=${statePath}`
+  )
+}
+
+// RACE-15: setPlacement('sidecar') calls openWorkspace once, and onLocaleChange disposer runs on dispose
+{
+  const disposers = []
+  let localeDisposed = false
+  const race15Regs = []
+  const race15Ctx = {
+    ...ctx,
+    onDispose: fn => {
+      if (typeof fn === 'function') disposers.push(fn)
+    },
+    i18n: {
+      ...ctx.i18n,
+      onLocaleChange: () => () => {
+        localeDisposed = true
+      }
+    },
+    register: c => {
+      race15Regs.push(c)
+      return () => {}
+    },
+    registerMany: cs => {
+      race15Regs.push(...cs)
+      return () => {}
+    },
+    onEvent: () => () => {}
+  }
+  plugin.register(race15Ctx)
+  const race15Chat = race15Regs.find(c => c.area === 'palette' && c.data && c.data.id === 'hermes-swarm.placement.chat')
+  const race15Sidecar = race15Regs.find(c => c.area === 'palette' && c.data && c.data.id === 'hermes-swarm.placement.sidecar')
+  if (race15Chat) race15Chat.data.run()
+  const opensBefore = recordedWorkspaceOpens.length
+  if (race15Sidecar) race15Sidecar.data.run()
+  const opensBeforeDispose = recordedWorkspaceOpens.length - opensBefore
+  for (const fn of disposers) fn()
+  if (race15Chat) race15Chat.data.run()
+  const opensAfterBaseline = recordedWorkspaceOpens.length
+  if (race15Sidecar) race15Sidecar.data.run()
+  const opensAfterDispose = recordedWorkspaceOpens.length - opensAfterBaseline
+  const ownControllerOpens = opensBeforeDispose - opensAfterDispose
+  check('RACE-15: setPlacement(sidecar) invokes openWorkspace once and disposes onLocaleChange',
+    ownControllerOpens === 1 && localeDisposed,
+    `ownOpens=${ownControllerOpens}, before=${opensBeforeDispose}, after=${opensAfterDispose}, localeDisposed=${localeDisposed}`
+  )
+}
 
 // 6. StatusBar right pill renders cleanly
 const statusBarHtml = renderToStaticMarkup(h(statusBarRender))
@@ -3247,22 +3334,27 @@ queryHandler = ({ queryKey }) => {
 }
 globalThis.__HSW_ATOM.current = { expanded: { 'stored-1': true }, tab: { 'stored-1': 'members' }, scopeId: {}, openSteps: {}, pastSwarm: {} }
 const megaMembersHtml = renderToStaticMarkup(h(surface, { ctx }))
-const megaCardCount = (megaMembersHtml.match(/class="hsw-card hsw-member-card/g) || []).length
-const megaMatrixCount = (megaMembersHtml.match(/class="hsw-matrix-cell/g) || []).length
-check('INV-F2: 100-worker Members tab stays bounded (<= 10 cards or <= 36 matrix cells)',
-  megaCardCount <= 10 && megaMatrixCount <= 36,
+const megaClassTokens = [...megaMembersHtml.matchAll(/class="([^"]*)"/g)].map(m => m[1])
+const megaMatrixCount = megaClassTokens.filter(c => /\bhsw-matrix-cell\b/.test(c)).length
+const megaCardCount = megaClassTokens.filter(c => /\bhsw-member-card\b/.test(c) && !/\bhsw-matrix-cell\b/.test(c)).length
+check('INV-F2: 100-worker Members tab stays bounded (1..10 cards or 1..36 matrix cells)',
+  (megaCardCount >= 1 && megaCardCount <= 10) || (megaMatrixCount >= 1 && megaMatrixCount <= 36),
   `cards=${megaCardCount}, matrix=${megaMatrixCount}`
 )
 globalThis.__HSW_ATOM.current = { expanded: { 'stored-1': true }, tab: { 'stored-1': 'overview' }, scopeId: {}, openSteps: {}, pastSwarm: {} }
 const megaOvHtml = renderToStaticMarkup(h(surface, { ctx }))
-const megaWsCards = (megaOvHtml.match(/class="hsw-card hsw-ws-card/g) || []).length
-const megaTeamCards = (megaOvHtml.match(/class="hsw-card hsw-team-card/g) || []).length
-check('INV-F1: 100-worker + 20-WS Overview stays bounded (<= 6 WS cards, <= 10 team cards)',
-  megaWsCards <= 6 && megaTeamCards <= 10,
-  `ws=${megaWsCards}, team=${megaTeamCards}`
+const megaOvClassTokens = [...megaOvHtml.matchAll(/class="([^"]*)"/g)].map(m => m[1])
+const megaWsCards = megaOvClassTokens.filter(c => /\bhsw-ws-card\b/.test(c)).length
+const megaTeamCards = megaOvClassTokens.filter(c => /\bhsw-team-card\b/.test(c)).length
+const megaOvMatrix = megaOvClassTokens.filter(c => /\bhsw-matrix-cell\b/.test(c)).length
+check('INV-F1: 100-worker + 20-WS Overview stays bounded (1..6 WS cards, 1..10 team cards or 1..36 matrix cells)',
+  megaWsCards >= 1 && megaWsCards <= 6 &&
+  ((megaTeamCards >= 1 && megaTeamCards <= 10) || (megaOvMatrix >= 1 && megaOvMatrix <= 36)) &&
+  megaTeamCards <= 10 && megaOvMatrix <= 36,
+  `ws=${megaWsCards}, team=${megaTeamCards}, matrix=${megaOvMatrix}`
 )
 
-// INV-S18 / EL-14: static CSS class coverage gate across all desktop-src/src/*.js modules
+// INV-S18 / EL-14 / MF-13: static CSS class coverage gate (comment-stripped + template-literal prefix aware)
 const requiredClasses = ['.hsw-btn', '.hsw-btn-primary', '.hsw-btn-danger', '.hsw-attn-zones', '.hsw-attn-zone', '.hsw-attn-item', '.hsw-outbox']
 const missingClasses = requiredClasses.filter(cls => !css.includes(cls))
 check('INV-S18: required dark-theme .hsw-* classes exist in 12-styles.js (zero unstyled native buttons)',
@@ -3271,55 +3363,93 @@ check('INV-S18: required dark-theme .hsw-* classes exist in 12-styles.js (zero u
 )
 {
   const srcDir = join(HERE, '..', 'src')
-  const styleText = readFileSync(join(srcDir, '12-styles.js'), 'utf8')
-  const definedCssClasses = new Set([...styleText.matchAll(/\.(hsw-[a-z0-9_-]+)/g)].map(m => m[1]))
+  const rawStyleText = readFileSync(join(srcDir, '12-styles.js'), 'utf8')
+  const styleTextNoComments = rawStyleText.replace(/\/\*[\s\S]*?\*\//g, '')
+  const definedCssClasses = new Set([...styleTextNoComments.matchAll(/\.(hsw-[a-z0-9_-]+)/g)].map(m => m[1]))
   const emittedCssClasses = new Map()
+  const emittedPrefixes = new Map()
+  const skipToken = tok => !tok || /^hsw-(arr-|panel-|adv$|quick$|board2-style)/.test(tok)
   const recordToken = (tok, file) => {
-    if (!tok || tok.endsWith('-') || /^hsw-(arr-|panel-|adv$|quick$|board2-style)/.test(tok)) return
+    if (skipToken(tok)) return
+    if (tok.endsWith('-')) {
+      if (!emittedPrefixes.has(tok)) emittedPrefixes.set(tok, file)
+      return
+    }
     if (!emittedCssClasses.has(tok)) emittedCssClasses.set(tok, file)
   }
+  const stripJsComments = s => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:\\])\/\/[^\r\n]*/g, '$1')
   for (const file of readdirSync(srcDir).sort()) {
     if (!file.endsWith('.js') || file === '12-styles.js') continue
-    const src = readFileSync(join(srcDir, file), 'utf8')
+    const src = stripJsComments(readFileSync(join(srcDir, file), 'utf8'))
     for (const m of src.matchAll(/className\s*:\s*['"`]([^'"`]+)['"`]/g)) {
-      for (const tok of m[1].split(/\s+/)) {
+      const cleaned = m[1].replace(/\$\{[^}]*\}/g, ' ')
+      for (const tok of cleaned.split(/\s+/)) {
         if (/^hsw-[a-z0-9_-]+$/.test(tok)) recordToken(tok, file)
+      }
+      for (const pm of m[1].matchAll(/\b(hsw-[a-z0-9_-]+-)\$\{/g)) {
+        recordToken(pm[1], file)
       }
     }
     for (const m of src.matchAll(/\bcn\(([^)]*)\)/g)) {
-      for (const sm of m[1].matchAll(/['"]([^'"]+)['"]/g)) {
-        for (const tok of sm[1].split(/\s+/)) {
+      for (const sm of m[1].matchAll(/['"`]([^'"`]+)['"`]/g)) {
+        const cleaned = sm[1].replace(/\$\{[^}]*\}/g, ' ')
+        for (const tok of cleaned.split(/\s+/)) {
           if (/^hsw-[a-z0-9_-]+$/.test(tok)) recordToken(tok, file)
+        }
+        for (const pm of sm[1].matchAll(/\b(hsw-[a-z0-9_-]+-)\$\{/g)) {
+          recordToken(pm[1], file)
         }
       }
     }
   }
+  const definedList = [...definedCssClasses]
   const missingEmitted = [...emittedCssClasses.entries()]
     .filter(([tok]) => !definedCssClasses.has(tok))
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([tok, file]) => `${tok}(${file})`)
-  check('EL-14: zero unstyled emitted .hsw-* classes across desktop-src/src/*.js vs 12-styles.js',
-    missingEmitted.length === 0,
-    `missing=${missingEmitted.length}: ${missingEmitted.slice(0, 12).join(', ')}${missingEmitted.length > 12 ? ', ...' : ''}`
+  const missingPrefixes = [...emittedPrefixes.entries()]
+    .filter(([pfx]) => !definedList.some(cls => cls.startsWith(pfx)))
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([pfx, file]) => `${pfx}*(${file})`)
+  const allMissing = [...missingEmitted, ...missingPrefixes]
+  check('EL-14: zero unstyled emitted .hsw-* classes or template prefixes (comments stripped) vs 12-styles.js',
+    allMissing.length === 0,
+    `missing=${allMissing.length}: ${allMissing.slice(0, 12).join(', ')}${allMissing.length > 12 ? ', ...' : ''}`
   )
 }
 
-// Iter-3B P0: SwarmCompanionPill attaches ref-counted useSwarmEvents WS lease for instant blank-chat Sidecar auto-open
+// A11Y-07: zero untranslated English labels or LTR arrows inside AR locale block
 {
-  const placementSrc = readFileSync(join(HERE, '..', 'src', '13a-placement.js'), 'utf8')
-  const pillMatch = placementSrc.match(/export function SwarmCompanionPill\([\s\S]*?\n\}/)
-  const pillSrc = pillMatch ? pillMatch[0] : ''
-  const wiresWsLease =
-    /useSwarmEvents\(\s*ctx,\s*viewer,/.test(pillSrc) &&
-    /onPushPatch:\s*handlePushPatch/.test(pillSrc) &&
-    /onScopeReopened:\s*handleScopeReopened/.test(pillSrc) &&
-    /mType === 'scope\.opened'/.test(pillSrc) &&
-    /mType === 'scope_opened'/.test(pillSrc) &&
-    /!\(payload\.status \|\| \{\}\)\.closed/.test(pillSrc) &&
-    /controller\.notifyRoomAvailable\(\)/.test(pillSrc)
-  check('Iter-3B P0: SwarmCompanionPill attaches ref-counted useSwarmEvents WS lease for instant Sidecar wake on scope.opened/hello',
-    wiresWsLease,
-    `len=${pillSrc.length}`
+  const i18nSrc = readFileSync(join(HERE, '..', 'src', '13-i18n.js'), 'utf8')
+  const arStart = i18nSrc.indexOf('const AR =')
+  const arBlock = arStart >= 0 ? i18nSrc.slice(arStart) : ''
+  const badArHits = []
+  for (const [label, re] of [
+    ['teammates', /['"`][^'"`]*\bteammates\b/],
+    ['Primary', /['"`][^'"`]*\bPrimary\b/],
+    ['arrow-right', /[→↗]/]
+  ]) {
+    if (re.test(arBlock)) badArHits.push(label)
+  }
+  const hasDetailsKey = /detailsTitle\s*:\s*'Details'/.test(i18nSrc) && /detailsTitle\s*:\s*'التفاصيل'/.test(arBlock)
+  check('A11Y-07: AR locale has zero untranslated teammates/Primary, zero LTR arrows, and EN/AR detailsTitle',
+    arBlock.length > 0 && badArHits.length === 0 && hasDetailsKey,
+    `bad=${badArHits.join(',')}, hasDetailsKey=${hasDetailsKey}`
+  )
+}
+
+// Iter-3B P0 / MF-13: behavioral mount test for SwarmCompanionPill (open room vs empty room)
+{
+  queryHandler = () => ({ data: { ok: false, error: 'no swarm room in this session yet' }, isError: false })
+  const savedComposer = composerSession
+  composerSession = { sessionId: 'empty-chat-1', storedSessionId: 'empty-stored-1' }
+  cmdSidecar.data.run()
+  activeSidecar && activeSidecar.opts && activeSidecar.opts.onClose && activeSidecar.opts.onClose()
+  const emptyPillHtml = renderToStaticMarkup(h(surface, { ctx }))
+  composerSession = savedComposer
+  check('Iter-3B P0: SwarmCompanionPill stays completely empty on no_room cold chat',
+    emptyPillHtml === '',
+    `html=${emptyPillHtml.slice(0, 80)}`
   )
 }
 

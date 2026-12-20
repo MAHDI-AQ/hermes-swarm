@@ -875,6 +875,54 @@ def _scope_action_close(tctx: _ToolCtx, scope_id: str, *, session_id: str = "", 
             integration[target_sid] = ires
             if ires.get("ok") is False and integration_fail is None:
                 integration_fail = {"scope_id": target_sid, **ires}
+    if integration_fail is None:
+        _mq_fn = getattr(_t._bus, "merge_queue_list", None)
+        if callable(_mq_fn):
+            _unlanded_rows: list[dict[str, Any]] = []
+            _conflict_files: list[str] = []
+            _conflicts: list[dict[str, Any]] = []
+            for target_sid in [*descendants, scope_id]:
+                _sc_m = _t._bus.scope_get(conn, target_sid) or {}
+                if str(_sc_m.get("closed_by") or "").strip().lower() == "cancelled" or str(_sc_m.get("state") or "").lower() == "cancelled":
+                    continue
+                with contextlib.suppress(Exception):
+                    for mr in (_mq_fn(conn, target_sid, limit=200) or []):
+                        if not isinstance(mr, dict):
+                            continue
+                        mstate = str(mr.get("state") or "").strip().lower()
+                        if mstate in ("applied", "dropped", "cancelled", "skipped"):
+                            continue
+                        _unlanded_rows.append(
+                            {
+                                "scope_id": target_sid,
+                                "lane_key": mr.get("lane_name") or mr.get("lane_key") or "",
+                                "branch": mr.get("branch_name") or mr.get("branch") or "",
+                                "state": mstate,
+                            }
+                        )
+                        if mstate in ("conflict", "failed", "blocked"):
+                            cf_list = [str(f) for f in (mr.get("conflict_files") or []) if str(f or "").strip()]
+                            for f in cf_list:
+                                if f not in _conflict_files:
+                                    _conflict_files.append(f)
+                            _conflicts.append(
+                                {
+                                    "scope_id": target_sid,
+                                    "lane_key": mr.get("lane_name") or mr.get("lane_key") or "",
+                                    "state": mstate,
+                                    "conflict_files": cf_list,
+                                }
+                            )
+            if _conflicts or _unlanded_rows:
+                integration_fail = {
+                    "scope_id": scope_id,
+                    "ok": False,
+                    "error_code": "integration_conflict" if _conflicts else "integration_unlanded",
+                    "needs_refinery": bool(_conflicts),
+                    "conflicts": _conflicts,
+                    "conflict_files": _conflict_files,
+                    "unlanded": _unlanded_rows,
+                }
     if integration_fail is not None and not eff_force:
         _rollback_closing([scope_id, *descendants])
         int_err = str(
@@ -1412,9 +1460,7 @@ def _git(args: list[str], cwd: str, *, timeout: int = 30, input_text: str | None
     """Run git read-only-ish plumbing in ``cwd``; returns a CompletedProcess-shaped result."""
     if not cwd or not os.path.isdir(cwd):
         return subprocess.CompletedProcess(args, 128, "", "no working directory")
-    env = dict(os.environ)
-    # A capsule/undo must never block on a credential prompt or a pager.
-    env.update({"GIT_TERMINAL_PROMPT": "0", "GIT_PAGER": "cat", "GIT_OPTIONAL_LOCKS": "0"})
+    env = _t._clean_git_env()
     try:
         return subprocess.run(
             ["git", *args],
@@ -1422,12 +1468,34 @@ def _git(args: list[str], cwd: str, *, timeout: int = 30, input_text: str | None
             input=input_text,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             check=False,
             env=env,
         )
     except Exception as exc:  # missing binary, timeout, permission
         return subprocess.CompletedProcess(args, 124, "", str(exc))
+
+
+def _git_bytes(args: list[str], cwd: str, *, timeout: int = 30, input_bytes: bytes | None = None) -> Any:
+    """Run git with raw bytes I/O (safe for binary diffs, CRLF, and non-ASCII filenames)."""
+    if not cwd or not os.path.isdir(cwd):
+        return subprocess.CompletedProcess(args, 128, b"", b"no working directory")
+    env = _t._clean_git_env()
+    try:
+        return subprocess.run(
+            ["git", *args],
+            cwd=cwd,
+            input=input_bytes,
+            capture_output=True,
+            text=False,
+            timeout=timeout,
+            check=False,
+            env=env,
+        )
+    except Exception as exc:
+        return subprocess.CompletedProcess(args, 124, b"", str(exc).encode("utf-8", errors="replace"))
 
 
 def _git_out(args: list[str], cwd: str, *, timeout: int = 30) -> str:
@@ -1604,7 +1672,7 @@ def _changed_entries(project_root: str, base: str, landed: str) -> list[dict[str
     """``git diff --name-status`` between base and landed, renames flattened to D + A."""
     if not (_git_is_repo(project_root) and base and landed):
         return []
-    out = _git_out(["diff", "--name-status", "-z", "--no-renames", base, landed], project_root)
+    out = _git_out(["-c", "core.quotepath=false", "diff", "--name-status", "-z", "--no-renames", base, landed], project_root)
     fields = [f for f in out.split("\x00") if f != ""]
     entries: list[dict[str, Any]] = []
     idx = 0
@@ -1643,7 +1711,7 @@ def _dirty_under(project_root: str, paths: list[str]) -> dict[str, str]:
     for start in range(0, len(paths), 200):
         chunk = paths[start : start + 200]
         res = _git(
-            ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", "--", *chunk],
+            ["-c", "core.quotepath=false", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", "--", *chunk],
             project_root,
         )
         if int(res.returncode or 0) != 0:
@@ -1659,15 +1727,30 @@ def _dirty_under(project_root: str, paths: list[str]) -> dict[str, str]:
 def _all_dirty(project_root: str) -> dict[str, str]:
     if not _git_is_repo(project_root):
         return {}
-    res = _git(["status", "--porcelain=v1", "-z", "--untracked-files=all"], project_root)
+    res = _git(["-c", "core.quotepath=false", "status", "--porcelain=v1", "-z", "--untracked-files=all"], project_root)
     if int(res.returncode or 0) != 0:
         return {}
     out: dict[str, str] = {}
-    for item in str(res.stdout or "").split("\x00"):
+    toks = [t for t in str(res.stdout or "").split("\x00") if t]
+    idx = 0
+    while idx < len(toks):
+        item = toks[idx]
+        idx += 1
         if len(item) < 4:
             continue
-        out[_norm_rel(item[3:])] = item[:2]
+        code, path = item[:2], item[3:]
+        if ("R" in code or "C" in code) and idx < len(toks):
+            idx += 1  # consume the paired old_path token in porcelain -z rename/copy records
+        out[_norm_rel(path)] = code
     return out
+
+
+def _unstage_paths(project_root: str, paths: list[str]) -> None:
+    """Unstage only *paths* so unrelated user-staged edits stay intact in the index."""
+    cleaned = [p for p in paths if str(p or "").strip()]
+    for start in range(0, len(cleaned), 200):
+        chunk = cleaned[start : start + 200]
+        _git(["reset", "--quiet", "HEAD", "--", *chunk], project_root)
 
 
 def _git_identity_args(project_root: str) -> list[str]:
@@ -2367,25 +2450,36 @@ def undo_scope_git(
         if int(_git(["reset", "--soft", base], proj).returncode or 0) != 0:
             return {**result, "error": "git reset --soft failed", "error_code": "reset_failed"}
         _restore_paths_to_base(proj, entries)
-        # Keep the working tree exactly as restored; only the index returns to HEAD (= base).
-        _git(["reset", "--quiet"], proj)
+        # Do NOT run bare `git reset --quiet` — that unstages unrelated user-staged edits.
+        # Only ensure the swarm's reverted paths return cleanly to HEAD (= base) in the index.
+        _unstage_paths(proj, revert_paths)
     else:
-        if not _git_ancestor(proj, base, head_before):
+        if not _git_ancestor(proj, base, head_before) or not _git_ancestor(proj, landed, head_before):
             return {
                 **result,
                 "error": "HEAD has diverged from the landed range; resolve it manually or reopen the swarm",
                 "error_code": "head_drifted",
             }
-        # Reverse-apply the exact range. A dirty swarm path makes `--index` fail atomically.
-        patch = _git(["diff", "--binary", "--no-ext-diff", base, landed, "--", *revert_paths], proj)
-        if int(patch.returncode or 0) != 0 or not str(patch.stdout or "").strip():
+        # Reverse-apply the exact range using raw bytes (safe for binary, CRLF, and non-ASCII paths).
+        patch = _git_bytes(["-c", "core.quotepath=false", "diff", "--binary", "--no-ext-diff", base, landed, "--", *revert_paths], proj)
+        patch_bytes = patch.stdout if isinstance(patch.stdout, (bytes, bytearray)) else str(patch.stdout or "").encode("utf-8", errors="replace")
+        if int(patch.returncode or 0) != 0 or not bytes(patch_bytes).strip():
             return {**result, "error": "could not build the reverse patch", "error_code": "patch_failed"}
-        applied = _git(["apply", "-R", "--index", "--whitespace=nowarn"], proj, input_text=str(patch.stdout))
+        applied = _git_bytes(["apply", "-R", "--index", "--whitespace=nowarn"], proj, input_bytes=bytes(patch_bytes))
         if int(applied.returncode or 0) != 0:
-            _git(["reset", "--quiet"], proj)
+            _unstage_paths(proj, revert_paths)
+            err_txt = (
+                applied.stderr.decode("utf-8", errors="replace")
+                if isinstance(applied.stderr, (bytes, bytearray))
+                else str(applied.stderr or "")
+            ) or (
+                applied.stdout.decode("utf-8", errors="replace")
+                if isinstance(applied.stdout, (bytes, bytearray))
+                else str(applied.stdout or "")
+            )
             return {
                 **result,
-                "error": f"clean revert failed: {_redact_secrets((applied.stderr or applied.stdout or '').strip(), 400)}",
+                "error": f"clean revert failed: {_redact_secrets(err_txt.strip(), 400)}",
                 "error_code": "revert_conflict",
                 "dirty_paths": sorted(dirty_swarm),
             }
@@ -2393,7 +2487,7 @@ def undo_scope_git(
         msg = f"revert(swarm {scope_id}): undo landed work {base[:12]}..{landed[:12]}"
         commit = _git([*_git_identity_args(proj), "commit", "-m", msg], proj)
         if int(commit.returncode or 0) != 0:
-            _git(["reset", "--quiet"], proj)
+            _unstage_paths(proj, revert_paths)
             return {
                 **result,
                 "error": f"revert applied but the revert commit failed: {_redact_secrets((commit.stderr or commit.stdout or '').strip(), 300)}",

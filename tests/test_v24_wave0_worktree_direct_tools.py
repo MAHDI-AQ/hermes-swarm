@@ -220,7 +220,12 @@ def test_nc11_promote_direct_hive_tools_coordinator_worker_mcp_and_snapshot_free
     if HERMES_AGENT_DIR is not None:
         if str(HERMES_AGENT_DIR) not in sys.path:
             sys.path.insert(0, str(HERMES_AGENT_DIR))
-        from agent import tool_snapshot as ts_mod
+        try:
+            from agent import tool_snapshot as ts_mod
+        except ModuleNotFoundError as exc:
+            if "ruamel" in str(exc):
+                pytest.skip("hermes-agent tool_snapshot requires optional ruamel.yaml in pytest env")
+            raise
 
         before_tools = list(coord_child.tools)
         before_valid = set(coord_child.valid_tool_names)

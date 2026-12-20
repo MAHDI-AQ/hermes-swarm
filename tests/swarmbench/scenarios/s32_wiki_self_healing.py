@@ -16,7 +16,6 @@ from ..harness import bus, git, write_text
 from .base import Case, as_json
 
 wiki = load("_spaces.wiki")
-apprentice = load("_spaces.apprentice")
 commands = load("commands")
 
 BASE_JS = "export const value = 1;\n"
@@ -94,43 +93,5 @@ def run(room, case: Case) -> None:
     onboard = commands._onboard_text(room.ctx, room.owner, "")
     case.check("onboard_command_renders_brief", "Swarm onboard" in onboard and "D-0001" in onboard and "Use SQLite for storage" in onboard and "Keep replies concise" in onboard and "Primary DB is SQLite" in onboard, onboard[:400])
 
-    # ── mid-flight specialist recruitment (dedupe + cap) ──
-    rec = apprentice.recruit_specialist("database index tuning", scope_id=room.scope_id, reason="slow queries", swarm_dir=swarm, now=2000.0)
-    dup = apprentice.recruit_specialist("database index tuning", scope_id=room.scope_id, swarm_dir=swarm)
-    case.check("mid_flight_recruit_creates_specialist", rec["ok"] is True and rec["recruited"] is True and str(rec["role"]["role"]).startswith("specialist-") and rec["spawn_request"]["fresh"] is True and (swarm / "brain" / "recruited_roles.json").is_file(), as_json(rec)[:300])
-    case.check("mid_flight_recruit_dedupes", dup["ok"] is True and dup["recruited"] is False and dup["reason"] == "already_on_team" and dup["matched"]["role"] == rec["role"]["role"], as_json(dup)[:200])
-    recruiter = apprentice.SpecialistRecruiter(max_recruits=1, state_path=room.tmp / "recruits.json")
-    c1 = recruiter.consider("accessibility audit", scope_id=room.scope_id, now=2000.0)
-    c2 = recruiter.consider("graphql schema design", scope_id=room.scope_id, now=2000.0)
-    reloaded_recruiter = apprentice.SpecialistRecruiter(max_recruits=3, state_path=room.tmp / "recruits.json")
-    case.check("mid_flight_recruit_caps_and_persists", c1["recruited"] is True and c2["recruited"] is False and c2["reason"] == "recruit_cap" and reloaded_recruiter.snapshot()["count"] == 1, as_json(reloaded_recruiter.snapshot())[:200])
-
-    # ── Orthogonal Pivot blocks a twice-failed strategy ──
-    pivot_state = room.tmp / "pivot.json"
-    policy = apprentice.PivotPolicy(failure_limit=2, state_path=pivot_state)
-    strategy = "add retry loop with timeout 30"
-    policy.record_attempt("job-1", strategy, False, note="still times out", now=2000.0)
-    policy.record_attempt("job-1", strategy, False, note="timed out again", now=2001.0)
-    blocked_check = policy.check("job-1", strategy)
-    near_check = policy.check("job-1", "add retry loop with timeout 60")
-    orthogonal = policy.check("job-1", "switch to event-driven webhook callbacks")
-    choice = policy.choose("job-1", [strategy, "add retry loop with timeout 60", "switch to event-driven webhook callbacks"])
-    reloaded_policy = apprentice.PivotPolicy(failure_limit=2, state_path=pivot_state)
-    case.check("orthogonal_pivot_blocks_twice_failed", blocked_check["blocked"] is True and blocked_check["reason"] == "twice_failed_strategy" and near_check["blocked"] is True, as_json(blocked_check)[:300])
-    case.check("orthogonal_pivot_allows_orthogonal", orthogonal["allowed"] is True and orthogonal["reason"] == "orthogonal" and choice["candidate"] == "switch to event-driven webhook callbacks" and len(choice["blocked"]) == 2, as_json(choice)[:300])
-    case.check("orthogonal_pivot_persists", reloaded_policy.pivot_required("job-1") is True and reloaded_policy.is_blocked("job-1", strategy) is True, "pivot ledger reloaded")
-
-    # ── Silent Apprentice preference pill -> taste.md ──
-    app = apprentice.PreferenceApprentice(swarm_dir=swarm, home=home, now_fn=lambda: 6000.0)
-    edit1 = {"kind": "edit", "before": "def f():\n\treturn 1\n", "after": "def f():\n    return 1\n", "target": "f.py"}
-    edit2 = {"type": "edited", "before": "if x:\n\tprint(x)\n", "after": "if x:\n    print(x)\n"}
-    app.observe(edit1)
-    app.observe(edit2)
-    pills = app.propose_pills()
-    indent = [p for p in pills if p["key"] == "style.indent"]
-    case.check("apprentice_proposes_preference_pill", len(indent) == 1 and indent[0]["value"] == "spaces" and indent[0]["label"] == "Use spaces for indentation" and indent[0]["actions"] == ["accept", "dismiss"] and indent[0]["evidence"] == 2, as_json(indent)[:300])
-    accepted = app.accept_pill(indent[0]["id"]) if indent else {"ok": False}
-    taste_text = (home / "swarm" / "taste.md").read_text(encoding="utf-8") if (home / "swarm" / "taste.md").is_file() else ""
-    case.check("apprentice_accept_writes_taste", accepted.get("ok") is True and accepted.get("accepted") is True and accepted.get("written") is True and "`style.indent`: Use spaces for indentation" in taste_text and app.pending_pills() == [], taste_text[:300])
-
+    # ── _spaces.apprentice retired in Phase D ──
     _close_lane(room, case)

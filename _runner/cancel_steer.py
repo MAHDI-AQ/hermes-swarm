@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import contextlib
 import importlib
 import json
@@ -104,7 +105,11 @@ def _host_seams() -> Any:
 HUNG_THREAD_DETACH_S = 10.0
 
 #: (scope_id, child_session) -> abandonment record for threads we stopped waiting on.
-_ABANDONED_THREADS: dict[tuple[str, str], dict[str, Any]] = {}
+_ABANDONED_THREADS: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
+_ABANDONED_THREADS_MAX = 512
+_AUX_TIMERS_LOCK = threading.Lock()
+_DETACH_TIMERS: dict[tuple[str, str], tuple[int, threading.Timer]] = {}
+_COMPACT_TIMERS: dict[tuple[str, str], threading.Timer] = {}
 
 
 def _alive_thread_idents() -> set[int]:
@@ -190,6 +195,9 @@ def detach_stuck_runner_threads(
                 "roster_released": False,
             }
             _ABANDONED_THREADS[key] = record
+            _ABANDONED_THREADS.move_to_end(key)
+            while len(_ABANDONED_THREADS) > _ABANDONED_THREADS_MAX:
+                _ABANDONED_THREADS.popitem(last=False)
         if release_slot and rec.get("leaf_sem_held") is True:
             rec["leaf_sem_held"] = False
             with contextlib.suppress(Exception):
@@ -249,6 +257,50 @@ def _release_abandoned_roster(scope_id: str, child_session: str) -> bool:
                 conn.close()
 
 
+def register_compact_timer(scope_id: str, child_session: str, timer: threading.Timer) -> None:
+    """Track a context-compaction re-wake timer so turn exit / scope cancel can stop it."""
+    key = (str(scope_id or ""), str(child_session or ""))
+    if not (key[0] and key[1]):
+        return
+    with _AUX_TIMERS_LOCK:
+        old = _COMPACT_TIMERS.pop(key, None)
+        _COMPACT_TIMERS[key] = timer
+    if old is not None and old is not timer:
+        with contextlib.suppress(Exception):
+            old.cancel()
+
+
+def _cancel_aux_timer(scope_id: str, child_session: str, *, run_token: int | None = None) -> None:
+    key = (str(scope_id or ""), str(child_session or ""))
+    to_cancel: list[threading.Timer] = []
+    with _AUX_TIMERS_LOCK:
+        dt = _DETACH_TIMERS.get(key)
+        if dt is not None and (run_token is None or int(dt[0]) == int(run_token)):
+            _DETACH_TIMERS.pop(key, None)
+            to_cancel.append(dt[1])
+        ct = _COMPACT_TIMERS.pop(key, None)
+        if ct is not None:
+            to_cancel.append(ct)
+    for tm in to_cancel:
+        with contextlib.suppress(Exception):
+            tm.cancel()
+
+
+def _cancel_scope_aux_timers(scope_id: str) -> int:
+    sid = str(scope_id or "")
+    to_cancel: list[threading.Timer] = []
+    with _AUX_TIMERS_LOCK:
+        for k in [k for k in _DETACH_TIMERS if not sid or k[0] == sid]:
+            _, tm = _DETACH_TIMERS.pop(k)
+            to_cancel.append(tm)
+        for k in [k for k in _COMPACT_TIMERS if not sid or k[0] == sid]:
+            to_cancel.append(_COMPACT_TIMERS.pop(k))
+    for tm in to_cancel:
+        with contextlib.suppress(Exception):
+            tm.cancel()
+    return len(to_cancel)
+
+
 def _schedule_stuck_thread_detach(
     scope_id: str,
     child_session: str,
@@ -260,18 +312,29 @@ def _schedule_stuck_thread_detach(
     scope_id, child_session = str(scope_id or ""), str(child_session or "")
     if not (scope_id and child_session):
         return
+    key = (scope_id, child_session)
 
     def _fire() -> None:
+        with _AUX_TIMERS_LOCK:
+            cur = _DETACH_TIMERS.get(key)
+            if cur is not None and int(cur[0]) == int(run_token or 0):
+                _DETACH_TIMERS.pop(key, None)
         if _SHUTTING_DOWN:
             return
         with _RUNNERS_LOCK:
-            rec = _ACTIVE_RUNNERS.get((scope_id, child_session))
+            rec = _ACTIVE_RUNNERS.get(key)
             same_turn = bool(rec is not None and int(rec.get("run_token") or 0) == int(run_token or 0))
         if same_turn:
             detach_stuck_runner_threads(scope_id, child_session=child_session, stuck_s=0.0)
 
     tm = threading.Timer(max(0.05, float(delay_s)), _fire)
     tm.daemon = True
+    with _AUX_TIMERS_LOCK:
+        old = _DETACH_TIMERS.pop(key, None)
+        _DETACH_TIMERS[key] = (int(run_token or 0), tm)
+    if old is not None:
+        with contextlib.suppress(Exception):
+            old[1].cancel()
     tm.start()
 
 
@@ -402,6 +465,8 @@ def register_active_child(
     child_agent: Any,
     subagent_id: str = "",
     run_token: int | None = None,
+    *,
+    leaf_sem_held: bool = False,
 ) -> int:
     """Register a live running child AIAgent for ticketed steer and hard interrupt."""
     tok = int(run_token) if run_token is not None else next(_WAKE_TOKEN_SEQ)
@@ -422,6 +487,7 @@ def register_active_child(
             "cancel_event": threading.Event(),
             "run_token": tok,
             "exiting": False,
+            "leaf_sem_held": bool(leaf_sem_held),
             # TOOL-09: the thread that owns this turn, so a cancel can tell "slow" from "wedged".
             "thread_ident": threading.get_ident(),
             "thread_name": str(getattr(threading.current_thread(), "name", "") or ""),
@@ -429,6 +495,32 @@ def register_active_child(
         }
         _IN_FLIGHT_STEERS.setdefault(key, set())
     return tok
+
+
+def claim_leaf_sem_release(
+    scope_id: str,
+    child_session: str,
+    *,
+    run_token: int | None = None,
+) -> bool:
+    """Return True iff the caller still owns the leaf semaphore slot for this turn.
+
+    Prevents double-release when ``detach_stuck_runner_threads`` already released the slot
+    for a wedged cancelled runner thread whose ``finally`` eventually runs.
+    """
+    key = (str(scope_id), str(child_session))
+    with _RUNNERS_LOCK:
+        cur = _ACTIVE_RUNNERS.get(key)
+        if cur is not None and (run_token is None or cur.get("run_token") == run_token):
+            if cur.get("leaf_sem_held") is True:
+                cur["leaf_sem_held"] = False
+                return True
+            return False
+        ab = _ABANDONED_THREADS.get(key)
+        if ab is not None and (run_token is None or int(ab.get("run_token") or 0) == int(run_token or 0)):
+            if ab.get("slot_released") is True:
+                return False
+    return True
 
 
 def unregister_active_child(
@@ -439,6 +531,7 @@ def unregister_active_child(
 ) -> None:
     """Remove active child entry only if run_token matches (prevents ABA overwrite)."""
     key = (str(scope_id), str(child_session))
+    _cancel_aux_timer(key[0], key[1], run_token=run_token)
     with _RUNNERS_LOCK:
         cur = _ACTIVE_RUNNERS.get(key)
         if cur is None:
@@ -1137,6 +1230,22 @@ def _silence_scope_runtime(
         )
         _cancel_scope_cooldown_timers(sc_i)
         _cancel_scope_retire_timers(sc_i)
+        _cancel_scope_aux_timers(sc_i)
+        clear_abandoned_threads(sc_i)
+        with contextlib.suppress(Exception):
+            from .state import evict_scope_semaphore
+
+            evict_scope_semaphore(sc_i)
+        with contextlib.suppress(Exception):
+            from .shared_context import reset_scout_cache
+
+            reset_scout_cache(sc_i)
+        with contextlib.suppress(Exception):
+            _proc_tree.forget_scope_scratch(sc_i)
+        with contextlib.suppress(Exception):
+            from .spawn import cancel_prewarm_for_scope
+
+            cancel_prewarm_for_scope(sc_i)
 
     with _RUNNERS_LOCK:
         for sc_i in target_scopes:

@@ -275,15 +275,32 @@ def git_available() -> bool:
     return bool(shutil.which("git"))
 
 
+_GIT_ENV_SCRUB_KEYS = (
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY", "GIT_NAMESPACE", "GIT_PREFIX",
+)
+
+
+def _git_env() -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_SCRUB_KEYS}
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    return env
+
+
 def _run_git(root: str, args: list[str], *, timeout: float = BRANCH_GC_TIMEOUT_S) -> subprocess.CompletedProcess[str] | None:
     """Run one bounded, non-interactive git command; ``None`` on any spawn/timeout failure."""
+    cmd = ["git", "-c", "core.longpaths=true", "-C", str(root), *args] if os.name == "nt" else ["git", "-C", str(root), *args]
     try:
         return subprocess.run(
-            ["git", "-C", str(root), *args],
+            cmd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=float(timeout),
-            env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"},
+            env=_git_env(),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
         )
     except (OSError, subprocess.SubprocessError, ValueError):
         return None

@@ -27,8 +27,6 @@ from .base import Case, Scenario, as_json
 
 init = load("__init__")
 cards = load("_host.messaging_cards")
-kanban = load("_host.kanban_sync")
-sandbox = load("_host.sandbox_burst")
 
 
 class _FakeKanbanCtx:
@@ -126,7 +124,6 @@ def run(room, case: Case) -> None:
     scope = room.scope_id
 
     cards.reset_cards()
-    kanban.reset_sync_state()
     prev_actor = os.environ.pop("HERMES_SESSION_ACTOR_ID", None)
     old_native_ctx = getattr(init, "_NATIVE_CTX", None)
     try:
@@ -195,30 +192,8 @@ def run(room, case: Case) -> None:
         option = cards.handle_callback("discord", "swarm:option", payload={"option": "B"})
         case.check("unprivileged_option_needs_no_actor", option.get("ok") is True and option.get("answer") == "B", as_json(option)[:250])
 
-        # ── 8-hook Kanban sync without private host refs ──────────────────────
-        expected_hooks = {
-            "kanban_task_claimed", "kanban_task_completed", "kanban_task_blocked",
-            "on_kanban_worker_spawned", "on_kanban_worker_exited", "on_kanban_worker_stale_claim",
-            "on_kanban_task_updated", "on_kanban_dispatch_tick",
-        }
-        case.check("eight_kanban_hooks_declared", len(kanban.KANBAN_HOOKS) == 8 and set(kanban.KANBAN_HOOKS) == expected_hooks, as_json(list(kanban.KANBAN_HOOKS)))
-        kctx = _FakeKanbanCtx()
-        reg = kanban.register_kanban_hooks(kctx)
-        case.check("kanban_hooks_registered_with_profile", reg.get("ok") is True and set(reg.get("registered") or []) == expected_hooks and reg.get("profile") == "work" and set(kctx.hooks) == expected_hooks, as_json(reg)[:300])
-        for i, hook in enumerate(kanban.KANBAN_HOOKS):
-            kctx.hooks[hook](task_id=f"t{i}", board="b1", assignee="worker")
-        case.check("kanban_hooks_dispatch_kanban_tools_with_profile", len(kctx.calls) == 8 and all(name.startswith("kanban_") and args.get("profile") == "work" for name, args in kctx.calls), as_json(kctx.calls)[:250])
-        snap = kanban.sync_snapshot()
-        case.check("kanban_sync_snapshot_tracks_tasks", len(snap.get("by_task") or {}) == 8, str(len(snap.get("by_task") or {})))
-        bad = _FakeKanbanCtx(fail=True)
-        kanban.register_kanban_hooks(bad)
-        bad.hooks["kanban_task_completed"](task_id="t_fail", board="b1")
-        case.check("kanban_hook_failure_isolated", kanban.sync_snapshot().get("by_task", {}).get("t_fail", {}).get("ok") is False, as_json(kanban.sync_snapshot().get("by_task", {}).get("t_fail")))
-        case.check("kanban_profile_fallback", kanban.profile_name(SimpleNamespace()) == "default" and kanban.profile_name(SimpleNamespace(profile_name="lab")) == "lab", "profile fallback")
-        ktext = (Path(__file__).resolve().parents[2] / ".." / "_host" / "kanban_sync.py").resolve().read_text(encoding="utf-8")
-        case.check("kanban_sync_has_no_private_host_refs", "_cli_ref" not in ktext and "._manager" not in ktext, "static scan")
-
-        # ── native surfaces wiring: RPC, CLI, Slack, platforms, Kanban, blueprints
+        # ── native surfaces wiring: RPC, CLI, Slack, platforms, blueprints
+        # (_host.kanban_sync and _host.sandbox_burst retired in Phase D)
         nctx = _NativeCtx()
         wiring = init._register_native_surfaces(nctx)
         case.extras["native_wiring"] = {
@@ -227,47 +202,22 @@ def run(room, case: Case) -> None:
             "automation": wiring.get("automation"),
             "errors": wiring.get("errors"),
         }
-        case.check("native_surfaces_register_rpc_cli_messaging_kanban_blueprints", wiring.get("errors") == {} and wiring.get("rpc") == ["state", "surfaces", "sandbox"] and wiring.get("cli") == "swarm" and wiring.get("automation") == ["watchtower", "standup"], as_json(wiring)[:400])
+        case.check("native_surfaces_register_rpc_cli_messaging_blueprints", wiring.get("errors") == {} and "state" in (wiring.get("rpc") or []) and "surfaces" in (wiring.get("rpc") or []) and wiring.get("cli") == "swarm" and wiring.get("automation") == ["watchtower", "standup"], as_json(wiring)[:400])
         case.check("native_wiring_registers_scoped_slack_and_platform_handlers", len(nctx.slack) == 1 and getattr(nctx.slack[0][1], "__swarm_pattern__", "") == "^swarm:" and [p for p, _ in nctx.platforms] == ["telegram", "discord", "teams", "matrix"], as_json([p for p, _ in nctx.platforms]))
         platform_desc_ok = True
         for platform, factory in nctx.platforms:
             desc = factory(SimpleNamespace(), SimpleNamespace())
             platform_desc_ok = platform_desc_ok and desc.get("platform") == platform and desc["handles"]("swarm:approve", "owner_1").get("handled") is True and desc["handles"]("core:approve", "owner_1").get("handled") is False
         case.check("platform_factories_handle_only_scoped_actions", platform_desc_ok, "factory handles()")
-        case.check("native_wiring_registers_eight_kanban_and_gateway_hooks", set(kanban.KANBAN_HOOKS) <= set(nctx.hooks) and "gateway_platform_event" in nctx.hooks, as_json(sorted(nctx.hooks))[:300])
+        case.check("native_wiring_registers_gateway_hook", "gateway_platform_event" in nctx.hooks, as_json(sorted(nctx.hooks))[:300])
         case.check("native_wiring_registers_blueprint_specs", [b.get("key") for b in nctx.blueprints] == ["watchtower", "standup"], as_json([b.get("key") for b in nctx.blueprints]))
         keys = [spec["key"] for spec in init._AUTOMATION_BLUEPRINTS]
         case.check("automation_blueprints_defined_for_watchtower_and_standup", keys == ["watchtower", "standup"] and all(spec.get("title") and spec.get("prompt_template") and spec.get("schedule_template") for spec in init._AUTOMATION_BLUEPRINTS), as_json(keys))
         rpc_state = nctx.rpcs["state"]({}, session_id="s43")
         rpc_surfaces = nctx.rpcs["surfaces"]({}, session_id="s43")
         case.check("wired_rpc_handlers_answer_protocol", rpc_state.get("rpc_protocol") == "plugin-rpc-v1" and "ui" in (rpc_surfaces.get("surfaces") or []), as_json(rpc_state)[:200])
-
-        # ── seven sandbox backends probe/select/burst ─────────────────────────
-        case.check("seven_sandbox_backends_declared", sandbox.SANDBOX_BACKENDS == ("auto", "local", "docker", "ssh", "modal", "daytona", "vercel"), as_json(list(sandbox.SANDBOX_BACKENDS)))
-        probes = sandbox.probe_backends(
-            {"ssh_host": "box.example"}, which=lambda name: f"/usr/bin/{name}", find_spec=lambda n: None
-        )
-        case.check("sandbox_backends_probe_available", probes.get("local", {}).get("available") is True and all(probes.get(b, {}).get("available") is True for b in ("docker", "ssh", "modal", "daytona", "vercel")), as_json(probes)[:400])
-        auto = sandbox.select_backend("auto", probes=probes)
-        case.check("auto_selects_local_without_fallback", auto.get("ok") is True and auto.get("backend") == "local" and auto.get("fallback") is False, as_json(auto)[:250])
-        docker_only = {
-            "local": {"available": False, "detail": "no"},
-            "docker": {"available": True, "detail": "docker"},
-            "ssh": {"available": False, "detail": ""},
-            "modal": {"available": False, "detail": ""},
-            "daytona": {"available": False, "detail": ""},
-            "vercel": {"available": False, "detail": ""},
-        }
-        chosen = sandbox.select_backend("auto", probes=docker_only)
-        unavailable = sandbox.select_backend("modal", probes=docker_only)
-        invalid = sandbox.select_backend("kubernetes", probes=docker_only)
-        case.check("auto_falls_back_to_docker_typed", chosen.get("ok") is True and chosen.get("backend") == "docker" and chosen.get("fallback") is True, as_json(chosen)[:250])
-        case.check("unavailable_and_invalid_backends_fail_typed", unavailable.get("ok") is False and unavailable.get("error_code") == "backend_unavailable" and invalid.get("ok") is False and invalid.get("error_code") == "invalid_backend", as_json({"unavailable": unavailable.get("error_code"), "invalid": invalid.get("error_code")}))
-        plan = sandbox.burst_plan("docker", count=3, probes=docker_only)
-        case.check("sandbox_burst_plan_isolated_slots", plan.get("ok") is True and plan.get("count") == 3 and [s.get("backend") for s in plan.get("slots") or []] == ["docker", "docker", "docker"] and all(s.get("isolated") for s in plan.get("slots") or []), as_json(plan)[:350])
     finally:
         cards.reset_cards()
-        kanban.reset_sync_state()
         if prev_actor is not None:
             os.environ["HERMES_SESSION_ACTOR_ID"] = prev_actor
         else:

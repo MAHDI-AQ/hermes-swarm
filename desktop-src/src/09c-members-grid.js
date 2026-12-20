@@ -162,7 +162,7 @@ const MemberMatrixCell = memo(function MemberMatrixCell({ t, m, tel, active, onS
               },
               'ring'
             ),
-            jsx('span', { className: 'hsw-member-name hsw-matrix-name', children: `@${name}` }, 'nm')
+            jsx('span', { className: 'hsw-member-name hsw-matrix-name', children: jsx('bdi', { dir: 'ltr', children: `@${name}` }) }, 'nm')
           ]
         },
         'hit'
@@ -398,7 +398,7 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, comp
                         e.stopPropagation()
                         onSelect(m)
                       },
-                      children: `@${name}`
+                      children: jsx('bdi', { dir: 'ltr', children: `@${name}` })
                     },
                     'nm'
                   ),
@@ -513,7 +513,7 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, comp
                           className: 'hsw-chip hsw-mono hsw-wt-pill',
                           'data-worktree-branch': String(m.branch_name || m.worktree_branch),
                           title: String(m.branch_name || m.worktree_branch),
-                          children: `🌿 ${String(m.branch_name || m.worktree_branch).split('/').slice(-1)[0]}`
+                          children: ['🌿 ', jsx('bdi', { dir: 'ltr', children: String(m.branch_name || m.worktree_branch).split('/').slice(-1)[0] }, 'br')]
                         },
                         'wt'
                       )
@@ -533,8 +533,12 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, comp
                                 className: 'hsw-mono',
                                 children:
                                   activeClaims.length === 1
-                                    ? (typeof activeClaims[0] === 'object' && activeClaims[0].display_path) ||
-                                      shortPath(typeof activeClaims[0] === 'string' ? activeClaims[0] : (activeClaims[0] && (activeClaims[0].item || activeClaims[0].path)) || '')
+                                    ? jsx('bdi', {
+                                        dir: 'ltr',
+                                        children:
+                                          (typeof activeClaims[0] === 'object' && activeClaims[0].display_path) ||
+                                          shortPath(typeof activeClaims[0] === 'string' ? activeClaims[0] : (activeClaims[0] && (activeClaims[0].item || activeClaims[0].path)) || '')
+                                      })
                                     : activeClaims.length
                               },
                               'it'
@@ -599,6 +603,7 @@ const Members = memo(function Members({
   data,
   telemetry,
   wsLive = false,
+  offline = false,
   selected,
   onSelect,
   onSelectScope,
@@ -865,6 +870,7 @@ const Members = memo(function Members({
     const splitOpen = Boolean(selected && isWide)
     const onKey = event => {
       if (event.defaultPrevented) return
+      if (isImeComposing(event)) return
       if (event.ctrlKey || event.metaKey || event.altKey) return
       if (selected && !isWide) return
       const root = membersRootRef.current
@@ -963,6 +969,7 @@ const Members = memo(function Members({
           allMembers: members,
           artifacts: data.artifacts || [],
           wsLive,
+          offline,
           showBack: true,
           onSelectScope,
           onBack: () => onSelect(null),
@@ -1401,6 +1408,7 @@ const Members = memo(function Members({
               allMembers: members,
               artifacts: data.artifacts || [],
               wsLive,
+              offline,
               showBack: true,
               onSelectScope,
               onBack: () => onSelect(null),

@@ -689,6 +689,20 @@ def _toolsets_report(
 
 _PREWARM_LOCK = threading.Lock()
 _PREWARM_THREADS: dict[str, threading.Thread] = {}
+_PREWARM_CANCEL: dict[str, threading.Event] = {}
+
+
+def cancel_prewarm_for_scope(scope_id: str) -> bool:
+    """Signal any in-flight background worktree prewarm for *scope_id* to abort (LEAK-04)."""
+    sid = str(scope_id or "").strip()
+    if not sid:
+        return False
+    with _PREWARM_LOCK:
+        ev = _PREWARM_CANCEL.get(sid)
+        if ev is not None:
+            ev.set()
+            return True
+    return False
 
 
 def _prewarm_enabled(ctx: Any) -> bool:
@@ -767,28 +781,46 @@ def prewarm_next_worktree(
         running = _PREWARM_THREADS.get(scope_id)
         if running is not None and running.is_alive():
             return ""
+        cancel_ev = threading.Event()
+        _PREWARM_CANCEL[scope_id] = cancel_ev
+        thread_ref: list[threading.Thread] = []
+
         def _run() -> None:
-            with contextlib.suppress(Exception):
-                # conn is deliberately not forwarded: this thread owns no connection and SQLite
-                # connections are thread-bound. Git refs are the durable record of the tree.
-                # SILENT-06: the next lane branches from the base *it* recorded when one exists.
-                pre_kw: dict[str, Any] = {
-                    "lane_paths": lane_paths,
-                    "step_id": int(row.get("step_id") or 0),
-                }
-                pre_base = worktree_base_sha(
-                    project_root,
-                    pkt.get("base_sha"),
-                    row.get("git_base_sha"),
-                )
-                if pre_base:
-                    pre_kw["base_sha"] = pre_base
-                provision_worker_worktree(project_root, bus_root, scope_id, lane, **pre_kw)
+            try:
+                if cancel_ev.is_set():
+                    return
+                with contextlib.suppress(Exception):
+                    # conn is deliberately not forwarded: this thread owns no connection and SQLite
+                    # connections are thread-bound. Git refs are the durable record of the tree.
+                    # SILENT-06: the next lane branches from the base *it* recorded when one exists.
+                    pre_kw: dict[str, Any] = {
+                        "lane_paths": lane_paths,
+                        "step_id": int(row.get("step_id") or 0),
+                    }
+                    pre_base = worktree_base_sha(
+                        project_root,
+                        pkt.get("base_sha"),
+                        row.get("git_base_sha"),
+                    )
+                    if pre_base:
+                        pre_kw["base_sha"] = pre_base
+                    if cancel_ev.is_set():
+                        return
+                    provision_worker_worktree(project_root, bus_root, scope_id, lane, **pre_kw)
+            finally:
+                with _PREWARM_LOCK:
+                    cur = _PREWARM_THREADS.get(scope_id)
+                    if thread_ref and cur is thread_ref[0]:
+                        _PREWARM_THREADS.pop(scope_id, None)
+                    if _PREWARM_CANCEL.get(scope_id) is cancel_ev:
+                        _PREWARM_CANCEL.pop(scope_id, None)
+
         thread = threading.Thread(
             target=_run,
             name=f"swarm-prewarm-{scope_id}-{lane}"[:60],
             daemon=True,
         )
+        thread_ref.append(thread)
         _PREWARM_THREADS[scope_id] = thread
         thread.start()
     return lane

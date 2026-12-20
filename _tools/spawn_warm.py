@@ -182,7 +182,10 @@ def _launch_warm_reassignment(
                 ["git", "-C", wt_path, "rev-parse", "--abbrev-ref", "HEAD"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=3.0,
+                env=_t._clean_git_env(),
             )
             if br_proc.returncode == 0 and br_proc.stdout.strip() and br_proc.stdout.strip() != "HEAD":
                 wt_branch = br_proc.stdout.strip()

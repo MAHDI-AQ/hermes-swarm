@@ -675,7 +675,36 @@ def workstream_check_edit(conn: Any, scope_id: str, ref: Any, path: str = "") ->
 # ── partial harvest / land one workstream ───────────────────────────────────
 
 
+import threading as _ws_threading
+
+_WS_REPO_LOCKS_GUARD = _ws_threading.Lock()
+_WS_REPO_LOCKS: dict[str, _ws_threading.RLock] = {}
+
+
+def _ws_repo_lock(project_root: str) -> _ws_threading.RLock:
+    key = os.path.normcase(os.path.abspath(str(project_root or "")))
+    with _WS_REPO_LOCKS_GUARD:
+        lk = _WS_REPO_LOCKS.get(key)
+        if lk is None:
+            if len(_WS_REPO_LOCKS) >= 128:
+                _WS_REPO_LOCKS.pop(next(iter(_WS_REPO_LOCKS)), None)
+            lk = _ws_threading.RLock()
+            _WS_REPO_LOCKS[key] = lk
+        return lk
+
+
+def _git_env_clean() -> dict[str, str]:
+    drop = {
+        "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY", "GIT_PREFIX", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    }
+    env = {k: v for k, v in os.environ.items() if k not in drop}
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
 def _git(args: list[str], cwd: str, *, timeout: int = 30) -> subprocess.CompletedProcess:
+    cflags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0) or 0) if os.name == "nt" else 0
     return subprocess.run(
         ["git", *args],
         cwd=cwd,
@@ -684,6 +713,8 @@ def _git(args: list[str], cwd: str, *, timeout: int = 30) -> subprocess.Complete
         encoding="utf-8",
         errors="replace",
         timeout=timeout,
+        env=_git_env_clean(),
+        creationflags=cflags,
     )
 
 
@@ -717,18 +748,31 @@ def _resolve_project_root(conn: Any, scope_id: str, override: str = "") -> str:
 
 
 def _workstream_lane_branches(conn: Any, scope_id: str, slug: str) -> list[str]:
-    """Lane branches for steps whose work packet belongs to this workstream."""
+    """Lane branches for eligible (non-cancelled, non-failed) steps belonging to this workstream."""
     out: list[str] = []
     with contextlib.suppress(Exception):
         for row in conn.execute("SELECT step_id, work_packet_json, lane_key, status FROM steps WHERE scope_id=?", (scope_id,)).fetchall():
             pkt = _json_dict(row["work_packet_json"])
             if str(pkt.get("workstream") or "").strip() != slug:
                 continue
+            st_low = str(row["status"] or "").strip().lower()
+            if st_low in ("failed", "blocked", "cancelled", "canceled", "paused") or pkt.get("cancelled"):
+                continue
+            if st_low != "done":
+                continue
             step_id = int(row["step_id"] or 0)
             with contextlib.suppress(Exception):
-                mq = conn.execute("SELECT branch_name FROM merge_queue WHERE scope_id=? AND step_id=? ORDER BY id DESC LIMIT 1", (scope_id, step_id)).fetchone()
-                if mq is not None and str(mq[0] or "").strip():
-                    br = str(mq[0]).strip()
+                mq = conn.execute(
+                    "SELECT branch_name, state FROM merge_queue WHERE scope_id=? AND step_id=? ORDER BY id DESC LIMIT 1",
+                    (scope_id, step_id),
+                ).fetchone()
+                if mq is None:
+                    continue
+                mq_st = str(mq["state"] or "").strip().lower()
+                if mq_st in ("cancelled", "canceled", "conflict", "failed", "aborted", "rejected"):
+                    continue
+                if str(mq["branch_name"] or "").strip():
+                    br = str(mq["branch_name"]).strip()
                     if br not in out:
                         out.append(br)
     return out
@@ -770,53 +814,99 @@ def workstream_land(
         if not proj or not os.path.isdir(proj) or _git_rev(proj, "HEAD") == "":
             return {"ok": False, "error": "project root is not a git repository", "error_code": "not_a_repo"}
     slug = rec["slug"]
-    head_before = _git_rev(proj, "HEAD")
     id_args = [
         "-c", "user.name=hermes-swarm",
         "-c", "user.email=hermes-swarm@localhost",
         "-c", "commit.gpgsign=false",
     ]
-    candidates: list[str] = []
-    requested = str(branch or "").strip()
-    if requested:
-        candidates.append(requested)
-    staging = str(rec.get("integrate_branch") or "").strip()
-    if staging and staging not in candidates:
-        candidates.append(staging)
-    if not requested and staging and not _git_rev(proj, staging):
-        # staging branch not created yet: fall back to this workstream's verified lane branches
-        for lb in _workstream_lane_branches(conn, scope_id, slug):
-            if lb not in candidates and _git_rev(proj, lb):
-                candidates.append(lb)
-    landed: list[dict[str, Any]] = []
-    conflicts: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for cand in candidates:
-        if not cand or cand in seen:
-            continue
-        seen.add(cand)
-        if not _git_rev(proj, cand):
-            continue
-        if _git_ancestor(proj, cand, "HEAD"):
-            landed.append({"branch": cand, "commit": _git_rev(proj, cand), "already_landed": True})
-            continue
-        res = _git([*id_args, "merge", "--no-ff", "--no-edit", cand], proj, timeout=60)
-        if int(res.returncode or 0) == 0:
-            landed.append({"branch": cand, "commit": _git_rev(proj, "HEAD"), "already_landed": False})
-            continue
-        cf = _git(["diff", "--name-only", "--diff-filter=U"], proj, timeout=15)
-        cfiles = [ln.strip() for ln in (cf.stdout or "").splitlines() if ln.strip()]
-        _git(["merge", "--abort"], proj, timeout=15)
-        conflicts.append({"branch": cand, "reason": "merge conflict", "conflict_files": cfiles})
-    if not landed and not conflicts:
-        return {
-            "ok": False,
-            "error": f"no landable branch for workstream {slug!r} (looked for {', '.join(candidates) or staging})",
-            "error_code": "no_branch",
-            "workstream": slug,
-            "candidates": candidates,
-        }
-    head_after = _git_rev(proj, "HEAD")
+    with _ws_repo_lock(proj):
+        head_before = _git_rev(proj, "HEAD")
+        # Check for uncommitted tracked dirty edits on project_root that could be clobbered or left half-merged.
+        st_chk = _git(["status", "--porcelain", "--untracked-files=no"], proj, timeout=15)
+        dirty_paths: set[str] = set()
+        if int(st_chk.returncode or 0) == 0:
+            for ln in (st_chk.stdout or "").splitlines():
+                if len(ln) >= 4:
+                    raw_p = ln[3:].strip()
+                    if " -> " in raw_p:
+                        raw_p = raw_p.split(" -> ", 1)[1].strip()
+                    dirty_paths.add(os.path.normcase(raw_p.replace("\\", "/")))
+        candidates: list[str] = []
+        requested = str(branch or "").strip()
+        if requested:
+            candidates.append(requested)
+        staging = str(rec.get("integrate_branch") or "").strip()
+        if staging and staging not in candidates:
+            candidates.append(staging)
+        if not requested and staging and not _git_rev(proj, staging):
+            # staging branch not created yet: fall back to this workstream's verified lane branches
+            for lb in _workstream_lane_branches(conn, scope_id, slug):
+                if lb not in candidates and _git_rev(proj, lb):
+                    candidates.append(lb)
+        landed: list[dict[str, Any]] = []
+        conflicts: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for cand in candidates:
+            if not cand or cand in seen:
+                continue
+            seen.add(cand)
+            if not _git_rev(proj, cand):
+                continue
+            # Refuse landing a branch explicitly marked cancelled/failed/conflict in merge_queue.
+            mq_chk = None
+            with contextlib.suppress(Exception):
+                mq_chk = conn.execute(
+                    "SELECT state, step_id FROM merge_queue WHERE scope_id=? AND branch_name=? ORDER BY id DESC LIMIT 1",
+                    (scope_id, cand),
+                ).fetchone()
+            if mq_chk is not None:
+                mq_st = str(mq_chk["state"] or "").strip().lower()
+                if mq_st in ("cancelled", "canceled", "conflict", "failed", "aborted", "rejected"):
+                    conflicts.append({"branch": cand, "reason": f"merge_queue state={mq_st}", "conflict_files": []})
+                    continue
+                mq_sid = int(mq_chk["step_id"] or 0)
+                if mq_sid > 0:
+                    st_row = conn.execute(
+                        "SELECT status, work_packet_json FROM steps WHERE scope_id=? AND step_id=?",
+                        (scope_id, mq_sid),
+                    ).fetchone()
+                    if st_row is not None:
+                        st_l = str(st_row["status"] or "").strip().lower()
+                        st_pkt = _json_dict(st_row["work_packet_json"])
+                        if st_l in ("cancelled", "canceled", "failed", "blocked", "paused") or st_pkt.get("cancelled"):
+                            conflicts.append({"branch": cand, "reason": f"step status={st_l}", "conflict_files": []})
+                            continue
+            if _git_ancestor(proj, cand, "HEAD"):
+                landed.append({"branch": cand, "commit": _git_rev(proj, cand), "already_landed": True})
+                continue
+            if dirty_paths:
+                diff_chk = _git(["diff", "--name-only", f"HEAD...{cand}"], proj, timeout=15)
+                cand_files = {
+                    os.path.normcase(ln.strip().replace("\\", "/"))
+                    for ln in (diff_chk.stdout or "").splitlines()
+                    if ln.strip()
+                }
+                overlap = sorted(dirty_paths & cand_files)
+                if overlap:
+                    conflicts.append({"branch": cand, "reason": "dirty_overlap", "conflict_files": overlap})
+                    continue
+            res = _git([*id_args, "merge", "--no-ff", "--no-edit", cand], proj, timeout=60)
+            if int(res.returncode or 0) == 0:
+                landed.append({"branch": cand, "commit": _git_rev(proj, "HEAD"), "already_landed": False})
+                continue
+            cf = _git(["diff", "--name-only", "--diff-filter=U"], proj, timeout=15)
+            cfiles = [ln.strip() for ln in (cf.stdout or "").splitlines() if ln.strip()]
+            _git(["merge", "--abort"], proj, timeout=15)
+            conflicts.append({"branch": cand, "reason": "merge conflict", "conflict_files": cfiles})
+        if not landed and not conflicts:
+            return {
+                "ok": False,
+                "error": f"no landable branch for workstream {slug!r} (looked for {', '.join(candidates) or staging})",
+                "error_code": "no_branch",
+                "workstream": slug,
+                "candidates": candidates,
+            }
+        head_after = _git_rev(proj, "HEAD")
     manifest = {
         "v": 1,
         "kind": "workstream_partial_harvest",
@@ -849,11 +939,19 @@ def workstream_land(
                 )
                 artifact_id = int((art or {}).get("id") or 0)
     if landed:
+        is_clean_land = len(conflicts) == 0
         health_patch = {
             "landed_sha": head_after,
-            "last_land": {"head_before": head_before, "head_after": head_after, "landed_count": len(landed), "artifact_id": artifact_id},
+            "last_land": {"head_before": head_before, "head_after": head_after, "landed_count": len(landed), "conflicts": len(conflicts), "artifact_id": artifact_id},
         }
-        workstream_update(conn, scope_id, rec["ws_id"], state="landed", verified=True, health=health_patch)
+        workstream_update(
+            conn,
+            scope_id,
+            rec["ws_id"],
+            state="landed" if is_clean_land else "blocked",
+            verified=is_clean_land,
+            health=health_patch,
+        )
     # A landed workstream still leaves the scope open for the other workstreams.
     with contextlib.suppress(Exception):
         _b._publish_scope_event(

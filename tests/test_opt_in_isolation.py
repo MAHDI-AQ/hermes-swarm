@@ -24,7 +24,7 @@ tools = load("tools")
 init = load("__init__")
 schemas = load("schemas")
 
-REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 class _FakeCtx:
@@ -402,13 +402,13 @@ def test_schemas_and_skills_enforce_strict_opt_in_copy():
         assert "never unprompted" not in desc
 
     ver = canonical_version().lower()
-    manifest_txt = (REPO_ROOT / "packages" / "plugin" / "plugin.yaml").read_text(encoding="utf-8").lower()
+    manifest_txt = (REPO_ROOT / "plugin.yaml").read_text(encoding="utf-8").lower()
     assert f'version: "{ver}"' in manifest_txt
     assert "stays dormant on simple single-step chats" in manifest_txt
     assert "vision-only primary" in manifest_txt
     assert "session-bound" in manifest_txt
 
-    swarm_txt = (REPO_ROOT / "packages" / "plugin" / "skills" / "swarm" / "SKILL.md").read_text(encoding="utf-8")
+    swarm_txt = (REPO_ROOT / "skills" / "swarm" / "SKILL.md").read_text(encoding="utf-8")
     swarm_head = "\n".join(swarm_txt.splitlines()[:12]).lower()
     assert f'version: "{ver}"' in swarm_head
     assert "vision-only primary" in swarm_head
@@ -417,7 +417,7 @@ def test_schemas_and_skills_enforce_strict_opt_in_copy():
     assert "on every multi-file project" not in swarm_txt.lower()
     assert "single-file / trivial edit" not in swarm_txt.lower()
 
-    coop_txt = (REPO_ROOT / "packages" / "plugin" / "skills" / "swarm-cooperation" / "SKILL.md").read_text(encoding="utf-8")
+    coop_txt = (REPO_ROOT / "skills" / "swarm-cooperation" / "SKILL.md").read_text(encoding="utf-8")
     assert f'version: "{ver}"' in coop_txt.lower()
     assert "vision-only primary stays hands-off" in coop_txt.lower()
     assert "never write swarm rules to `memory.md`" in coop_txt.lower()

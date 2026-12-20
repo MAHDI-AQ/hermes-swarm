@@ -20,7 +20,7 @@ init = load("__init__")
 board_state = load("board_state")
 plugin_api = load("dashboard.plugin_api")
 
-REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 class _FakeCtx:
@@ -267,10 +267,10 @@ def test_v81_warm_discovery_to_execution_cross_role_promotion(v81_env, monkeypat
 
 def test_v81_zero_brand_and_adaptive_brownfield_skills(v81_env):
     _, _, conn, _ = v81_env
-    swarm_skill = (REPO_ROOT / "packages" / "plugin" / "skills" / "swarm" / "SKILL.md").read_text(encoding="utf-8")
-    coop_skill = (REPO_ROOT / "packages" / "plugin" / "skills" / "swarm-cooperation" / "SKILL.md").read_text(encoding="utf-8")
-    loop_src = (REPO_ROOT / "packages" / "plugin" / "loop_driver.py").read_text(encoding="utf-8")
-    init_src = (REPO_ROOT / "packages" / "plugin" / "__init__.py").read_text(encoding="utf-8")
+    swarm_skill = (REPO_ROOT / "skills" / "swarm" / "SKILL.md").read_text(encoding="utf-8")
+    coop_skill = (REPO_ROOT / "skills" / "swarm-cooperation" / "SKILL.md").read_text(encoding="utf-8")
+    loop_src = (REPO_ROOT / "loop_driver.py").read_text(encoding="utf-8")
+    init_src = (REPO_ROOT / "__init__.py").read_text(encoding="utf-8")
 
     brand_re = re.compile(r"obsidian", re.IGNORECASE)
     slop_re = re.compile(r"\b(?:CEO|CTO)\b")

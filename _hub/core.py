@@ -251,6 +251,7 @@ class EventHub:
         # SILENT-07: a protected event had to be dropped (queue saturated with protected events).
         # The next delivered event carries ``resync: True`` so WS/SSE clients refetch ``/state``.
         self._resync_pending: dict[str, Any] | None = None
+        self._resync_pending_by_room: dict[str, dict[str, Any]] = {}
         self._resync_count: int = 0
         self._resync_dropped: list[dict[str, Any]] = []
 
@@ -311,20 +312,28 @@ class EventHub:
         with self._lock:
             return int(self._stream_gen.get(sid, 0))
 
-    def mark_resync_needed(self, *, reason: str = "gap", dropped_type: str = "") -> None:
-        """Force the next published event to carry ``resync: True`` (SILENT-07)."""
+    def mark_resync_needed(self, *, reason: str = "gap", dropped_type: str = "", root_swarm_id: str = "") -> None:
+        """Force the next published event (for ``root_swarm_id`` or globally) to carry ``resync: True`` (SILENT-07)."""
+        marker = {
+            "resync_reason": str(reason or "gap"),
+            "resync_dropped_type": str(dropped_type or ""),
+        }
+        rkey = str(root_swarm_id or "").strip()
         with self._lock:
-            self._resync_pending = {
-                "resync_reason": str(reason or "gap"),
-                "resync_dropped_type": str(dropped_type or ""),
-            }
+            if rkey:
+                self._resync_pending_by_room[rkey] = marker
+                if len(self._resync_pending_by_room) > 512:
+                    self._resync_pending_by_room.pop(next(iter(self._resync_pending_by_room)), None)
+            else:
+                self._resync_pending = marker
 
     def resync_snapshot(self) -> dict[str, Any]:
         """Gap telemetry for ``/state`` and clients deciding whether to refetch the board."""
         with self._lock:
             pending = dict(self._resync_pending or {})
             return {
-                "pending": bool(self._resync_pending),
+                "pending": bool(self._resync_pending or self._resync_pending_by_room),
+                "pending_rooms": sorted(self._resync_pending_by_room.keys()),
                 "pending_reason": str(pending.get("resync_reason") or ""),
                 "pending_dropped_type": str(pending.get("resync_dropped_type") or ""),
                 "count": int(self._resync_count),
@@ -567,11 +576,19 @@ class EventHub:
             elif len(self._bridge_queue) >= _BRIDGE_QUEUE_HARD_CAP:
                 oldest = min(self._bridge_queue, key=lambda e: int(e["id"]))
                 self._remove_bridge_entry_locked(oldest)
-                self._resync_pending = _resync_stamped(
-                    dict(self._resync_pending or {}),
-                    oldest,
-                    reason="bridge_overflow",
-                )
+                dropped_root = str(oldest.get("root_swarm_id") or "").strip()
+                if dropped_root:
+                    self._resync_pending_by_room[dropped_root] = _resync_stamped(
+                        dict(self._resync_pending_by_room.get(dropped_root) or {}),
+                        oldest,
+                        reason="bridge_overflow",
+                    )
+                else:
+                    self._resync_pending = _resync_stamped(
+                        dict(self._resync_pending or {}),
+                        oldest,
+                        reason="bridge_overflow",
+                    )
 
         self._bridge_order_seq += 1
         entry = {
@@ -759,16 +776,20 @@ class EventHub:
             elif "seq" not in event_obj:
                 event_obj["seq"] = rev
 
-            # SILENT-07: if a protected event was lost, the next event on this hub tells every
-            # client (bridge, WS, SSE) to resync instead of trusting its local board.
-            if self._resync_pending:
+            # RACE-06 / SILENT-07: per-room resync markers so Swarm A never consumes Swarm B's resync.
+            pending: dict[str, Any] | None = None
+            if root_key and root_key in self._resync_pending_by_room:
+                pending = self._resync_pending_by_room.pop(root_key, None)
+            elif self._resync_pending:
                 pending = dict(self._resync_pending)
                 self._resync_pending = None
+            if pending:
                 self._resync_count += 1
                 self._resync_dropped.append(
                     {
                         "type": str(pending.get("resync_dropped_type") or ""),
                         "reason": str(pending.get("resync_reason") or ""),
+                        "room": root_key,
                         "ts": now,
                     }
                 )

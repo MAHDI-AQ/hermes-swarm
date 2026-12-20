@@ -639,7 +639,7 @@ def test_stop_command_still_ends_the_swarm(env):
     sid = "sess_w4b_stop"
     scope_id = _open(env, sid, "sw-w4b-stop", goal="Add a settings page with tests")
     out = _swarm(env)("stop", session_id=sid)
-    assert "stopped" in out.lower(), out
+    assert "cancelled" in out.lower() and "no merge" in out.lower(), out
     assert "/swarm <goal>" in out, out
     conn = _conn_for(env, sid)
     try:

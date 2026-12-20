@@ -44,8 +44,12 @@ function createTransportLeaseEntry(ctx, key, { viewer, scopeId, storedSessionId 
   let lastHello = null
   let fallbackProbe = null
   let fallbackPollTimer = null
+  let fallbackPollDelay = 3500
   let stream = null
+  let streamBump = null
   let disposeSocket = null
+  let wsRetryTimer = null
+  let wsRetryDelay = 2000
   let graceTimer = null
 
   const emitStatus = () => {
@@ -72,18 +76,37 @@ function createTransportLeaseEntry(ctx, key, { viewer, scopeId, storedSessionId 
     const norm = nextTransport !== undefined ? normalizeTransport(nextTransport) : transport
     live = Boolean(nextLive)
     transport = norm
-    if ($transport.get() !== norm) $transport.set(norm)
+    // Only update global $transport when this is the sole active lease or focused viewer.
+    if (_wsLeases.size <= 1) {
+      if ($transport.get() !== norm) $transport.set(norm)
+    } else {
+      const readAtom = a => (a && typeof a.get === 'function' ? String(a.get() || '').trim() : String(a || '').trim())
+      const hs = typeof host !== 'undefined' && host && host.state ? host.state : null
+      const fStored = hs ? readAtom(hs.focusedStoredSessionId) : ''
+      const fSid = hs ? readAtom(hs.focusedSessionId) : ''
+      const matchesFocused =
+        (fStored && (fStored === viewer || fStored === storedSessionId)) ||
+        (fSid && (fSid === viewer || fSid === storedSessionId))
+      if (matchesFocused && $transport.get() !== norm) {
+        $transport.set(norm)
+      }
+    }
     emitStatus()
   }
 
   const closeStreamOnly = () => {
     if (stream) {
       try {
+        if (streamBump && typeof stream.removeEventListener === 'function') stream.removeEventListener('state', streamBump)
+        stream.onopen = null
+        stream.onmessage = null
+        stream.onerror = null
         stream.close()
       } catch {
         /* already gone */
       }
       stream = null
+      streamBump = null
     }
   }
 
@@ -93,9 +116,10 @@ function createTransportLeaseEntry(ctx, key, { viewer, scopeId, storedSessionId 
       fallbackProbe = null
     }
     if (fallbackPollTimer) {
-      clearInterval(fallbackPollTimer)
+      clearTimeout(fallbackPollTimer)
       fallbackPollTimer = null
     }
+    fallbackPollDelay = 3500
     closeStreamOnly()
   }
 
@@ -103,9 +127,21 @@ function createTransportLeaseEntry(ctx, key, { viewer, scopeId, storedSessionId 
     if (closed || fallbackPollTimer || wsFrameSeen) return
     setStatus(false, 'poll')
     emitMsg(null)
-    fallbackPollTimer = setInterval(() => {
-      if (!closed && !wsFrameSeen) emitMsg(null)
-    }, 3500)
+    const schedule = () => {
+      if (closed || wsFrameSeen) {
+        fallbackPollTimer = null
+        return
+      }
+      const jitter = 0.85 + Math.random() * 0.3
+      const wait = Math.min(30000, Math.round(fallbackPollDelay * jitter))
+      fallbackPollDelay = Math.min(30000, fallbackPollDelay * 2)
+      fallbackPollTimer = setTimeout(() => {
+        fallbackPollTimer = null
+        if (!closed && !wsFrameSeen) emitMsg(null)
+        schedule()
+      }, wait)
+    }
+    schedule()
   }
 
   const startFallbackSse = () => {
@@ -130,6 +166,7 @@ function createTransportLeaseEntry(ctx, key, { viewer, scopeId, storedSessionId 
         setStatus(true, 'sse')
         emitMsg(parsed)
       }
+      streamBump = bump
       stream.onopen = () => {
         if (!closed && !wsFrameSeen) setStatus(true, 'sse')
       }
@@ -158,6 +195,10 @@ function createTransportLeaseEntry(ctx, key, { viewer, scopeId, storedSessionId 
       clearTimeout(graceTimer)
       graceTimer = null
     }
+    if (wsRetryTimer) {
+      clearTimeout(wsRetryTimer)
+      wsRetryTimer = null
+    }
     closeFallbackSse()
     if (typeof disposeSocket === 'function') {
       try {
@@ -170,66 +211,95 @@ function createTransportLeaseEntry(ctx, key, { viewer, scopeId, storedSessionId 
     if (_wsLeases.get(key) === entry) _wsLeases.delete(key)
   }
 
-  const start = () => {
-    if (ctx && typeof ctx.socket === 'function') {
-      fallbackProbe = setTimeout(() => {
-        if (!closed && !wsFrameSeen) startFallbackSse()
-      }, WS_FALLBACK_PROBE_MS)
+  const scheduleWsRetry = () => {
+    if (closed || wsRetryTimer || !(ctx && typeof ctx.socket === 'function')) return
+    const jitter = 0.8 + Math.random() * 0.4
+    const wait = Math.min(30000, Math.round(wsRetryDelay * jitter))
+    wsRetryDelay = Math.min(30000, wsRetryDelay * 2)
+    wsRetryTimer = setTimeout(() => {
+      wsRetryTimer = null
+      if (!closed && !disposeSocket) openWs()
+    }, wait)
+  }
 
-      try {
-        disposeSocket = ctx.socket(`${WS_PATH}?viewer=${encodeURIComponent(viewer)}${scopeParam}${storedParam}`, msg => {
-          if (closed || !msg || typeof msg !== 'object') return
-          if (msg.type === 'error' || msg.type === 'close') {
-            wsFailCount += 1
-            roomReady = false
-            setStatus(false, transport)
-            if (!wsOpened || wsFailCount >= 5) {
-              wsFrameSeen = false
-              startFallbackSse()
-            }
-            if (wsFailCount >= 5 && typeof disposeSocket === 'function') {
-              try {
-                disposeSocket()
-              } catch {
-                /* already closed */
-              }
-              disposeSocket = null
-            }
-            return
-          }
-          wsFailCount = 0
-          wsOpened = true
-          wsFrameSeen = true
-          closeFallbackSse()
-
-          if (msg.type === 'ready') {
-            roomReady = msg.ok !== false
-            setStatus(roomReady, 'ws')
-            return
-          }
-          if (msg.type === 'heartbeat' || msg.type === 'ping') {
-            if (roomReady) setStatus(true, 'ws')
-            return
-          }
-          if (msg.type === 'hello' || msg.type === 'patch') {
-            const stOk = msg.state ? msg.state.ok !== false : true
-            roomReady = stOk
-            if (msg.type === 'hello') lastHello = msg
-            setStatus(stOk, 'ws')
-            emitMsg(msg)
-            return
-          }
-          setStatus(true, 'ws')
-          emitMsg(msg)
-        })
-      } catch {
-        roomReady = false
-        setStatus(false, 'poll')
-        startFallbackSse()
-      }
+  const openWs = () => {
+    if (closed || !(ctx && typeof ctx.socket === 'function')) {
+      startFallbackSse()
       return
     }
-    startFallbackSse()
+    if (fallbackProbe) {
+      clearTimeout(fallbackProbe)
+      fallbackProbe = null
+    }
+    fallbackProbe = setTimeout(() => {
+      fallbackProbe = null
+      if (!closed && !wsFrameSeen) startFallbackSse()
+    }, WS_FALLBACK_PROBE_MS)
+
+    try {
+      disposeSocket = ctx.socket(`${WS_PATH}?viewer=${encodeURIComponent(viewer)}${scopeParam}${storedParam}`, msg => {
+        if (closed || !msg || typeof msg !== 'object') return
+        if (msg.type === 'error' || msg.type === 'close') {
+          wsFailCount += 1
+          roomReady = false
+          wsFrameSeen = false
+          setStatus(false, stream ? 'sse' : 'poll')
+          startFallbackSse()
+          if (wsFailCount >= 5 && typeof disposeSocket === 'function') {
+            try {
+              disposeSocket()
+            } catch {
+              /* already closed */
+            }
+            disposeSocket = null
+            wsFailCount = 0
+            scheduleWsRetry()
+          }
+          return
+        }
+        wsFailCount = 0
+        wsRetryDelay = 2000
+        if (wsRetryTimer) {
+          clearTimeout(wsRetryTimer)
+          wsRetryTimer = null
+        }
+        wsOpened = true
+        wsFrameSeen = true
+        closeFallbackSse()
+
+        if (msg.type === 'ready') {
+          roomReady = msg.ok !== false
+          setStatus(roomReady, 'ws')
+          return
+        }
+        if (msg.type === 'heartbeat' || msg.type === 'ping') {
+          if (roomReady) setStatus(true, 'ws')
+          return
+        }
+        if (msg.type === 'hello' || msg.type === 'patch') {
+          const stOk = msg.state ? msg.state.ok !== false : true
+          roomReady = stOk
+          if (msg.type === 'hello') lastHello = msg
+          else lastHello = null // Never replay stale hello after a patch has landed.
+          setStatus(stOk, 'ws')
+          emitMsg(msg)
+          return
+        }
+        setStatus(true, 'ws')
+        emitMsg(msg)
+      })
+    } catch {
+      roomReady = false
+      wsFrameSeen = false
+      disposeSocket = null
+      setStatus(false, 'poll')
+      startFallbackSse()
+      scheduleWsRetry()
+    }
+  }
+
+  const start = () => {
+    openWs()
   }
 
   const entry = {
@@ -338,7 +408,11 @@ function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', storedSes
         return
       }
       if (msg.type === 'activity.update' || msg.type === 'activity.clear') {
-        applyLiveActivityEvent(msg.type, msg.payload && typeof msg.payload === 'object' ? msg.payload : msg)
+        const actPayload = msg.payload && typeof msg.payload === 'object' ? msg.payload : msg
+        const liveBinding = (mountId && mountedSessions.get(mountId)) || bindingRef.current
+        if (payloadMatchesBinding(liveBinding, msg.type, actPayload, { isStream: true })) {
+          applyLiveActivityEvent(msg.type, actPayload)
+        }
         return
       }
       if (msg.type === 'lane_delta') {
@@ -396,11 +470,27 @@ function useSwarmEvents(ctx, viewer, alive, onHint, { scopeId = 'all', storedSes
   return { live, transport }
 }
 
+const stateQueryKey = (viewer, scopeId = '', storedSessionId = '') => [
+  ID,
+  'state',
+  viewer,
+  scopeId || '',
+  storedSessionId || ''
+]
+
+const telemetryQueryKey = (viewer, scopeId = '', storedSessionId = '') => [
+  ID,
+  'telemetry',
+  viewer,
+  scopeId || '',
+  storedSessionId || ''
+]
+
 function useSwarm(ctx, viewer, scopeId, expanded, streaming = false, storedSessionId = '') {
   const scopeParam = scopeId ? `&scope_id=${encodeURIComponent(scopeId)}` : ''
   const storedParam = storedSessionQueryParam(viewer, storedSessionId)
   return useQuery({
-    queryKey: [ID, 'state', viewer, scopeId || ''],
+    queryKey: stateQueryKey(viewer, scopeId, storedSessionId),
     queryFn: () => ctx.rest(`/state?viewer=${encodeURIComponent(viewer)}${scopeParam}${storedParam}&board_limit=100`),
     enabled: Boolean(viewer),
     refetchInterval: () =>
@@ -422,7 +512,7 @@ function useTelemetry(ctx, viewer, scopeId, enabled, streaming = false, storedSe
   const scopeParam = scopeId ? `&scope_id=${encodeURIComponent(scopeId)}` : ''
   const storedParam = storedSessionQueryParam(viewer, storedSessionId)
   return useQuery({
-    queryKey: [ID, 'telemetry', viewer, scopeId || ''],
+    queryKey: telemetryQueryKey(viewer, scopeId, storedSessionId),
     queryFn: () => ctx.rest(`/telemetry?viewer=${encodeURIComponent(viewer)}${scopeParam}${storedParam}`),
     enabled: Boolean(viewer && enabled),
     refetchInterval: () =>
@@ -435,9 +525,10 @@ function useTelemetry(ctx, viewer, scopeId, enabled, streaming = false, storedSe
 
 function useLane(ctx, viewer, member, effectiveScopeId, tipSessionId, enabled, streaming = false, storedSessionId = '') {
   const scopeParam = effectiveScopeId ? `&scope_id=${encodeURIComponent(effectiveScopeId)}` : ''
-  const storedParam = storedSessionQueryParam(viewer, resolveStoredSessionForViewer(viewer, storedSessionId))
-  const cacheKey = `${viewer || ''}|${member || ''}|${effectiveScopeId || ''}`
-  const qKey = [ID, 'lane', viewer, member, effectiveScopeId || '']
+  const effStored = resolveStoredSessionForViewer(viewer, storedSessionId)
+  const storedParam = storedSessionQueryParam(viewer, effStored)
+  const cacheKey = `${viewer || ''}|${member || ''}|${effectiveScopeId || ''}|${effStored || ''}`
+  const qKey = [ID, 'lane', viewer, member, effectiveScopeId || '', effStored || '']
   const [loadingOlder, setLoadingOlder] = useState(false)
   const [pageOverride, setPageOverride] = useState({ key: '', data: null })
   const activeKeyRef = useRef(cacheKey)
@@ -466,6 +557,9 @@ function useLane(ctx, viewer, member, effectiveScopeId, tipSessionId, enabled, s
     retry: 0
   })
 
+  const refetchRef = useRef(null)
+  refetchRef.current = query && typeof query.refetch === 'function' ? query.refetch : null
+
   useEffect(() => {
     if (!enabled || !member) return undefined
     let timer = null
@@ -473,7 +567,7 @@ function useLane(ctx, viewer, member, effectiveScopeId, tipSessionId, enabled, s
       if (timer) return
       timer = setTimeout(() => {
         timer = null
-        if (typeof query.refetch === 'function') query.refetch()
+        if (refetchRef.current) refetchRef.current()
       }, 120)
     }
     laneSyncListeners.set(member, trigger)
@@ -483,7 +577,7 @@ function useLane(ctx, viewer, member, effectiveScopeId, tipSessionId, enabled, s
       if (laneSyncListeners.get(member) === trigger) laneSyncListeners.delete(member)
       if (tipSessionId && laneSyncListeners.get(tipSessionId) === trigger) laneSyncListeners.delete(tipSessionId)
     }
-  }, [enabled, member, tipSessionId, query])
+  }, [enabled, member, tipSessionId])
 
   const cachedCur = txCacheByKey.get(cacheKey)
   const qItems = query.data && Array.isArray(query.data.items) ? query.data.items : []

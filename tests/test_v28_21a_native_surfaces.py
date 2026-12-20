@@ -316,12 +316,12 @@ def test_locales_rtl_manifest_and_installer_parity(tmp_path):
 
     try:
         from hermes_cli.plugins_manifest import parse_provides_locales
-
+    except ImportError:
+        parse_provides_locales = None
+    if parse_provides_locales is not None:
         parsed_ids, parsed_meta = parse_provides_locales(raw_locales, "hermes-swarm")
         assert parsed_ids == ["en", "ar"]
         assert parsed_meta["ar"]["rtl"] is True
-    except Exception:
-        pass
 
     def _flat(node, prefix="", out=None):
         out = {} if out is None else out

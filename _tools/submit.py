@@ -93,10 +93,12 @@ def _parse_git_status_paths(root: str) -> list[str]:
     if not root or not os.path.isdir(root):
         return []
     try:
+        git_env = _t._clean_git_env()
         base = ["git", "--no-optional-locks", "-C", root]
         top = subprocess.run(
             [*base, "rev-parse", "--show-toplevel"],
-            capture_output=True, text=True, timeout=5, check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=5, check=False, env=git_env,
         )
         if top.returncode != 0:
             return []
@@ -108,8 +110,9 @@ def _parse_git_status_paths(root: str) -> list[str]:
             # relative to that outer worktree, not to this project, so they are not deliverables.
             return []
         res = subprocess.run(
-            [*base, "status", "--porcelain=v1", "-z"],
-            capture_output=True, text=True, timeout=5, check=False,
+            ["git", "--no-optional-locks", "-c", "core.quotepath=false", "-C", root, "status", "--porcelain=v1", "-z"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=5, check=False, env=git_env,
         )
     except Exception:
         return []
@@ -2067,6 +2070,11 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
     checks_list = _safe_list_arg(args.get("checks"), field="checks")
     artifacts_produced = _lenient_str_list(args.get("artifacts_produced"))
     structured_output = _safe_dict_arg(args.get("structured_output"), field="structured_output")
+    raw_summary_explicit = (
+        args.get("summary")
+        if "summary" in args and args.get("summary") is not None
+        else (args.get("message") if "message" in args and args.get("message") is not None else (args.get("body") if "body" in args and args.get("body") is not None else args.get("text")))
+    )
     summary = _t._text(
         args.get("summary")
         if args.get("summary") is not None
@@ -2081,11 +2089,24 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
             if alt:
                 summary = alt
                 break
+    status_hint_pre = {"completed": "done", "complete": "done", "ok": "done", "success": "done"}.get(raw_status, raw_status or "done")
     if not summary:
         if raw_verdict:
             summary = f"Verdict {raw_verdict} submitted."
         elif files_changed:
             summary = f"Completed {len(files_changed)} file change(s): {', '.join(str(f) for f in files_changed[:6])}"
+        elif (
+            status_hint_pre in ("done", "pass", "passed", "fail", "failed", "blocked", "needs_info")
+            and not kwargs.get("auto_harvest")
+        ):
+            _explicit_blank = raw_summary_explicit is not None and not str(raw_summary_explicit).strip()
+            if _explicit_blank or not step_is_coord:
+                return _t._fail(
+                    f"summary is required and cannot be blank for outcome={raw_outcome or status_hint_pre!r}",
+                    error_code="missing_param",
+                    next="Pass a non-empty summary describing what changed and how it was verified.",
+                )
+            summary = f"Submitted outcome={raw_outcome or raw_status or 'done'}."
         else:
             summary = f"Submitted outcome={raw_outcome or raw_status or 'done'}."
     structured_bundle: dict[str, Any] = {}
@@ -2121,9 +2142,40 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                 board_seq=prior["board_seq"],
                 artifact_id=prior["artifact_id"],
                 idempotent_replay=True,
+                deduplicated=True,
                 note="Replay of an already-recorded submission for this step/attempt; no new board message was posted.",
                 next="End your turn now to wait for review or follow-up updates.",
             )
+        if str(step.get("status") or "").strip().lower() == "done":
+            _dup_art_id, _dup_msg_id, _dup_bseq = 0, 0, 0
+            with contextlib.suppress(Exception):
+                _r_art = conn.execute(
+                    "SELECT id FROM artifacts WHERE scope_id=? AND step_id=? AND type='delta' AND name='submit' ORDER BY id DESC LIMIT 1",
+                    (scope_id, int(step_id)),
+                ).fetchone()
+                if _r_art is not None:
+                    _dup_art_id = int(_r_art["id"])
+                _head = f"step #{int(step_id)} ("
+                for _m in conn.execute(
+                    "SELECT id, board_seq, body FROM messages WHERE scope_id=? ORDER BY id DESC LIMIT 200",
+                    (scope_id,),
+                ).fetchall():
+                    if str(_m["body"] or "").startswith(_head):
+                        _dup_msg_id, _dup_bseq = int(_m["id"]), int(_m["board_seq"] or 0)
+                        break
+            if _dup_art_id > 0 or _dup_msg_id > 0:
+                return _t._ok(
+                    scope_id=scope_id,
+                    step_id=step_id,
+                    status="done",
+                    message_id=_dup_msg_id,
+                    board_seq=_dup_bseq,
+                    artifact_id=_dup_art_id,
+                    idempotent_replay=True,
+                    deduplicated=True,
+                    note="Step is already done; no duplicate board message was posted.",
+                    next="End your turn now to wait for review or follow-up updates.",
+                )
     ctx = kwargs.get("ctx") or _t.get_ctx()
     submit_attempt_hint = max(1, int(step.get("attempt") or 1))
     stored_atts = _t._ingest_attachments(

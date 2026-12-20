@@ -23,7 +23,7 @@ export function SwarmSectionFallback({ id = '', label = '', t, error, onReload }
     role: 'alert',
     'data-hsw-section-error': id || 'section',
     children: [
-      jsx('div', { className: 'hsw-error-card-head', children: [jsx('span', { 'aria-hidden': 'true', children: '⚠' }, 'ico'), jsx('span', { className: 'hsw-error-card-title', children: title }, 'ti')] }, 'hd'),
+      jsxs('div', { className: 'hsw-error-card-head', children: [jsx('span', { 'aria-hidden': 'true', children: '⚠' }, 'ico'), jsx('span', { className: 'hsw-error-card-title', children: title }, 'ti')] }, 'hd'),
       detail ? jsx('div', { className: 'hsw-error-card-detail hsw-mono', children: detail }, 'dt') : null,
       jsx(
         'button',
