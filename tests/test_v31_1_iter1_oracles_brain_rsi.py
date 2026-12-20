@@ -269,9 +269,9 @@ def test_brain_sharded_db_uri_escape_and_clear_ram_leak(tmp_path):
     assert scope.get("scope_id") == "sw-shard-1"
     assert isinstance(steps, list)
 
-    # clear_ram_brain prunes auxiliary sets/dicts cleanly.
-    brain_layout._COMPACTED_SCOPES.add("sw-leak")
-    brain_layout._PROMOTED_SCOPES.add("sw-leak")
+    # clear_ram_brain prunes auxiliary sets/dicts cleanly (OrderedDict after END5-01).
+    brain_layout._COMPACTED_SCOPES["sw-leak"] = True
+    brain_layout._PROMOTED_SCOPES["sw-leak"] = True
     brain_layout._SCOPE_MODE_OVERRIDES["sw-leak"] = "disk_durable"
     brain_layout.clear_ram_brain("sw-leak")
     assert "sw-leak" not in brain_layout._COMPACTED_SCOPES

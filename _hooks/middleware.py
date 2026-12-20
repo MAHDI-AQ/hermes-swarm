@@ -778,55 +778,11 @@ def _on_tool_request(
                 "reason": "; ".join(reasons)[:400] or "hermes-swarm tool_request rewrite",
             }
 
-        # 2. Delegate structured path virtualization directly to ``_hooks/pre_tool.py``
-        #    so every rewrite runs through symlink, NTFS ADS, allowed_paths, and judge guards
-        #    (zero duplicate logic while keeping tool_request middleware active for s39).
-        ctx: dict[str, Any] | None = None
-        pt = _pre_tool_module()
-        virt_fn = getattr(pt, "_virtualize_structured_entry", None) if pt is not None else None
-        virt_tools = getattr(pt, "_VIRTUAL_STRUCTURED_TOOLS", frozenset()) if pt is not None else frozenset()
-        if callable(virt_fn) and tool_name in virt_tools:
-            ctx = resolve_context(sid)
-            wt_root = str(ctx.get("worktree_root") or ctx.get("worktree_path") or "").strip()
-            proj_root = str(ctx.get("project_root") or "").strip()
-            if wt_root and proj_root:
-                write_tools = getattr(pt, "_VIRTUAL_WRITE_TOOLS", frozenset())
-                rs_mod = _rs_module()
-                allowed_pats: Any = ()
-                if rs_mod is not None:
-                    with contextlib.suppress(Exception):
-                        allowed_pats = (
-                            rs_mod._step_allowed_paths(ctx.get("step"))
-                            or rs_mod._roster_allowed_paths(ctx.get("member"))
-                            or ()
-                        )
-                entry_obj: dict[str, Any] = {
-                    "name": tool_name,
-                    "args_dict": dict(work),
-                    "is_write": tool_name in write_tools,
-                }
-                refusal = virt_fn(
-                    entry_obj,
-                    project_root=proj_root,
-                    worktree_root=wt_root,
-                    allowed_patterns=allowed_pats,
-                    base_cwd=str(ctx.get("effective_cwd") or ""),
-                )
-                mapped_map = entry_obj.get("virtualized")
-                if not refusal and isinstance(mapped_map, Mapping) and mapped_map:
-                    new_args = entry_obj.get("args_dict")
-                    if isinstance(new_args, Mapping):
-                        work = dict(new_args)
-                        changed = True
-                        entries.append(
-                            {
-                                "source": MIDDLEWARE_SOURCE,
-                                "name": "path_virtualization",
-                                "reason": f"virtualized {len(mapped_map)} path(s) into lane worktree",
-                            }
-                        )
+        # 2. Worktree/path virtualization is owned exclusively by ``_hooks/pre_tool.py``
+        #    so every rewrite runs through symlink, NTFS ADS, allowed_paths, and judge guards.
 
         # 3. External mutation (mutating IaC terminal) staged to Outbox as a confirmation.
+        ctx: dict[str, Any] | None = None
         staged_outbox = False
         cmd = _terminal_command_of(tool_name, work)
         if cmd and "staged_in_outbox" not in cmd:

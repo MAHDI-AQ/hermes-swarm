@@ -249,3 +249,20 @@ def test_ci5_10_ws_transport_syncs_last_room_and_defers_resync(monkeypatch):
     assert ws.sent[0]["type"] == "ready"
     assert ws.sent[1]["type"] == "hello"
     assert ws.sent[1]["state"]["root_swarm"]["id"] == "sw-r1"
+
+
+def test_iter6a_active_turns_capped_at_max_active_turns():
+    m = _mods()
+    ls = m["live_stream"]
+    store = ls.LiveMemberStreamStore()
+    cap = ls.MAX_ACTIVE_TURNS
+    assert cap == 2048
+    total = cap + 60
+    for i in range(total):
+        store.set_thinking(f"crash-{i:04d}", "x", root_swarm_id="sw-burst", scope_id=f"sc-{i:04d}")
+    with store._lock:
+        assert len(store._active_turns) == cap
+        assert "crash-0000" not in store._active_turns
+        assert f"crash-{total - 1:04d}" in store._active_turns
+        if "crash-0000" in store._entries:
+            assert store._entries["crash-0000"]["phase"] == "settled"

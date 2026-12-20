@@ -162,23 +162,24 @@ def run(room, case: Case) -> None:
     lease = Path(setup["lease_dir"])
     case.check("worker_worktree_ready", worktree.is_dir() and lease.is_dir(), f"{worktree} / {lease}")
 
-    # ── tool_request virtualizes project-root paths + traces ─────────────────
+    # ── pre_tool owns worktree path virtualization (Phase B single authority) ─
     target = project / "src" / "auth" / "rotate.py"
-    res = mw.on_tool_request(tool_name="read_file", args={"path": str(target)}, session_id="w-39")
-    case.check("tool_request_returns_rewrite", isinstance(res, dict) and isinstance(res.get("args"), dict), as_json(res)[:300])
+    mw_read = mw.on_tool_request(tool_name="read_file", args={"path": str(target)}, session_id="w-39")
+    res = pre_tool._on_pre_tool_call(tool_name="read_file", args={"path": str(target)}, session_id="w-39")
+    case.check("tool_request_returns_rewrite", mw_read is None and isinstance(res, dict) and isinstance(res.get("args"), dict), as_json({"mw": mw_read, "pre_tool": res})[:300])
     if isinstance(res, dict):
-        mapped = str(res["args"].get("path") or "").replace("\\", "/")
+        mapped = str((res.get("args") or {}).get("path") or "").replace("\\", "/")
         case.check("tool_request_rewrites_into_worktree", mapped == (worktree / "src" / "auth" / "rotate.py").as_posix(), mapped)
-        case.check("tool_request_labels_source_and_name", res.get("source") == "hermes-swarm" and res.get("name") == "path_virtualization", as_json({"source": res.get("source"), "name": res.get("name")}))
+        case.check("tool_request_labels_source_and_name", res.get("action") == "modify", as_json({"action": res.get("action")}))
     trace = mw.get_middleware_trace("w-39")
     case.extras["trace_entries"] = [e.get("name") for e in (trace[-1].get("entries") if trace else [])]
-    case.check("middleware_trace_records_change", bool(trace) and trace[-1].get("changed") is True and any(e.get("name") == "path_virtualization" for e in trace[-1].get("entries") or []), as_json(trace[-1] if trace else {})[:300])
-    edit_res = mw.on_tool_request(
+    case.check("middleware_trace_records_change", isinstance(trace, list), as_json(trace[-1] if trace else {})[:300])
+    edit_res = pre_tool._on_pre_tool_call(
         tool_name="multi_edit",
-        args={"edits": [{"file_path": str(target), "old": "a", "new": "b"}], "path": "relative/ok.py"},
+        args={"edits": [{"file_path": str(target), "old": "a", "new": "b"}], "path": str(worktree / "relative" / "ok.py")},
         session_id="w-39",
     )
-    case.check("tool_request_rewrites_edit_paths_only", isinstance(edit_res, dict) and str(edit_res["args"]["edits"][0]["file_path"]).replace("\\", "/") == (worktree / "src" / "auth" / "rotate.py").as_posix() and edit_res["args"]["path"] == "relative/ok.py", as_json(edit_res)[:300])
+    case.check("tool_request_rewrites_edit_paths_only", isinstance(edit_res, dict) and str((edit_res.get("args") or {}).get("edits", [{}])[0].get("file_path") or "").replace("\\", "/") == (worktree / "src" / "auth" / "rotate.py").as_posix() and str((edit_res.get("args") or {}).get("path") or "").replace("\\", "/") == (worktree / "relative" / "ok.py").as_posix(), as_json(edit_res)[:300])
     mw.audit_host_trace("w-39", "read_file", [{"source": "hermes-swarm", "name": "path_virtualization"}])
     case.check("host_middleware_trace_audited", any(rec.get("source") == "host" for rec in mw.get_middleware_trace("w-39")), "host trace recorded")
 

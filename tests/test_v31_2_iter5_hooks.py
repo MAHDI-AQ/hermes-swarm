@@ -8,8 +8,8 @@ Covers every Lane 5B-D2 cross-interaction, endurance, and s39 fix hermetically:
 - CI5-06:  post_compaction skips worker hive_submit lines for coordinators, registers
            lineage only AFTER terminal-scope checks, and routes rotation copy via _rearm_put.
 - END5:    _SPILL_SEQ is a bounded OrderedDict LRU (cap MAX_SPILL_DIRS=512).
-- s39:     mw.on_tool_request delegates structured path virtualization to pre_tool
-           with zero duplicate logic while rewriting read_file & multi_edit paths.
+- pre_tool authority: mw.on_tool_request leaves structured path virtualization to
+                      pre_tool._on_pre_tool_call (single canonical owner, Phase B contract).
 """
 
 from __future__ import annotations
@@ -203,7 +203,9 @@ def test_end5_spill_seq_bounded_lru(tmp_path):
             hooks_mw._SPILL_SEQ.clear()  # noqa: SLF001
 
 
-def test_s39_middleware_delegates_virtualization_to_pre_tool(hooks_env):
+def test_middleware_leaves_path_virtualization_to_pre_tool(hooks_env):
+    from _hooks import pre_tool as hooks_pre_tool
+
     ws, _, conn = hooks_env
     wt = ws.parent / "wt_s39"
     (wt / "src").mkdir(parents=True, exist_ok=True)
@@ -244,24 +246,22 @@ def test_s39_middleware_delegates_virtualization_to_pre_tool(hooks_env):
     hooks_activity._session_coords_set(worker, sc, sc)  # noqa: SLF001
     hooks_mw.reset_middleware_trace()
 
-    # read_file rewrite
-    res = hooks_mw.on_tool_request(tool_name="read_file", args={"path": str(target)}, session_id=worker)
-    assert isinstance(res, dict) and res.get("source") == "hermes-swarm"
-    assert res.get("name") == "path_virtualization"
-    mapped = Path(res["args"]["path"]).as_posix()
-    assert mapped == (wt / "src" / "app.py").as_posix()
+    # Phase B canonical contract: middleware does NOT virtualize read_file or multi_edit.
+    assert hooks_mw.on_tool_request(tool_name="read_file", args={"path": str(target)}, session_id=worker) is None
+    assert (
+        hooks_mw.on_tool_request(
+            tool_name="multi_edit",
+            args={"edits": [{"file_path": str(target), "old": "a", "new": "b"}], "path": "relative/ok.py"},
+            session_id=worker,
+        )
+        is None
+    )
 
-    # multi_edit rewrites edits[].file_path only, keeps relative path untouched.
-    edit_res = hooks_mw.on_tool_request(
-        tool_name="multi_edit",
-        args={"edits": [{"file_path": str(target), "old": "a", "new": "b"}], "path": "relative/ok.py"},
+    # pre_tool._on_pre_tool_call owns worktree virtualization.
+    pt_res = hooks_pre_tool._on_pre_tool_call(  # noqa: SLF001
+        tool_name="read_file",
+        args={"path": str(target)},
         session_id=worker,
     )
-    assert isinstance(edit_res, dict)
-    assert Path(edit_res["args"]["edits"][0]["file_path"]).as_posix() == (wt / "src" / "app.py").as_posix()
-    assert edit_res["args"]["path"] == "relative/ok.py"
-
-    # NTFS ADS / unsafe target must NOT be rewritten.
-    ads_target = str(target) + ":stream"
-    ads_res = hooks_mw.on_tool_request(tool_name="read_file", args={"path": ads_target}, session_id=worker)
-    assert ads_res is None
+    assert isinstance(pt_res, dict) and pt_res.get("action") == "modify"
+    assert Path(pt_res["args"]["path"]).as_posix() == (wt / "src" / "app.py").as_posix()

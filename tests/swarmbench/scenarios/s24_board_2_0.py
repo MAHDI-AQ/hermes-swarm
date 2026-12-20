@@ -66,7 +66,7 @@ def run(room, case: Case) -> None:
 
     payload = room.launch(
         "Add Board 2.0 inter-agent messaging without changing the Mission Control BoardCard UI",
-        paths=["README.md", "notes.md"],
+        paths=["README.md"],
         profile="P5",
     )
     case.profile = str((payload.get("profile") or {}).get("profile") or "P5")

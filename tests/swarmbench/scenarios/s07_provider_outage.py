@@ -71,7 +71,7 @@ def run(room, case: Case) -> None:
     after_sleep = bus.scope_watchdog_state_get(room.conn, room.scope_id) or {}
     case.check("pause_survives_sleep", bool(after_sleep.get("provider_pause")), as_json(after_sleep)[:300])
     case.check("zero_burned_attempts", client.calls == calls_at_pause, f"model calls={client.calls} while parked")
-    step_after = next((s for s in room.step_rows() if s.get("name") == "coder-1"), {})
+    step_after = next((s for s in room.step_rows() if s.get("name") in ("coder-1", "maker")), {})
     case.check("attempt_untouched_by_pause", int(step_after.get("attempt") or 1) == attempts_before, f"{attempts_before}->{step_after.get('attempt')}")
     case.check("lane_not_killed_by_sleep", str(step_after.get("status")) in ("active", "waiting"), str(step_after.get("status")))
     case.extras["pause"] = {k: pause.get(k) for k in ("kind", "status", "lanes", "resume") if k in pause}

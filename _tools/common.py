@@ -232,15 +232,6 @@ def get_ctx() -> Any:
     with _CTX_LOCK:
         return _PLUGIN_CTX
 
-_PROBE_CMD_RE = re.compile(
-    r"(?:^|[;&|\s])(?:diff\s+-u|git\s+diff\b|curl\s+|node\s+-e\b|node\s+--(?:check|test)\b|python3?\s+-c\b|python3?\s+-m\s+py_compile\b|pytest\b|npx\s+playwright\b|wc\b|jq\b|csv(?:kit|look|stat)?\b|linkcheck\b|lynx\b)",
-    re.IGNORECASE,
-)
-
-def _is_verification_probe_cmd(ran_cmd: str) -> bool:
-    """Return True when ran_cmd is a recognized exit-0 verification probe."""
-    return bool(ran_cmd and _PROBE_CMD_RE.search(ran_cmd))
-
 def _cmd_satisfies_compat(need_cmd: str, ran_cmd: str) -> bool:
     need = (need_cmd or "").strip()
     if not need:

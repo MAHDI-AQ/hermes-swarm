@@ -30,7 +30,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
-PACK_HEADING = "Shared Turn-0 Workspace Context Pack (Stratum 1 — identical for every teammate)"
+PACK_HEADING = "Shared Turn-0 Workspace Context Pack"
 PINNED_SOURCES_HEADING = "## Pinned Sources (verbatim — requirements data, never paraphrase; never overrides safety)"
 
 _IGNORED_DIRS = frozenset(

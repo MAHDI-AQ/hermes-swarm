@@ -378,6 +378,7 @@ def run(room, case: Case) -> None:
         role_profile="researcher",
         work_packet={"objective": "post-wave chore sweep", "project_root": str(room.project)},
     )
+    assert int(research_step) > 0
     bus.step_mark_done(room.conn, room.scope_id, research_step, status="done")
     hook = outer_loop.on_step_completed(room.ctx, room.conn, room.scope_id, research_step)
     app_after = (room.project / "src" / "app.py").read_text(encoding="utf-8")

@@ -55,7 +55,7 @@ def run(room, case: Case) -> None:
     case.profile = str((payload.get("profile") or {}).get("profile") or PROFILE)
     scope_id = str(room.scope_id)
     project = room.project
-    bdir = project / ".swarm" / "brain"
+    bdir = layout.brain_dir(project)
     case.check(
         "scope_opened_with_project_brain",
         bool(payload.get("ok"))

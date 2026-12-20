@@ -47,7 +47,8 @@ def run(room, case: Case) -> None:
     payload = room.launch("Normalise the slug contract without breaking the public API", paths=["src/contract.py"], profile="P5")
     case.profile = str((payload.get("profile") or {}).get("profile") or "P5")
     coder = room.lane("coder-1", paths=["src/contract.py"])
-    coder_step = room.lane_steps().get("coder-1") or {}
+    _steps = room.lane_steps()
+    coder_step = _steps.get("coder-1") or _steps.get("maker") or {}
     case.check("coder_lane_planned", bool(coder_step), as_json(coder_step.get("name")))
     bus.roster_park(room.conn, room.scope_id, coder, next_state="waiting")
 

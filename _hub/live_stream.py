@@ -19,8 +19,8 @@ _TRIMMED_TEXT_CHARS = 8192
 _ACTIVE_TEXT_TRIM_THRESHOLD = 1024
 _MAX_RECENT_TOOLS = 24
 _SETTLED_TTL_S = 6.0
-# One writer may serve several rooms into the same bus dir; its shard must carry all
-# of them (never one room overwriting another's snapshot).
+MAX_ACTIVE_TURNS = 2048
+# Keep every room this writer published into the same bus dir inside its shard.
 _SIDECAR_ROOT_SNAP_TTL_S = 60.0
 
 
@@ -32,8 +32,7 @@ class LiveMemberStreamStore:
         self._hub = hub
         self._max = max(8, int(max_sessions or _MAX_STREAM_SESSIONS))
         self._entries: collections.OrderedDict[str, dict[str, Any]] = collections.OrderedDict()
-        # Unbounded active-turn liveness metadata (removed only on settle/clear) so >128 concurrent
-        # agents never suffer LRU eviction or false watchdog S1 stall detections.
+        # Active-turn liveness metadata (removed on settle/clear, TTL/cap bounded in _evict_settled_locked).
         self._active_turns: dict[str, dict[str, Any]] = {}
         self._local_gens: collections.OrderedDict[str, int] = collections.OrderedDict()
         self._local_seqs: collections.OrderedDict[str, int] = collections.OrderedDict()
@@ -104,12 +103,7 @@ class LiveMemberStreamStore:
         dkey: str,
         root_swarm_id: str = "",
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        """Union this writer's snapshots for *every* room it published into ``dkey``.
-
-        A per-writer shard is a single file, so writing only the room that changed
-        last would erase the writer's other rooms. Cache each room's newest snapshot
-        and merge them (oldest first, so newer entries win). Caller holds ``self._lock``.
-        """
+        """Union this writer's cached room snapshots for ``dkey`` (oldest first). Caller holds ``self._lock``."""
         rid = str(root_swarm_id or "").strip()
         per_dir = self._sidecar_roots.setdefault(dkey, {})
         now = time.time()
@@ -210,15 +204,23 @@ class LiveMemberStreamStore:
         return max(self._max, 256, len(self._active_turns) * 2)
 
     def _evict_settled_locked(self) -> None:
-        # LEAK-02: TTL-evict crashed/abandoned unsettled turns older than 30 min so they can never pin RAM forever.
-        now_ev = time.time()
-        stale_cutoff = now_ev - 1800.0
-        stale_sids = [
+        # LEAK-02: TTL-evict turns older than 30 min and enforce MAX_ACTIVE_TURNS ceiling.
+        stale_cutoff = time.time() - 1800.0
+        drop_sids = [
             sid
             for sid, ent in list(self._active_turns.items())
             if max(float(ent.get("updated_ts") or 0.0), float(ent.get("turn_started_ts") or 0.0)) < stale_cutoff
         ]
-        for sid in stale_sids:
+        if len(self._active_turns) - len(drop_sids) > MAX_ACTIVE_TURNS:
+            dropped = set(drop_sids)
+            live = [
+                (sid, max(float(ent.get("updated_ts") or 0.0), float(ent.get("turn_started_ts") or 0.0)))
+                for sid, ent in self._active_turns.items()
+                if sid not in dropped
+            ]
+            live.sort(key=lambda pair: pair[1])
+            drop_sids.extend(sid for sid, _ in live[: len(live) - MAX_ACTIVE_TURNS])
+        for sid in drop_sids:
             self._active_turns.pop(sid, None)
             ent = self._entries.get(sid)
             if isinstance(ent, dict):
@@ -354,12 +356,7 @@ class LiveMemberStreamStore:
         }
 
     def flush_partial_estimates(self, session_id: str, *, reason: str = "cancelled") -> dict[str, Any] | None:
-        """Flush the token estimate of a partially streamed turn (OBS-04).
-
-        A cancelled runner used to drop whatever it had streamed, so the Cockpit showed 0 tokens for
-        a turn that really produced (and was billed for) output. The estimate is ``chars/4`` over the
-        accumulated draft + thinking text, persisted on the entry and mirrored to the sidecar.
-        """
+        """Flush partial chars/4 token estimate for a cancelled turn (OBS-04) and mirror to sidecar."""
         sid = str(session_id or "").strip()
         if not sid:
             return None

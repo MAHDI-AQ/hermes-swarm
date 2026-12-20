@@ -101,14 +101,15 @@ def run(room, case: Case) -> None:
     provisioned = True
     for rec in (a, b):
         sp = Path(str(rec.get("space_path") or ""))
+        _sd = cascade.resolve_swarm_dir(sp) or (sp / ".swarm")
         provisioned = (
             provisioned
             and sp.is_dir()
             and sp.parent.resolve() == spaces_root.resolve()
             and (sp / "deliverables").is_dir()
             and (sp / "sources").is_dir()
-            and (sp / ".swarm" / "project.yaml").is_file()
-            and all((sp / ".swarm" / sub).is_dir() for sub in cascade.SWARM_SUBDIRS)
+            and (_sd / "project.yaml").is_file()
+            and all((_sd / sub).is_dir() for sub in cascade.SWARM_SUBDIRS)
         )
     case.check(
         "topic_spaces_have_standard_tree",
