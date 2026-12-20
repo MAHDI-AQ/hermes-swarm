@@ -111,7 +111,7 @@ _add(
     ),
     _feature(
         "mode:proactive:smart", "mode", "organize_customize",
-        "Proactive suggestions: smart (default)",
+        "Proactive suggestions: smart",
         "Primary pitches 2-3 concrete options only when a request is open-ended or ambiguous, using hive_scope(action='capabilities').",
         ("proactive", "suggestions", "smart", "pitch", "options", "concierge"),
         "proactive_suggestions: smart",
@@ -125,7 +125,7 @@ _add(
     ),
     _feature(
         "mode:proactive:off", "mode", "organize_customize",
-        "Proactive suggestions: off",
+        "Proactive suggestions: off (default)",
         "Primary makes no proactive option pitches and executes requests directly.",
         ("proactive", "suggestions", "off", "quiet", "no-pitch"),
         "proactive_suggestions: off",
@@ -144,6 +144,20 @@ for _act, _desc in (
             f"Activation mode: {_act}", _desc,
             ("activation", _act, "opt-in", "swarm"),
             f"activation_mode: {_act}",
+        )
+    )
+
+for _bfa, _desc in (
+    ("warn", "Advise when an explicit budget hits 100% without pausing workers or Primary."),
+    ("pause_workers", "Pause workers at 100% of an explicit budget while keeping Primary control tools unlocked (default)."),
+    ("pause_all", "Pause all non-settlement tools at 100% of an explicit budget; Primary control tools remain unlocked."),
+):
+    _add(
+        _feature(
+            f"mode:budget_freeze_action:{_bfa}", "mode", "organize_customize",
+            f"Budget freeze action: {_bfa}", _desc,
+            ("budget", "freeze", "limit", _bfa, "pause", "unfreeze"),
+            f"budget_freeze_action: {_bfa}",
         )
     )
 
@@ -329,8 +343,15 @@ _COMMANDS: tuple[tuple[str, str, str, str, str], ...] = (
     ("say", "organize_customize", "planned", "/swarm say @<agent|all> <msg>", "Room-mode direct group steering to one agent or all."),
     ("suggest", "organize_customize", "planned", "/swarm suggest", "Five tailored commands for the current chat and folder."),
     ("init", "organize_customize", "planned", "/swarm init", "Interactive .swarm/ setup via ask_choice."),
-    ("dry-run", "organize_customize", "planned", "/swarm dry-run <goal>", "Two-second zero-token preview of cast, orchestration mode, rubric and spend."),
-    ("why", "organize_customize", "planned", "/swarm why", "Explain the current swarm state and decisions."),
+    ("budget", "organize_customize", "stable", "/swarm budget | hive_scope(action='budget')", "Inspect scope token, uncached, cost, and limit status (0 = unlimited)."),
+    ("set-limits", "organize_customize", "stable", "/swarm limits | hive_scope(action='set_limits')", "Raise, set, or clear scope limits live (clear_all=true for unlimited)."),
+    ("unfreeze", "organize_customize", "stable", "/swarm unfreeze | hive_scope(action='unfreeze')", "Clear a budget freeze, raise/remove caps, and optionally resume workers."),
+    ("config", "organize_customize", "stable", "/swarm config | hive_scope(action='config')", "Read, override, or reset runtime plugin config live under plugin-data/."),
+    ("inspect", "organize_customize", "stable", "hive_scope(action='inspect')", "Full live diagnostics: budget, limits, claims, steps, members, freeze state."),
+    ("step-control", "organize_customize", "stable", "/swarm skip | hive_scope(action='step_control')", "Skip, cancel, reset, retry, pause, or resume any step including placeholders."),
+    ("member-control", "organize_customize", "stable", "hive_scope(action='member_control')", "Pause, resume, retire, or nudge any teammate directly."),
+    ("dry-run", "organize_customize", "stable", "/swarm dry-run <goal>", "Two-second zero-token preview of cast, orchestration mode, rubric and spend."),
+    ("why", "organize_customize", "stable", "/swarm why", "Explain the current swarm state and decisions."),
 )
 for _cmd, _intent, _status, _title, _summary in _COMMANDS:
     _add(
@@ -554,9 +575,10 @@ def lookup(intent: str = "", query: str = "", kind: str = "", limit: int = 0) ->
                     score += tok_score
             if matched_tokens == 0:
                 continue
-            # Require every query token to hit somewhere, unless there are many tokens.
-            if matched_tokens < len(tokens) and len(tokens) <= 3:
-                continue
+            # Prefer full-token matches via strong bonus; keep partial matches ranked below them
+            # instead of silently returning 0 hits on 2-3 word natural queries.
+            if matched_tokens == len(tokens):
+                score += 20
             score += matched_tokens * 2
             if q_low == eid.lower() or q_low == entry["title"].lower():
                 score += 100
@@ -602,7 +624,7 @@ _PITCH_FALLBACKS = ("workflow:tdd", "workflow:research-brief", "workflow:council
 
 def _normalize_pitch_mode(mode: Any) -> str:
     text = str(mode or "").strip().lower()
-    return text if text in ("smart", "frequent", "off") else "smart"
+    return text if text in ("smart", "frequent", "off") else "off"
 
 
 def _smart_should_pitch(text: str) -> bool:
@@ -621,7 +643,7 @@ def _smart_should_pitch(text: str) -> bool:
 def primary_pitch(
     user_message: str = "",
     *,
-    mode: str = "smart",
+    mode: str = "off",
     limit: int = 3,
     intent: str = "",
 ) -> dict[str, Any]:

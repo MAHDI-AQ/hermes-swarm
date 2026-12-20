@@ -19,6 +19,24 @@ def _safe_blob_root(scope_or_root_id: str) -> str:
     clean = re.sub(r"[^A-Za-z0-9._-]+", "_", str(scope_or_root_id or "").strip()).replace("..", "_").strip("._-")
     return (clean[:96] or "default")
 
+def _mem_blobs_dir() -> Path:
+    """Resolve EL-13 external tmp dir for :memory: blob vaults (never repo root/cwd)."""
+    env_home = str(os.environ.get("HERMES_HOME") or "").strip()
+    if env_home:
+        base = Path(env_home).expanduser() / "plugin-data" / "hermes-swarm" / "tmp" / "mem-blobs"
+    else:
+        base = Path.home() / ".hermes" / "plugin-data" / "hermes-swarm" / "tmp" / "mem-blobs"
+    try:
+        plugin_root = Path(__file__).resolve().parent.parent
+        cwd = Path.cwd().resolve()
+        cand = base.resolve(strict=False)
+        if cand.is_relative_to(plugin_root) or cand == cwd:
+            base = Path(tempfile.gettempdir()) / "hermes-swarm-mem-blobs"
+    except OSError:
+        pass
+    return base
+
+
 def _conn_db_path(conn: sqlite3.Connection) -> str | None:
     try:
         for _seq, name, filename in conn.execute("PRAGMA database_list").fetchall():
@@ -26,7 +44,7 @@ def _conn_db_path(conn: sqlite3.Connection) -> str | None:
                 fpath = str(filename or "").strip()
                 if fpath:
                     return fpath
-                return str(Path(tempfile.gettempdir()) / "hermes-swarm-mem-blobs" / "swarm_bus.db")
+                return str(_mem_blobs_dir() / "swarm_bus.db")
     except Exception:
         pass
     return None
@@ -302,7 +320,7 @@ def _collect_blob_refs_from_conn(conn: sqlite3.Connection) -> tuple[set[str], se
     ref_shas: set[str] = set()
     open_roots: set[str] = set()
     try:
-        for row in conn.execute("SELECT scope_id, root_swarm_id FROM scopes WHERE state != 'closed' OR closed_ts IS NULL").fetchall():
+        for row in conn.execute("SELECT scope_id, root_swarm_id FROM scopes WHERE state NOT IN ('closed', 'cancelled', 'canceled') OR closed_ts IS NULL").fetchall():
             sid = str(row[0] or "").strip()
             rid = str(row[1] or "").strip()
             if sid:

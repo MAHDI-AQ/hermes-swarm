@@ -89,7 +89,7 @@ _EXPORTS: dict[types.ModuleType, tuple[str, ...]] = {
         "_state_table_columns", "_empty_totals", "_add_totals", "_telemetry_for_conn",
         "telemetry", "state", "brief", "audit_verify_endpoint", "replay_endpoint",
         "flamegraph_endpoint", "_TRANSCRIPT_FIELDS", "_transcript_for_conn", "transcript", "swarms",
-        "swarms_detail", "outbox", "room_settings",
+        "swarms_detail", "outbox", "room_settings", "plugin_config_get",
     ),
     _ws_transport: (
         "_LANE_STREAM_EVENTS", "_WS_IGNORED_HUB_EVENTS",
@@ -103,7 +103,7 @@ _EXPORTS: dict[types.ModuleType, tuple[str, ...]] = {
     ),
     _routes_write: (
         "_write_say", "say", "campaign_control", "approvals_resolve", "fork_endpoint",
-        "swarms_pin", "artifact_inline_edit",
+        "swarms_pin", "artifact_inline_edit", "plugin_config_post",
     ),
 }
 
@@ -219,6 +219,8 @@ router.post("/swarms/pin")(_routes_write.swarms_pin)
 # Read-only Visual Outbox listing and resolved interaction mode settings for the Desktop Cockpit.
 router.api_route("/outbox", methods=_READ_METHODS)(_routes_read.outbox)
 router.api_route("/room-settings", methods=_READ_METHODS)(_routes_read.room_settings)
+router.api_route("/plugin-config", methods=_READ_METHODS)(_routes_read.plugin_config_get)
+router.post("/plugin-config")(_routes_write.plugin_config_post)
 # Wave 29.5 (28.20): the standalone inline quick-edit route was implemented in routes_write
 # but never mounted; mount it on the gateway router (owner-authenticated, typed refusals).
 router.post("/artifact/inline-edit")(_routes_write.artifact_inline_edit)

@@ -627,6 +627,7 @@ const Members = memo(function Members({
   const [retiredOpen, setRetiredOpen] = useState(null)
   const [cancelledOpen, setCancelledOpen] = useState(null)
   const [isWide, setIsWide] = useState(false)
+  const [recoverErr, setRecoverErr] = useState('')
   // Bounded dynamic window: 10 full cards or 36 compact matrix cells, growing on explicit "Show more".
   const [windowCap, setWindowCap] = useState(memPageCards)
   const membersRootRef = useRef(null)
@@ -928,6 +929,7 @@ const Members = memo(function Members({
     async m => {
       if (!m || !viewer || closed || !ctx || typeof ctx.rest !== 'function') return
       const targetScope = m.scope_id || scopeId || ''
+      setRecoverErr('')
       try {
         const res = await ctx.rest('/say', {
           method: 'POST',
@@ -939,12 +941,16 @@ const Members = memo(function Members({
             body: 'Recover interrupted session and resume.'
           })
         })
-        if (res && res.ok && onMutate) onMutate()
-      } catch {
-        /* non-fatal */
+        if (res && res.ok !== false) {
+          if (onMutate) onMutate()
+        } else {
+          setRecoverErr(t('budget.actionFailed', (res && res.error) || ''))
+        }
+      } catch (err) {
+        setRecoverErr(t('budget.actionFailed', (err && err.message) || ''))
       }
     },
-    [ctx, viewer, scopeId, closed, onMutate]
+    [ctx, viewer, scopeId, closed, onMutate, t]
   )
   const detailMember = selectedMember
   const highlightedSession = detailMember ? detailMember.session : cursorSession
@@ -984,6 +990,7 @@ const Members = memo(function Members({
   const listPane = jsxs('div', {
     className: cn('hsw-members-wrap', isWide && detailMember && 'hsw-members-master'),
     children: [
+      recoverErr ? jsx('div', { className: 'hsw-inline-err hsw-mono', role: 'alert', children: recoverErr }, 'rec-err') : null,
       jsxs(
         'div',
         {

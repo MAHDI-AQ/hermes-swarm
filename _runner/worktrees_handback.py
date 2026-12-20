@@ -1295,7 +1295,8 @@ def integrate_scope_worktrees(
                 if db_p and db_p != ":memory:":
                     b_root = str(os.path.dirname(os.path.abspath(db_p)))
         int_wt, int_hashed = _worktree_dir_for_lane(b_root, scope_id, "_integrate") if b_root else ("", False)
-        rows = list(mq_list(c, scope_id, limit=200) or [])
+        # Never silently truncate the merge queue at 200 entries on large swarms (GP7-07).
+        rows = list(mq_list(c, scope_id, limit=10_000) or [])
         candidates, blocked, missing_refs = _integration_candidates(c, scope_id, rows, proj)
 
         merged: list[dict[str, Any]] = []
@@ -1398,10 +1399,19 @@ def integrate_scope_worktrees(
             # starve another lane's worktree add / commit behind a 30 s lock timeout.
             gated_commit = ""
             if gate_ready:
-                with contextlib.suppress(Exception):
+                try:
                     combined_gate = verify_integrate_tree(
                         c, scope_id, proj, int_wt, int_branch, gate_items
                     )
+                except Exception as gate_exc:
+                    # GP7-02: never swallow a verifier crash and land untested code onto project_root.
+                    logger.warning("verify_integrate_tree crashed for %s: %s", scope_id, gate_exc)
+                    combined_gate = {
+                        "ran": True,
+                        "ok": False,
+                        "reason": "verify_integrate_tree_error",
+                        "stderr_tail": f"{type(gate_exc).__name__}: {gate_exc}"[:500],
+                    }
                 combined_failed = bool(combined_gate.get("ran") and not combined_gate.get("ok"))
                 gated_commit = str(combined_gate.get("commit_sha") or "")
 
@@ -1507,6 +1517,10 @@ def integrate_scope_worktrees(
                                     applied = True
                                     apply_method = "unborn-init"
                                 else:
+                                    # GP7-08: roll back the unborn ref move if read-tree failed.
+                                    if ur.returncode == 0:
+                                        with contextlib.suppress(Exception):
+                                            _run_git(proj, ["update-ref", "-d", head_ref, int_sha], timeout=20)
                                     apply_error = (rt.stderr or rt.stdout or "unborn repo init failed").strip()[:300]
                             else:
                                 apply_error = "unborn HEAD symbolic ref unavailable"
@@ -1642,6 +1656,7 @@ def integrate_scope_worktrees(
                 if combined_gate.get("ran"):
                     out["integration_test"] = {
                         "ok": bool(combined_gate.get("ok")),
+                        **({"reason": str(combined_gate.get("reason"))} if combined_gate.get("reason") else {}),
                         "command": str(combined_gate.get("command") or ""),
                         "source": str(combined_gate.get("source") or ""),
                         "returncode": int(combined_gate.get("returncode") or 0),

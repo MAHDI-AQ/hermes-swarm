@@ -133,17 +133,73 @@ def _remove_tree(path: str) -> None:
         shutil.rmtree(path, onerror=_retry)
 
 
+_REPO_ROOT = os.path.normcase(os.path.realpath(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
+
+def _is_inside_repo(path: str) -> bool:
+    if not path:
+        return True
+    try:
+        resolved = os.path.normcase(os.path.realpath(os.path.expanduser(os.path.expandvars(path))))
+    except Exception:
+        return True
+    return resolved == _REPO_ROOT or resolved.startswith(_REPO_ROOT + os.sep)
+
+
+def _safe_temp_base() -> str:
+    """Return a writable temp base strictly outside ``<REPO_ROOT>`` (EL-13)."""
+    candidates: list[str] = []
+    for key in ("TMPDIR", "TEMP", "TMP"):
+        val = (os.environ.get(key) or "").strip()
+        if val:
+            candidates.append(val)
+    try:
+        current = tempfile.gettempdir()
+        if current:
+            candidates.append(current)
+    except Exception:
+        pass
+    local_app = (os.environ.get("LOCALAPPDATA") or "").strip()
+    if local_app:
+        candidates.append(os.path.join(local_app, "Temp"))
+    candidates.append(os.path.join(os.path.expanduser("~"), ".cache", "hermes-swarm-tmp"))
+    for cand in candidates:
+        if _is_inside_repo(cand):
+            continue
+        try:
+            os.makedirs(cand, exist_ok=True)
+            if os.path.isdir(cand) and os.access(cand, os.W_OK):
+                return cand
+        except OSError:
+            continue
+    fallback = os.path.join(os.path.expanduser("~"), ".cache", "hermes-swarm-tmp")
+    os.makedirs(fallback, exist_ok=True)
+    return fallback
+
+
+def cleanup_templates() -> int:
+    """Remove all golden template directories created in this process and clear caches."""
+    with _TEMPLATE_LOCK:
+        roots = list(_TEMPLATE_ROOTS)
+        _TEMPLATE_ROOTS.clear()
+        _TEMPLATES.clear()
+    removed = 0
+    for root in roots:
+        if os.path.exists(root):
+            _remove_tree(root)
+            removed += 1
+    return removed
+
+
 @atexit.register
 def _cleanup_templates() -> None:  # pragma: no cover - interpreter shutdown
-    for root in list(_TEMPLATE_ROOTS):
-        _remove_tree(root)
-    _TEMPLATE_ROOTS.clear()
+    cleanup_templates()
 
 
 def _build_template(files: dict[str, str], gitignore: str | None) -> tuple[str, str]:
     """Create one committed repository holding *files* and return ``(path, base_sha)``."""
     global _TEMPLATE_BUILDS
-    root = tempfile.mkdtemp(prefix="swarm-golden-repo-")
+    root = tempfile.mkdtemp(prefix="swarm-golden-repo-", dir=_safe_temp_base())
     _TEMPLATE_ROOTS.append(root)
     base = Path(root)
     for rel, content in sorted(files.items()):

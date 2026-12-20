@@ -265,6 +265,8 @@ def _fetch_room_watermarks(
     sc_wd = "COALESCE(watchdog_muted,0)" if "watchdog_muted" in sc_cols else "0"
     sc_pp = "COALESCE(paused_pods_json,'[]')" if "paused_pods_json" in sc_cols else "'[]'"
     sc_bg = "COALESCE(budget_json,'')" if "budget_json" in sc_cols else "''"
+    sc_wdstate = "COALESCE(watchdog_state_json,'')" if "watchdog_state_json" in sc_cols else "''"
+    sc_om = "COALESCE(oracle_manifest_json,'')" if "oracle_manifest_json" in sc_cols else "''"
     sc_dp = "COALESCE(domain_profile,'')" if "domain_profile" in sc_cols else "''"
     sc_ls = "COALESCE(loop_spec_json,'')" if "loop_spec_json" in sc_cols else "''"
 
@@ -294,8 +296,8 @@ def _fetch_room_watermarks(
     selects.append(
         f"(SELECT COUNT(*) || '|' || COALESCE(MAX(COALESCE(closed_ts, created_ts)),0) || '|' || "
         f"COALESCE(SUM(LENGTH(COALESCE(plan_json,''))+LENGTH(COALESCE(summary,''))+"
-        f"LENGTH(COALESCE(vision_anchor_json,''))+LENGTH({sc_pp})+LENGTH({sc_bg})+LENGTH({sc_ls})+{sc_wd}),0) || '|' || "
-        f"COALESCE(GROUP_CONCAT(scope_id || ':' || state || ':' || COALESCE(closed_by,'') || ':' || {sc_wd} || ':' || {sc_pp} || ':' || {sc_dp} || ':' || {sc_ls}, ';'),'') "
+        f"LENGTH(COALESCE(vision_anchor_json,''))+LENGTH({sc_pp})+LENGTH({sc_bg})+LENGTH({sc_wdstate})+LENGTH({sc_om})+LENGTH({sc_ls})+{sc_wd}),0) || '|' || "
+        f"COALESCE(GROUP_CONCAT(scope_id || ':' || state || ':' || COALESCE(closed_by,'') || ':' || {sc_wd} || ':' || {sc_pp} || ':' || {sc_dp} || ':' || {sc_ls} || ':' || {sc_bg} || ':' || {sc_wdstate} || ':' || {sc_om}, ';'),'') "
         f"FROM scopes WHERE root_swarm_id=?)"
     )
     params.append(root_id)

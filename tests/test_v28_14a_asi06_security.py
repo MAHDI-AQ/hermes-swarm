@@ -421,7 +421,7 @@ def _install_fake_pricing(monkeypatch):
 
 def test_preflight_confirm_above_usd_projection_and_prompt(env, monkeypatch):
     _install_fake_pricing(monkeypatch)
-    assert tb.resolve_confirm_above_usd({}) == 1.0
+    assert tb.resolve_confirm_above_usd({}) == 0.0
     assert tb.resolve_confirm_above_usd({"confirm_above_usd": 0}) == 0.0
     assert tb.resolve_confirm_above_usd({"confirm_above_usd": "off"}) == 0.0
     assert tb.resolve_confirm_above_usd({"confirm_above_usd": 2.5}) == 2.5
@@ -449,6 +449,7 @@ def test_preflight_confirm_above_usd_projection_and_prompt(env, monkeypatch):
     high_kwargs = dict(
         shards=100, calls_per_shard=2, input_tokens=1000, output_tokens=500,
         model="fake-model", ctx=ctx_high, workflow_id="wf-high",
+        runtime_cfg={"confirm_above_usd": 1.0},
     )
     high = tb.preflight_spend_shield(**high_kwargs)
     assert high["requires_confirmation"] is True and high["allowed"] is True
@@ -472,6 +473,7 @@ def test_preflight_confirm_above_usd_projection_and_prompt(env, monkeypatch):
     cancelled = tb.preflight_spend_shield(
         shards=100, calls_per_shard=2, input_tokens=1000, output_tokens=500,
         model="fake-model", ctx=ctx_cancel, prompt_once_key="wf-cancel",
+        runtime_cfg={"confirm_above_usd": 1.0},
     )
     assert cancelled["allowed"] is False and cancelled["confirmed"] is False
     assert cancelled["reason"] == "user_cancelled"
@@ -481,13 +483,15 @@ def test_preflight_confirm_above_usd_projection_and_prompt(env, monkeypatch):
     decided = tb.preflight_spend_shield(
         shards=100, calls_per_shard=2, input_tokens=1000, output_tokens=500,
         model="fake-model", ctx=ctx_unused, decision="proceed",
+        runtime_cfg={"confirm_above_usd": 1.0},
     )
     assert decided["allowed"] is True and decided["action"] == "proceed"
     assert decided["use_fast_route"] is False and ctx_unused.asks == []
 
     # No interactive host: returns a Cockpit card awaiting confirmation.
     card_res = tb.preflight_spend_shield(
-        shards=100, calls_per_shard=2, input_tokens=1000, output_tokens=500, model="fake-model"
+        shards=100, calls_per_shard=2, input_tokens=1000, output_tokens=500, model="fake-model",
+        runtime_cfg={"confirm_above_usd": 1.0},
     )
     assert card_res["allowed"] is False and card_res["pending_confirmation"] is True
     assert card_res["card"]["type"] == "budget.preflight_confirm"

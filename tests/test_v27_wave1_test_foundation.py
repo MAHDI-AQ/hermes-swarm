@@ -259,3 +259,29 @@ def test_polluter_leaks_a_pooled_connection():
 def test_pooled_connection_is_closed_and_forgotten_after_polluter():
     key = os.path.normcase(str(pathlib.Path(PROBE_DB).resolve()))
     assert key not in _pool_conns(), "a test's pooled SQLite handle survived into the next test"
+
+
+def test_tempdir_and_gitkit_cleanup_stay_outside_repo_root(monkeypatch):
+    """EL-13: tempdir never points into ``<REPO_ROOT>`` and ``_gitkit.cleanup_templates`` removes templates."""
+    import _gitkit
+
+    repo_root = os.path.normcase(os.path.realpath(str(pathlib.Path(__file__).resolve().parent.parent)))
+    resolved_tmp = os.path.normcase(os.path.realpath(tempfile.gettempdir()))
+    assert resolved_tmp != repo_root and not resolved_tmp.startswith(repo_root + os.sep), resolved_tmp
+
+    # Even if env vars point into the checkout, _safe_temp_base rejects them.
+    inside = os.path.join(repo_root, "tmp-bad")
+    monkeypatch.setenv("TEMP", inside)
+    monkeypatch.setenv("TMP", inside)
+    monkeypatch.setenv("TMPDIR", inside)
+    safe = os.path.normcase(os.path.realpath(_gitkit._safe_temp_base()))
+    assert safe != repo_root and not safe.startswith(repo_root + os.sep), safe
+
+    # Creating a template outside repo root and cleaning it up removes the directory.
+    t_root, _sha = _gitkit._build_template({"probe.py": "X = 1\n"}, None)
+    assert os.path.isdir(t_root)
+    t_norm = os.path.normcase(os.path.realpath(t_root))
+    assert not t_norm.startswith(repo_root + os.sep), t_root
+    removed = _gitkit.cleanup_templates()
+    assert removed >= 1
+    assert not os.path.exists(t_root)

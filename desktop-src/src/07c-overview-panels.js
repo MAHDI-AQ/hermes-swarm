@@ -8,6 +8,7 @@ const CampaignTrajectoryStrip = memo(function CampaignTrajectoryStrip({
   onMutate = null
 }) {
   const [busyAction, setBusyAction] = useState('')
+  const [ctrlErr, setCtrlErr] = useState('')
   const [briefOpen, setBriefOpen] = useState(null)
   const [fetchedBrief, setFetchedBrief] = useState(null)
 
@@ -63,14 +64,19 @@ const CampaignTrajectoryStrip = memo(function CampaignTrajectoryStrip({
   const sendControl = async action => {
     if (!ctx || typeof ctx.rest !== 'function' || busyAction) return
     setBusyAction(action)
+    setCtrlErr('')
     try {
-      await ctx.rest('/campaign/control', {
+      const out = await ctx.rest('/campaign/control', {
         method: 'POST',
         body: { viewer, scope_id: scopeId || '', campaign_id: campId, action }
       })
-      if (typeof onMutate === 'function') onMutate()
-    } catch {
-      /* ignore transient error */
+      if (out && out.ok !== false) {
+        if (typeof onMutate === 'function') onMutate()
+      } else {
+        setCtrlErr(t('budget.actionFailed', (out && out.error) || ''))
+      }
+    } catch (err) {
+      setCtrlErr(t('budget.actionFailed', (err && err.message) || ''))
     } finally {
       setBusyAction('')
     }
@@ -162,34 +168,51 @@ const CampaignTrajectoryStrip = memo(function CampaignTrajectoryStrip({
             'strip'
           )
         : null,
+      ctrlErr
+        ? jsx('div', { className: 'hsw-inline-err hsw-mono', role: 'alert', children: ctrlErr }, 'ctrl-err')
+        : null,
       budget
-        ? jsxs(
-            'div',
-            {
-              className: cn('hsw-budget-gauge', budgetState === 'freeze_100' && 'is-freeze', budgetState === 'warn_80' && 'is-warn'),
-              'data-budget-status': budgetState,
-              children: [
-                jsx('span', { className: 'hsw-dim', children: t('campaign.budget') }, 'bl'),
-                jsx(
-                  'span',
-                  {
-                    className: 'hsw-budget-track',
-                    children: jsx('span', { className: 'hsw-budget-fill', style: { width: `${pctBudget}%` } }, 'bf')
-                  },
-                  'bt'
-                ),
-                jsx(
-                  'span',
-                  {
-                    className: 'hsw-mono hsw-dim',
-                    children: budgetState === 'freeze_100' ? t('campaign.budgetFreeze') : budgetState === 'warn_80' ? t('campaign.budgetWarn') : `${pctBudget}%`
-                  },
-                  'bs'
-                )
-              ]
-            },
-            'bdg'
-          )
+        ? (() => {
+            const bLimits = budget.limits && typeof budget.limits === 'object' ? budget.limits : budget
+            const hasFiniteCap =
+              Number(bLimits.max_tokens || 0) > 0 ||
+              Number(bLimits.max_uncached_tokens || 0) > 0 ||
+              Number(bLimits.max_cost_usd || budget.cap_usd || 0) > 0
+            if (budget.unlimited === true || !hasFiniteCap) {
+              return jsx('div', {
+                className: 'hsw-budget-summary is-unlimited',
+                'data-budget-status': 'unlimited',
+                children: jsx('span', { className: 'hsw-chip hsw-mono', children: t('budget.unlimited') }, 'unl')
+              }, 'bdg')
+            }
+            return jsxs(
+              'div',
+              {
+                className: cn('hsw-budget-gauge', budgetState === 'freeze_100' && 'is-freeze', budgetState === 'warn_80' && 'is-warn'),
+                'data-budget-status': budgetState,
+                children: [
+                  jsx('span', { className: 'hsw-dim', children: t('campaign.budget') }, 'bl'),
+                  jsx(
+                    'span',
+                    {
+                      className: 'hsw-budget-track',
+                      children: jsx('span', { className: 'hsw-budget-fill', style: { width: `${pctBudget}%` } }, 'bf')
+                    },
+                    'bt'
+                  ),
+                  jsx(
+                    'span',
+                    {
+                      className: 'hsw-mono hsw-dim',
+                      children: budgetState === 'freeze_100' ? t('campaign.budgetFreeze') : budgetState === 'warn_80' ? t('campaign.budgetWarn') : `${pctBudget}%`
+                    },
+                    'bs'
+                  )
+                ]
+              },
+              'bdg'
+            )
+          })()
         : null,
       jsxs(
         'div',
@@ -293,6 +316,7 @@ const GovernanceAndDomainStrip = memo(function GovernanceAndDomainStrip({
   const [auditLive, setAuditLive] = useState(null)
   const [auditBusy, setAuditBusy] = useState(false)
   const [resolvedMap, setResolvedMap] = useState({})
+  const [approvalErrMap, setApprovalErrMap] = useState({})
   const [resolvingId, setResolvingId] = useState(null)
 
   const pack = data && data.domain_pack && typeof data.domain_pack === 'object' && data.domain_pack.label ? data.domain_pack : null
@@ -331,15 +355,25 @@ const GovernanceAndDomainStrip = memo(function GovernanceAndDomainStrip({
   const resolveApproval = async (id, action) => {
     if (!ctx || typeof ctx.rest !== 'function' || resolvingId === id) return
     setResolvingId(id)
+    setApprovalErrMap(prev => {
+      if (!prev[id]) return prev
+      const next = { ...prev }
+      delete next[id]
+      return next
+    })
     try {
-      await ctx.rest('/approvals/resolve', {
+      const out = await ctx.rest('/approvals/resolve', {
         method: 'POST',
         body: { viewer, scope_id: scopeId || '', id, action }
       })
-      setResolvedMap(prev => ({ ...prev, [id]: action }))
-      if (typeof onMutate === 'function') onMutate()
-    } catch {
-      /* isolate transient error */
+      if (out && out.ok !== false) {
+        setResolvedMap(prev => ({ ...prev, [id]: action }))
+        if (typeof onMutate === 'function') onMutate()
+      } else {
+        setApprovalErrMap(prev => ({ ...prev, [id]: t('budget.actionFailed', (out && out.error) || '') }))
+      }
+    } catch (err) {
+      setApprovalErrMap(prev => ({ ...prev, [id]: t('budget.actionFailed', (err && err.message) || '') }))
     } finally {
       setResolvingId(null)
     }
@@ -570,7 +604,10 @@ const GovernanceAndDomainStrip = memo(function GovernanceAndDomainStrip({
                                       children: handled === 'reject' ? t('v19.rejected') : t('v19.reject')
                                     },
                                     'rj'
-                                  )
+                                  ),
+                                  approvalErrMap[id]
+                                    ? jsx('span', { className: 'hsw-inline-err hsw-mono', role: 'alert', children: approvalErrMap[id] }, 'err')
+                                    : null
                                 ]
                               },
                               'act'
@@ -612,9 +649,13 @@ const Overview = memo(function Overview({
   const [tasksOpen, setTasksOpen] = useState(false)
   const [goalExpanded, setGoalExpanded] = useState(false)
   const [escHandled, setEscHandled] = useState({})
+  const [escErrMap, setEscErrMap] = useState({})
   const [escReplySeq, setEscReplySeq] = useState(null)
   const [escReplyDraft, setEscReplyDraft] = useState('')
   const [escSending, setEscSending] = useState(null)
+  const [skipConfirmId, setSkipConfirmId] = useState('')
+  const [skipBusyId, setSkipBusyId] = useState('')
+  const [taskErr, setTaskErr] = useState('')
   const [ovCompletedOpen, setOvCompletedOpen] = useState(null)
   const [wsLimit, setWsLimit] = useState(0)
   const [wsQuery, setWsQuery] = useState('')
@@ -737,6 +778,12 @@ const Overview = memo(function Overview({
   const submitWatchdogAction = async (esc, action, statusTag) => {
     if (!ctx || typeof ctx.rest !== 'function' || !viewer || escSending === esc.seq) return
     setEscSending(esc.seq)
+    setEscErrMap(prev => {
+      if (!prev[esc.seq]) return prev
+      const next = { ...prev }
+      delete next[esc.seq]
+      return next
+    })
     try {
       const out = await ctx.rest('/say', {
         method: 'POST',
@@ -747,10 +794,14 @@ const Overview = memo(function Overview({
           reply_to_seq: esc.seq
         })
       })
-      if (out && out.ok) {
+      if (out && out.ok !== false) {
         setEscHandled(prev => ({ ...prev, [esc.seq]: statusTag }))
         if (onMutate) onMutate()
+      } else {
+        setEscErrMap(prev => ({ ...prev, [esc.seq]: t('budget.actionFailed', (out && out.error) || '') }))
       }
+    } catch (err) {
+      setEscErrMap(prev => ({ ...prev, [esc.seq]: t('budget.actionFailed', (err && err.message) || '') }))
     } finally {
       setEscSending(null)
     }
@@ -760,6 +811,12 @@ const Overview = memo(function Overview({
     const body = String(bodyText || '').trim()
     if (!body || !ctx || typeof ctx.rest !== 'function' || !viewer || escSending === esc.seq) return
     setEscSending(esc.seq)
+    setEscErrMap(prev => {
+      if (!prev[esc.seq]) return prev
+      const next = { ...prev }
+      delete next[esc.seq]
+      return next
+    })
     try {
       const out = await ctx.rest('/say', {
         method: 'POST',
@@ -774,16 +831,54 @@ const Overview = memo(function Overview({
           body
         })
       })
-      if (out && out.ok) {
+      if (out && out.ok !== false) {
         setEscHandled(prev => ({ ...prev, [esc.seq]: statusTag }))
         if (escReplySeq === esc.seq) {
           setEscReplySeq(null)
           setEscReplyDraft('')
         }
         if (onMutate) onMutate()
+      } else {
+        setEscErrMap(prev => ({ ...prev, [esc.seq]: t('budget.actionFailed', (out && out.error) || '') }))
       }
+    } catch (err) {
+      setEscErrMap(prev => ({ ...prev, [esc.seq]: t('budget.actionFailed', (err && err.message) || '') }))
     } finally {
       setEscSending(null)
+    }
+  }
+
+  const skipPendingStep = async step => {
+    const sid = String((step && (step.id ?? step.step_id)) || '').trim()
+    const targetScope = String((step && step.scope_id) || (data.active_scope && data.active_scope.scope_id) || (scopeId === 'all' ? '' : scopeId) || '').trim()
+    if (!sid || !targetScope || !ctx || typeof ctx.rest !== 'function' || !viewer || skipBusyId) return
+    if (skipConfirmId !== sid) {
+      setSkipConfirmId(sid)
+      return
+    }
+    setSkipConfirmId('')
+    setSkipBusyId(sid)
+    setTaskErr('')
+    try {
+      const out = await ctx.rest('/say', {
+        method: 'POST',
+        body: withStoredSessionBody(viewer, {
+          viewer,
+          scope_id: targetScope,
+          action: 'step_control',
+          step_id: Number(sid) || sid,
+          op: 'skip'
+        })
+      })
+      if (out && out.ok !== false) {
+        if (onMutate) onMutate()
+      } else {
+        setTaskErr(t('budget.actionFailed', (out && out.error) || ''))
+      }
+    } catch (err) {
+      setTaskErr(t('budget.actionFailed', (err && err.message) || ''))
+    } finally {
+      setSkipBusyId('')
     }
   }
 
@@ -822,6 +917,52 @@ const Overview = memo(function Overview({
     className: 'hsw-rows hsw-overview',
     children: [
       jsx(PausedScopeCard, { t, ctx, viewer, scopeId, data, onMutate }, 'paused-scope'),
+      (() => {
+        const bs =
+          (data.active_scope && data.active_scope.budget_summary && typeof data.active_scope.budget_summary === 'object' && data.active_scope.budget_summary) ||
+          (data.status && data.status.budget_summary && typeof data.status.budget_summary === 'object' && data.status.budget_summary) ||
+          null
+        if (!bs || bs.status === 'freeze_100' || bs.frozen) return null
+        const usage = bs.usage && typeof bs.usage === 'object' ? bs.usage : {}
+        const limits = bs.limits && typeof bs.limits === 'object' ? bs.limits : {}
+        const totTok = Number(usage.tokens ?? usage.spent_tokens) || 0
+        const freshTok = Number(usage.uncached_tokens ?? usage.spent_uncached_tokens) || 0
+        const fmtK = n => (n >= 1e6 ? `${(n / 1e6).toFixed(2)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(Math.round(n)))
+        if (bs.unlimited === true) {
+          return jsx('div', {
+            className: 'hsw-budget-summary is-unlimited',
+            'data-budget-summary': 'unlimited',
+            children: jsx('span', {
+              className: 'hsw-chip hsw-mono',
+              children: jsx('bdi', { dir: 'ltr', children: t('budget.unlimitedReadout', fmtK(totTok), fmtK(freshTok)) }, 'b')
+            }, 'u')
+          }, 'budget-summary')
+        }
+        const bDim = String(bs.binding_dim || bs.binding_limit || 'max_tokens')
+        const bUsed = bDim === 'max_uncached_tokens' || bDim === 'max_tokens' ? freshTok : bDim === 'max_cost_usd' ? Number(usage.cost_usd || 0) : totTok
+        const bCap = Number(limits[bDim] || 0) || 0
+        const pctRaw = bs.pct_used !== null && bs.pct_used !== undefined ? Math.min(100, Math.round(Number(bs.pct_used))) : bCap > 0 ? Math.min(100, Math.round((bUsed / bCap) * 100)) : 0
+        const usedStr = bDim === 'max_cost_usd' ? `$${bUsed.toFixed(2)}` : fmtK(bUsed)
+        const capStr = bDim === 'max_cost_usd' ? `$${bCap.toFixed(2)}` : fmtK(bCap)
+        const warn = String(bs.status || '').toLowerCase() === 'warn_80'
+        return jsxs('div', {
+          className: cn('hsw-budget-summary', warn && 'is-warn'),
+          'data-budget-summary': String(bs.status || 'ok'),
+          children: [
+            jsx('span', {
+              className: 'hsw-budget-track',
+              children: jsx('span', { className: 'hsw-budget-fill', style: { width: `${pctRaw}%` } }, 'f')
+            }, 't'),
+            jsx('span', {
+              className: 'hsw-mono hsw-dim',
+              children: jsx('bdi', { dir: 'ltr', children: t('budget.capReadout', pctRaw, bDim, usedStr, capStr) }, 'cb')
+            }, 'lbl'),
+            usage.cost_status === 'unknown'
+              ? jsx('span', { className: 'hsw-chip hsw-mono', children: t('budget.costUnknown') }, 'cu')
+              : null
+          ]
+        }, 'budget-summary')
+      })(),
       jsx(GovernanceAndDomainStrip, { t, ctx, viewer, scopeId, data, onMutate, onlyApprovals: true }, 'gov-approvals'),
       jsx(MissionPhaseHud, { t, data }, 'mission-hud'),
       needsYou
@@ -979,6 +1120,9 @@ const Overview = memo(function Overview({
                                             },
                                             'rrow'
                                           )
+                                        : null,
+                                      escErrMap[esc.seq]
+                                        ? jsx('div', { className: 'hsw-inline-err hsw-mono', role: 'alert', children: escErrMap[esc.seq] }, 'eerr')
                                         : null
                                     ]
                                   },
@@ -1184,8 +1328,14 @@ const Overview = memo(function Overview({
                       {
                         className: 'hsw-accordion-body',
                         children: [
+                          taskErr
+                            ? jsx('div', { className: 'hsw-inline-err hsw-mono', role: 'alert', children: taskErr }, 'terr')
+                            : null,
                           ...steps.map(s => {
                             const sub = s.sub_progress || null
+                            const sid = String(s.id ?? s.step_id ?? '')
+                            const isPendingStep = String(s.status || '').toLowerCase() === 'pending' && !isClosed && !scopeCancelled
+                            const isConfirmingSkip = skipConfirmId === sid
                             return jsxs(
                               'div',
                               {
@@ -1198,6 +1348,22 @@ const Overview = memo(function Overview({
                                   s.attempt > 1 ? jsx('span', { className: 'hsw-mono hsw-muted', children: `×${s.attempt}` }, 'att') : null,
                                   sub && sub.frozen ? jsx('span', { className: 'hsw-freeze-badge', children: t('steps.freeze') }, 'frz') : null,
                                   jsx('span', { className: 'hsw-spacer' }, 'sp'),
+                                  isPendingStep && ctx && viewer && sid
+                                    ? jsx('button', {
+                                        type: 'button',
+                                        className: cn('hsw-task-skip-btn', isConfirmingSkip && 'is-confirm'),
+                                        'data-step-skip': sid,
+                                        disabled: skipBusyId === sid,
+                                        onClick: () => skipPendingStep(s),
+                                        onKeyDown: ev => {
+                                          if (ev.key === 'Escape' && isConfirmingSkip) {
+                                            ev.stopPropagation()
+                                            setSkipConfirmId('')
+                                          }
+                                        },
+                                        children: isConfirmingSkip ? t('tasks.skipConfirm') : t('tasks.skipAction')
+                                      }, 'skp')
+                                    : null,
                                   jsx('span', { className: 'hsw-task-state', children: stateWord(t, s) }, 'st')
                                 ]
                               },

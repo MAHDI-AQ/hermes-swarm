@@ -55,10 +55,14 @@ def _load_base_room_slices(
     else:
         wd_muted_col = "watchdog_muted" if "watchdog_muted" in scope_cols else "0 AS watchdog_muted"
         dom_prof_col = "domain_profile" if "domain_profile" in scope_cols else "'auto' AS domain_profile"
+        budget_col = "budget_json" if "budget_json" in scope_cols else "'' AS budget_json"
+        wd_state_col = "watchdog_state_json" if "watchdog_state_json" in scope_cols else "'' AS watchdog_state_json"
+        oracle_col = "oracle_manifest_json" if "oracle_manifest_json" in scope_cols else "'' AS oracle_manifest_json"
         scope_sql_rows = conn.execute(
             f"SELECT scope_id, root_swarm_id, parent_scope_id, parent_step_id, scope_path, "
             f"depth, owner_session, tier, vision_anchor_json, plan_json, loop_spec_json, "
-            f"max_members, state, created_ts, closed_ts, closed_by, summary, {wd_muted_col}, {dom_prof_col} "
+            f"max_members, state, created_ts, closed_ts, closed_by, summary, "
+            f"{wd_muted_col}, {dom_prof_col}, {budget_col}, {wd_state_col}, {oracle_col} "
             f"FROM scopes WHERE root_swarm_id=? ORDER BY depth ASC, created_ts ASC, scope_id ASC",
             (root_swarm_id,),
         ).fetchall()
@@ -199,7 +203,11 @@ def _load_base_room_slices(
         and str(rr.get("state") or "").lower() in ("active", "spawning", "waiting")
         for rr in all_roster_rows
     )
-    sidecar_data = _read_cross_process_sidecar(db_key, cur_pid) if has_foreign_active_pid else None
+    sidecar_data = (
+        _read_cross_process_sidecar(db_key, cur_pid, root_swarm_id=root_swarm_id)
+        if has_foreign_active_pid
+        else None
+    )
     extra_live_tele: list[dict[str, Any]] = []
     if isinstance(sidecar_data, dict):
         live_rev = max(live_rev, int(sidecar_data.get("live_rev") or 0))
@@ -514,6 +522,7 @@ def _load_base_room_slices(
         "suspended_ts": active_ls.get("suspended_ts"),
         "suspend_reason": str(active_ls.get("suspend_reason") or ""),
         "suspended_by": str(active_ls.get("suspended_by") or ""),
+        "primary_unlocked": bool(active_ls.get("primary_unlocked")),
         "user_stopped": bool(active_ls.get("user_stopped")),
         "scope_cancelled": scope_cancelled,
         "vision_anchor": active_row["vision_anchor"],
@@ -547,10 +556,11 @@ def _load_base_room_slices(
     model_query_sessions = {str(rr["child_session"]) for rr in roster_rows if rr["child_session"]} | {
         str(rr["tip_session_id"]) for rr in roster_rows if rr["tip_session_id"]
     }
+    _term_sc = frozenset({"closed", "closing", "cancelled", "canceled"})
     any_scope_closed = bool(
-        active_row.get("state") == "closed"
+        str(active_row.get("state") or "").lower() in _term_sc
         or active_row.get("closed_ts") is not None
-        or root_scope.get("state") == "closed"
+        or str(root_scope.get("state") or "").lower() in _term_sc
         or root_scope.get("closed_ts") is not None
     )
     any_roster_active = any(str(rr["state"] or "").lower() in ("active", "spawning") for rr in roster_rows)

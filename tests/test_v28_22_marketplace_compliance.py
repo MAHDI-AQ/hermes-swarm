@@ -95,9 +95,8 @@ def test_manifest_v2_declares_registered_middleware():
     assert manifest["kind"] == "standalone"
     assert manifest["license"] == "MIT"
     assert manifest["requires_hermes"].strip()
-    # Wave 28.18B registers ``tool_request`` through ``ctx.register_middleware``; validate's
-    # "declared middleware" check fails admission until the manifest declares it.
-    assert manifest["provides_middleware"] == ["tool_request"]
+    # [HSW-01] Ignored provides_middleware was removed from plugin.yaml in v0.32.0.
+    assert "provides_middleware" not in manifest
     assert manifest["requires_env"] == []
     # Manifest v2 stays complete: every unified Marketplace key is present,
     # and obsolete/unknown fields (provides_commands, provides_skills, requires_plugins) are dropped.
@@ -196,8 +195,8 @@ def test_registration_is_network_free_and_matches_declared_capabilities(clean_ho
     manifest = _manifest()
     assert {t["name"] for t in ctx.tools} == set(manifest["provides_tools"])
     assert set(ctx.hooks) == set(manifest["provides_hooks"])
-    assert set(ctx.middlewares) == set(manifest["provides_middleware"]) == {"tool_request"}
-    assert set(manifest["provides_middleware"]) == {"tool_request"}
+    assert "provides_middleware" not in manifest
+    assert set(ctx.middlewares) == {"tool_request"}
     assert "hermes-swarm:swarm" in ctx.skills and "hermes-swarm:swarm-cooperation" in ctx.skills
 
 
@@ -223,7 +222,7 @@ def test_pyproject_is_zero_dependency_and_python311_floor():
 # removing one requires updating the baseline (so the list never silently rots).
 PRIVATE_BASELINE = sorted(
     [
-        "_hooks/lifecycle.py:944 tools.calls.suppress_post_tool_call_hook",
+        "_hooks/lifecycle.py:949 tools.calls.suppress_post_tool_call_hook",
         "_hooks/opt_in.py:255 agent.title_generator",
         "_hooks/telemetry_store.py:280 agent.usage_pricing.CanonicalUsage",
         "_hooks/telemetry_store.py:280 agent.usage_pricing.estimate_usage_cost",
@@ -455,7 +454,7 @@ def test_catalog_draft_is_admission_shaped_and_mirrors_manifest():
     assert set(caps) == {"provides_tools", "provides_hooks", "provides_middleware", "requires_env"}
     assert caps["provides_tools"] == manifest["provides_tools"]
     assert caps["provides_hooks"] == manifest["provides_hooks"]
-    assert caps["provides_middleware"] == manifest["provides_middleware"] == ["tool_request"]
+    assert caps.get("provides_middleware") == manifest.get("provides_middleware")
     assert caps["requires_env"] == manifest["requires_env"] == []
 
     text = CATALOG_DRAFT.read_text(encoding="utf-8")

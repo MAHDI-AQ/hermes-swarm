@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import collections
+import contextlib
 import importlib
 import inspect
+import json
 import os
 import sys
+import tempfile
 import time
 from collections.abc import Mapping
 from pathlib import Path
@@ -393,7 +396,11 @@ def _apply_config(ctx: Any) -> None:
         pass
     yaml_cfg = _read_yaml_plugin_overrides()
 
+    runtime_overrides = _read_runtime_config_overrides()
+
     def _cfg_get(key: str, default: Any = None) -> Any:
+        if key in runtime_overrides and runtime_overrides[key] is not None:
+            return runtime_overrides[key]
         sentinel = object()
         val = sentinel
         try:
@@ -478,8 +485,25 @@ def _apply_config(ctx: Any) -> None:
     eff_t3 = raw_t3 if raw_t3 in _TIER3_OVERNIGHT_POLICIES else "queue"
     raw_iv = str(_cfg_get("interaction_mode", "pyramid") or "pyramid").strip().lower()
     eff_iv = raw_iv if raw_iv in _INTERACTION_MODES else "pyramid"
-    raw_ps = str(_cfg_get("proactive_suggestions", "smart") or "smart").strip().lower()
-    eff_ps = raw_ps if raw_ps in _PROACTIVE_SUGGESTION_MODES else "smart"
+    raw_ps = str(_cfg_get("proactive_suggestions", "off") or "off").strip().lower()
+    eff_ps = raw_ps if raw_ps in _PROACTIVE_SUGGESTION_MODES else "off"
+    eff_scope_tok = _path_utils.clamp_nonneg_int(_cfg_get("max_scope_tokens_default", 0), 0, allow_zero_unlimited=True, max_val=None)
+    eff_scope_uncached = _path_utils.clamp_nonneg_int(_cfg_get("scope_max_uncached_tokens_default", 0), 0, allow_zero_unlimited=True, max_val=None)
+    eff_child_resp_tok = _path_utils.clamp_nonneg_int(_cfg_get("child_response_max_tokens", 8192), 8192, allow_zero_unlimited=True, max_val=None)
+    eff_launch_tps = _path_utils.clamp_nonneg_int(_cfg_get("launch_tokens_per_seat", 0), 0, allow_zero_unlimited=True, max_val=None)
+    eff_launch_min = _path_utils.clamp_nonneg_int(_cfg_get("launch_min_token_envelope", 0), 0, allow_zero_unlimited=True, max_val=None)
+    eff_launch_seat_ceil = _path_utils.clamp_nonneg_int(_cfg_get("launch_seat_ceiling", 0), 0, allow_zero_unlimited=True, max_val=None)
+    raw_freeze_act = str(_cfg_get("budget_freeze_action", "pause_workers") or "pause_workers").strip().lower()
+    eff_freeze_act = raw_freeze_act if raw_freeze_act in ("warn", "pause_workers", "pause_all") else "pause_workers"
+    eff_confirm_usd = _path_utils.clamp_nonneg_float(_cfg_get("confirm_above_usd", 0.0), 0.0, allow_zero_unlimited=True, max_val=None)
+    eff_max_commit_bytes = _path_utils.clamp_nonneg_int(_cfg_get("max_single_file_commit_bytes", 0), 0, allow_zero_unlimited=True, max_val=None)
+    eff_nb_strip_bytes = _path_utils.clamp_nonneg_int(_cfg_get("notebook_output_strip_bytes", 0), 0, allow_zero_unlimited=True, max_val=None)
+    eff_preflight_ms = _path_utils.clamp_nonneg_int(_cfg_get("preflight_cap_ms", 2000), 2000, allow_zero_unlimited=True, max_val=None)
+    eff_auto_oracle_cap = _path_utils.clamp_nonneg_int(_cfg_get("auto_oracle_run_cap", 12), 12, allow_zero_unlimited=True, max_val=None)
+    eff_ver_green_cap = _path_utils.clamp_nonneg_int(_cfg_get("verifier_green_max_tool_calls", 3), 3, allow_zero_unlimited=True, max_val=None)
+    eff_ver_red_cap = _path_utils.clamp_nonneg_int(_cfg_get("verifier_red_max_tool_calls", 6), 6, allow_zero_unlimited=True, max_val=None)
+    eff_maker_soft_cap = _path_utils.clamp_nonneg_int(_cfg_get("maker_soft_tool_call_reminder", 25), 25, allow_zero_unlimited=True, max_val=None)
+    eff_maker_hard_cap = _path_utils.clamp_nonneg_int(_cfg_get("maker_hard_max_tool_calls", 45), 45, allow_zero_unlimited=True, max_val=None)
     # ``auto`` is a real, advertised choice: keep the literal token instead of coercing it
     # to ``PAUTO``/``P5`` so the launch path and ``/swarm status`` see elastic sizing.
     eff_profile = _profile_config_token(_cfg_get("profile", "P5"))
@@ -525,6 +549,22 @@ def _apply_config(ctx: Any) -> None:
                 "default_members_density": eff_density,
                 "collapse_completed_threshold": eff_collapse,
                 "max_cost_usd_default": eff_cost_cap,
+                "max_scope_tokens_default": eff_scope_tok,
+                "scope_max_uncached_tokens_default": eff_scope_uncached,
+                "child_response_max_tokens": eff_child_resp_tok,
+                "launch_tokens_per_seat": eff_launch_tps,
+                "launch_min_token_envelope": eff_launch_min,
+                "launch_seat_ceiling": eff_launch_seat_ceil,
+                "budget_freeze_action": eff_freeze_act,
+                "confirm_above_usd": eff_confirm_usd,
+                "max_single_file_commit_bytes": eff_max_commit_bytes,
+                "notebook_output_strip_bytes": eff_nb_strip_bytes,
+                "preflight_cap_ms": eff_preflight_ms,
+                "auto_oracle_run_cap": eff_auto_oracle_cap,
+                "verifier_green_max_tool_calls": eff_ver_green_cap,
+                "verifier_red_max_tool_calls": eff_ver_red_cap,
+                "maker_soft_tool_call_reminder": eff_maker_soft_cap,
+                "maker_hard_max_tool_calls": eff_maker_hard_cap,
                 "default_epoch_cap": eff_epoch_cap,
                 "auto_model_routing": eff_auto_route,
                 "delegation_provider_opt_in": eff_delegation_provider_opt_in,
@@ -566,6 +606,14 @@ def _apply_config(ctx: Any) -> None:
                 lim_kw["tree_cap"] = eff_tree_cap
                 lim_kw["member_cap"] = eff_member_cap
             bus_m.set_limits(**lim_kw)
+    except Exception as exc:
+        logger.debug("hermes-swarm config set_limits partial: %s", exc)
+    try:
+        if hasattr(bus_m, "set_member_cap"):
+            bus_m.set_member_cap(eff_member_cap)
+    except Exception as exc:
+        logger.debug("hermes-swarm config set_member_cap partial: %s", exc)
+    try:
         if hasattr(bus_m, "set_claim_enforcement"):
             if _rt.claims_enforce_override:
                 bus_m.set_claim_enforcement(_rt.claims_enforce_override)
@@ -576,8 +624,6 @@ def _apply_config(ctx: Any) -> None:
                     pass
         if hasattr(bus_m, "set_retention_days"):
             bus_m.set_retention_days(eff_retention)
-        if hasattr(bus_m, "set_member_cap"):
-            bus_m.set_member_cap(eff_member_cap)
         if hasattr(_policies, "set_record_globs"):
             _policies.set_record_globs(eff_record_globs)
         ld = _loop_driver()
@@ -587,3 +633,207 @@ def _apply_config(ctx: Any) -> None:
                 set_wake_fn(max_wakes_per_member=eff_wakes, max_pair_bounces=eff_bounces)
     except Exception as exc:
         logger.debug("hermes-swarm config apply partial: %s", exc)
+
+
+# ── Iteration 7: Runtime Config Overrides (EL-13 plugin-data/ JSON store) ─────
+_PLUGIN_YAML_PATH = Path(__file__).resolve().parent.parent / "plugin.yaml"
+_PLUGIN_SCHEMA_CACHE: dict[str, Any] = {"mtime_ns": -1, "schema": {}}
+
+
+def _runtime_overrides_path() -> Path:
+    return _hermes_home_dir() / "plugin-data" / "hermes-swarm" / "state" / "runtime_config_overrides.json"
+
+
+def _load_plugin_config_schema() -> dict[str, dict[str, Any]]:
+    try:
+        st = _PLUGIN_YAML_PATH.stat()
+        mtime_ns = int(st.st_mtime_ns)
+    except OSError:
+        return {}
+    with _CONFIG_LOCK:
+        if _PLUGIN_SCHEMA_CACHE["mtime_ns"] == mtime_ns and _PLUGIN_SCHEMA_CACHE["schema"]:
+            return dict(_PLUGIN_SCHEMA_CACHE["schema"])
+    safe_load = _yaml_safe_load()
+    if not callable(safe_load):
+        return {}
+    try:
+        raw = safe_load(_PLUGIN_YAML_PATH.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return {}
+    schema_raw = raw.get("config_schema") if isinstance(raw, Mapping) else {}
+    schema: dict[str, dict[str, Any]] = {}
+    if isinstance(schema_raw, Mapping):
+        for k, v in schema_raw.items():
+            if isinstance(k, str) and isinstance(v, Mapping):
+                schema[k] = dict(v)
+    with _CONFIG_LOCK:
+        _PLUGIN_SCHEMA_CACHE["mtime_ns"] = mtime_ns
+        _PLUGIN_SCHEMA_CACHE["schema"] = schema
+    return dict(schema)
+
+
+def _read_runtime_config_overrides() -> dict[str, Any]:
+    path = _runtime_overrides_path()
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        return dict(raw) if isinstance(raw, Mapping) else {}
+    except Exception:
+        return {}
+
+
+def _write_runtime_config_overrides(data: Mapping[str, Any]) -> Path:
+    path = _runtime_overrides_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".rcfg-", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(dict(data), fh, indent=2, sort_keys=True, ensure_ascii=False)
+            fh.write("\n")
+            fh.flush()
+            with contextlib.suppress(OSError):
+                os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+    return path
+
+
+def _coerce_schema_value(key: str, spec: Mapping[str, Any], value: Any) -> tuple[bool, Any, str]:
+    typ = str(spec.get("type") or "").strip().lower()
+    choices = spec.get("choices")
+    coerced: Any = value
+    if typ == "boolean":
+        if isinstance(value, bool):
+            coerced = value
+        elif isinstance(value, str) and value.strip().lower() in ("true", "1", "yes", "on"):
+            coerced = True
+        elif isinstance(value, str) and value.strip().lower() in ("false", "0", "no", "off"):
+            coerced = False
+        else:
+            return False, None, f"{key} expects a boolean"
+    elif typ == "integer":
+        if isinstance(value, bool):
+            return False, None, f"{key} expects an integer"
+        try:
+            coerced = int(value)
+        except (TypeError, ValueError):
+            return False, None, f"{key} expects an integer"
+    elif typ == "number":
+        if isinstance(value, bool):
+            return False, None, f"{key} expects a number"
+        try:
+            coerced = float(value)
+        except (TypeError, ValueError):
+            return False, None, f"{key} expects a number"
+    elif typ == "string":
+        coerced = str(value if value is not None else "").strip()
+    elif typ == "object":
+        if not isinstance(value, Mapping):
+            return False, None, f"{key} expects an object/dict"
+        coerced = dict(value)
+    if typ in ("integer", "number"):
+        if "min" in spec and spec.get("min") is not None and coerced < spec["min"]:
+            return False, None, f"{key} must be >= {spec['min']}"
+        if "max" in spec and spec.get("max") is not None and coerced > spec["max"]:
+            return False, None, f"{key} must be <= {spec['max']}"
+    if isinstance(choices, (list, tuple)) and choices:
+        norm_choices = {str(c) for c in choices}
+        if str(coerced) not in norm_choices:
+            return False, None, f"{key} must be one of {sorted(norm_choices)}"
+    return True, coerced, ""
+
+
+def _reapply_current_config() -> None:
+    ctx = get_plugin_ctx()
+    if ctx is not None:
+        _apply_config(ctx)
+        return
+
+    class _NullCtx:
+        @staticmethod
+        def get_config(_key: str, default: Any = None) -> Any:
+            return default
+
+    _apply_config(_NullCtx())
+
+
+def get_runtime_config_snapshot() -> dict[str, Any]:
+    """Return ``{values, sources, schema, override_path}`` for Primary/HTTP/CLI config controls."""
+    schema = _load_plugin_config_schema()
+    overrides = _read_runtime_config_overrides()
+    yaml_cfg = _read_yaml_plugin_overrides()
+    ctx = get_plugin_ctx()
+    with _CONFIG_LOCK:
+        values = dict(_RUNTIME_CONFIG)
+    sources: dict[str, str] = {}
+    for k in sorted(set(schema) | set(values)):
+        if k in overrides and overrides[k] is not None:
+            sources[k] = "override"
+        else:
+            ctx_val = None
+            if ctx is not None:
+                with contextlib.suppress(Exception):
+                    ctx_val = ctx.get_config(k, None)
+            if ctx_val is not None:
+                sources[k] = "config"
+            elif k in yaml_cfg and yaml_cfg[k] is not None:
+                sources[k] = "yaml"
+            else:
+                sources[k] = "default"
+        if k not in values and k in schema:
+            values[k] = schema[k].get("default")
+    return {
+        "ok": True,
+        "values": values,
+        "sources": sources,
+        "schema": schema,
+        "override_path": str(_runtime_overrides_path()),
+    }
+
+
+def set_runtime_config_override(key: str, value: Any) -> dict[str, Any]:
+    """Validate against ``plugin.yaml``, atomically persist under ``plugin-data/``, and apply live."""
+    k = str(key or "").strip()
+    schema = _load_plugin_config_schema()
+    if not k or k not in schema:
+        return {
+            "ok": False,
+            "error": f"unknown config key {k!r}",
+            "allowed_keys": sorted(schema.keys()),
+        }
+    ok, coerced, err = _coerce_schema_value(k, schema[k], value)
+    if not ok:
+        return {"ok": False, "error": err, "key": k}
+    overrides = _read_runtime_config_overrides()
+    overrides[k] = coerced
+    path = _write_runtime_config_overrides(overrides)
+    _reapply_current_config()
+    return {
+        "ok": True,
+        "key": k,
+        "value": coerced,
+        "source": "override",
+        "override_path": str(path),
+        "values": dict(_RUNTIME_CONFIG),
+    }
+
+
+def reset_runtime_config_override(key: str | None = None) -> dict[str, Any]:
+    """Remove one (or all) runtime config overrides and re-apply defaults live."""
+    overrides = _read_runtime_config_overrides()
+    if key is None or str(key).strip() == "":
+        overrides = {}
+    else:
+        overrides.pop(str(key).strip(), None)
+    path = _write_runtime_config_overrides(overrides)
+    _reapply_current_config()
+    return {
+        "ok": True,
+        "reset": str(key).strip() if key else "all",
+        "override_path": str(path),
+        "values": dict(_RUNTIME_CONFIG),
+    }

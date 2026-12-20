@@ -275,7 +275,8 @@ def test_w12_coalesced_budget_flusher_pooled_conn_and_freeze_100(wave1_env, monk
             tool_call_id="after_freeze",
         )
         assert isinstance(blocked, dict) and blocked.get("action") == "block"
-        assert "100%" in str(blocked.get("message") or "")
+        blocked_msg = str(blocked.get("message") or "")
+        assert "Primary tools remain unlocked" in blocked_msg and "unfreeze" in blocked_msg, blocked_msg
         # Escalation via hive_post stays unblocked so agent can report freeze
         esc_ok = ctx.hooks["pre_tool_call"](
             tool_name="hive_post",
@@ -334,22 +335,22 @@ def test_w12_durable_aimd_bounces_and_pending_wake_survive_restart(wave1_env, mo
     bus.roster_upsert(conn, sc_id, w_a, role_name="coder_a", role_profile="coder", parent_session=owner, state="waiting")
     bus.roster_upsert(conn, sc_id, w_b, role_name="coder_b", role_profile="coder", parent_session=owner, state="waiting")
 
-    # 1. AIMD 429 cooldown persists to runtime_kv and hydrates cleanly after simulated restart
+    # 1. [R-A8] AIMD 429 cooldown is ephemeral in-RAM (never persists a stale cross-run global:aimd row)
     with ld._AIMD_LOCK:
         ld._AIMD_STATE.update({"limit": 0, "cooldown_until": 0.0, "consecutive_429": 0, "consecutive_ok": 0})
     st429 = ld.note_rate_limit_backoff(ctx, retry_after_s=15.0, conn=conn)
     assert st429["limit"] > 0 and st429["consecutive_429"] == 1
 
-    # Simulate process restart: wipe RAM AIMD state & hydration cache
+    # Simulate process restart: wipe RAM AIMD state & hydration cache; global:aimd must NOT reload.
     with ld._AIMD_LOCK:
         ld._AIMD_STATE.update({"limit": 0, "cooldown_until": 0.0, "consecutive_429": 0, "consecutive_ok": 0})
     ld._AIMD_HYDRATED_DBS.clear()
     assert ld._aimd_cooldown_remaining_s() == 0.0
 
     reloaded = ld.hydrate_aimd_state(conn)
-    assert reloaded["limit"] == st429["limit"]
-    assert reloaded["consecutive_429"] == 1
-    assert ld._aimd_cooldown_remaining_s() > 5.0
+    assert reloaded["limit"] == 0
+    assert reloaded["consecutive_429"] == 0
+    assert ld._aimd_cooldown_remaining_s() == 0.0
 
     # 2. Pair bounces (>=2) persist per scope and trip breaker after simulated restart
     scope_row = bus.scope_get(conn, sc_id)
@@ -410,7 +411,7 @@ def test_w12_durable_aimd_bounces_and_pending_wake_survive_restart(wave1_env, mo
     assert len(replay_out) == 1
     assert replayed_prompts == [exact_prompt], f"Expected exact prompt replayed, got {replayed_prompts}"
     assert ld._kv_get(conn, sc_id, f"pending_wake:{w_a}") is None, "pending_wake KV entry must be cleared on dispatch"
-    assert ld._aimd_cooldown_remaining_s() > 5.0, "replay_pending_wakes must hydrate persisted AIMD cooldown"
+    assert ld._aimd_cooldown_remaining_s() == 0.0, "R-A8: replay_pending_wakes must not hydrate stale global:aimd cooldown"
 
 
 def test_w12_event_driven_wait_idle_queries_and_fast_signal_wake(wave1_env):

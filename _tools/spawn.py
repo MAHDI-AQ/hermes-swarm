@@ -655,12 +655,15 @@ def _hive_spawn_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "",
                 next="Spawn a coder to make the change and a separate judge lane to verify it.",
             )
         read_only = True
+        downgraded_paths_warning = ""
         if allowed_paths:
-            _t.logger.warning(
-                "judge role %r received write paths=%r; downgrading to read-only review scope",
-                profile.name,
-                allowed_paths,
+            downgraded_paths_warning = (
+                f"judge role {profile.name!r} is read-only; paths={allowed_paths!r} were "
+                "downgraded to read-only review scope (use review_paths= for judges)."
             )
+            _t.logger.warning("%s", downgraded_paths_warning)
+    else:
+        downgraded_paths_warning = ""
     workstream = _t._text(args.get("workstream"), "workstream", limit=128).strip()
     race_group = _t._text(args.get("race_group"), "race_group", limit=128).strip()
     max_attempts_arg = _t._int(args.get("max_attempts"), 0, low=0)
@@ -1537,6 +1540,36 @@ def _hive_spawn_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "",
             slim["orchestration_guidance"] = _t._DYNAMIC_ORCHESTRATION_GUIDANCE
         if adopted_step:
             slim["adopted_step"] = True
+        if downgraded_paths_warning:
+            slim["downgraded_paths_warning"] = downgraded_paths_warning
+        # LCK-05 / ORA-03: auto-supersede untouched auto_placeholder pending steps when a real step launches.
+        if step_id > 0 and not profile.is_coordinator if hasattr(profile, "is_coordinator") else (step_id > 0 and not _t._driver.is_coordinator_role(profile.name)):
+            with contextlib.suppress(Exception):
+                _ph_rows = conn.execute(
+                    "SELECT step_id, work_packet_json FROM steps "
+                    "WHERE scope_id = ? AND step_id != ? AND status = 'pending' "
+                    "AND (child_session IS NULL OR child_session = '')",
+                    (scope_id, int(step_id)),
+                ).fetchall()
+                _sup_ids: list[int] = []
+                for _phr in _ph_rows:
+                    _ph_pkt = _t._driver._json_loads(_phr["work_packet_json"], {})
+                    if not isinstance(_ph_pkt, dict) or not _ph_pkt.get("auto_placeholder"):
+                        continue
+                    _ph_role = str(_ph_pkt.get("role_profile") or "").strip().lower()
+                    if bool(profile.can_judge) == bool(_t._driver.resolve_role_profile(_ph_role).can_judge if _ph_role else False):
+                        _ph_pkt["superseded_by_step_id"] = int(step_id)
+                        _sup_ids.append(int(_phr["step_id"]))
+                        _t._driver._db_write(
+                            conn,
+                            lambda _sid_p=int(_phr["step_id"]), _pj=json.dumps(_ph_pkt, ensure_ascii=False): conn.execute(
+                                "UPDATE steps SET status = 'skipped', work_packet_json = ? "
+                                "WHERE scope_id = ? AND step_id = ? AND status = 'pending'",
+                                (_pj, scope_id, _sid_p),
+                            ),
+                        )
+                if _sup_ids:
+                    slim["superseded_placeholders"] = _sup_ids
         return json.dumps(slim)
     if (
         isinstance(res, dict)

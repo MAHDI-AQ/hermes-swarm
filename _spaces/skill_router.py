@@ -309,7 +309,7 @@ def resolve_max_auto_skills(
         return int(default)
     if num < 0:
         return int(default)
-    return min(MAX_AUTO_SKILLS_CAP, num)
+    return num
 
 
 # ── surgical routing ──────────────────────────────────────────────────────────

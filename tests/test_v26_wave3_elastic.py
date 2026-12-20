@@ -283,9 +283,9 @@ def test_fused_launch_opens_preflights_plans_and_dispatches_in_one_call(env):
     assert _loop_spec(scope_id, PRIMARY)["profile"] == out["profile"]["profile"]
     assert _loop_spec(scope_id, PRIMARY)["ui_surface"] == out["profile"]["ui_surface"]
 
-    # The 200 ms preflight already ran inside open; the launch reports it.
+    # The preflight already ran inside open; the launch reports it.
     assert out["preflight"]["ran"] is True
-    assert out["preflight"]["cap_ms"] == 200
+    assert out["preflight"]["cap_ms"] == 2000
 
     # The initial DAG was planned from the preset: writer lanes + a dependent judge.
     steps = _steps(scope_id)

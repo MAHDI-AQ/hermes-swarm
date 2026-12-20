@@ -1005,7 +1005,11 @@ def _record_and_check_breaker(
     wake_count = int(member.get("wake_count") or 0)
     wake_cap = _max_wakes_per_member_cap(ctx)
     if wake_cap > 0 and wake_count >= wake_cap:
-        return False, f"wake cap reached ({wake_count}/{wake_cap})"
+        return (
+            False,
+            f"wake cap reached ({wake_count}/{wake_cap}); Primary can raise/clear via "
+            f"hive_scope(action='set_limits', scope_id='{scope_id}', max_wakes_per_member=0)",
+        )
     owner = str(scope.get("owner_session") or "")
     if not by_session or by_session in (owner, "coordinator", "lead", "primary", "owner", "ui", "system"):
         if by_session and target_session:
@@ -1039,7 +1043,11 @@ def _record_and_check_breaker(
                 need_persist = True
         if not count_bounce:
             if len(timestamps) > pair_cap:
-                return False, f"peer ping-pong breaker tripped ({len(timestamps)}/{pair_cap} bounces)"
+                return (
+                    False,
+                    f"peer ping-pong breaker tripped ({len(timestamps)}/{pair_cap} bounces); "
+                    f"set max_pair_bounces=0 via hive_scope(action='config', op='set', key='max_pair_bounces', value=0) to disable",
+                )
             return True, ""
         timestamps.append(now)
         _PAIR_BOUNCES[pair_key] = {
@@ -1051,7 +1059,10 @@ def _record_and_check_breaker(
         if len(timestamps) >= 2:
             need_persist = True
         if len(timestamps) > pair_cap:
-            tripped_msg = f"peer ping-pong breaker tripped ({len(timestamps)}/{pair_cap} bounces)"
+            tripped_msg = (
+                f"peer ping-pong breaker tripped ({len(timestamps)}/{pair_cap} bounces); "
+                f"set max_pair_bounces=0 via hive_scope(action='config', op='set', key='max_pair_bounces', value=0) to disable"
+            )
     if need_persist and conn is not None:
         _persist_scope_pair_bounces(conn, scope_id)
     if tripped_msg:
@@ -1242,8 +1253,10 @@ def _submit_persistent_child_turn(
                 global_acq = True
                 _LEAF_CONCURRENCY_SEM.acquire(_effective_leaf_concurrency_cap(ctx))
                 leaf_acq = True
-            # Bound even unblocker lanes so sudden escalations cannot exhaust threads/connections.
-            sem_scope.acquire(4 if is_unblocker else (0 if is_coord_worker else _max_scope_active_workers_cap(ctx)))
+            # Honor 0 = unlimited on scope concurrency cap for unblocker lanes too.
+            _scope_cap = _max_scope_active_workers_cap(ctx)
+            _eff_scope_cap = 0 if (is_coord_worker or _scope_cap == 0) else (max(4, _scope_cap) if is_unblocker else _scope_cap)
+            sem_scope.acquire(_eff_scope_cap)
             scope_acq = True
             if worker_conn is None:
                 worker_conn, worker_close = _connect_for_scope(worker_db)

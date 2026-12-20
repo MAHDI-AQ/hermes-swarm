@@ -58,7 +58,8 @@ _CANONICAL_VERBS = ("status", "history", "stop", "pause", "resume", "undo", "har
 _VERB_ALIASES: dict[str, str] = {
     "status": "status", "show": "status", "state": "status", "brief": "status",
     "history": "history", "past": "history", "archive": "history",
-    "stop": "stop", "end": "stop", "quit": "stop", "close": "stop", "cancel": "stop", "kill": "stop",
+    "stop": "stop", "end": "stop", "quit": "stop", "cancel": "stop", "kill": "stop",
+    "close": "close",
     "pause": "pause", "off": "pause", "disarm": "pause", "suspend": "pause", "hold": "pause", "wait": "pause",
     "resume": "resume", "continue": "resume", "unpause": "resume", "restore": "resume",
     # Wave 3.3 verbs: bare spellings stay canonical; the handlers parse their own flags first.
@@ -1827,6 +1828,9 @@ def _stop_swarm(ctx: Any, session: str, *, verb: str = "stop") -> str:
             if sc_id:
                 with contextlib.suppress(Exception):
                     _rs.set_scope_suspended(sc_id, True)
+                with contextlib.suppress(Exception):
+                    from _hooks import db_conn as _dbc_cmd
+                    _dbc_cmd.clear_scope_budget_freeze_ram(sc_id)
             with contextlib.suppress(Exception):
                 _rs._session_coords_pop(session)
         rich = _render_close_summary(data, fallback="")
@@ -1849,7 +1853,11 @@ def _pause_swarm(ctx: Any, session: str, *, via: str = "pause") -> str:
             if isinstance(data, Mapping) and data.get("ok"):
                 _rs.mark_swarm_opt_out(session)
                 if data.get("scope_id"):
-                    _rs.set_scope_suspended(str(data["scope_id"]), True)
+                    _sc_pause = str(data["scope_id"])
+                    _rs.set_scope_suspended(_sc_pause, True)
+                    with contextlib.suppress(Exception):
+                        from _hooks import db_conn as _dbc_cmd
+                        _dbc_cmd.clear_scope_budget_freeze_ram(_sc_pause)
                 with contextlib.suppress(Exception):
                     _rs._session_coords_pop(session)
             else:
@@ -2649,11 +2657,157 @@ _REVERSIBILITY_RENDERERS = {
 }
 
 
+def _close_swarm(ctx: Any, session: str) -> str:
+    """Close/land the active scope cleanly (distinct from /swarm cancel|stop|kill per EL-03)."""
+    try:
+        data = _dispatch_scope(ctx, {"action": "close"}, session)
+    except Exception as exc:
+        return f"hermes-swarm: could not close the swarm ({exc})."
+    if isinstance(data, Mapping) and data.get("ok"):
+        sc_id = str(data.get("scope_id") or "")
+        if sc_id:
+            with contextlib.suppress(Exception):
+                from _hooks import db_conn as _dbc_cmd
+                _dbc_cmd.clear_scope_budget_freeze_ram(sc_id)
+        if session:
+            with contextlib.suppress(Exception):
+                _rs._session_coords_pop(session)
+        rich = _render_close_summary(data, fallback="")
+        return rich or "Swarm closed cleanly."
+    err = _scope_error(data)
+    return f"hermes-swarm: could not close the swarm ({err or 'unknown error'})."
+
+
+def _parse_control_rest(raw: str) -> tuple[str, str] | None:
+    """Parse Iter-7 CLI control-plane verbs: budget, limits, unfreeze, config, skip."""
+    parts = (raw or "").strip().split(None, 1)
+    if not parts:
+        return None
+    head = parts[0].lower()
+    rest = parts[1].strip() if len(parts) > 1 else ""
+    if head in ("budget", "limits", "unfreeze", "config", "skip"):
+        return head, rest
+    return None
+
+
+def _control_text(ctx: Any, session: str, verb: str, rest: str) -> str:
+    if verb in ("budget", "limits"):
+        if not rest or rest.lower() in ("show", "status"):
+            data = _dispatch_scope(ctx, {"action": "budget"}, session)
+            if isinstance(data, Mapping) and data.get("ok"):
+                bs = data.get("budget_summary") or data
+                if bs.get("unlimited"):
+                    u = bs.get("usage") or {}
+                    return f"Budget: ∞ Unlimited · {u.get('tokens', 0):,} tok ({u.get('uncached_tokens', 0):,} fresh)"
+                return f"Budget ({bs.get('status')}): {json.dumps(bs, ensure_ascii=False)}"
+            return f"hermes-swarm: could not read budget ({_scope_error(data) or 'no active scope'})."
+        if rest.lower() in ("clear", "unlimited", "off", "reset"):
+            data = _dispatch_scope(ctx, {"action": "set_limits", "clear_all": True, "resume": True}, session)
+            if isinstance(data, Mapping) and data.get("ok"):
+                sc_id = str(data.get("scope_id") or "")
+                if sc_id:
+                    with contextlib.suppress(Exception):
+                        from _hooks import db_conn as _dbc_cmd
+                        _dbc_cmd.clear_scope_budget_freeze_ram(sc_id)
+                return "Budget limits cleared (∞ Unlimited) and workers unfrozen."
+            return f"hermes-swarm: could not clear limits ({_scope_error(data) or 'error'})."
+        payload: dict[str, Any] = {"action": "set_limits", "resume": True}
+        for tok in rest.split():
+            if "=" not in tok:
+                continue
+            k, v = tok.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if not k:
+                continue
+            if v.lower() in ("true", "false"):
+                payload[k] = v.lower() == "true"
+            else:
+                try:
+                    payload[k] = float(v) if "." in v else int(v)
+                except ValueError:
+                    payload[k] = v
+        data = _dispatch_scope(ctx, payload, session)
+        if isinstance(data, Mapping) and data.get("ok"):
+            sc_id = str(data.get("scope_id") or "")
+            if sc_id:
+                with contextlib.suppress(Exception):
+                    from _hooks import db_conn as _dbc_cmd
+                    _dbc_cmd.clear_scope_budget_freeze_ram(sc_id)
+            return f"Budget limits updated: {json.dumps(data.get('budget_summary') or {}, ensure_ascii=False)}"
+        return f"hermes-swarm: could not update limits ({_scope_error(data) or 'error'})."
+
+    if verb == "unfreeze":
+        tok_low = rest.lower().strip()
+        payload = {"action": "unfreeze", "resume": True}
+        if tok_low in ("", "unlimited", "clear", "off", "0"):
+            payload["clear_limits"] = True
+        elif tok_low.endswith("x"):
+            try:
+                payload["raise_multiplier"] = float(tok_low[:-1])
+            except ValueError:
+                return "Usage: /swarm unfreeze [2x|unlimited]"
+        else:
+            try:
+                payload["raise_multiplier"] = float(tok_low)
+            except ValueError:
+                return "Usage: /swarm unfreeze [2x|unlimited]"
+        data = _dispatch_scope(ctx, payload, session)
+        if isinstance(data, Mapping) and data.get("ok"):
+            sc_id = str(data.get("scope_id") or "")
+            if sc_id:
+                with contextlib.suppress(Exception):
+                    from _hooks import db_conn as _dbc_cmd
+                    _dbc_cmd.clear_scope_budget_freeze_ram(sc_id)
+            return "Scope unfrozen and workers resumed."
+        return f"hermes-swarm: could not unfreeze ({_scope_error(data) or 'error'})."
+
+    if verb == "config":
+        from _hooks import config as _hcfg
+        toks = rest.split(None, 1)
+        if not toks:
+            snap = _hcfg.get_runtime_config_snapshot()
+            vals = snap.get("values") or {}
+            lines = [f"  {k} = {vals.get(k)!r} ({(snap.get('sources') or {}).get(k, 'default')})" for k in sorted(vals)[:40]]
+            return "Plugin config (0 = unlimited):\n" + "\n".join(lines)
+        key = toks[0].strip()
+        if len(toks) == 1:
+            snap = _hcfg.get_runtime_config_snapshot()
+            if key not in (snap.get("values") or {}) and key not in (snap.get("schema") or {}):
+                return f"Unknown config key: {key}"
+            return f"{key} = {(snap.get('values') or {}).get(key)!r} ({(snap.get('sources') or {}).get(key, 'default')})"
+        val_raw = toks[1].strip()
+        if val_raw.lower() in ("reset", "default"):
+            res = _hcfg.reset_runtime_config_override(key)
+            return f"Reset {key} to default." if res.get("ok") else f"Error: {res.get('error')}"
+        res = _hcfg.set_runtime_config_override(key, val_raw)
+        if res.get("ok"):
+            return f"Set {key} = {res.get('value')!r} (override saved under plugin-data/)."
+        return f"Error: {res.get('error')}"
+
+    if verb == "skip":
+        sid_arg = rest.strip().lstrip("#")
+        if not sid_arg.isdigit():
+            return "Usage: /swarm skip <step_id>"
+        data = _dispatch_scope(
+            ctx,
+            {"action": "step_control", "step_id": int(sid_arg), "op": "skip", "reason": "user /swarm skip"},
+            session,
+        )
+        if isinstance(data, Mapping) and data.get("ok"):
+            return f"Skipped step #{sid_arg}."
+        return f"hermes-swarm: could not skip step #{sid_arg} ({_scope_error(data) or 'error'})."
+
+    return _swarm_usage()
+
+
 def _run_verb(ctx: Any, verb: str, session: str, *, verbose: bool = False, show_ref: bool = False, via: str = "") -> str:
     if verb == "status":
         return _status_text(ctx, session, verbose=verbose, show_ref=show_ref)
     if verb == "history":
         return _history_text(ctx, session, "")
+    if verb == "close":
+        return _close_swarm(ctx, session)
     if verb == "stop":
         return _stop_swarm(ctx, session)
     if verb == "pause":
@@ -5702,6 +5856,9 @@ def _make_swarm_launch_handler(ctx: Any):
         chore = _chore_rest(raw)
         if chore is not None:
             return _chore_text(ctx, session, chore[1])
+        ctrl = _parse_control_rest(raw)
+        if ctrl is not None:
+            return _control_text(ctx, session, ctrl[0], ctrl[1])
         ux = _ux_rest(raw)
         if ux is not None:
             return _run_ux_verb(ctx, ux[0], session, ux[1])

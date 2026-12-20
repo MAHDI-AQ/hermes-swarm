@@ -3964,6 +3964,12 @@ def _is_primary_poll_call(wrapped_calls: list[tuple[str, Any]]) -> bool:
         name = str(wn or "").strip().lower()
         args_d = _rs._args_dict(wa) if isinstance(wa, Mapping) else {}
         act = str(args_d.get("action") or "").strip().lower()
+        # HSW-05: sovereign control actions are never polling calls.
+        if name == "hive_scope" and act in (
+            "budget", "limits", "set_limits", "unfreeze", "config", "plugin_config",
+            "inspect", "step_control", "member_control", "cancel", "suspend", "resume", "close",
+        ):
+            continue
         if name == "hive_scope" and act in ("", "status", "list"):
             return True
         if name in ("hive_inbox", "hive_post"):
@@ -4029,6 +4035,7 @@ def _check_primary_polling_lock(
         coords,
         poll_tool,
         f"Active wait=True baton scope is running; call hive_scope(action='resume', scope_id='{scope_id}', wait=True) immediately instead of polling.",
+        event_type="polling_lock",
     )
 
 
@@ -4090,12 +4097,14 @@ def _on_pre_tool_call_inner(
     **_: Any,
 ) -> dict[str, Any] | None:
     """Repair malformed tool_call envelopes, enforce circuit breaker, budget, Primary guard, write policy, and claims."""
+    prev_tls_args = getattr(_ACTIVE_HOOK_TLS, "args", None)
     try:
         repaired: dict[str, Any] | None = None
         if tool_name == "tool_call" and isinstance(args, Mapping):
             repaired = _maybe_repair_tool_call_envelope(args, session_id=session_id)
         pending_modify = repaired
         eff_args = repaired if repaired is not None else args
+        _ACTIVE_HOOK_TLS.args = eff_args
         tcid = str(tool_call_id or "").strip()
         u_name, u_args = _unwrap_tool_call(tool_name, eff_args)
         if tool_name == "tool_call" and tcid and u_name:
@@ -4121,7 +4130,7 @@ def _on_pre_tool_call_inner(
                 with contextlib.suppress(Exception):
                     conf_msg, _entries = mw_mod.maybe_stage_terminal_calls(session_id, wrapped_calls)
                 if conf_msg:
-                    return _block_pre_tool_call(session_id, coords, eff_tool, conf_msg)
+                    return _block_pre_tool_call(session_id, coords, eff_tool, conf_msg, event_type="outbox_staged", args_obj=eff_args)
         if is_swarm or _rs._is_opted_in_ram(session_id):
             _rs._record_session_key_binding(session_id)
             if is_swarm and session_id:
@@ -4130,14 +4139,64 @@ def _on_pre_tool_call_inner(
                 _rs._clear_non_swarm_seen(session_id)
 
         if is_swarm and session_id and tool_name:
+            # LCK-01 / HSW-02: evaluate terminal/suspended/owner state FIRST so Primary is NEVER
+            # locked out after suspend/cancel/close or under budget_freeze_action='pause_workers'.
+            _scope_inactive = False
+            _is_scope_owner = False
+            if coords:
+                _c_st, _mc_st = _open_gate_conn(session_id)
+                if _c_st is not None:
+                    try:
+                        _sc_st = _rs._scope_get(_c_st, coords[1])
+                        if _sc_st:
+                            _owner_s = str(_sc_st.get("owner_session") or "").strip()
+                            _canon_s = _rs._tip_alias_get(session_id) or session_id
+                            _mem_s = _rs._roster_row(_c_st, coords[1], session_id)
+                            if _owner_s in (session_id, _canon_s) and not _mem_s:
+                                _is_scope_owner = True
+                            _st_val = str(_sc_st.get("state") or "open").strip().lower()
+                            if (
+                                _st_val in ("closed", "closing", "cancelled", "canceled", "retired", "suspended")
+                                or _sc_st.get("closed_ts")
+                                or _rs.is_scope_suspended(_sc_st)
+                            ):
+                                _scope_inactive = True
+                    finally:
+                        _release_gate_conn(_c_st, _mc_st)
+            if _scope_inactive:
+                with contextlib.suppress(Exception):
+                    from . import db_conn as _dbc_pt  # type: ignore[import-not-found]
+                    _dbc_pt.clear_scope_budget_freeze_ram(coords[1])
+                # EL-02 (#530): unlock early ONLY for the scope owner (Primary); workers/judges
+                # skip only the budget freeze and continue through all downstream sandbox/judge guards.
+                if _is_scope_owner:
+                    return _allow_or_modify()
+
             with _rs._SPAN_TIMING_LOCK:
                 _rs._TOOL_START_TS[(session_id, tcid)] = time.monotonic()
                 if len(_rs._TOOL_START_TS) > _rs._TERMINAL_CAP:
                     _rs._TOOL_START_TS.popitem(last=False)
-            if all(wn not in ("hive_post", "hive_escalate", "hive_scope") for wn, _ in wrapped_calls):
+
+            _freeze_action = str(
+                (_rs.get_runtime_config() or {}).get("budget_freeze_action") or "pause_workers"
+            ).strip().lower()
+            _settlement_tools = frozenset({
+                "hive_post", "hive_escalate", "hive_scope", "hive_submit",
+                "hive_inbox", "hive_task", "hive_memory", "hive_artifact",
+            })
+            _skip_budget_block = (
+                _scope_inactive
+                or _freeze_action == "warn"
+                or (_freeze_action == "pause_workers" and _is_scope_owner)
+                or all(wn in _settlement_tools for wn, _ in wrapped_calls)
+            )
+            if not _skip_budget_block:
                 freeze_msg = _check_budget_and_record_span(session_id, coords, hook_point="tool_execution")
                 if freeze_msg:
-                    return _block_pre_tool_call(session_id, coords, eff_tool, freeze_msg)
+                    return _block_pre_tool_call(
+                        session_id, coords, eff_tool, freeze_msg,
+                        event_type="budget_freeze", args_obj=eff_args,
+                    )
             for wn, wa in wrapped_calls:
                 if wn == "browser_exec" or wn.startswith("browser_"):
                     _rs._record_scope_browser_urls(coords[1], eff_args, wa)
@@ -4188,6 +4247,7 @@ def _on_pre_tool_call_inner(
                 _policies.is_manager_role(_role_low)
                 or "coordinator" in _role_low
                 or "orchestrator" in _role_low
+                or locals().get("_is_scope_owner", False)
             )
             # ``repeat_error_threshold=0`` = unlimited/off: no spin intervention at all.
             # @coordinator gets the advisory anti-hero nudge, never a blocking breaker.
@@ -5169,3 +5229,5 @@ def _on_pre_tool_call_inner(
     except Exception as exc:
         _rs._log_hook_warning("hermes-swarm pre_tool_call error (fail-open): %s", exc)
         return None
+    finally:
+        _ACTIVE_HOOK_TLS.args = prev_tls_args

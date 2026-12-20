@@ -105,8 +105,8 @@ SCOPE_DIGEST_MAX_CHARS = 8000
 MIN_WAKE_COOLDOWN_S = 1.0
 MAX_PAIR_BOUNCES = 6
 MAX_WAKES_PER_MEMBER = 80
-MAX_ACTIVE_WORKERS = 16
-MAX_TREE_ACTIVE_WORKERS = 24
+MAX_ACTIVE_WORKERS = 0  # 0 = unlimited (aligned with _max_scope_active_workers_cap)
+MAX_TREE_ACTIVE_WORKERS = 0  # 0 = unlimited (aligned with _max_tree_active_workers_cap)
 
 SubagentLaunchRequest: Any = None
 SubagentLifecycleError: Any = RuntimeError
@@ -628,7 +628,12 @@ def _runtime_cfg_flag(ctx: Any, key: str, default: bool = False) -> bool:
 
 def _max_concurrent_children_cap(ctx: Any = None) -> int:
     raw = _read_config_value(ctx, "max_concurrent_children", default=None)
-    return _path_utils.clamp_nonneg_int(raw, 8, allow_zero_unlimited=True)
+    return _path_utils.clamp_nonneg_int(raw, 16, allow_zero_unlimited=True)
+
+
+def _max_step_attempts_cap(ctx: Any = None) -> int:
+    raw = _read_config_value(ctx, "max_attempts", "max_step_attempts", default=None)
+    return _path_utils.clamp_nonneg_int(raw, 0, allow_zero_unlimited=True)
 
 
 def _max_tree_active_workers_cap(ctx: Any = None) -> int:

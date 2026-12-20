@@ -2912,8 +2912,9 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                 auto_res: dict[str, Any] | None = None
                 auto_fn = getattr(_t._bus, "run_step_evidence", None)
                 _auto_flag = args.get("auto_verify") if args.get("auto_verify") is not None else args.get("auto_oracle")
+                auto_oracle_error = ""
                 if callable(auto_fn) and _auto_flag is not False:
-                    with contextlib.suppress(Exception):
+                    try:
                         auto_res = auto_fn(
                             conn,
                             scope_id,
@@ -2925,6 +2926,18 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                             files_changed=files_changed,
                             root=_t._scope_project_root(conn, scope_id),
                         )
+                    except Exception as _ao_exc:
+                        auto_oracle_error = f"{type(_ao_exc).__name__}: {_ao_exc}"[:240]
+                        _t.logger.warning(
+                            "run_step_evidence failed for %s#%s: %s",
+                            scope_id,
+                            step_id,
+                            auto_oracle_error,
+                        )
+                if auto_oracle_error and not ev_problems:
+                    ev_problems.append(f"auto-oracle crashed: {auto_oracle_error}")
+                elif auto_oracle_error:
+                    ev_problems.append(f"auto-oracle error: {auto_oracle_error}")
                 if isinstance(auto_res, dict) and auto_res.get("ok"):
                     submit_tree_sha = str(auto_res.get("tree_sha") or submit_tree_sha)
                     auto_verified = {
@@ -3244,6 +3257,27 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
             )
 
     _t._driver.signal_board_event()
+    # FX-DUP (Iter 7): clear pending_wake flags on successful terminal submit so finished lanes
+    # never wake again on stale assignment replays.
+    if status_norm in ("done", "passed", "failed", "skipped"):
+        _pw_sessions = {s for s in (str(step.get("child_session") or "").strip(), str(canon_caller or "").strip(), str(session_id or "").strip()) if s}
+        if _pw_sessions:
+            with contextlib.suppress(Exception):
+                for _pws in _pw_sessions:
+                    _t._driver._db_write(
+                        conn,
+                        lambda _s=_pws: conn.execute(
+                            "UPDATE roster SET pending_wake = 0 WHERE scope_id = ? AND child_session = ?",
+                            (scope_id, _s),
+                        ),
+                    )
+                    _kv_del = getattr(_t._bus, "runtime_kv_delete", None)
+                    if callable(_kv_del):
+                        _kv_del(conn, scope_id, f"pending_wake:{_pws}")
+                    else:
+                        _kv_set = getattr(_t._bus, "runtime_kv_set", None)
+                        if callable(_kv_set):
+                            _kv_set(conn, scope_id, f"pending_wake:{_pws}", None)
     # Wave 30.1C: a successful submit in this turn already satisfies the pre_verify turn-end
     # gate; mark the session so the hook does not nag the worker into duplicate submits.
     _tel_succ = _hooks_telemetry()

@@ -288,7 +288,7 @@ def test_pause_resume_clears_suspension_and_cancel_keeps_rows(env):
     cancelled = bus.scope_cancel(conn, "sw-paused", reason="clean cancel from cockpit")
     assert cancelled.get("ok") is not False
     closed = bus.scope_get(conn, "sw-paused")
-    assert closed["state"] == "closed" and closed["closed_by"] == "cancelled"
+    assert closed["state"] == "cancelled" and closed["closed_by"] == "cancelled"
     # The database is kept for inspection: steps and the scope row still answer.
     steps = conn.execute("SELECT COUNT(*) FROM steps WHERE scope_id='sw-paused'").fetchone()[0]
     assert int(steps) == 1
@@ -329,7 +329,7 @@ def test_partial_harvest_commits_verified_lane_then_cancels_with_manifest(env):
     assert not (repo / "bad.txt").exists()
     assert res["cancelled"] is True
     scope = bus.scope_get(conn, "sw-harvest")
-    assert scope["state"] == "closed" and scope["closed_by"] == "cancelled"
+    assert scope["state"] == "cancelled" and scope["closed_by"] == "cancelled"
     # Honest manifest artifact, kept alongside the rows it describes.
     assert res["manifest_artifact_id"] > 0
     row = conn.execute(

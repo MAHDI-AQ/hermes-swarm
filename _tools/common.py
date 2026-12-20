@@ -670,6 +670,24 @@ _ERROR_CODE_RULES: tuple[tuple[str, str, bool], ...] = (
     ("budget", "budget_exceeded", False),
 )
 
+def _clear_scope_budget_freeze_ram(scope_id: str) -> None:
+    """Synchronously clear in-RAM budget freeze flags (suspend/resume/cancel/close/unfreeze/set_limits)."""
+    sid = str(scope_id or "").strip()
+    if not sid:
+        return
+    pkg_name = (__package__ or "").rpartition(".")[0]
+    with contextlib.suppress(Exception):
+        db_conn = importlib.import_module("._hooks.db_conn", package=pkg_name) if pkg_name else importlib.import_module("_hooks.db_conn")
+        fn = getattr(db_conn, "clear_scope_budget_freeze_ram", None)
+        if callable(fn):
+            fn(sid)
+    with contextlib.suppress(Exception):
+        tb = importlib.import_module("._hooks.telemetry_budget", package=pkg_name) if pkg_name else importlib.import_module("_hooks.telemetry_budget")
+        set_fr = getattr(tb, "_set_scope_budget_frozen", None)
+        if callable(set_fr):
+            set_fr(sid, "")
+
+
 def _classify_error(error: str) -> tuple[str, bool]:
     low = str(error or "").lower()
     for needle, code, retryable in _ERROR_CODE_RULES:
@@ -695,7 +713,10 @@ _NEXT_HINTS: dict[str, str] = {
     "internal_error": "Read the error text, fix the invalid argument or state, and retry once.",
     "evidence_required": "Run the acceptance command and pass evidence=['<command> (exit 0)'] to hive_submit.",
     "verification_required": "Have a separate verifier record a PASS, then close the scope.",
-    "budget_exceeded": "Check budget usage with hive_scope(action='status') or finish with the work you already have.",
+    "budget_exceeded": (
+        "Primary tools remain unlocked. Inspect via hive_scope(action='budget'), raise/clear via "
+        "hive_scope(action='unfreeze', clear_limits=true) or hive_scope(action='set_limits', max_tokens=0)."
+    ),
     "depth_limit": "Route the work through your parent @coordinator instead of spawning deeper.",
     "rejected": "Read the error text and resend a corrected call.",
 }
@@ -730,7 +751,7 @@ _FIX_EXAMPLES_BY_CODE: dict[str, dict[str, Any]] = {
     "scope_closed": {"action": "reopen", "reason": "continuing work"},
     "not_found": {"action": "dag"},
     "verification_required": {"action": "status"},
-    "budget_exceeded": {"action": "status"},
+    "budget_exceeded": {"action": "unfreeze", "clear_limits": True, "resume": True},
     "evidence_required": {"outcome": "done", "summary": "verified result", "evidence": ["<verify_cmd> (exit 0)"]},
 }
 
@@ -752,10 +773,10 @@ def _fix_example_for(error: str, code: str, extra: dict[str, Any]) -> str:
     if code_example is not None:
         return json.dumps(code_example, ensure_ascii=False)
     if code == "missing_param":
-        return json.dumps({"action": "status"}, ensure_ascii=False)
+        return ""
     if code == "invalid_param":
-        return json.dumps({"action": "status"}, ensure_ascii=False)
-    return json.dumps({"action": "status"}, ensure_ascii=False)
+        return ""
+    return ""
 
 
 def _fail(error: str, **extra: Any) -> str:

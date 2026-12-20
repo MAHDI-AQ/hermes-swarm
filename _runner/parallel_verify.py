@@ -1310,6 +1310,29 @@ def _resolve_test_cmd(conn: Any, scope_id: str, scope: dict[str, Any], target: d
     return ""
 
 
+def _resolve_verify_timeout(ctx: Any, scope: dict[str, Any] | None, key: str, default: float) -> float:
+    """Resolve optional verifier timeout from ctx/config or scope loop_spec (<=0 falls back to default)."""
+    raw = None
+    if ctx is not None:
+        cfg = getattr(ctx, "config", None)
+        if isinstance(cfg, dict) and key in cfg:
+            raw = cfg.get(key)
+        elif hasattr(ctx, "get_config"):
+            with contextlib.suppress(Exception):
+                raw = ctx.get_config(key, None)
+        elif isinstance(ctx, dict) and key in ctx:
+            raw = ctx.get(key)
+    if raw is None and isinstance(scope, dict):
+        lp = _jload(scope.get("loop_spec_json"), {})
+        if isinstance(lp, dict) and key in lp:
+            raw = lp.get(key)
+    try:
+        val = float(raw) if raw is not None else 0.0
+    except (TypeError, ValueError):
+        return float(default)
+    return val if val > 0.0 else float(default)
+
+
 def precompute_verify_bundle(
     conn: Any,
     scope: Any,
@@ -1318,6 +1341,7 @@ def precompute_verify_bundle(
     *,
     builders: Any = None,
     spec_step: Any = None,
+    ctx: Any = None,
 ) -> PrecomputedVerifyBundle:
     """Deterministically pre-execute builder tests, obligation probe and diff.
 
@@ -1336,13 +1360,16 @@ def precompute_verify_bundle(
                 base_sha = str(pkt.get("base_sha") or "").strip()
 
         # (c) git diff --stat + bounded unified diff + tamper scan + workspace hygiene
-        diff_stat, unified_diff, scan_diff, _head = _collect_diff(candidate_dir, base_sha)
+        git_timeout = _resolve_verify_timeout(ctx, sc, "verifier_git_timeout_s", DEFAULT_GIT_TIMEOUT_S)
+        cmd_timeout = _resolve_verify_timeout(ctx, sc, "verifier_cmd_timeout_s", DEFAULT_CMD_TIMEOUT_S)
+        probe_timeout = _resolve_verify_timeout(ctx, sc, "verifier_probe_timeout_s", DEFAULT_PROBE_TIMEOUT_S)
+        diff_stat, unified_diff, scan_diff, _head = _collect_diff(candidate_dir, base_sha, timeout_s=git_timeout)
         tamper = tuple(dict.fromkeys((*_test_integrity_findings(scan_diff), *_workspace_hygiene_warnings(candidate_dir))))
 
         # (a) builder declared evidence_cmd / unit suite
         test_cmd = _resolve_test_cmd(conn, sid, sc, target, builders)
         if test_cmd:
-            test_rc, test_output = _run_builder_tests(test_cmd, candidate_dir, DEFAULT_CMD_TIMEOUT_S)
+            test_rc, test_output = _run_builder_tests(test_cmd, candidate_dir, cmd_timeout)
             if int(test_rc) == 0:
                 test_output = _summarize_passing_output(test_output, MAX_PASSING_TEST_OUTPUT_CHARS)
         else:
@@ -1351,7 +1378,7 @@ def precompute_verify_bundle(
         # (b) pre-written obligation_probe.py when applicable
         probe_path = _find_probe_path(conn, sc, sid, spec_step, step_rows)
         if probe_path and os.path.isfile(probe_path):
-            probe_rc, probe_output = _run_obligation_probe(probe_path, candidate_dir, DEFAULT_PROBE_TIMEOUT_S)
+            probe_rc, probe_output = _run_obligation_probe(probe_path, candidate_dir, probe_timeout)
             if int(probe_rc) == 0:
                 probe_output = _summarize_passing_output(probe_output, MAX_PASSING_TEST_OUTPUT_CHARS)
             obligation_script = probe_path

@@ -99,7 +99,7 @@ Any convention meant to survive sessions must be written here, not just stated i
 
 ## Engineering Lessons & Meta-RSI Loop
 
-Full catalog, root-cause analyses, and CI gates live in [`docs/ENGINEERING-LESSONS.md`](docs/ENGINEERING-LESSONS.md) (`EL-01`–`EL-20`). Every mistake or audit finding runs through our Recursive Self-Improvement loop: **Observe (exact `file:line`) → Classify (`EL-XX`) → Generalize (systemic rule) → Codify (here if durable) → Gate (automated test/static check) → Re-Audit**.
+Full catalog, root-cause analyses, and CI gates live in [`docs/ENGINEERING-LESSONS.md`](docs/ENGINEERING-LESSONS.md) (`EL-01`–`EL-21`). Every mistake or audit finding runs through our Recursive Self-Improvement loop: **Observe (exact `file:line`) → Classify (`EL-XX`) → Generalize (systemic rule) → Codify (here if durable) → Gate (automated test/static check) → Re-Audit**.
 
 Before modifying or shipping code, enforce these durable rules:
 
@@ -122,6 +122,7 @@ Before modifying or shipping code, enforce these durable rules:
 17. **Encoding, path canonicalization & hostile-OS atomicity (`EL-18`):** Use `encoding="utf-8", errors="replace"` on all `subprocess(..., text=True)`/text I/O and `stdout.reconfigure` in CLI scripts; canonicalize claim/confinement paths (strip `\\?\`, MSYS `/c/...`, NFC, `/`, case); decode `file:` URIs via `url2pathname`; scrub `GIT_DIR`/`GIT_WORK_TREE`; never delete fresh `.git/index.lock`; filter secrets in shadow/unborn git; write blobs/edits atomically (`fsync` + `os.replace`); route all DDL/writes through `_run_immediate` and roll back dirty pooled SQLite conns instead of committing.
 18. **Indirect prompt-injection & untrusted framing (`EL-19`):** Derive `project_root` strictly from DB room state (never caller payloads), confine Stratum-1/artifact reads (resolving symlinks + bounding budget), frame repo docs and peer memory/artifacts as untrusted data, fail closed at shell-lexer depth limits, sanitize YAML/steward keys against newlines, and enforce `allow_scratch_write=False` in every downstream routing helper.
 19. **Mutation-verified test integrity (`EL-20`):** Ensure tests fail when the guarded invariant breaks — never swallow `AssertionError` or use bare `pytest.raises(Exception)`, assert lower *and* upper bounds on paginated UI renders, prefer DOM mounts over `inspect.getsource()`/regex checks, strip comments + scan template literals in CSS gates, keep scenario registries lazy-loaded, and tear down background threads/temp dirs outside `<REPO_ROOT>`.
+20. **`0 = unlimited`, Sovereign Primary & zero `<REPO_ROOT>` debris (`EL-21`):** Never silently override `0 = unlimited` with hidden hardcoded caps, never collide per-response vs. whole-scope token config/env names, never lock Primary out of control/read-only tools on worker budget freezes (keep inactive-scope early unlock strictly owner-only so workers/judges stay enforced), record real `args_sha256` and exclude non-security blocks from `possible_prompt_injection`, never fall back to daemon `os.getcwd()` in preflight, and keep all `tempfile.gettempdir()` artifacts strictly outside `<REPO_ROOT>`.
 
 When a new failure class occurs, append `EL-XX` to `docs/ENGINEERING-LESSONS.md`, add/tighten its durable rule above, and pair it with a failing-first test or static CI gate.
 

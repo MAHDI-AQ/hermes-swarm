@@ -101,6 +101,7 @@ class _Ctx:
             "activation_mode": "dynamic",
             "qa_gate_mode": "strict",
             "confirm_above_usd": 0.01,
+            "launch_tokens_per_seat": 120_000,
             **(config or {}),
         }
         self.tools: list[dict] = []
@@ -333,9 +334,11 @@ def test_swarm_stop_runs_close_time_hooks_and_steward_idle_task(env):
     name, fn = ctx.idle_tasks[-1]
     assert name == "hermes-swarm-stewards"
     report = fn()
-    assert isinstance(report, dict) and report.get("critical_path_wait_ms") == 0
-    assert report.get("woke"), report
-    assert report.get("scope_id") == scope_id
+    items = report if isinstance(report, list) else [report]
+    entry = next((item for item in items if isinstance(item, dict) and item.get("scope_id") == scope_id), {})
+    assert entry and entry.get("critical_path_wait_ms") == 0, report
+    assert entry.get("woke"), entry
+    assert entry.get("scope_id") == scope_id
 
     # EL-03 / B19: cancelled scopes (/swarm stop) do not write a close_hooks completion report.
     report_path = ws / ".swarm" / "close_hooks" / f"{scope_id}.json"

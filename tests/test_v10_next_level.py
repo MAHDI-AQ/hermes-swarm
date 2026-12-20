@@ -508,8 +508,8 @@ def test_v10_relaxed_limits_scale_depths_and_wal_convoy_removal(v10_env, monkeyp
     assert bus.SWARM_MAX_MEMBERS == 0
     assert bus.MEMBER_CAP_CEILING == 0
     assert bus.DEPTH_LIMIT == 0
-    assert loop_driver.MAX_ACTIVE_WORKERS == 16
-    assert loop_driver.MAX_TREE_ACTIVE_WORKERS == 24
+    assert loop_driver.MAX_ACTIVE_WORKERS == 0
+    assert loop_driver.MAX_TREE_ACTIVE_WORKERS == 0
 
     sid = "sw-v10-scale"
     bus.scope_open(conn, root_swarm_id=sid, owner_session="prim_s", tier="C", vision_anchor="Scale", scope_id=sid)

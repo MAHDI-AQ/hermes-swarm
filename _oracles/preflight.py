@@ -27,8 +27,36 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-#: Hard cap for one sweep. Callers may lower it (tests) but should not raise it.
-CAP_S = 0.2
+#: Default hard cap for one sweep (2000 ms; ``0`` = uncapped). Callers/config may override.
+CAP_S = 2.0
+
+
+def _configured_cap_s() -> float:
+    """Resolve ``preflight_cap_ms`` from env or runtime config (``0`` = no cap)."""
+    raw_env = os.environ.get("HERMES_SWARM_PREFLIGHT_CAP_MS")
+    if raw_env is not None and str(raw_env).strip() != "":
+        try:
+            ms = float(raw_env)
+            return max(0.0, ms / 1000.0)
+        except Exception:
+            pass
+    try:
+        from .._hooks import config as _cfg  # type: ignore
+    except Exception:
+        try:
+            from _hooks import config as _cfg  # type: ignore
+        except Exception:
+            _cfg = None  # type: ignore[assignment]
+    if _cfg is not None:
+        snap_fn = getattr(_cfg, "get_runtime_config_snapshot", None)
+        if callable(snap_fn):
+            try:
+                vals = (snap_fn() or {}).get("values") or {}
+                if "preflight_cap_ms" in vals and vals["preflight_cap_ms"] is not None:
+                    return max(0.0, float(vals["preflight_cap_ms"]) / 1000.0)
+            except Exception:
+                pass
+    return CAP_S
 
 #: Manifest older than this is re-probed on next touch.
 TTL_S = 900.0
@@ -231,21 +259,45 @@ def _find_browser(skipped: list[str], due: Callable[[], bool], which: Callable[[
 def run_preflight(
     project_root: str = "",
     *,
-    cap_s: float = CAP_S,
+    cap_s: float | None = None,
     extra_binaries: Iterable[str] = (),
 ) -> dict[str, Any]:
-    """Probe ``project_root`` for runners/binaries under a hard ``cap_s`` deadline.
+    """Probe ``project_root`` for runners/binaries under a configurable ``cap_s`` deadline.
 
-    Returns a JSON-serialisable manifest. Never raises.
+    ``cap_s == 0`` disables the deadline cap. Never falls back to ``os.getcwd()`` when
+    ``project_root`` is empty. Returns a JSON-serialisable manifest. Never raises.
     """
     started = time.monotonic()
     try:
-        cap = max(0.0, float(CAP_S if cap_s is None else cap_s))
+        cap = _configured_cap_s() if cap_s is None else max(0.0, float(cap_s))
     except Exception:
         cap = CAP_S
-    deadline = started + cap
+    uncapped = cap <= 0.0
+    deadline = float("inf") if uncapped else (started + cap)
     root_text = _norm_root(project_root)
-    root = Path(root_text) if root_text else Path(os.getcwd())
+    if not root_text:
+        return {
+            "schema": SCHEMA,
+            "checked_ts": round(time.time(), 3),
+            "elapsed_ms": round((time.monotonic() - started) * 1000.0, 1),
+            "cap_ms": 0 if uncapped else int(round(cap * 1000)),
+            "capped": False,
+            "skipped_probes": [],
+            "project_root": "",
+            "has_git": False,
+            "has_python_project": False,
+            "has_test_suite": False,
+            "node": False,
+            "python": "",
+            "runners": {},
+            "binaries": {},
+            "browser": {},
+            "commands": [],
+            "command_details": [],
+            "notes": ["no_project_root"],
+            "reason": "no_project_root",
+        }
+    root = Path(root_text)
     skipped: list[str] = []
     notes: list[str] = []
     binaries: dict[str, str] = {}
@@ -254,7 +306,7 @@ def run_preflight(
     cache: dict[str, str] = {}
 
     def due() -> bool:
-        return time.monotonic() <= deadline
+        return True if uncapped else (time.monotonic() <= deadline)
 
     def which(name: str) -> str:
         if name not in cache:
@@ -480,7 +532,7 @@ def run_preflight(
         "schema": SCHEMA,
         "checked_ts": round(time.time(), 3),
         "elapsed_ms": elapsed_ms,
-        "cap_ms": int(round(cap * 1000)),
+        "cap_ms": 0 if uncapped else int(round(cap * 1000)),
         "capped": bool(skipped),
         "skipped_probes": skipped,
         "project_root": root_text or str(root),
@@ -520,29 +572,37 @@ def commands(manifest: Any) -> list[str]:
     return out
 
 
-def render_lines(manifest: Any, *, limit: int = 8, heading: str = "Available checks (200 ms preflight)") -> list[str]:
+def render_lines(manifest: Any, *, limit: int = 8, heading: str = "Available checks (preflight)") -> list[str]:
     """Prompt lines listing the exact commands a worker/verifier may run."""
-    cmds = commands(manifest)[: max(0, int(limit))]
+    all_cmds = commands(manifest)
+    cap = max(0, int(limit))
+    cmds = all_cmds[:cap]
     if not cmds:
         return []
-    return [f"{heading}:"] + [f"- {c}" for c in cmds]
+    lines = [f"{heading}:"] + [f"- {c}" for c in cmds]
+    if len(all_cmds) > len(cmds):
+        lines.append(f"- ... (+{len(all_cmds) - len(cmds)} more)")
+    return lines
 
 
 def manifest_fresh(entry: Any, project_root: str = "", *, ttl_s: float = TTL_S, now: float | None = None) -> bool:
-    """True when ``entry`` was probed for the same root and is younger than ``ttl_s``."""
+    """True when ``entry`` was probed for the same non-empty root and is younger than ``ttl_s``."""
     if not isinstance(entry, dict) or not entry.get("schema"):
+        return False
+    want = _norm_root(project_root)
+    if not want:
         return False
     try:
         age = float(now if now is not None else time.time()) - float(entry.get("checked_ts") or 0.0)
     except Exception:
         return False
+    eff_ttl = max(1.0, float(ttl_s))
+    if entry.get("capped") and eff_ttl >= 60.0:
+        eff_ttl = min(eff_ttl, 30.0)
     # ``checked_ts`` is rounded to milliseconds and can sit a fraction of a
     # millisecond in the future; only a real clock jump invalidates freshness.
-    if age < -5.0 or age > max(1.0, float(ttl_s)):
+    if age < -5.0 or age > eff_ttl:
         return False
-    want = _norm_root(project_root)
-    if not want:
-        return True
     got = _norm_root(entry.get("project_root") or "")
     if not got:
         return False

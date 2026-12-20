@@ -249,6 +249,95 @@ function swarmSettingsValuesFromDraft(fields, draft) {
   return { errors, values }
 }
 
+export const SWARM_CONTROL_LIMIT_FALLBACK = [
+  {
+    key: 'max_scope_tokens_default',
+    label: 'Max Scope Tokens',
+    description: 'Default whole-scope total token ceiling (0 = unlimited).',
+    type: 'number',
+    min: 0,
+    default: 0
+  },
+  {
+    key: 'scope_max_uncached_tokens_default',
+    label: 'Max Uncached Tokens',
+    description: 'Default whole-scope fresh/uncached token ceiling (0 = unlimited).',
+    type: 'number',
+    min: 0,
+    default: 0
+  },
+  {
+    key: 'launch_tokens_per_seat',
+    label: 'Launch Tokens Per Seat',
+    description: 'Automatic per-seat launch envelope (0 = unlimited / disabled).',
+    type: 'number',
+    min: 0,
+    default: 0
+  },
+  {
+    key: 'budget_freeze_action',
+    label: 'Budget Freeze Action',
+    description: 'Action when an explicit budget cap is hit (Primary tools stay unlocked under pause_workers/warn).',
+    type: 'enum',
+    choices: ['warn', 'pause_workers', 'pause_all'],
+    default: 'pause_workers'
+  },
+  {
+    key: 'proactive_suggestions',
+    label: 'Proactive Suggestions',
+    description: 'Concierge hints in chat (off by default to prevent noise).',
+    type: 'enum',
+    choices: ['off', 'smart', 'always'],
+    default: 'off'
+  },
+  {
+    key: 'preflight_cap_ms',
+    label: 'Preflight Timeout (ms)',
+    description: 'Wall-clock budget for launch preflight probes (0 = no cap).',
+    type: 'number',
+    min: 0,
+    default: 2000
+  }
+]
+
+async function fetchPluginConfigSnapshot(ctx) {
+  if (!ctx || typeof ctx.rest !== 'function') return { ok: false, error: 'gateway_unavailable' }
+  try {
+    const res = await ctx.rest('/plugin-config')
+    if (!res || res.ok === false) return { ok: false, error: String((res && res.error) || 'plugin_config_unavailable') }
+    return {
+      ok: true,
+      values: res.values && typeof res.values === 'object' ? res.values : {},
+      sources: res.sources && typeof res.sources === 'object' ? res.sources : {}
+    }
+  } catch (err) {
+    return { ok: false, error: String((err && err.message) || err || 'request failed') }
+  }
+}
+
+async function savePluginConfigOverride(ctx, key, value, { reset = false } = {}) {
+  if (ctx && typeof ctx.rest === 'function') {
+    try {
+      const res = await ctx.rest('/plugin-config', {
+        method: 'POST',
+        body: reset ? { op: 'reset', key } : { op: 'set', key, value }
+      })
+      if (res && res.ok !== false) {
+        return {
+          ok: true,
+          values: res.values && typeof res.values === 'object' ? res.values : {},
+          sources: res.sources && typeof res.sources === 'object' ? res.sources : {}
+        }
+      }
+      return { ok: false, error: String((res && res.error) || 'save_failed') }
+    } catch (err) {
+      return { ok: false, error: String((err && err.message) || err || 'request failed') }
+    }
+  }
+  if (!reset) return saveSwarmSettingsValues({ [key]: value })
+  return { ok: false, error: 'gateway_unavailable' }
+}
+
 /** `plugins.manage` is the backend door Desktop's own schema form uses. */
 async function requestSwarmPluginSettings(params) {
   if (!host || typeof host.request !== 'function') return { error: 'gateway_unavailable', ok: false }
@@ -446,6 +535,10 @@ export function SwarmSettingsPage({ ctx }) {
   const [status, setStatus] = useState({ kind: 'idle', text: '' })
   const [reloadTick, setReloadTick] = useState(0)
   const [delegation, setDelegation] = useState(() => ({ ...SWARM_DELEGATION_VIEW_EMPTY(), loaded: false }))
+  const [limitValues, setLimitValues] = useState({})
+  const [limitSources, setLimitSources] = useState({})
+  const [limitDraft, setLimitDraft] = useState({})
+  const [limitStatus, setLimitStatus] = useState({ kind: 'idle', text: '' })
   const activePlacement = typeof useUiPlacement === 'function' ? useUiPlacement() : 'sidecar'
 
   const onSelectPlacement = useCallback(
@@ -453,11 +546,91 @@ export function SwarmSettingsPage({ ctx }) {
       const next = typeof setUiPlacement === 'function'
         ? setUiPlacement(choice, { persist: true, storage: ctx && ctx.storage ? ctx.storage : null })
         : choice
-      // Best-effort gateway sync; local switch already took effect immediately.
-      saveSwarmSettingsValues({ ui_placement: next }).catch(() => {})
+      // Best-effort gateway sync; surface real errors honestly (UIS-05) instead of swallowing.
+      saveSwarmSettingsValues({ ui_placement: next })
+        .then(res => {
+          if (res && res.ok === false) {
+            setStatus({ kind: 'error', text: t('settings.placementSaveFailed', res.error || 'gateway_unavailable') })
+          }
+        })
+        .catch(err => {
+          setStatus({ kind: 'error', text: t('settings.placementSaveFailed', String((err && err.message) || err || 'gateway_unavailable')) })
+        })
     },
-    [ctx]
+    [ctx, t]
   )
+
+  useEffect(() => {
+    let live = true
+    ;(async () => {
+      const res = await fetchPluginConfigSnapshot(ctx)
+      if (!live || !res.ok) return
+      setLimitValues(res.values || {})
+      setLimitSources(res.sources || {})
+    })()
+    return () => {
+      live = false
+    }
+  }, [ctx, reloadTick])
+
+  const controlFields = useMemo(
+    () =>
+      SWARM_CONTROL_LIMIT_FALLBACK.map(base => {
+        const curVal = limitValues[base.key] !== undefined ? limitValues[base.key] : base.default
+        const src = limitSources[base.key] || 'default'
+        return {
+          ...base,
+          value: curVal,
+          source: src,
+          description: `${base.description} (${t('settings.limitsSource', src)})`
+        }
+      }),
+    [limitValues, limitSources, t]
+  )
+  const limitDraftFor = field => (limitDraft[field.key] !== undefined ? limitDraft[field.key] : swarmSettingDraftValue(field))
+  const dirtyLimitKeys = controlFields.filter(f => limitDraft[f.key] !== undefined && limitDraft[f.key] !== swarmSettingDraftValue(f)).map(f => f.key)
+
+  const onSaveLimits = useCallback(async () => {
+    const { values, errors } = swarmSettingsValuesFromDraft(controlFields, limitDraft)
+    if (errors.length) {
+      setLimitStatus({ kind: 'error', text: `${errors[0].label}: ${errors[0].error}` })
+      return
+    }
+    const keys = Object.keys(values)
+    if (!keys.length) {
+      setLimitStatus({ kind: 'idle', text: '' })
+      return
+    }
+    setLimitStatus({ kind: 'saving', text: t('settings.limitsSaving') })
+    let latestValues = { ...limitValues }
+    let latestSources = { ...limitSources }
+    for (const k of keys) {
+      const out = await savePluginConfigOverride(ctx, k, values[k])
+      if (!out.ok) {
+        setLimitStatus({ kind: 'error', text: t('settings.saveFailed', out.error || 'gateway_unavailable') })
+        return
+      }
+      latestValues = { ...latestValues, ...(out.values || {}), [k]: values[k] }
+      latestSources = { ...latestSources, ...(out.sources || {}) }
+    }
+    setLimitValues(latestValues)
+    setLimitSources(latestSources)
+    setLimitDraft({})
+    setLimitStatus({ kind: 'saved', text: t('settings.limitsSaved') })
+  }, [controlFields, ctx, limitDraft, limitSources, limitValues, t])
+
+  const onResetLimits = useCallback(async () => {
+    setLimitStatus({ kind: 'saving', text: t('settings.limitsSaving') })
+    const out = await savePluginConfigOverride(ctx, null, null, { reset: true })
+    if (!out.ok) {
+      setLimitStatus({ kind: 'error', text: t('settings.saveFailed', out.error || 'gateway_unavailable') })
+      return
+    }
+    setLimitValues(out.values || {})
+    setLimitSources(out.sources || {})
+    setLimitDraft({})
+    setLimitStatus({ kind: 'saved', text: t('settings.limitsSaved') })
+  }, [ctx, t])
 
   const groups = useMemo(() => resolveSwarmSettingsFields(fields.length ? fields : null), [fields])
   const allFields = useMemo(() => [...groups.quick, ...groups.advanced], [groups])
@@ -630,6 +803,77 @@ export function SwarmSettingsPage({ ctx }) {
           ]
         },
         'placement'
+      ),
+      jsxs(
+        'section',
+        {
+          className: 'hsw-settings-group',
+          'aria-labelledby': 'hsw-settings-limits',
+          'data-hsw-settings-limits': 'root',
+          children: [
+            jsx('h3', { id: 'hsw-settings-limits', className: 'hsw-section-label', children: t('settings.limitsTitle') }, 'h'),
+            jsx('div', { className: 'hsw-dim hsw-settings-hint', children: t('settings.limitsHint') }, 'hint'),
+            ...controlFields.map(field =>
+              jsx(
+                SwarmSettingRow,
+                {
+                  field,
+                  idPrefix: 'hsw-limit',
+                  onChange: value => setLimitDraft(prev => ({ ...prev, [field.key]: value })),
+                  raw: limitDraftFor(field),
+                  t
+                },
+                field.key
+              )
+            ),
+            jsxs(
+              'div',
+              {
+                className: 'hsw-settings-foot',
+                children: [
+                  limitStatus.text
+                    ? jsx(
+                        'span',
+                        {
+                          className: cn('hsw-settings-status', limitStatus.kind === 'error' && 'is-error', limitStatus.kind === 'saved' && 'is-saved'),
+                          role: limitStatus.kind === 'error' ? 'alert' : 'status',
+                          'data-hsw-limits-status': limitStatus.kind,
+                          children: limitStatus.text
+                        },
+                        'st'
+                      )
+                    : jsx('span', { className: 'hsw-spacer' }, 'sp'),
+                  jsx(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'hsw-settings-btn',
+                      disabled: limitStatus.kind === 'saving',
+                      'data-hsw-limits-reset': '1',
+                      onClick: onResetLimits,
+                      children: t('settings.limitsReset')
+                    },
+                    'rst'
+                  ),
+                  jsx(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'hsw-settings-btn is-primary',
+                      disabled: !dirtyLimitKeys.length || limitStatus.kind === 'saving',
+                      'data-hsw-limits-save': dirtyLimitKeys.length ? 'dirty' : 'clean',
+                      onClick: onSaveLimits,
+                      children: limitStatus.kind === 'saving' ? t('settings.limitsSaving') : t('settings.limitsSave')
+                    },
+                    'sv'
+                  )
+                ]
+              },
+              'lfoot'
+            )
+          ]
+        },
+        'limits'
       ),
       jsxs(
         'section',

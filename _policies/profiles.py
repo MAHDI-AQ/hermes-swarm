@@ -833,14 +833,18 @@ def is_leaf_role(role_profile: str) -> bool:
 # ``max_step_turns`` caps the child's tool/turn loop (``max_iterations``). ``0`` means
 # unlimited, so an operator who wants the old uncapped behaviour sets it explicitly.
 RUNAWAY_LIMIT_DEFAULTS: dict[str, int] = {
-    "max_tokens_default": 8192,
+    "child_response_max_tokens": 8192,
+    "max_tokens_default": 8192,  # deprecated alias for child_response_max_tokens
     "max_step_turns": 60,
 }
 
 #: Environment overrides let an isolated test profile (or a one-off run) tune the ceiling
 #: without editing ``config.yaml``; the config key always wins over the environment.
+#: ``HERMES_SWARM_MAX_RESPONSE_TOKENS`` is the canonical per-response completion limit
+#: (split from whole-scope ``HERMES_SWARM_MAX_SCOPE_TOKENS`` per Iter 7 A-07).
 RUNAWAY_LIMIT_ENV: dict[str, str] = {
-    "max_tokens_default": "HERMES_SWARM_MAX_TOKENS",
+    "child_response_max_tokens": "HERMES_SWARM_MAX_RESPONSE_TOKENS",
+    "max_tokens_default": "HERMES_SWARM_MAX_RESPONSE_TOKENS",
     "max_step_turns": "HERMES_SWARM_MAX_STEP_TURNS",
 }
 

@@ -175,6 +175,154 @@ def _cancel_member_runner(
             _auth.logger.debug("cancel_active_runner(%s) failed for %s: %s", mark_kind, target_session, exc)
 
 
+def _hooks_submodule(subname: str) -> Any:
+    """Resolve ``_hooks.<subname>`` across package, facade, and bare module loads."""
+    suffix = f"._hooks.{subname}"
+    bare = f"_hooks.{subname}"
+    for name, mod in list(sys.modules.items()):
+        if name.endswith(suffix) or name == bare:
+            return mod
+    for cand in (f"hermes_swarm._hooks.{subname}", f"plugin._hooks.{subname}", bare):
+        try:
+            return importlib.import_module(cand)
+        except Exception:
+            continue
+    return None
+
+
+def _clear_scope_budget_freeze_ram(scope_id: str) -> None:
+    """Best-effort clear of in-process budget freeze state (Lane 7B-D2 contract)."""
+    sid = str(scope_id or "").strip()
+    if not sid:
+        return
+    mod = _hooks_submodule("db_conn")
+    fn = getattr(mod, "clear_scope_budget_freeze_ram", None) if mod is not None else None
+    if callable(fn):
+        try:
+            fn(sid)
+            return
+        except Exception:
+            pass
+    # Fallback for older in-memory module shapes
+    tb = _hooks_submodule("telemetry_budget")
+    if tb is not None:
+        buf = getattr(tb, "_SCOPE_USAGE_BUFFER", None)
+        if isinstance(buf, dict) and isinstance(buf.get(sid), dict):
+            buf[sid]["frozen"] = False
+            buf[sid]["freeze_reason"] = ""
+    set_fn = getattr(mod, "_set_scope_budget_frozen", None) if mod is not None else None
+    if callable(set_fn):
+        try:
+            set_fn(sid, "")
+        except Exception:
+            pass
+
+
+def _update_scope_limits_atomic(
+    conn: Any,
+    bus_mod: Any,
+    scope_id: str,
+    patch: dict[str, Any] | None = None,
+    *,
+    clear_all: bool = False,
+    raise_multiplier: float | None = None,
+    unfreeze: bool = True,
+) -> dict[str, Any]:
+    """Call ``bus.budget_update_scope_limits`` (Lane 7B-A contract) with safe atomic fallback."""
+    fn = getattr(bus_mod, "budget_update_scope_limits", None) if bus_mod is not None else None
+    if callable(fn):
+        try:
+            res = fn(
+                conn,
+                scope_id,
+                patch,
+                clear_all=clear_all,
+                raise_multiplier=raise_multiplier,
+                unfreeze=unfreeze,
+            )
+            if isinstance(res, dict):
+                return res
+        except TypeError:
+            pass
+    sc_cols = _auth._table_columns(conn, "scopes")
+    if "budget_json" not in sc_cols:
+        return {"ok": False, "error_code": "unavailable", "error": "budget_json column unavailable"}
+    b_dict: dict[str, Any] = {}
+    started_tx = False
+    try:
+        if not getattr(conn, "in_transaction", False):
+            conn.execute("BEGIN IMMEDIATE")
+            started_tx = True
+        row = conn.execute("SELECT budget_json FROM scopes WHERE scope_id=? LIMIT 1", (scope_id,)).fetchone()
+        if row is None:
+            if started_tx:
+                conn.rollback()
+            return {"ok": False, "error_code": "scope_not_found", "error": f"scope {scope_id!r} not found"}
+        raw = row[0] if not isinstance(row, dict) else row.get("budget_json")
+        parsed = json.loads(raw) if isinstance(raw, str) and raw.strip() else (raw if isinstance(raw, dict) else {})
+        b_dict = dict(parsed) if isinstance(parsed, dict) else {}
+        limits = dict(b_dict.get("limits")) if isinstance(b_dict.get("limits"), dict) else {}
+        if clear_all:
+            for k in ("max_tokens", "max_uncached_tokens", "max_cost_usd", "max_wall_seconds", "max_files_changed", "max_errors", "max_wakes_per_member", "max_step_turns", "max_attempts"):
+                limits[k] = 0.0 if k == "max_cost_usd" else 0
+            b_dict["source"] = "none"
+        else:
+            if raise_multiplier is not None and float(raise_multiplier) > 0:
+                mult = float(raise_multiplier)
+                for k in ("max_tokens", "max_uncached_tokens", "max_cost_usd", "max_wall_seconds", "max_files_changed"):
+                    cur_v = limits.get(k, b_dict.get(k, 0))
+                    try:
+                        fv = float(cur_v or 0)
+                    except (TypeError, ValueError):
+                        fv = 0.0
+                    if fv > 0:
+                        limits[k] = round(fv * mult, 4) if k == "max_cost_usd" else int(round(fv * mult))
+                b_dict["source"] = "explicit"
+            if isinstance(patch, dict):
+                for k, v in patch.items():
+                    if v is None:
+                        continue
+                    if k == "freeze_action":
+                        if str(v).strip().lower() in ("warn", "pause_workers", "pause_all"):
+                            b_dict["freeze_action"] = str(v).strip().lower()
+                        continue
+                    try:
+                        limits[k] = max(0.0, float(v)) if k == "max_cost_usd" else max(0, int(float(v)))
+                    except (TypeError, ValueError):
+                        return {"ok": False, "error_code": "invalid_request", "error": f"invalid numeric limit for {k}"}
+                b_dict["source"] = "explicit"
+        b_dict["limits"] = limits
+        for k in ("max_tokens", "max_uncached_tokens", "max_cost_usd", "max_wall_seconds", "max_files_changed"):
+            if k in limits:
+                b_dict[k] = limits[k]
+        if unfreeze or clear_all or (raise_multiplier is not None):
+            b_dict["status"] = "ok"
+            b_dict["frozen"] = False
+            b_dict["reserve_locked"] = False
+            b_dict["freeze_reason"] = ""
+        b_dict["budget_updated_ts"] = time.time()
+        conn.execute("UPDATE scopes SET budget_json=? WHERE scope_id=?", (json.dumps(b_dict), scope_id))
+        conn.commit()
+    except Exception as exc:
+        if started_tx or getattr(conn, "in_transaction", False):
+            with contextlib.suppress(Exception):
+                conn.rollback()
+        return {"ok": False, "error_code": "internal", "error": f"limit update failed: {_auth._redact_error_text(exc)}"}
+    return {"ok": True, "scope_id": scope_id, "budget": b_dict}
+
+
+def _scope_budget_summary_from_conn(conn: Any, scope_id: str) -> dict[str, Any]:
+    sc_cols = _auth._table_columns(conn, "scopes")
+    sel_cols = ["scope_id"] + [c for c in ("budget_json", "loop_spec_json", "created_ts", "closed_ts", "state") if c in sc_cols]
+    row = conn.execute(f"SELECT {', '.join(sel_cols)} FROM scopes WHERE scope_id=? LIMIT 1", (scope_id,)).fetchone()
+    row_dict = dict(row) if row is not None else {"scope_id": scope_id}
+    try:
+        from _board.steps_overview import _build_budget_summary as _bs_fn
+        return _bs_fn(row_dict)
+    except Exception:
+        return {}
+
+
 def _write_say(payload: dict[str, Any], request: Any = None, response: Any = None) -> dict[str, Any]:
     stored_sess = str(payload.get("stored_session") or "").strip()
     eff_viewer, aliases, err_payload = _auth._resolve_mutation_viewer_or_error(
@@ -254,6 +402,10 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
             "resume_pod",
             "steer_pod",
             "resume_scope",
+            "suspend_scope",
+            "set_limits",
+            "unfreeze",
+            "step_control",
             "undo_scope",
             "undo_external",
             "export_capsule",
@@ -270,15 +422,15 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
             return _auth._error_payload(
                 "invalid_request",
                 "action must be one of: say, wake, retire, reply, pause, resume, nudge, dismiss_watchdog,"
-                " cancel_scope, pause_pod, resume_pod, steer_pod, resume_scope, undo_scope, undo_external,"
-                " export_capsule, land_workstream, request_changes, inline_edit, outbox_list,"
-                " outbox_batch_approve, outbox_batch_reject, outbox_stage",
+                " cancel_scope, pause_pod, resume_pod, steer_pod, resume_scope, suspend_scope, set_limits,"
+                " unfreeze, step_control, undo_scope, undo_external, export_capsule, land_workstream,"
+                " request_changes, inline_edit, outbox_list, outbox_batch_approve, outbox_batch_reject, outbox_stage",
                 response=response,
             )
 
         # Wave 28.8 one-click [Land Workstream Now] partial harvest (returns before body checks).
         if action == "land_workstream":
-            if sc_row is not None and (sc_row["state"] == "closed" or sc_row["closed_ts"] is not None):
+            if sc_row is not None and (sc_row["state"] in ("closed", "closing", "cancelled", "canceled") or sc_row["closed_ts"] is not None):
                 return _auth._error_payload(
                     "scope_closed", "this scope is closed — cannot land workstream", response=response
                 )
@@ -472,6 +624,195 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
             return {"ok": True, "action": "steer_pod", "scope_id": target_scope, "pod_label": pod_label, "msg_id": msg_id}
 
         mod = _tools_scope_lifecycle()
+        if action in ("set_limits", "unfreeze"):
+            clear_all = bool(
+                payload.get("clear_all")
+                or payload.get("clear_limits")
+                or payload.get("unlimited")
+            )
+            raw_mult = payload.get("raise_multiplier")
+            mult_val: float | None = None
+            if raw_mult is not None and raw_mult != "":
+                try:
+                    mult_val = float(raw_mult)
+                    if mult_val <= 0:
+                        return _auth._error_payload("invalid_request", "raise_multiplier must be > 0", response=response)
+                except (TypeError, ValueError):
+                    return _auth._error_payload("invalid_request", "invalid raise_multiplier", response=response)
+            limit_patch: dict[str, Any] = {}
+            for lk in (
+                "max_tokens",
+                "max_uncached_tokens",
+                "max_cost_usd",
+                "max_wall_seconds",
+                "max_files_changed",
+                "max_errors",
+                "max_wakes_per_member",
+                "max_step_turns",
+                "max_attempts",
+                "freeze_action",
+            ):
+                if lk in payload and payload.get(lk) is not None:
+                    limit_patch[lk] = payload.get(lk)
+            upd_res = _update_scope_limits_atomic(
+                conn,
+                bus_mod,
+                target_scope,
+                limit_patch or None,
+                clear_all=clear_all,
+                raise_multiplier=mult_val,
+                unfreeze=bool(payload.get("unfreeze", True)),
+            )
+            if not upd_res.get("ok"):
+                return _auth._error_payload(
+                    str(upd_res.get("error_code") or "invalid_request"),
+                    str(upd_res.get("error") or f"{action} failed"),
+                    response=response,
+                    scope_id=target_scope,
+                )
+            _clear_scope_budget_freeze_ram(target_scope)
+            want_resume = bool(payload.get("resume", action == "unfreeze"))
+            resumed_info: dict[str, Any] | None = None
+            if want_resume and mod is not None and callable(getattr(mod, "resume_paused_scope", None)):
+                try:
+                    r_out = mod.resume_paused_scope(
+                        conn, target_scope, actor_session=say_actor, reason=body or f"{action} from cockpit"
+                    )
+                    if isinstance(r_out, dict):
+                        resumed_info = r_out
+                except Exception as exc:
+                    _auth.logger.debug("resume_paused_scope after %s failed: %s", action, exc)
+            _auth._signal_board_event()
+            _auth._audit(
+                {
+                    "action": action,
+                    "room": root_id,
+                    "scope_id": target_scope,
+                    "viewer": eff_viewer,
+                    "clear_all": clear_all,
+                    "raise_multiplier": mult_val,
+                    "limits": limit_patch,
+                    "resumed": want_resume,
+                }
+            )
+            return {
+                "ok": True,
+                "action": action,
+                "swarm": root_id,
+                "scope_id": target_scope,
+                "budget_summary": _scope_budget_summary_from_conn(conn, target_scope),
+                "resumed": bool((resumed_info or {}).get("ok")) if resumed_info is not None else False,
+            }
+
+        if action == "suspend_scope":
+            _clear_scope_budget_freeze_ram(target_scope)
+            suspend_fn = getattr(mod, "suspend_scope", None) if mod is not None else None
+            if callable(suspend_fn):
+                try:
+                    res_s = suspend_fn(
+                        conn, target_scope, actor_session=say_actor, reason=body or "paused from cockpit"
+                    )
+                except Exception as exc:
+                    return _auth._error_payload(
+                        "internal", f"suspend_scope failed: {_auth._redact_error_text(exc)}", response=response
+                    )
+                if not isinstance(res_s, dict) or not res_s.get("ok"):
+                    return _auth._error_payload(
+                        str((res_s or {}).get("error_code") or "invalid_request"),
+                        str((res_s or {}).get("error") or "suspend_scope failed"),
+                        response=response,
+                        scope_id=target_scope,
+                    )
+            else:
+                ls_row = conn.execute("SELECT loop_spec_json FROM scopes WHERE scope_id=? LIMIT 1", (target_scope,)).fetchone()
+                if ls_row is None:
+                    return _auth._error_payload("scope_not_found", f"scope {target_scope!r} not found", response=response)
+                raw_ls = ls_row[0] if not isinstance(ls_row, dict) else ls_row.get("loop_spec_json")
+                ls_d = json.loads(raw_ls) if isinstance(raw_ls, str) and raw_ls.strip() else {}
+                if not isinstance(ls_d, dict):
+                    ls_d = {}
+                ls_d.update(
+                    {
+                        "suspended": True,
+                        "suspended_ts": time.time(),
+                        "suspend_reason": body or "paused from cockpit",
+                        "suspended_by": say_actor,
+                        "primary_unlocked": True,
+                    }
+                )
+                conn.execute("UPDATE scopes SET loop_spec_json=? WHERE scope_id=?", (json.dumps(ls_d), target_scope))
+                conn.commit()
+                res_s = {"ok": True, "suspended": True, "primary_unlocked": True}
+            _auth._signal_board_event()
+            _auth._audit({"action": "suspend_scope", "room": root_id, "scope_id": target_scope, "viewer": eff_viewer})
+            return {"ok": True, "action": "suspend_scope", "swarm": root_id, "scope_id": target_scope, **res_s}
+
+        if action == "step_control":
+            raw_step_id = payload.get("step_id")
+            try:
+                step_id_i = int(raw_step_id)
+            except (TypeError, ValueError):
+                return _auth._error_payload("invalid_request", "step_id integer is required", response=response)
+            op = str(payload.get("op") or payload.get("step_action") or "").strip().lower()
+            valid_ops = ("skip", "cancel", "reset_attempts", "unblock", "reset", "retry", "pause", "resume")
+            if op not in valid_ops:
+                return _auth._error_payload(
+                    "invalid_request", f"op must be one of: {', '.join(valid_ops)}", response=response
+                )
+            s_row = conn.execute(
+                "SELECT s.step_id, s.scope_id, s.status, s.attempt, s.escalation_json "
+                "FROM steps s JOIN scopes sc ON sc.scope_id = s.scope_id "
+                "WHERE s.step_id=? AND sc.root_swarm_id=? LIMIT 1",
+                (step_id_i, root_id),
+            ).fetchone()
+            if s_row is None:
+                return _auth._error_payload("not_found", f"step {step_id_i} not found in this swarm", response=response)
+            s_scope = str(s_row[1] if not isinstance(s_row, dict) else s_row.get("scope_id"))
+            new_status_map = {
+                "skip": "skipped",
+                "cancel": "cancelled",
+                "unblock": "pending",
+                "reset": "pending",
+                "retry": "pending",
+                "pause": "waiting",
+                "resume": "pending",
+            }
+            now_s = time.time()
+            try:
+                if op in ("skip", "cancel"):
+                    conn.execute(
+                        "UPDATE steps SET status=?, ended_ts=? WHERE step_id=?",
+                        (new_status_map[op], now_s, step_id_i),
+                    )
+                elif op == "reset_attempts":
+                    conn.execute("UPDATE steps SET attempt=1 WHERE step_id=?", (step_id_i,))
+                elif op in ("unblock", "reset", "retry"):
+                    conn.execute(
+                        "UPDATE steps SET status=?, attempt=1, ended_ts=NULL, escalation_json=NULL WHERE step_id=?",
+                        (new_status_map[op], step_id_i),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE steps SET status=?, ended_ts=NULL WHERE step_id=?",
+                        (new_status_map[op], step_id_i),
+                    )
+                conn.commit()
+            except Exception as exc:
+                with contextlib.suppress(Exception):
+                    conn.rollback()
+                return _auth._error_payload("internal", f"step_control failed: {_auth._redact_error_text(exc)}", response=response)
+            _auth._signal_board_event()
+            _auth._audit({"action": "step_control", "op": op, "room": root_id, "scope_id": s_scope, "step_id": step_id_i, "viewer": eff_viewer})
+            return {
+                "ok": True,
+                "action": "step_control",
+                "op": op,
+                "swarm": root_id,
+                "scope_id": s_scope,
+                "step_id": step_id_i,
+                "status": new_status_map.get(op, str(s_row[2] if not isinstance(s_row, dict) else s_row.get("status"))),
+            }
+
         if action in ("resume_scope", "undo_scope", "undo_external", "export_capsule"):
             if mod is None:
                 return _auth._error_payload(
@@ -481,6 +822,24 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
                 )
             try:
                 if action == "resume_scope":
+                    limit_patch_r = {
+                        lk: payload.get(lk)
+                        for lk in ("max_tokens", "max_uncached_tokens", "max_cost_usd", "max_wall_seconds", "max_files_changed")
+                        if lk in payload and payload.get(lk) is not None
+                    }
+                    clear_r = bool(payload.get("clear_all") or payload.get("clear_limits") or payload.get("unlimited"))
+                    mult_r = float(payload["raise_multiplier"]) if payload.get("raise_multiplier") not in (None, "") else None
+                    if clear_r or mult_r is not None or limit_patch_r or payload.get("unfreeze"):
+                        _update_scope_limits_atomic(
+                            conn,
+                            bus_mod,
+                            target_scope,
+                            limit_patch_r or None,
+                            clear_all=clear_r,
+                            raise_multiplier=mult_r,
+                            unfreeze=True,
+                        )
+                    _clear_scope_budget_freeze_ram(target_scope)
                     res = mod.resume_paused_scope(
                         conn, target_scope, actor_session=say_actor, reason=body or "resumed from cockpit"
                     )
@@ -591,6 +950,8 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
                 )
             cancelled_scopes = list(res.get("scope_ids") or [target_scope])
             cancelled_sessions = list(res.get("session_ids") or [])
+            for sid_clr in cancelled_scopes:
+                _clear_scope_budget_freeze_ram(str(sid_clr))
             ld = _auth._loop_driver()
             silence_fn = getattr(ld, "_silence_scope_runtime", None) if ld is not None else None
             if callable(silence_fn):
@@ -633,8 +994,9 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
             return {
                 "ok": True,
                 "action": "cancel_scope",
+                "state": "cancelled",
                 "cancelled": True,
-                "closed": True,
+                "closed_by": "cancelled",
                 "swarm": root_id,
                 "room": root_id,
                 "scope_id": target_scope,
@@ -2476,3 +2838,98 @@ async def artifact_inline_edit(request: Request, response: Response = None) -> d
         )
     finally:
         _auth._close_quietly(conn)
+
+
+async def plugin_config_post(request: Request, response: Response = None) -> dict[str, Any]:
+    """``POST /plugin-config`` — set or reset runtime plugin config overrides (owner-only, CSRF-checked)."""
+    origin_err = _auth._enforce_post_origin(request, response)
+    if origin_err is not None:
+        return origin_err
+    try:
+        body_in = await request.json()
+    except Exception:
+        return _auth._error_payload("invalid_request", "JSON body is required", response=response)
+    if not isinstance(body_in, dict):
+        return _auth._error_payload("invalid_request", "JSON object body is required", response=response)
+    eff_viewer, aliases, err_payload = _auth._resolve_mutation_viewer_or_error(
+        request, str(body_in.get("viewer") or ""), str(body_in.get("stored_session") or ""), response
+    )
+    if err_payload is not None:
+        return err_payload
+    limited = _auth._rate_limited(
+        request,
+        eff_viewer,
+        response,
+        bucket="mutation",
+        limit=_auth.MUTATION_PER_MINUTE,
+        peer_limit=_auth.MUTATION_PEER_PER_MINUTE,
+    )
+    if limited is not None:
+        return limited
+    bus_path, _, _ = _auth._resolve_viewer_db(aliases, swarm_ref=str(body_in.get("swarm") or ""))
+    if bus_path is not None and bus_path.exists():
+        conn = None
+        try:
+            conn = _auth._open_ro(bus_path)
+            board = _auth._board_state()
+            root_id = board.resolve_room(conn, str(body_in.get("swarm") or "").strip(), eff_viewer, viewer_aliases=aliases)
+            if root_id:
+                _, _, root_owner_aliases = _auth._effective_root_owner(conn, board, root_id)
+                if not _auth._viewer_is_authorized_root_owner(conn, root_id, eff_viewer, aliases, root_owner_aliases):
+                    return _auth._refused_payload(
+                        "forbidden",
+                        "only the root room's primary owner_session may modify plugin config",
+                        response=response,
+                    )
+        finally:
+            _auth._close_quietly(conn)
+
+    cfg_mod = _hooks_submodule("config")
+    if cfg_mod is None:
+        return _auth._error_payload("unavailable", "runtime config module is unavailable", response=response)
+    op = str(body_in.get("op") or "set").strip().lower()
+    if op == "reset":
+        reset_fn = getattr(cfg_mod, "reset_runtime_config_override", None)
+        if not callable(reset_fn):
+            return _auth._error_payload("unavailable", "reset_runtime_config_override is unavailable", response=response)
+        key = body_in.get("key")
+        res = reset_fn(str(key).strip() if key else None)
+    elif op == "set":
+        set_fn = getattr(cfg_mod, "set_runtime_config_override", None)
+        if not callable(set_fn):
+            return _auth._error_payload("unavailable", "set_runtime_config_override is unavailable", response=response)
+        updates = body_in.get("updates")
+        if isinstance(updates, dict) and updates:
+            applied: dict[str, Any] = {}
+            for k, v in updates.items():
+                r_one = set_fn(str(k).strip(), v)
+                if isinstance(r_one, dict) and not r_one.get("ok", True):
+                    return _auth._error_payload(
+                        str(r_one.get("error_code") or "invalid_request"),
+                        str(r_one.get("error") or f"invalid config key {k!r}"),
+                        response=response,
+                    )
+                applied[str(k).strip()] = v
+            res = {"ok": True, "applied": applied}
+        else:
+            key = str(body_in.get("key") or "").strip()
+            if not key or "value" not in body_in:
+                return _auth._error_payload("invalid_request", "key and value (or updates dict) are required", response=response)
+            res = set_fn(key, body_in.get("value"))
+    else:
+        return _auth._error_payload("invalid_request", "op must be 'set' or 'reset'", response=response)
+    if not isinstance(res, dict) or not res.get("ok", True):
+        return _auth._error_payload(
+            str((res or {}).get("error_code") or "invalid_request"),
+            str((res or {}).get("error") or "plugin config update failed"),
+            response=response,
+        )
+    snap_fn = getattr(cfg_mod, "get_runtime_config_snapshot", None)
+    snap = snap_fn() if callable(snap_fn) else {}
+    _auth._signal_board_event()
+    _auth._audit({"action": f"plugin_config_{op}", "viewer": eff_viewer, "key": body_in.get("key")})
+    return {
+        "ok": True,
+        "op": op,
+        **(snap if isinstance(snap, dict) else {}),
+    }

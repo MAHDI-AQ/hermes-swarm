@@ -34,8 +34,35 @@ except Exception:  # pragma: no cover - bare-file loading in a loose harness
 MANIFEST_KEY = "toolchain"
 
 #: Same-tree auto-runs are never repeated (see ``run_step_evidence``); this is the
-#: per-attempt ceiling for a worker that keeps fixing and resubmitting.
-AUTO_RUN_CAP = 6
+#: default per-attempt ceiling (``0`` = unlimited via ``oracle_auto_run_cap``).
+AUTO_RUN_CAP = 12
+
+
+def _effective_auto_run_cap() -> int:
+    """Resolve ``oracle_auto_run_cap`` from env or runtime config (``0`` = unlimited)."""
+    raw_env = os.environ.get("HERMES_SWARM_ORACLE_AUTO_RUN_CAP")
+    if raw_env is not None and str(raw_env).strip() != "":
+        try:
+            return max(0, int(raw_env))
+        except Exception:
+            pass
+    try:
+        from .._hooks import config as _cfg  # type: ignore
+    except Exception:
+        try:
+            from _hooks import config as _cfg  # type: ignore
+        except Exception:
+            _cfg = None  # type: ignore[assignment]
+    if _cfg is not None:
+        snap_fn = getattr(_cfg, "get_runtime_config_snapshot", None)
+        if callable(snap_fn):
+            try:
+                vals = (snap_fn() or {}).get("values") or {}
+                if "oracle_auto_run_cap" in vals and vals["oracle_auto_run_cap"] is not None:
+                    return max(0, int(vals["oracle_auto_run_cap"]))
+            except Exception:
+                pass
+    return max(0, int(AUTO_RUN_CAP))
 
 
 def _scope_doc(conn: Any, bus: Any, scope_id: str) -> tuple[dict[str, Any], str]:
@@ -68,7 +95,7 @@ def scope_manifest(conn: Any, bus: Any, scope_id: str, *, project_root: str = ""
     doc, loop_root = _scope_doc(conn, bus, scope_id)
     root = str(project_root or "").strip() or loop_root
     entry = doc.get(MANIFEST_KEY)
-    if _preflight is None:
+    if _preflight is None or not root:
         return doc
     if not force and _preflight.manifest_fresh(entry, root, ttl_s=ttl_s):
         return doc
@@ -430,18 +457,26 @@ def _record(conn: Any, bus: Any, scope_id: str, step_id: int, attempt: int, prod
     body = f"$ {command}\nexit={rc}" + (f"\n{tail}" if tail else "")
     vis_ids = list(visual_artifact_ids or [])
     vis_compact = _compact_visual_meta(result.get("visual"), vis_ids)
+    all_failures = list(result.get("failures") or [])
+    all_checks = list(result.get("checks") or [])
     meta = {
         "command": command,
         "returncode": rc,
         "valid": True,
+        "record_valid": True,
+        "passed": rc == 0,
         "auto_run": True,
         "oracle_type": str(result.get("oracle_type") or ""),
         "oracle_label": str(result.get("oracle_label") or ""),
         "elapsed_ms": result.get("elapsed_ms"),
         "timed_out": bool(result.get("timed_out")),
         "degraded": bool(result.get("degraded")),
-        "failures": list(result.get("failures") or [])[:8],
-        "checks": list(result.get("checks") or [])[:24],
+        "failures": all_failures[:8],
+        "total_failures": len(all_failures),
+        "failures_truncated": len(all_failures) > 8,
+        "checks": all_checks[:24],
+        "total_checks": len(all_checks),
+        "checks_truncated": len(all_checks) > 24,
         "stderr_tail": tail[:2000],
         "stdout_tail": str(result.get("stdout_tail") or "")[:1000],
         "files_fingerprint": str(result.get("files_fingerprint") or ""),
@@ -474,7 +509,8 @@ def _fingerprint_paths(plan: dict[str, Any], work_root: str, files_changed: list
 def run_evidence(conn: Any, bus: Any, scope_id: str, step: dict[str, Any], *,
                  cwd: str = "", producer_session: str = "", attempt: int = 0,
                  tree_sha: str = "", files_changed: list[str] | None = None,
-                 root: str = "", timeout_s: float = 0.0) -> dict[str, Any]:
+                 root: str = "", timeout_s: float = 0.0,
+                 force_recheck: bool = False) -> dict[str, Any]:
     """Run the step's evidence command / built-in oracle inside the submit call.
 
     Success records tree-SHA-bound evidence and returns ``{"ok": True, ...}`` so
@@ -528,10 +564,14 @@ def run_evidence(conn: Any, bus: Any, scope_id: str, step: dict[str, Any], *,
             "artifact_id": prior["artifact_id"], "tree_sha": sha, "attempt": attempt_i,
             "retry_blocked_reason": "the oracle already failed on this exact tree; edit files to change the tree SHA",
         }
-    if _auto_run_count(conn, bus, scope_id, step_id, attempt_i) >= AUTO_RUN_CAP:
+    eff_cap = _effective_auto_run_cap()
+    if eff_cap > 0 and not force_recheck and _auto_run_count(conn, bus, scope_id, step_id, attempt_i) >= eff_cap:
         return {"ok": False, "error_code": "verification_failed", "no_retry": True, "command": "",
                 "returncode": -1, "stderr_tail": "",
-                "retry_blocked_reason": f"auto-run ceiling ({AUTO_RUN_CAP}) reached for this attempt",
+                "retry_blocked_reason": (
+                    f"auto-run ceiling ({eff_cap}) reached for this attempt; "
+                    "pass force_recheck=True or set oracle_auto_run_cap=0 (unlimited)"
+                ),
                 "tree_sha": sha, "attempt": attempt_i}
 
     timeout = float(timeout_s or 0.0) or _runner.timeout_from_env()
@@ -552,7 +592,7 @@ def run_evidence(conn: Any, bus: Any, scope_id: str, step: dict[str, Any], *,
             plan,
             root=work_root,
             manifest=manifest,
-            timeout_s=min(120.0, max(10.0, timeout)),
+            timeout_s=max(10.0, timeout),
             visual_options={"scope_id": scope_id} if scope_id else None,
         )
         result = {**raw, "oracle_type": "builtin", "oracle_label": str(plan.get("label") or ""),
@@ -572,16 +612,23 @@ def run_evidence(conn: Any, bus: Any, scope_id: str, step: dict[str, Any], *,
     except Exception:
         artifact_id = 0
     ok = bool(result.get("ok"))
+    all_failures = list(result.get("failures") or [])
+    all_checks = list(result.get("checks") or [])
     payload = {
         "ok": ok,
+        "passed": ok,
         "oracle_type": result.get("oracle_type"),
         "oracle_label": result.get("oracle_label"),
         "command": result.get("command"),
         "returncode": int(result.get("returncode") or 0),
         "stdout_tail": str(result.get("stdout_tail") or ""),
         "stderr_tail": str(result.get("stderr_tail") or ""),
-        "failures": list(result.get("failures") or [])[:8],
-        "checks": list(result.get("checks") or [])[:24],
+        "failures": all_failures[:8],
+        "total_failures": len(all_failures),
+        "failures_truncated": len(all_failures) > 8,
+        "checks": all_checks[:24],
+        "total_checks": len(all_checks),
+        "checks_truncated": len(all_checks) > 24,
         "elapsed_ms": result.get("elapsed_ms"),
         "timed_out": bool(result.get("timed_out")),
         "degraded": bool(result.get("degraded")),

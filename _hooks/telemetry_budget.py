@@ -11,6 +11,7 @@ import re
 import sys
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -654,15 +655,36 @@ def _cfg_ctx(ctx: Any, key: str) -> Any:
 
 
 def _explicit_tokens_default(runtime_cfg: Any = None, ctx: Any = None) -> int:
+    """Whole-scope token budget default (``0`` = unlimited).
+
+    Iteration 7 (A-07): prefers ``max_scope_tokens_default`` / ``HERMES_SWARM_MAX_SCOPE_TOKENS``
+    so per-response completion limits (``child_response_max_tokens``) never collide with
+    whole-scope token ceilings; falls back to legacy ``max_tokens_default`` / ``HERMES_SWARM_MAX_TOKENS``
+    only when explicitly set > 0.
+    """
     rc = runtime_cfg if isinstance(runtime_cfg, Mapping) else _runtime_config_snapshot()
+    for key in ("max_scope_tokens_default", "scope_max_uncached_tokens_default"):
+        if key in rc and rc.get(key) is not None:
+            val = _parse_token_limit(rc.get(key), 0)
+            if val > 0:
+                return val
+    for key in ("max_scope_tokens_default", "scope_max_uncached_tokens_default"):
+        ctx_val = _cfg_ctx(ctx, key)
+        if ctx_val is not None:
+            val = _parse_token_limit(ctx_val, 0)
+            if val > 0:
+                return val
+    for env_key in ("HERMES_SWARM_MAX_SCOPE_TOKENS", "HERMES_SWARM_MAX_TOKENS"):
+        env_raw = os.environ.get(env_key)
+        if env_raw is not None and str(env_raw).strip() != "":
+            val = _parse_token_limit(env_raw, 0)
+            if val > 0:
+                return val
     if "max_tokens_default" in rc and rc.get("max_tokens_default") is not None:
         return _parse_token_limit(rc.get("max_tokens_default"), 0)
-    ctx_val = _cfg_ctx(ctx, "max_tokens_default")
-    if ctx_val is not None:
-        return _parse_token_limit(ctx_val, 0)
-    env_raw = os.environ.get("HERMES_SWARM_MAX_TOKENS")
-    if env_raw is not None and str(env_raw).strip() != "":
-        return _parse_token_limit(env_raw, 0)
+    ctx_legacy = _cfg_ctx(ctx, "max_tokens_default")
+    if ctx_legacy is not None:
+        return _parse_token_limit(ctx_legacy, 0)
     return 0
 
 
@@ -1049,17 +1071,19 @@ def compute_cost_breakdown(
     }
 
 
-# ── Wave 28.14: pre-flight cost projection & confirm_above_usd spend shield ───
-DEFAULT_CONFIRM_ABOVE_USD = 1.0
+# ── Wave 28.14 / Iteration 7: pre-flight cost projection (0 = disabled) ─────
+DEFAULT_CONFIRM_ABOVE_USD = 0.0
 AUTO_ROUTE_FAST_LOCAL_LABEL = "[Auto-Route Shards to Fast/Local Route]"
+_PREFLIGHT_PROMPT_CACHE_CAP = 256
 _PREFLIGHT_PROMPT_LOCK = threading.Lock()
-_PREFLIGHT_PROMPT_CACHE: dict[str, dict[str, Any]] = {}
+_PREFLIGHT_PROMPT_CACHE: "OrderedDict[str, dict[str, Any]]" = OrderedDict()
 
 
 def resolve_confirm_above_usd(runtime_cfg: Any = None, ctx: Any = None) -> float:
-    """Resolve ``confirm_above_usd`` (default ``$1.00``; ``0.0`` disables the shield)."""
-    rc = runtime_cfg if isinstance(runtime_cfg, Mapping) else _runtime_config_snapshot()
-    raw: Any = rc.get("confirm_above_usd") if isinstance(rc, Mapping) else None
+    """Resolve ``confirm_above_usd`` (default ``0.0`` = disabled)."""
+    raw: Any = None
+    if isinstance(runtime_cfg, Mapping) and runtime_cfg.get("confirm_above_usd") is not None:
+        raw = runtime_cfg.get("confirm_above_usd")
     if raw is None and ctx is not None:
         fn = getattr(ctx, "get_config", None)
         if callable(fn):
@@ -1069,6 +1093,10 @@ def resolve_confirm_above_usd(runtime_cfg: Any = None, ctx: Any = None) -> float
         env_raw = os.environ.get("HERMES_SWARM_CONFIRM_ABOVE_USD")
         if env_raw is not None and str(env_raw).strip() != "":
             raw = env_raw
+    if raw is None and not isinstance(runtime_cfg, Mapping):
+        snap = _runtime_config_snapshot()
+        if isinstance(snap, Mapping) and snap.get("confirm_above_usd") is not None:
+            raw = snap.get("confirm_above_usd")
     if raw is None:
         return DEFAULT_CONFIRM_ABOVE_USD
     if isinstance(raw, bool):
@@ -1343,6 +1371,9 @@ def preflight_spend_shield(
             if cache_key:
                 with _PREFLIGHT_PROMPT_LOCK:
                     _PREFLIGHT_PROMPT_CACHE[cache_key] = dict(base)
+                    _PREFLIGHT_PROMPT_CACHE.move_to_end(cache_key)
+                    while len(_PREFLIGHT_PROMPT_CACHE) > _PREFLIGHT_PROMPT_CACHE_CAP:
+                        _PREFLIGHT_PROMPT_CACHE.popitem(last=False)
             return base
     action = _preflight_action(selected)
     if action == "auto_route_fast_local":
@@ -1376,6 +1407,9 @@ def preflight_spend_shield(
     if cache_key:
         with _PREFLIGHT_PROMPT_LOCK:
             _PREFLIGHT_PROMPT_CACHE[cache_key] = dict(base)
+            _PREFLIGHT_PROMPT_CACHE.move_to_end(cache_key)
+            while len(_PREFLIGHT_PROMPT_CACHE) > _PREFLIGHT_PROMPT_CACHE_CAP:
+                _PREFLIGHT_PROMPT_CACHE.popitem(last=False)
     return base
 
 
@@ -1889,6 +1923,28 @@ def _on_pre_api_request(*, session_id: str = "", model: str = "", provider: str 
             _rs._API_START_TS[canon] = time.monotonic()
             if len(_rs._API_START_TS) > _rs._TELEMETRY_CAP:
                 _rs._API_START_TS.popitem(last=False)
+        # LCK-03 / HSW-03: never log frozen warnings or re-arm freeze cache on closed/cancelled/suspended scopes.
+        _scope_inactive = False
+        with contextlib.suppress(Exception):
+            _c_api, _mc_api = _rs._open_hook_conn(canon, scope_id=coords[1])
+            if _c_api is not None:
+                try:
+                    _sc_api = _rs._scope_get(_c_api, coords[1])
+                    if _sc_api:
+                        _st_api = str(_sc_api.get("state") or "open").strip().lower()
+                        if (
+                            _st_api in ("closed", "closing", "cancelled", "canceled", "retired", "suspended")
+                            or _sc_api.get("closed_ts")
+                            or _rs.is_scope_suspended(_sc_api)
+                        ):
+                            _scope_inactive = True
+                finally:
+                    _rs._close_conn(_c_api, force_close=_mc_api)
+        if _scope_inactive:
+            with contextlib.suppress(Exception):
+                from . import db_conn as _dbc_api  # type: ignore[import-not-found]
+                _dbc_api.clear_scope_budget_freeze_ram(coords[1])
+            return
         freeze_msg = _check_budget_and_record_span(canon, coords, hook_point="llm_execution")
         if freeze_msg:
             logger.warning("hermes-swarm scope %s frozen on pre_api_request: %s", coords[1], freeze_msg)

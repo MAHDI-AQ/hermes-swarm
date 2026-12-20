@@ -51,6 +51,16 @@ _PLACEHOLDER_RE = re.compile(
     r"\[(?:TODO|TBD|PLACEHOLDER)\]|\bLorem\s+ipsum\b|\bTODO\s*:|\bTBD\b",
     re.IGNORECASE,
 )
+_CODE_SPAN_RE = re.compile(r"```.*?```|`[^`\r\n]+`", re.DOTALL)
+_HTML_CODE_RE = re.compile(r"<(?:code|pre)\b[^>]*>.*?</(?:code|pre)>", re.IGNORECASE | re.DOTALL)
+
+
+def _strip_code_spans(text: str, *, html: bool = False) -> str:
+    """Remove fenced/inline code spans (and HTML code/pre blocks) before placeholder scanning."""
+    cleaned = _CODE_SPAN_RE.sub(" ", str(text or ""))
+    if html:
+        cleaned = _HTML_CODE_RE.sub(" ", cleaned)
+    return cleaned
 _PPTX_TEMPLATE_TEXT = (
     "click to add title",
     "click to add subtitle",
@@ -698,7 +708,7 @@ def audit_docx(path: str, spec: dict[str, Any] | None = None) -> dict[str, Any]:
             if style and re.match(r"^(?:heading\s*\d|title|subtitle|heading)", style.strip(), re.IGNORECASE):
                 if text.strip():
                     headings.append(text.strip())
-            for match in _PLACEHOLDER_RE.finditer(text):
+            for match in _PLACEHOLDER_RE.finditer(_strip_code_spans(text)):
                 placeholders.append({
                     "type": "placeholder",
                     "match": match.group(0),
@@ -1104,7 +1114,7 @@ def audit_html(path: str, spec: dict[str, Any] | None = None, *, root: str = "")
     plain_text = " ".join("".join(parser.text_parts).split())
     placeholder_findings = [
         {"type": "placeholder", "match": m.group(0), "detail": f"leftover placeholder {m.group(0)!r} in html"}
-        for m in _PLACEHOLDER_RE.finditer(text)
+        for m in _PLACEHOLDER_RE.finditer(_strip_code_spans(text, html=True))
     ]
     findings.extend(placeholder_findings)
 

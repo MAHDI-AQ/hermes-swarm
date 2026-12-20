@@ -10,6 +10,7 @@ from .room_auth import (
     _gate_label,
     _json_load,
     _table_columns,
+    load_bus,
 )
 from .labels import (
     _clean_preview,
@@ -17,6 +18,217 @@ from .labels import (
     _is_coordinator_role,
     _normalize_avatar_role,
 )
+
+_TERMINAL_SCOPE_STATES = frozenset({"closed", "closing", "cancelled", "canceled"})
+_TERMINAL_STEP_STATES = frozenset({"done", "skipped", "cancelled", "canceled"})
+
+
+def _extract_oracle_project_root(scope_row: Any) -> str:
+    """Return persisted ``oracle_manifest_json.toolchain.project_root`` if present."""
+    if not isinstance(scope_row, dict):
+        return ""
+    raw = scope_row.get("oracle_manifest_json")
+    manifest = _json_load(raw, {}) if isinstance(raw, str) else (raw if isinstance(raw, dict) else {})
+    if not isinstance(manifest, dict):
+        return ""
+    tc = manifest.get("toolchain") if isinstance(manifest.get("toolchain"), dict) else {}
+    return str(tc.get("project_root") or manifest.get("project_root") or "").strip()
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    try:
+        return float(val) if val is not None and val != "" else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    try:
+        return int(float(val)) if val is not None and val != "" else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _build_budget_summary(
+    scope_row: Any,
+    *,
+    cost_usd: float | None = None,
+    token_summary: dict[str, Any] | None = None,
+    wall_seconds: float | None = None,
+    files_changed: int | None = None,
+    raw_budget_override: Any = None,
+    max_cost_override: float | None = None,
+    freeze_action_default: str = "pause_workers",
+) -> dict[str, Any]:
+    """Build canonical ``budget_summary`` for every regular and campaign scope (Iter 7 spec §3)."""
+    srow = scope_row if isinstance(scope_row, dict) else {}
+    # Delegate to bus.build_budget_summary when available (Lane 7B-A contract), then normalize.
+    delegated: dict[str, Any] | None = None
+    if raw_budget_override is None and max_cost_override is None:
+        try:
+            bus_mod = load_bus()
+            fn = getattr(bus_mod, "build_budget_summary", None) if bus_mod is not None else None
+            if callable(fn) and srow:
+                res = fn(srow)
+                if isinstance(res, dict):
+                    delegated = res
+        except Exception:
+            delegated = None
+
+    raw_b = raw_budget_override if raw_budget_override is not None else srow.get("budget_json")
+    b_dict = _json_load(raw_b, {}) if isinstance(raw_b, str) else (raw_b if isinstance(raw_b, dict) else {})
+    if not isinstance(b_dict, dict):
+        b_dict = {}
+    b_limits = b_dict.get("limits") if isinstance(b_dict.get("limits"), dict) else {}
+    b_usage = b_dict.get("usage") if isinstance(b_dict.get("usage"), dict) else {}
+    d_limits = delegated.get("limits") if isinstance(delegated, dict) and isinstance(delegated.get("limits"), dict) else {}
+    d_usage = delegated.get("usage") if isinstance(delegated, dict) and isinstance(delegated.get("usage"), dict) else {}
+
+    max_tokens = _safe_int(
+        d_limits.get("max_tokens")
+        if "max_tokens" in d_limits
+        else b_limits.get("max_tokens", b_dict.get("max_tokens"))
+    )
+    max_uncached = _safe_int(
+        d_limits.get("max_uncached_tokens")
+        if "max_uncached_tokens" in d_limits
+        else b_limits.get("max_uncached_tokens", b_dict.get("max_uncached_tokens"))
+    )
+    raw_mc = (
+        max_cost_override
+        if max_cost_override is not None
+        else (
+            d_limits.get("max_cost_usd")
+            if "max_cost_usd" in d_limits
+            else b_limits.get("max_cost_usd", b_dict.get("max_cost_usd"))
+        )
+    )
+    max_cost = _safe_float(raw_mc)
+    max_wall = _safe_int(
+        d_limits.get("max_wall_seconds")
+        if "max_wall_seconds" in d_limits
+        else b_limits.get("max_wall_seconds", b_dict.get("max_wall_seconds"))
+    )
+    max_files = _safe_int(
+        d_limits.get("max_files_changed")
+        if "max_files_changed" in d_limits
+        else b_limits.get("max_files_changed", b_dict.get("max_files_changed"))
+    )
+
+    ts = token_summary if isinstance(token_summary, dict) else {}
+    in_tok = _safe_int(ts.get("input_tokens") or d_usage.get("input_tokens") or b_usage.get("input_tokens"))
+    out_tok = _safe_int(ts.get("output_tokens") or d_usage.get("output_tokens") or b_usage.get("output_tokens"))
+    cr_tok = _safe_int(
+        ts.get("cache_read_tokens") or d_usage.get("cache_read_tokens") or b_usage.get("cache_read_tokens")
+    )
+    b_uncached = _safe_int(d_usage.get("uncached_tokens") or b_usage.get("uncached_tokens"))
+    uncached = max(b_uncached, in_tok + out_tok)
+    b_total_tok = _safe_int(d_usage.get("tokens") or b_usage.get("tokens"))
+    total_tokens = max(b_total_tok, uncached + cr_tok)
+
+    eff_cost = (
+        float(cost_usd)
+        if cost_usd is not None
+        else _safe_float(d_usage.get("cost_usd", b_usage.get("cost_usd", b_dict.get("cost_usd"))))
+    )
+    eff_cost = round(max(0.0, eff_cost), 4)
+    if eff_cost > 0.0:
+        raw_cost_status = "priced"
+    elif total_tokens > 0 or uncached > 0:
+        raw_cost_status = "unknown"
+    else:
+        raw_cost_status = "zero"
+
+    eff_wall = round(
+        max(0.0, float(wall_seconds) if wall_seconds is not None else _safe_float(d_usage.get("wall_seconds", b_usage.get("wall_seconds")))),
+        1,
+    )
+    eff_files = max(
+        0,
+        int(files_changed) if files_changed is not None else _safe_int(d_usage.get("files_changed", b_usage.get("files_changed"))),
+    )
+
+    ratios: list[tuple[str, float]] = []
+    if max_tokens > 0:
+        ratios.append(("max_tokens", (total_tokens / max_tokens) * 100.0))
+    if max_uncached > 0:
+        ratios.append(("max_uncached_tokens", (uncached / max_uncached) * 100.0))
+    if max_cost > 0.0:
+        ratios.append(("max_cost_usd", (eff_cost / max_cost) * 100.0))
+    if max_wall > 0:
+        ratios.append(("max_wall_seconds", (eff_wall / max_wall) * 100.0))
+    if max_files > 0:
+        ratios.append(("max_files_changed", (eff_files / max_files) * 100.0))
+
+    unlimited = len(ratios) == 0
+    if unlimited:
+        pct_used: float | None = None
+        binding_limit = ""
+    else:
+        binding_limit, max_pct = max(ratios, key=lambda pair: pair[1])
+        pct_used = round(max_pct, 1)
+
+    explicit_status = str((delegated or {}).get("status") or b_dict.get("status") or "").strip().lower()
+    reserve_locked = bool((delegated or {}).get("reserve_locked") or b_dict.get("reserve_locked"))
+    freeze_reason = str((delegated or {}).get("freeze_reason") or b_dict.get("freeze_reason") or "").strip()
+    is_frozen = bool(
+        (delegated or {}).get("frozen")
+        or b_dict.get("frozen")
+        or explicit_status == "freeze_100"
+        or (not unlimited and pct_used is not None and pct_used >= 100.0)
+    )
+    if is_frozen:
+        status = "freeze_100"
+    elif explicit_status in ("warn_80", "warn") or (not unlimited and pct_used is not None and pct_used >= 80.0):
+        status = "warn_80"
+    else:
+        status = "ok"
+
+    source = str((delegated or {}).get("source") or b_dict.get("source") or ("none" if unlimited else "explicit")).strip()
+    if source == "none" and not unlimited:
+        source = "explicit"
+    freeze_action = str(
+        (delegated or {}).get("freeze_action")
+        or b_dict.get("freeze_action")
+        or freeze_action_default
+        or "pause_workers"
+    ).strip().lower()
+    if freeze_action not in ("warn", "pause_workers", "pause_all"):
+        freeze_action = "pause_workers"
+
+    return {
+        "unlimited": unlimited,
+        "status": status,
+        "phase": status,
+        "frozen": is_frozen,
+        "budget_frozen": is_frozen,
+        "limits": {
+            "max_tokens": max_tokens,
+            "max_uncached_tokens": max_uncached,
+            "max_cost_usd": round(max_cost, 4),
+            "max_wall_seconds": max_wall,
+            "max_files_changed": max_files,
+        },
+        "usage": {
+            "tokens": total_tokens,
+            "uncached_tokens": uncached,
+            "cache_read_tokens": cr_tok,
+            "input_tokens": in_tok,
+            "output_tokens": out_tok,
+            "cost_usd": eff_cost,
+            "cost_status": raw_cost_status,
+            "wall_seconds": eff_wall,
+            "files_changed": eff_files,
+        },
+        "cost_status": raw_cost_status,
+        "pct_used": pct_used,
+        "binding_limit": binding_limit,
+        "binding_dim": binding_limit,
+        "source": source,
+        "reserve_locked": reserve_locked,
+        "freeze_reason": freeze_reason,
+        "freeze_action": freeze_action,
+    }
 
 def _build_campaign_summary(
     conn: Any,
@@ -127,12 +339,16 @@ def _build_campaign_summary(
         if cd.get("total_cost_usd") is not None
         else (b_dict.get("cost_usd") or sum(float(e.get("cost_usd") or 0.0) for e in epochs_out))
     )
-    pct_used = round((spent_cost / max_cost) * 100.0, 1) if max_cost > 0.0 else 0.0
+    bs = _build_budget_summary(
+        active_row,
+        cost_usd=spent_cost,
+        raw_budget_override=b_dict,
+        max_cost_override=max_cost,
+    )
     budget_status = {
-        "status": str(b_dict.get("status") or ("freeze_100" if (max_cost > 0 and spent_cost >= max_cost) else ("warn_80" if pct_used >= 80.0 else "ok"))),
-        "cost_usd": round(spent_cost, 4),
-        "max_cost_usd": round(max_cost, 4),
-        "pct_used": pct_used,
+        **bs,
+        "cost_usd": bs["usage"]["cost_usd"],
+        "max_cost_usd": bs["limits"]["max_cost_usd"],
     }
 
     digest_preview = _clean_preview(str(cd.get("morning_digest") or ""), 280)
@@ -491,7 +707,7 @@ def _step_is_frozen(step: dict[str, Any]) -> bool:
     esc = step.get("escalation")
     if esc is None and step.get("escalation_json"):
         esc = _json_load(step.get("escalation_json"), None)
-    if isinstance(esc, dict) and esc.get("frozen") and str(step.get("status") or "").lower() not in ("done", "skipped"):
+    if isinstance(esc, dict) and esc.get("frozen") and str(step.get("status") or "").lower() not in _TERMINAL_STEP_STATES:
         return True
     sub = step.get("sub_progress")
     if isinstance(sub, dict) and sub.get("frozen"):
@@ -577,9 +793,9 @@ def _build_steps_slice(
             cs_done, cs_cancelled, cs_total = _step_counts_honest(cs_steps, scope_cancelled=_is_scope_cancelled(child_sc))
             cs_attempt = int(st.get("attempt") or 1)
             cs_max = int(st.get("max_attempts") or 2)
-            parent_closed = bool(st_scope.get("state") == "closed" or st_scope.get("closed_ts") is not None)
-            child_closed = bool(child_sc.get("state") == "closed" or child_sc.get("closed_ts") is not None)
-            step_terminal = str(st.get("status") or "") in ("done", "skipped") or bool(st.get("superseded"))
+            parent_closed = bool(str(st_scope.get("state") or "").lower() in _TERMINAL_SCOPE_STATES or st_scope.get("closed_ts") is not None)
+            child_closed = bool(str(child_sc.get("state") or "").lower() in _TERMINAL_SCOPE_STATES or child_sc.get("closed_ts") is not None)
+            step_terminal = str(st.get("status") or "").lower() in _TERMINAL_STEP_STATES or bool(st.get("superseded"))
             cs_frozen = False if (parent_closed or child_closed or step_terminal) else bool(
                 (st["status"] in ("waiting", "failed", "blocked") and cs_attempt >= cs_max)
                 or any(

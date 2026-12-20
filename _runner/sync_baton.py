@@ -1565,7 +1565,11 @@ def _evaluate(
             ]
             if retry_capped and not _has_progress_path(conn, scope_id, steps, members):
                 payload = _stalled_payload(conn, scope_id, scope, retry_capped, state)
-                payload["error"] = f"Tier-1 retry cap reached (max_retries={t1_max_retries})"
+                payload["error"] = (
+                    f"Tier-1 retry cap reached (max_retries={t1_max_retries}); "
+                    f"Primary can retry/reset via hive_scope(action='step_control', scope_id='{scope_id}', op='reset_attempts') "
+                    f"or clear cap with max_retries=0."
+                )
                 payload["reason"] = "retry_cap_reached"
                 payload["max_retries"] = t1_max_retries
                 return payload

@@ -722,11 +722,18 @@ def _build_cache_efficiency_summary(
     cached_total = sum(int((v or {}).get("cached") or 0) for v in tok_parts.values())
     cwrite_total = sum(int((v or {}).get("cache_write") or 0) for v in tok_parts.values())
     output_total = sum(int((v or {}).get("output") or 0) for v in tok_parts.values())
+    reasoning_total = sum(int((v or {}).get("reasoning") or 0) for v in tok_parts.values())
     denom = pure_total + cached_total
     cache_hit_pct = round((cached_total / denom) * 100.0, 1) if (denom > 0 and cached_total > 0) else 0.0
     calls_total = sum(int((v or {}).get("calls") or 0) for v in tele_map.values())
     tool_calls_total = sum(int((v or {}).get("tool_calls") or 0) for v in tele_map.values())
     cost_total = round(sum(float((v or {}).get("cost_usd") or 0.0) for v in tele_map.values()), 4)
+    if cost_total > 0.0:
+        cost_status = "priced"
+    elif (pure_total + cached_total + output_total) > 0:
+        cost_status = "unknown"
+    else:
+        cost_status = "zero"
     # Wave 28.19: cross-agent Radix prefix sharing observed from compiled work packets.
     _radix = _radix_default_stats(scope_ids)
     cross_agent_prefix_share_pct = round(
@@ -741,6 +748,7 @@ def _build_cache_efficiency_summary(
         "cache_read_tokens": cached_total,
         "cache_write_tokens": cwrite_total,
         "output_tokens": output_total,
+        "reasoning_tokens": reasoning_total,
         "cache_hit_pct": cache_hit_pct,
         "cross_agent_prefix_share_pct": cross_agent_prefix_share_pct,
         "prefill_tokens_saved": prefill_tokens_saved,
@@ -748,6 +756,7 @@ def _build_cache_efficiency_summary(
         "calls": calls_total,
         "tool_calls": tool_calls_total,
         "cost_usd": cost_total,
+        "cost_status": cost_status,
     }
 
 

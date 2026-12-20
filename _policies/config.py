@@ -47,6 +47,7 @@ CONFIG_CHOICES: dict[str, tuple[str, ...]] = {
     "ui_placement": ("sidecar", "composer", "chat"),
     "rsi_mode": ("off", "shadow", "active"),
     "proactive_suggestions": ("smart", "frequent", "off"),
+    "budget_freeze_action": ("warn", "pause_workers", "pause_all"),
 }
 
 CONFIG_DEFAULTS: dict[str, Any] = {
@@ -63,6 +64,22 @@ CONFIG_DEFAULTS: dict[str, Any] = {
     "default_members_density": "auto",
     "collapse_completed_threshold": 12,
     "max_cost_usd_default": 0.0,
+    "max_scope_tokens_default": 0,
+    "scope_max_uncached_tokens_default": 0,
+    "child_response_max_tokens": 8192,
+    "launch_tokens_per_seat": 0,
+    "launch_min_token_envelope": 0,
+    "launch_seat_ceiling": 0,
+    "budget_freeze_action": "pause_workers",
+    "confirm_above_usd": 0.0,
+    "max_single_file_commit_bytes": 0,
+    "notebook_output_strip_bytes": 0,
+    "preflight_cap_ms": 2000,
+    "auto_oracle_run_cap": 12,
+    "verifier_green_max_tool_calls": 3,
+    "verifier_red_max_tool_calls": 6,
+    "maker_soft_tool_call_reminder": 25,
+    "maker_hard_max_tool_calls": 45,
     "default_epoch_cap": 10,
     "auto_model_routing": False,
     "delegation_provider_opt_in": False,
@@ -82,7 +99,7 @@ CONFIG_DEFAULTS: dict[str, Any] = {
     "retention_days": 14,
     "swarm_model_tiers": {},
     "interaction_mode": "pyramid",
-    "proactive_suggestions": "smart",
+    "proactive_suggestions": "off",
     "ui_placement": "sidecar",
     "rsi_mode": "off",
     "rsi_max_budget_share": 0.03,
@@ -282,11 +299,11 @@ def _strict_proactive_suggestions(raw: Any) -> str:
     return ""
 
 
-def normalize_proactive_suggestions(raw: Any, default: str = "smart") -> str:
+def normalize_proactive_suggestions(raw: Any, default: str = "off") -> str:
     normalized = _strict_proactive_suggestions(raw)
     if normalized:
         return normalized
-    return default if default in PROACTIVE_SUGGESTION_MODES else "smart"
+    return default if default in PROACTIVE_SUGGESTION_MODES else "off"
 
 
 def interaction_overrides(raw_args: Any) -> dict[str, str]:
@@ -564,14 +581,14 @@ def resolve_proactive_suggestions(
     run_override: Any = None,
     session_id: str = "",
 ) -> str:
-    """Resolve the Primary concierge policy: per-run > .swarm cascade > plugin config > smart."""
+    """Resolve the Primary concierge policy: per-run > .swarm cascade > plugin config > off."""
     del session_id
     return _resolve_config_choice(
         project_root,
         run_override,
         "proactive_suggestions",
         _strict_proactive_suggestions,
-        "smart",
+        "off",
     )
 
 
@@ -634,7 +651,7 @@ def interaction_mode_contract(mode: Any = "pyramid") -> dict[str, Any]:
     }
 
 
-def proactive_suggestions_contract(mode: Any = "smart") -> dict[str, Any]:
+def proactive_suggestions_contract(mode: Any = "off") -> dict[str, Any]:
     """Machine-readable pitch policy for Primary's 2-3 option pitches."""
     normalized = normalize_proactive_suggestions(mode)
     if normalized == "off":
@@ -690,7 +707,7 @@ def interaction_mode_directive(mode: Any = "pyramid", *, teammate: bool = False)
     )
 
 
-def proactive_suggestions_directive(mode: Any = "smart") -> str:
+def proactive_suggestions_directive(mode: Any = "off") -> str:
     """Prompt/context directive governing Primary's proactive 2-3 option pitches."""
     normalized = normalize_proactive_suggestions(mode)
     if normalized == "off":

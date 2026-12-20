@@ -21,6 +21,7 @@ import json
 import os
 import threading
 import time
+from collections import OrderedDict, deque
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -30,13 +31,19 @@ from .facade import import_plugin_module as _import_plugin_module
 
 _rs = _import_plugin_module(__package__, "runtime_state")
 
-# ── Wave 29.5 / 28.14: proportional launch envelopes ─────────────────────────
-LAUNCH_TOKENS_PER_SEAT = 120_000
-LAUNCH_MIN_TOKEN_ENVELOPE = 50_000
-LAUNCH_SEAT_CEILING = 32
+# ── Wave 29.5 / Iteration 7: opt-in launch envelopes (0 = unlimited) ─────────
+LAUNCH_TOKENS_PER_SEAT = 0
+LAUNCH_MIN_TOKEN_ENVELOPE = 0
+LAUNCH_SEAT_CEILING = 0
 LAUNCH_CALLS_PER_SHARD = 2
-_PENDING_LAUNCH_ENVELOPES: dict[str, dict[str, Any]] = {}
+_PENDING_LAUNCH_ENVELOPES_CAP = 512
+_PENDING_LAUNCH_ENVELOPES: "OrderedDict[str, dict[str, Any]]" = OrderedDict()
 _PENDING_LOCK = threading.Lock()
+_STEWARD_IDLE_TASK_NAME = "hermes-swarm-stewards"
+_STEWARD_IDLE_QUEUE_CAP = 128
+_STEWARD_IDLE_LOCK = threading.Lock()
+_STEWARD_IDLE_QUEUE: deque[Any] = deque(maxlen=_STEWARD_IDLE_QUEUE_CAP)
+_STEWARD_IDLE_REGISTERED = False
 
 
 def _mod(dotted: str) -> Any:
@@ -190,19 +197,27 @@ def estimate_launch_envelope(
                 )
                 seats = _int(est.get("seats"), 0)
                 profile_name = str(est.get("profile") or "")
-    seats = max(1, min(LAUNCH_SEAT_CEILING, seats or 1))
+    eff_seat_ceiling = max(0, _int(rc.get("launch_seat_ceiling"), _int(_ctx_config(ctx, "launch_seat_ceiling", LAUNCH_SEAT_CEILING), LAUNCH_SEAT_CEILING)))
+    eff_tokens_per_seat = max(0, _int(rc.get("launch_tokens_per_seat"), _int(_ctx_config(ctx, "launch_tokens_per_seat", LAUNCH_TOKENS_PER_SEAT), LAUNCH_TOKENS_PER_SEAT)))
+    eff_min_envelope = max(0, _int(rc.get("launch_min_token_envelope"), _int(_ctx_config(ctx, "launch_min_token_envelope", LAUNCH_MIN_TOKEN_ENVELOPE), LAUNCH_MIN_TOKEN_ENVELOPE)))
+    seats = max(1, min(eff_seat_ceiling, seats or 1)) if eff_seat_ceiling > 0 else max(1, seats or 1)
     raw_shards = p.get("shards") if p.get("shards") is not None else p.get("workstreams")
     if isinstance(raw_shards, (list, tuple, set)):
         shards = _int(len(raw_shards), 1)
     else:
         shards = _int(raw_shards, 1) or 1
-    shards = max(1, min(LAUNCH_SEAT_CEILING, shards))
+    shards = max(1, min(eff_seat_ceiling, shards)) if eff_seat_ceiling > 0 else max(1, shards)
     calls = LAUNCH_CALLS_PER_SHARD
     input_tokens = max(400, min(4000, (len(goal) + len(constraints) + len(acceptance)) // 4 + 400))
     output_tokens = max(300, min(2000, len(goal) // 8 + 300))
     model, provider, base_url, api_mode = _resolve_launch_route(p, rc, ctx)
-    spawn_envelope = max(1, min(LAUNCH_SEAT_CEILING, seats * shards))
-    token_envelope = max(LAUNCH_MIN_TOKEN_ENVELOPE, spawn_envelope * LAUNCH_TOKENS_PER_SEAT)
+    raw_spawn_env = max(1, seats * shards)
+    spawn_envelope = min(eff_seat_ceiling, raw_spawn_env) if eff_seat_ceiling > 0 else raw_spawn_env
+    # Iteration 7 (0 = unlimited): only derive a token ceiling when launch_tokens_per_seat > 0.
+    if eff_tokens_per_seat > 0:
+        token_envelope = max(eff_min_envelope, spawn_envelope * eff_tokens_per_seat)
+    else:
+        token_envelope = 0
     session = str(p.get("owner_session") or p.get("session_id") or "").strip()
     fingerprint = hashlib.sha1(f"{session}|{goal}|{profile_name}".encode("utf-8", "replace")).hexdigest()[:16]
     projection = _tb.estimate_preflight_spend(
@@ -320,9 +335,10 @@ def launch_spend_shield(session_id: str, payload: Mapping[str, Any] | None = Non
     key = str(session_id or p.get("owner_session") or "").strip()
     if key:
         with _PENDING_LOCK:
-            if len(_PENDING_LAUNCH_ENVELOPES) > 256:
-                _PENDING_LAUNCH_ENVELOPES.clear()
-            _PENDING_LAUNCH_ENVELOPES[key] = env_out
+            _PENDING_LAUNCH_ENVELOPES[key] = dict(env_out)
+            _PENDING_LAUNCH_ENVELOPES.move_to_end(key)
+            while len(_PENDING_LAUNCH_ENVELOPES) > _PENDING_LAUNCH_ENVELOPES_CAP:
+                _PENDING_LAUNCH_ENVELOPES.popitem(last=False)
     return {
         "ok": True,
         "allowed": True,
@@ -373,8 +389,6 @@ def apply_launch_envelope_to_scope(conn: Any, scope: Any) -> dict[str, Any]:
     if not sid or not isinstance(env, dict):
         return {"applied": False, "reason": "no_pending_envelope"}
     token_envelope = _int(env.get("token_envelope"), 0)
-    if token_envelope <= 0:
-        return {"applied": False, "reason": "no_token_envelope"}
     try:
         row = conn.execute("SELECT budget_json FROM scopes WHERE scope_id=?", (sid,)).fetchone()
         raw = None
@@ -388,7 +402,8 @@ def apply_launch_envelope_to_scope(conn: Any, scope: Any) -> dict[str, Any]:
             bud = {}
         limits = dict(bud.get("limits") or {}) if isinstance(bud.get("limits"), Mapping) else {}
         applied = False
-        if not limits.get("max_tokens") and not limits.get("max_uncached_tokens"):
+        # Iteration 7 (0 = unlimited): never stamp synthetic token ceilings when token_envelope == 0.
+        if token_envelope > 0 and not limits.get("max_tokens") and not limits.get("max_uncached_tokens"):
             limits["max_tokens"] = int(token_envelope)
             limits["max_uncached_tokens"] = int(token_envelope)
             applied = True
@@ -398,6 +413,7 @@ def apply_launch_envelope_to_scope(conn: Any, scope: Any) -> dict[str, Any]:
             "profile": env.get("profile"),
             "spawn_envelope": env.get("spawn_envelope"),
             "token_envelope": int(token_envelope),
+            "enforced": bool(applied),
             "estimated_usd": env.get("estimated_usd"),
             "route": env.get("route"),
             "action": env.get("action"),
@@ -806,26 +822,49 @@ def steward_post_close_dispatch(
     reg_idle = getattr(ctx_eff, "register_idle_task", None) if ctx_eff is not None else None
     if callable(reg_idle):
         try:
+            global _STEWARD_IDLE_REGISTERED
             try:
                 sig = inspect.signature(reg_idle)
                 needs_interval = "interval_hours" in sig.parameters
             except (TypeError, ValueError):
                 needs_interval = False
-            if needs_interval:
-                reg_idle(f"hermes-swarm-stewards-{scope_id}"[:64], _run_dispatch_fresh, interval_hours=0.25)
-            else:
-                reg_idle("hermes-swarm-stewards", _run_dispatch_fresh)
+            # LCK-06 / HSW-09: register ONE shared idle task at interval_hours=1.0 (Hermes floor),
+            # draining a bounded FIFO queue instead of leaking per-scope tasks at 0.25h.
+            with _STEWARD_IDLE_LOCK:
+                _STEWARD_IDLE_QUEUE.append(_run_dispatch_fresh)
+                should_reg = not _STEWARD_IDLE_REGISTERED
+                if should_reg:
+                    _STEWARD_IDLE_REGISTERED = True
+
+            def _drain_steward_queue(_run: Any = None) -> list[Any]:
+                items: list[Any] = []
+                with _STEWARD_IDLE_LOCK:
+                    while _STEWARD_IDLE_QUEUE:
+                        items.append(_STEWARD_IDLE_QUEUE.popleft())
+                out_q: list[Any] = []
+                for fn in items:
+                    with contextlib.suppress(Exception):
+                        out_q.append(fn(_run))
+                return out_q
+
+            if should_reg:
+                if needs_interval:
+                    reg_idle(_STEWARD_IDLE_TASK_NAME, _drain_steward_queue, interval_hours=1.0)
+                else:
+                    reg_idle(_STEWARD_IDLE_TASK_NAME, _drain_steward_queue)
             return {
                 "ok": True,
                 "scope_id": scope_id,
                 "scheduled": "idle_task",
-                "idle_task_name": "hermes-swarm-stewards",
+                "idle_task_name": _STEWARD_IDLE_TASK_NAME,
                 "triggers": disp.evaluate_triggers(event),
                 "tokens": 0,
                 "llm_calls": 0,
                 "critical_path_wait_ms": 0,
             }
         except Exception:
+            with _STEWARD_IDLE_LOCK:
+                _STEWARD_IDLE_REGISTERED = False
             # Hermes v1.0.8 signature/policy mismatch: fall back cleanly to daemon thread
             # instead of dropping post-close @steward dispatch and canary observation.
             pass

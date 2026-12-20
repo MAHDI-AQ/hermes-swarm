@@ -395,8 +395,8 @@ def test_v11_zombie_nudger_persisted_mute_progress_epoch_and_runtime_silence(v11
     cancel_out = json.loads(tools.hive_scope({"action": "cancel", "summary": "User cancelled"}, session_id="prim_wd"))
     assert cancel_out["ok"] is True and cancel_out["cancelled"] is True
     assert cancel_out["timers_cancelled"] >= 1
-    assert bus.scope_get(conn, sid)["state"] == "closed"
-    assert bus.scope_get(conn, child_sid)["state"] == "closed"
+    assert bus.scope_get(conn, sid)["state"] == "cancelled"
+    assert bus.scope_get(conn, child_sid)["state"] == "cancelled"
     assert bus.member_row(conn, child_sid, "w_child")["state"] == "retired"
     assert bus.step_list(conn, child_sid)[0]["status"] == "skipped"
     assert conn.execute("SELECT COUNT(*) FROM claims WHERE scope_id=?", (sid,)).fetchone()[0] == 0
@@ -448,7 +448,7 @@ def test_v11_zombie_nudger_persisted_mute_progress_epoch_and_runtime_silence(v11
         json={"viewer": "prim_sayc", "swarm": sid_api_c, "action": "cancel_scope", "body": "Stop via UI"},
     ).json()
     assert say_cancel["ok"] is True and say_cancel["cancelled"] is True
-    assert bus.scope_get(conn, sid_api_c)["state"] == "closed"
+    assert bus.scope_get(conn, sid_api_c)["state"] == "cancelled"
     assert bus.step_list(conn, sid_api_c)[0]["status"] == "skipped"
 
 

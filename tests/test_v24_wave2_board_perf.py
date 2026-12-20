@@ -597,6 +597,7 @@ def test_v24_readonly_get_and_15_routes(tmp_path: Path, monkeypatch: pytest.Monk
         "/swarms/pin",
         "/outbox",
         "/room-settings",
+        "/plugin-config",
         "/artifact/inline-edit",
     }
     assert routes == expected

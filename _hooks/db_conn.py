@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import contextlib
 import json
 import os
 import threading
@@ -323,7 +324,93 @@ _BUDGET_FLUSH_INTERVAL_S = 1.0
 _BUDGET_SNAPSHOT_TTL_S = 1.0
 _BUDGET_MAX_PENDING_SPANS = 512
 _BUDGET_MAX_SCOPES = 512
-_BUDGET_FREEZE_MSG = "[swarm] Blast-radius budget cap (100%) reached; campaign paused."
+_BUDGET_FREEZE_MSG = "[swarm] Blast-radius budget cap (100%) reached; workers paused (Primary tools remain unlocked)."
+
+
+def _format_budget_freeze_msg(
+    scope_id: str,
+    usage: Mapping[str, Any] | None = None,
+    limits: Mapping[str, Any] | None = None,
+    *,
+    source: str = "",
+) -> str:
+    """Actionable freeze message naming limit_key, used/cap, source, and exact Primary override."""
+    sid = str(scope_id or "").strip()
+    u = usage if isinstance(usage, Mapping) else {}
+    l = limits if isinstance(limits, Mapping) else {}
+    limit_key = ""
+    used_txt = ""
+    cap_txt = ""
+    for ukey, lkey in _BUDGET_DIM_MAP:
+        try:
+            lim_val = float(l.get(lkey) or l.get(ukey) or 0.0)
+        except (TypeError, ValueError):
+            lim_val = 0.0
+        if lim_val <= 0.0:
+            continue
+        try:
+            cur_val = float(u.get(ukey) or 0.0)
+        except (TypeError, ValueError):
+            cur_val = 0.0
+        if cur_val >= lim_val:
+            limit_key = lkey
+            if lkey == "max_cost_usd":
+                used_txt = f"${cur_val:.2f}"
+                cap_txt = f"${lim_val:.2f}"
+            else:
+                used_txt = f"{int(cur_val):,}"
+                cap_txt = f"{int(lim_val):,}"
+            break
+    if not limit_key and sid:
+        return (
+            f"[swarm] Scope {sid} hit an explicit budget limit (100%). Primary tools remain unlocked. "
+            f"Fix: hive_scope(action='unfreeze', scope_id='{sid}', clear_limits=true) "
+            f"or hive_scope(action='set_limits', scope_id='{sid}', max_tokens=0)."
+        )
+    if not limit_key:
+        return _BUDGET_FREEZE_MSG
+    src = str(source or "explicit").strip() or "explicit"
+    return (
+        f"[swarm] Scope {sid} hit {limit_key} ({used_txt}/{cap_txt}, source={src}). "
+        f"Primary tools remain unlocked. Fix: hive_scope(action='unfreeze', scope_id='{sid}', clear_limits=true) "
+        f"or hive_scope(action='set_limits', scope_id='{sid}', {limit_key}=0)."
+    )
+
+
+def _budget_source_label(bud: Mapping[str, Any] | None) -> str:
+    if not isinstance(bud, Mapping):
+        return "explicit"
+    le = bud.get("launch_envelope")
+    if isinstance(le, Mapping) and le.get("enforced"):
+        return "launch_envelope"
+    src = str(bud.get("source") or "").strip()
+    return src or "explicit"
+
+
+def _scope_row_is_inactive_or_unlocked(row: Any) -> bool:
+    """True when a scope row is closed/closing/cancelled/retired/suspended/primary_unlocked."""
+    if row is None:
+        return False
+    get = row.get if isinstance(row, Mapping) else (lambda k, d=None: row[k] if k in row.keys() else d)
+    st = str(get("state") or "open").strip().lower()
+    if st in ("closed", "closing", "cancelled", "canceled", "retired", "suspended"):
+        return True
+    if get("closed_ts"):
+        return True
+    raw_lp = get("loop_spec_json")
+    if isinstance(raw_lp, Mapping):
+        lp = raw_lp
+    elif isinstance(raw_lp, str) and raw_lp.strip():
+        try:
+            lp = json.loads(raw_lp)
+        except Exception:
+            lp = {}
+    else:
+        lp = {}
+    return bool(
+        isinstance(lp, Mapping)
+        and (lp.get("suspended") or lp.get("user_stopped") or lp.get("primary_unlocked"))
+    )
 _BUDGET_DIM_MAP: tuple[tuple[str, str], ...] = (
     ("cost_usd", "max_cost_usd"),
     ("uncached_tokens", "max_uncached_tokens"),
@@ -445,9 +532,35 @@ class _ScopeUsageBuffer:
         if c is None:
             return None
         try:
-            row = c.execute("SELECT budget_json FROM scopes WHERE scope_id=?", (sc,)).fetchone()
+            row = c.execute(
+                "SELECT budget_json, state, closed_ts, loop_spec_json FROM scopes WHERE scope_id=?",
+                (sc,),
+            ).fetchone()
             if row is None:
                 return None
+            # LCK-01 / LCK-03: terminal/suspended/primary_unlocked scopes are never frozen.
+            if _scope_row_is_inactive_or_unlocked(row):
+                now_m = time.monotonic()
+                cur_sig = _db_budget_sig(dbp)
+                with self._lock:
+                    b = self._get_or_create_locked(key)
+                    b["snapshot_loaded"] = True
+                    b["status"] = "ok"
+                    b["inactive"] = True
+                    b["frozen"] = False
+                    b["freeze_msg"] = ""
+                    b["usage"] = {}
+                    b["limits"] = {}
+                    b["cost_usd"] = 0.0
+                    b["uncached_tokens"] = 0
+                    b["wall_seconds"] = 0.0
+                    b["files_changed"] = 0
+                    b["loc_churn"] = 0
+                    b["tool_errors"] = 0
+                    b["cached_ts"] = now_m
+                    b["db_sig"] = cur_sig
+                    _set_scope_budget_frozen(sc, "")
+                    return dict(b)
             raw = row["budget_json"] if isinstance(row, Mapping) or hasattr(row, "keys") else row[0]
             try:
                 bud = json.loads(raw) if isinstance(raw, str) and raw.strip() else (dict(raw) if isinstance(raw, Mapping) else {})
@@ -463,13 +576,16 @@ class _ScopeUsageBuffer:
             now_m = time.monotonic()
             cur_sig = _db_budget_sig(dbp)
             frozen = status == "freeze_100"
-            freeze_msg = _BUDGET_FREEZE_MSG if frozen else ""
+            src_lbl = _budget_source_label(bud)
+            freeze_msg = _format_budget_freeze_msg(sc, usage, limits, source=src_lbl) if frozen else ""
             with self._lock:
                 b = self._get_or_create_locked(key)
                 b["snapshot_loaded"] = True
                 b["status"] = status
+                b["inactive"] = False
                 b["usage"] = usage
                 b["limits"] = limits
+                b["source"] = src_lbl
                 b["cached_ts"] = now_m
                 b["db_sig"] = cur_sig
                 b["frozen"] = frozen
@@ -545,7 +661,7 @@ class _ScopeUsageBuffer:
         if needs_freeze_flush:
             res = self.flush(sc, db_path=dbp, session_id=session_id, conn=conn, force=True)
             if isinstance(res, Mapping) and res.get("status") == "freeze_100":
-                return _BUDGET_FREEZE_MSG
+                return _format_budget_freeze_msg(sc, res.get("usage"), res.get("limits"), source=str(res.get("source") or "explicit"))
             return None
 
         if needs_load:
@@ -553,6 +669,9 @@ class _ScopeUsageBuffer:
             if loaded is None:
                 frozen_cached = _get_scope_budget_frozen(sc)
                 return frozen_cached or None
+            if loaded.get("inactive"):
+                _set_scope_budget_frozen(sc, "")
+                return None
             proj = _eval_budget_status_ram(
                 loaded["usage"],
                 loaded["limits"],
@@ -586,14 +705,17 @@ class _ScopeUsageBuffer:
                         finally:
                             if own_c:
                                 _close_conn(c2, force_close=mc2)
+                msg = _format_budget_freeze_msg(
+                    sc, loaded.get("usage"), loaded.get("limits"), source=str(loaded.get("source") or "explicit")
+                )
                 with self._lock:
                     b2 = self._get_or_create_locked(key)
                     b2["frozen"] = True
                     b2["status"] = "freeze_100"
-                    b2["freeze_msg"] = _BUDGET_FREEZE_MSG
+                    b2["freeze_msg"] = msg
                     b2["db_sig"] = _db_budget_sig(dbp)
-                _set_scope_budget_frozen(sc, _BUDGET_FREEZE_MSG)
-                return _BUDGET_FREEZE_MSG
+                _set_scope_budget_frozen(sc, msg)
+                return msg
             _set_scope_budget_frozen(sc, "")
         return None
 
@@ -692,7 +814,9 @@ class _ScopeUsageBuffer:
         if should_flush:
             res = self.flush(sc, db_path=dbp, session_id=session_id, conn=conn, force=True)
             if isinstance(res, Mapping) and res.get("status") == "freeze_100":
-                return _BUDGET_FREEZE_MSG
+                return _format_budget_freeze_msg(
+                    sc, res.get("usage"), res.get("limits"), source=str(res.get("source") or "explicit")
+                )
         return None
 
     def flush(
@@ -863,22 +987,27 @@ class _ScopeUsageBuffer:
                 b_up["cached_ts"] = post_mono
                 b_up["db_sig"] = post_sig
                 if status == "freeze_100":
+                    msg_up = _format_budget_freeze_msg(
+                        sc, b_up.get("usage"), b_up.get("limits"), source=str(b_up.get("source") or "explicit")
+                    )
                     b_up["frozen"] = True
-                    b_up["freeze_msg"] = _BUDGET_FREEZE_MSG
+                    b_up["freeze_msg"] = msg_up
                 else:
+                    msg_up = ""
                     b_up["frozen"] = False
                     b_up["freeze_msg"] = ""
                 if status == "warn_80" and not b_up["warned_logged"]:
                     b_up["warned_logged"] = True
                     should_warn_log = True
             else:
+                msg_up = ""
                 b_up["db_sig"] = post_sig
                 b_up["cached_ts"] = post_mono
 
         if should_warn_log:
             logger.warning("hermes-swarm scope %s reached 80%% blast-radius budget warning", sc)
         if status == "freeze_100":
-            _set_scope_budget_frozen(sc, _BUDGET_FREEZE_MSG)
+            _set_scope_budget_frozen(sc, msg_up or _format_budget_freeze_msg(sc))
         elif status:
             _set_scope_budget_frozen(sc, "")
         return bud_res
@@ -934,3 +1063,34 @@ def flush_scope_usage_buffer(
 
 def clear_scope_usage_buffer(scope_id: str = "") -> None:
     _SCOPE_USAGE_BUFFER.clear(scope_id)
+
+
+def clear_scope_budget_freeze_ram(scope_id: str) -> None:
+    """Synchronously clear ALL in-RAM budget freeze caches for *scope_id* (locked Iter 7 contract).
+
+    Called on ``suspend``, ``cancel``, ``close``, ``unfreeze``, and ``set_limits``.
+    """
+    sc = str(scope_id or "").strip()
+    if not sc:
+        return
+    with _SCOPE_USAGE_BUFFER._lock:  # noqa: SLF001
+        for k, b in list(_SCOPE_USAGE_BUFFER._buckets.items()):  # noqa: SLF001
+            if k[1] == sc:
+                b["frozen"] = False
+                b["freeze_msg"] = ""
+                b["status"] = "ok"
+                b["inactive"] = False
+                b["usage"] = {}
+                b["limits"] = {}
+                b["cost_usd"] = 0.0
+                b["uncached_tokens"] = 0
+                b["snapshot_loaded"] = False
+                b["db_sig"] = None
+    with contextlib.suppress(Exception):
+        _set_scope_budget_frozen(sc, "")
+    with contextlib.suppress(Exception):
+        from . import telemetry_budget as _tb_clr  # type: ignore[import-not-found]
+        with _tb_clr._BUDGET_RAM_LOCK:  # noqa: SLF001
+            _tb_clr._BUDGET_RAM.pop(sc, None)  # noqa: SLF001
+            _tb_clr._BUDGET_PHASE_RECORDED.pop(sc, None)  # noqa: SLF001
+            _tb_clr._BUDGET_WRAPUP_NOTIFIED.discard(sc)  # noqa: SLF001

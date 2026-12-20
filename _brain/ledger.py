@@ -62,9 +62,7 @@ def ledger_path(target: str | os.PathLike[str]) -> Path:
     name = p.name.lower()
     if name == layout.LEDGER_FILENAME.lower():
         return p
-    if (p / layout.SWARM_DIRNAME).is_dir():
-        return p / layout.SWARM_DIRNAME / layout.BRAIN_DIRNAME / layout.LEDGER_FILENAME
-    if name == layout.SWARM_DIRNAME:
+    if layout._is_external_state_dir(p):
         return p / layout.BRAIN_DIRNAME / layout.LEDGER_FILENAME
     if name == layout.BRAIN_DIRNAME:
         return p / layout.LEDGER_FILENAME

@@ -26,6 +26,9 @@ from .opt_in import logger
 
 _BLOCK_SPIKE_LOCK = threading.Lock()
 _BLOCK_SPIKE_TS: dict[str, Any] = {}
+_SPIKE_COOLDOWN_S = 60.0
+_SPIKE_LAST_EMIT_TS: dict[str, float] = {}
+_NON_SECURITY_BLOCK_EVENTS = frozenset({"budget_freeze", "outbox_staged", "scope_paused", "polling_lock"})
 _PENDING_APPROVAL_LOCK = threading.Lock()
 _PENDING_INTERACTIVE_APPROVALS: OrderedDict[str, dict[str, Any]] = OrderedDict()
 _PENDING_APPROVAL_CAP = 256
@@ -127,18 +130,21 @@ def _record_audit_event(
         from collections import deque
 
         spike = False
-        if decision == "block":
+        if decision == "block" and event_type not in _NON_SECURITY_BLOCK_EVENTS:
             now = time.monotonic()
             skey = f"{scope_id}:{session_id}"
             with _BLOCK_SPIKE_LOCK:
                 if skey not in _BLOCK_SPIKE_TS and len(_BLOCK_SPIKE_TS) >= 512:
                     for _old_k in list(_BLOCK_SPIKE_TS)[:128]:
                         _BLOCK_SPIKE_TS.pop(_old_k, None)
+                        _SPIKE_LAST_EMIT_TS.pop(_old_k, None)
                 dq = _BLOCK_SPIKE_TS.setdefault(skey, deque(maxlen=16))
                 dq.append(now)
                 while dq and (now - dq[0]) > 60.0:
                     dq.popleft()
-                if len(dq) >= 5:
+                last_emit = float(_SPIKE_LAST_EMIT_TS.get(skey, 0.0))
+                if len(dq) >= 5 and (last_emit <= 0.0 or (now - last_emit) >= _SPIKE_COOLDOWN_S):
+                    _SPIKE_LAST_EMIT_TS[skey] = now
                     spike = True
         tls_conn = getattr(_ACTIVE_HOOK_TLS, "conn", None)
         if tls_conn is not None:
@@ -920,6 +926,8 @@ def _block_pre_tool_call(
     message: str,
     *,
     role: str = "",
+    event_type: str = "",
+    args_obj: Any = None,
 ) -> dict[str, str]:
     """Reset any 'running' activity to 'thinking' before returning a pre_tool_call block."""
     if session_id:
@@ -945,11 +953,28 @@ def _block_pre_tool_call(
                 root_swarm_id=eff_coords[0],
                 scope_id=eff_coords[1],
             )
+            # AUD7-01 / AUD7-02: pull real eff_args from TLS when caller didn't pass args_obj,
+            # and classify non-security policy/budget blocks into distinct event types.
+            eff_args_audit = args_obj if args_obj is not None else getattr(_ACTIVE_HOOK_TLS, "args", None)
+            eff_ev = str(event_type or "").strip()
+            if not eff_ev:
+                low_msg = str(message or "").lower()
+                if "budget" in low_msg and ("cap" in low_msg or "hit max_" in low_msg or "exhausted" in low_msg or "frozen" in low_msg):
+                    eff_ev = "budget_freeze"
+                elif "staged_in_outbox" in low_msg or "staged to the outbox" in low_msg or "outbox confirmation" in low_msg:
+                    eff_ev = "outbox_staged"
+                elif "scope is paused" in low_msg or "scope paused" in low_msg or "suspended" in low_msg:
+                    eff_ev = "scope_paused"
+                elif "baton scope is running" in low_msg:
+                    eff_ev = "polling_lock"
+                else:
+                    eff_ev = "gate_block"
             _record_audit_event(
                 session_id,
                 eff_coords,
-                event_type="gate_block",
+                event_type=eff_ev,
                 tool_name=tool_name,
+                args_obj=eff_args_audit,
                 decision="block",
                 reason=message,
                 role=role,

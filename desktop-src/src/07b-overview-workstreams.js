@@ -496,9 +496,10 @@ const WorkstreamCard = memo(function WorkstreamCard({
     if (!canSteerPod || podBusy) return
     const nextPaused = !isPodPaused
     setPodBusy(true)
+    setWhisperNote('')
     setLocalPaused(nextPaused)
     try {
-      await ctx.rest('/say', {
+      const out = await ctx.rest('/say', {
         method: 'POST',
         body: {
           viewer,
@@ -507,9 +508,15 @@ const WorkstreamCard = memo(function WorkstreamCard({
           pod_label: podLabel
         }
       })
-      if (typeof onMutate === 'function') onMutate()
-    } catch {
+      if (out && out.ok !== false) {
+        if (typeof onMutate === 'function') onMutate()
+      } else {
+        setLocalPaused(!nextPaused)
+        setWhisperNote(t('budget.actionFailed', (out && out.error) || ''))
+      }
+    } catch (err) {
       setLocalPaused(!nextPaused)
+      setWhisperNote(t('budget.actionFailed', (err && err.message) || ''))
     } finally {
       setPodBusy(false)
     }
@@ -522,7 +529,7 @@ const WorkstreamCard = memo(function WorkstreamCard({
     if (!canSteerPod || !msg || podBusy) return
     setPodBusy(true)
     try {
-      await ctx.rest('/say', {
+      const out = await ctx.rest('/say', {
         method: 'POST',
         body: {
           viewer,
@@ -532,12 +539,16 @@ const WorkstreamCard = memo(function WorkstreamCard({
           message: msg
         }
       })
-      setWhisperDraft('')
-      setWhisperOpen(false)
-      setWhisperNote(t('v20.podWhisperSent'))
-      if (typeof onMutate === 'function') onMutate()
-    } catch {
-      setWhisperNote(t('v20.actionFailed'))
+      if (out && out.ok !== false) {
+        setWhisperDraft('')
+        setWhisperOpen(false)
+        setWhisperNote(t('v20.podWhisperSent'))
+        if (typeof onMutate === 'function') onMutate()
+      } else {
+        setWhisperNote(t('budget.actionFailed', (out && out.error) || ''))
+      }
+    } catch (err) {
+      setWhisperNote(t('budget.actionFailed', (err && err.message) || ''))
     } finally {
       setPodBusy(false)
     }

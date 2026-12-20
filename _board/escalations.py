@@ -752,8 +752,13 @@ def _build_viewer_and_badges(
     steps_done_cnt, steps_cancelled_cnt, steps_live_total = _step_counts_honest(steps, scope_cancelled=scope_cancelled)
     active_ls = active_row.get("loop_spec") if isinstance(active_row.get("loop_spec"), dict) else {}
     is_suspended = bool(active_row.get("suspended") or active_ls.get("suspended"))
+    from .steps_overview import _build_budget_summary as _es_build_budget_summary
+    _es_bs = _es_build_budget_summary(active_row)
+    is_budget_frozen = bool(_es_bs.get("budget_frozen"))
     if closed:
         run_status = "cancelled" if scope_cancelled else "closed"
+    elif is_budget_frozen:
+        run_status = "paused"
     elif is_suspended and members_active == 0:
         run_status = "paused"
     elif not members and not steps:

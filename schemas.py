@@ -51,11 +51,15 @@ _ATTACHMENTS_PROP = {
     "description": "Paths, IDs, or {path,kind,name}.",
 }
 
-_STRUCTURED_VERDICT_PROPS = {
+_REVIEW_VERDICT_PROPS = {
     "verdict_data": {"type": "object", "description": "Verdict {target, status, falsifier, gaps}."},
     "checks": {"type": "array", "description": "Checks {cmd, exit_code, output_summary}."},
     "artifacts_produced": _arr(),
     "structured_output": {"type": "object"},
+}
+
+_STRUCTURED_VERDICT_PROPS = {
+    **_REVIEW_VERDICT_PROPS,
     "contract_schema": {"type": "object"},
     "required_fields": _arr(),
 }
@@ -212,6 +216,7 @@ HIVE_ARTIFACT = {
             "severity": {"type": "string", "enum": ["blocker", "nit"]},
             "anchor": _s(),
             "body": _s(),
+            "max_chars": _i(),
             "limit": _i(),
         },
         "required": ["action"],
@@ -308,7 +313,7 @@ HIVE_REVIEW = {
             "severity": {"type": "string", "enum": ["blocker", "nit"]},
             "target": _s(),
             "body": _s(),
-            **_STRUCTURED_VERDICT_PROPS,
+            **_REVIEW_VERDICT_PROPS,
         },
         "required": ["action"],
     },
@@ -317,8 +322,11 @@ HIVE_REVIEW = {
 HIVE_SCOPE = {
     "name": "hive_scope",
     "description": (
-        "Launch and manage swarms: launch(goal) opens a scope and runs maker->verifier to receipt; resume waits; close/reopen/cancel/retire/resize/integrate manage lifecycle. "
-        "Loose-In kwargs honored by handler: reason, summary, topology, needs_coordinator, coordinator_opt_in, profile, domain_pack, cwd, project_root, max_members, max_cost_usd, max_epochs, campaign_id, target_metric, backlog_items, approval_id, decision, pin_budget_chars, force_new."
+        "Launch, control, and manage swarms (0 = unlimited caps; Primary is never locked out). "
+        "Control actions: budget/limits, set_limits(max_tokens,max_uncached_tokens,max_cost_usd,clear_all,resume), "
+        "unfreeze(raise_multiplier,clear_limits,resume), config/plugin_config(op=get|set|reset,key,value), "
+        "inspect, step_control(step_id,op=skip|cancel|reset|retry|pause|resume|reset_attempts|unblock), member_control(member,op=pause|resume|retire|nudge). "
+        "Loose-In kwargs: reason, summary, topology, needs_coordinator, coordinator_opt_in, profile, domain_pack, cwd, project_root, max_members, max_epochs, campaign_id, target_metric, backlog_items, approval_id, decision, pin_budget_chars, force_new."
     ),
     "parameters": {
         "type": "object",
@@ -328,6 +336,8 @@ HIVE_SCOPE = {
                 "enum": [
                     "status", "list", "retire", "cancel", "open", "launch", "resize", "close", "reopen",
                     "suspend", "resume", "fork", "integrate",
+                    "budget", "limits", "set_limits", "unfreeze", "config", "plugin_config",
+                    "inspect", "step_control", "member_control",
                     "campaign_open", "campaign_status", "campaign_next_epoch",
                     "campaign_pause", "campaign_resume", "backlog_add", "backlog_list",
                     "audit_verify", "approvals_list", "approval_resolve",
@@ -343,6 +353,21 @@ HIVE_SCOPE = {
             "pin_sources": {"type": "array", "description": "Spec/contract file paths to pin verbatim."},
             "scope_id": _s(),
             "target": {"type": ["string", "null"]},
+            "op": _s(),
+            "key": _s(),
+            "value": {"description": "Value for config op='set'."},
+            "step_id": _i(),
+            "member": _s(),
+            "max_tokens": _i(),
+            "max_uncached_tokens": _i(),
+            "max_cost_usd": {"type": "number"},
+            "max_wall_seconds": _i(),
+            "max_files_changed": _i(),
+            "clear_all": _b(),
+            "unlimited": _b(),
+            "clear_limits": _b(),
+            "raise_multiplier": {"type": "number"},
+            "freeze_action": {"type": "string", "enum": ["warn", "pause_workers", "pause_all"]},
             "mode": {
                 "type": "string",
                 "enum": ["bounded", "metric", "overnight"],

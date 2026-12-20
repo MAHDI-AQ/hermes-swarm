@@ -178,7 +178,7 @@ def test_scope_open_persists_toolchain_manifest(env, monkeypatch):
     # The preflight adds its own key and never replaces a domain pack's document.
     assert doc["pack_checks"] == {"kept": True}
     entry = doc["toolchain"]
-    assert entry["cap_ms"] == 200
+    assert entry["cap_ms"] == 2000
     assert _same_path(entry["project_root"], ws)
     assert any(str(c).endswith("-m pytest -q") for c in entry["commands"]), entry["commands"]
 
@@ -224,7 +224,7 @@ def test_compile_work_packet_renders_oracle_commands(env, monkeypatch):
     text = work_packet.compile_work_packet(conn, sid, step_id)
 
     assert "Checks: python -m pytest -q tests/test_form.py" in text
-    assert "Available checks (200 ms preflight):" in text
+    assert "Available checks (preflight)" in text
     assert "-m pytest -q" in text
     assert text.index("Checks:") < text.index("Available checks"), "oracle lines must follow the Checks line"
     assert calls["n"] == 0, "compiling a packet must never probe the host"

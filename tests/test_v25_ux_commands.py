@@ -37,7 +37,7 @@ QUICKSTART = REPO_ROOT / "docs" / "QUICKSTART.md"
 
 ALIASES = {
     "status": ("status", "show", "state", "brief"),
-    "stop": ("stop", "end", "quit", "close", "cancel", "kill"),
+    "stop": ("stop", "end", "quit", "cancel", "kill"),
     "pause": ("pause", "off", "disarm", "suspend", "hold", "wait"),
     "resume": ("resume", "continue", "unpause", "restore"),
     "help": ("help", "?"),
@@ -187,7 +187,7 @@ def test_canonical_verbs_are_one_word_per_intention(ux_env):
     # Every advertised target is reachable, and no alias is a canonical verb of its own.
     for verb in commands._CANONICAL_VERBS:
         assert commands._VERB_ALIASES.get(verb) == verb, verb
-    assert set(commands._VERB_ALIASES.values()) == set(commands._CANONICAL_VERBS)
+    assert set(commands._VERB_ALIASES.values()) == set(commands._CANONICAL_VERBS) | {"close"}
 
 
 def test_a_verb_only_wins_whole_and_status_flags_are_separate(ux_env):

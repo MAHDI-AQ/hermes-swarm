@@ -33,13 +33,17 @@ filter drops sessions that belong to another room.
 """
 from __future__ import annotations
 
+import collections
 import ctypes
 import json
+import logging
 import os
 import threading
 import time
 from pathlib import Path
 from typing import Any
+
+_logger = logging.getLogger("hermes_swarm.sidecar")
 
 _SIDECAR_FILENAME = "live_state.json"
 _SIDECAR_SHARD_PREFIX = "live_state."
@@ -52,9 +56,11 @@ _SIDECAR_PREVIEW_CHARS = 512
 _SIDECAR_UNION_VERSION = 2
 
 _SIDECAR_LOCK = threading.RLock()
-_SIDECAR_LAST_WRITE: dict[str, float] = {}
+_SIDECAR_LAST_WRITE: collections.OrderedDict[str, float] = collections.OrderedDict()
+_SIDECAR_LAST_WRITE_CAP = 512
 _SIDECAR_DEFAULT_DIR: str = ""
-_SIDECAR_BOUND_DIRS: dict[str, str] = {}
+_SIDECAR_BOUND_DIRS: collections.OrderedDict[str, str] = collections.OrderedDict()
+_SIDECAR_BOUND_DIRS_CAP = 256
 
 
 def _canonical_dir_key(bus_dir: str | os.PathLike[str] | None) -> str:
@@ -388,6 +394,9 @@ def write_live_state_sidecar(
         )
         if wrote_shard or wrote_legacy:
             _SIDECAR_LAST_WRITE[dkey] = now_m
+            _SIDECAR_LAST_WRITE.move_to_end(dkey)
+            while len(_SIDECAR_LAST_WRITE) > _SIDECAR_LAST_WRITE_CAP:
+                _SIDECAR_LAST_WRITE.popitem(last=False)
             _prune_recycled_pid_shards(d, writer_pid, epoch)
         return wrote_shard or wrote_legacy
 
@@ -536,6 +545,11 @@ def fresh_live_state_shards(
         )
     fresh.sort(key=lambda item: (float(item["updated_ts"]), str(item["shard"])))
     if len(fresh) > _SIDECAR_MAX_SHARDS:
+        _logger.warning(
+            "sidecar shard count %d exceeds _SIDECAR_MAX_SHARDS=%d; keeping newest shards",
+            len(fresh),
+            _SIDECAR_MAX_SHARDS,
+        )
         fresh = fresh[-_SIDECAR_MAX_SHARDS:]
     return fresh
 

@@ -37,8 +37,10 @@ _capacity_cache: Any = _capacity_sentinel
 _USER_STOPPED_LOCK = threading.Lock()
 _USER_STOPPED_CAP = 512
 _USER_STOPPED_SCOPES: "OrderedDict[str, float]" = OrderedDict()
+# INT-SKIP: keep transient/budget "interrupted_during_api_call" out of _USER_STOP_EXIT_REASONS
+# so interrupted steps park recoverably instead of permanently flipping to skipped.
 _USER_STOP_EXIT_REASONS = frozenset(
-    {"interrupted", "interrupted_during_api_call", "aborted", "cancelled", "canceled"}
+    {"interrupted", "aborted", "cancelled", "canceled"}
 )
 
 
@@ -238,6 +240,9 @@ def halt_owner_scopes_on_user_stop(owner_session_id: str, reason: str = "user_st
 
         for sc_id, rt_id in matched:
             mark_scope_user_stopped(sc_id)
+            with contextlib.suppress(Exception):
+                from . import db_conn as _dbc_lc  # type: ignore[import-not-found]
+                _dbc_lc.clear_scope_budget_freeze_ram(sc_id)
             if callable(set_susp_fn):
                 with contextlib.suppress(Exception):
                     set_susp_fn(sc_id, True)

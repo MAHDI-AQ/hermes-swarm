@@ -624,11 +624,12 @@ def _partition_sync_member(conn: sqlite3.Connection, scope_id: str, member: dict
     except Exception:
         pass
 
-def _partition_sync_close(conn: sqlite3.Connection, scope_id: str, root_swarm_id: str, root_owner: str) -> None:
+def _partition_sync_close(conn: sqlite3.Connection, scope_id: str, root_swarm_id: str, root_owner: str, *, state: str = "closed") -> None:
     # Wave 2.1: close-time catalog row (state, verdict, cost, SHAs, capsule linkage) and lock
     # release run before the routing early-returns below so every storage layout records them.
+    eff_state = str(state or "closed").strip().lower() or "closed"
     with contextlib.suppress(Exception):
-        catalog_sync_scope(conn, scope_id, state="closed")
+        catalog_sync_scope(conn, scope_id, state=eff_state)
     with contextlib.suppress(Exception):
         # Only the root's own close releases the repository lock: closing a child lane while the
         # swarm is still running must never hand the repo to another session.

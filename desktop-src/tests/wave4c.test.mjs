@@ -485,6 +485,14 @@ check(
     !settingsHtml.includes('id="hsw-adv-')
 )
 check(
+  'UI7-03 the settings page renders all six Limits & Autonomy controls with 0 = unlimited labels',
+  settingsHtml.includes('data-hsw-settings-limits="root"') &&
+    ['max_scope_tokens_default', 'scope_max_uncached_tokens_default', 'launch_tokens_per_seat', 'budget_freeze_action', 'proactive_suggestions', 'preflight_cap_ms'].every(
+      k => settingsHtml.includes(`id="hsw-limit-${k}`) && settingsHtml.includes(`data-hsw-setting="${k}"`)
+    ) &&
+    settingsHtml.includes('0 = unlimited')
+)
+check(
   'UX-10 the page never renders a native <select> and offers Save/Reset controls',
   !/<select/i.test(settingsHtml) && settingsHtml.includes('data-hsw-settings-save="clean"') && settingsHtml.includes('Reset')
 )

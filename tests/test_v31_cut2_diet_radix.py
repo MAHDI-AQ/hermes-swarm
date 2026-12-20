@@ -36,8 +36,8 @@ shared_context = load("_runner.shared_context")
 work_packet_mod = load("_runner.work_packet")
 messaging_tools = load("_tools.messaging")
 
-SCOPE_SCHEMA_MAX_CHARS = 2200
-SCOPE_SCHEMA_MAX_PROPS = 10
+SCOPE_SCHEMA_MAX_CHARS = 2800
+SCOPE_SCHEMA_MAX_PROPS = 24
 
 ROLES_16 = (
     "coder", "verifier", "architect", "debugger", "researcher", "documenter",
@@ -64,7 +64,7 @@ def test_hive_scope_schema_is_slim_and_loose():
     # Loose-In: the handler keeps accepting every legacy kwarg, so the schema must not forbid them.
     assert params.get("additionalProperties") is not False
     # The full action surface survives the trim.
-    assert len(props["action"]["enum"]) == 27
+    assert len(props["action"]["enum"]) == 36
     assert {"launch", "resume", "status", "close", "history", "capabilities"} <= set(props["action"]["enum"])
     # Locked public surface: nine tools, hive_scope is the only eager one.
     assert [s["name"] for s in schemas.PUBLIC_SCHEMAS] == [

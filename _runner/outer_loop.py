@@ -621,7 +621,10 @@ def _escalate_freeze(
     st_row = _step_fetch(conn, scope_id, step_id) or {}
     step_label = str(st_row.get("lane_key") or st_row.get("name") or f"task-{step_id}")
     freeze_msg = (
-        f"@{step_label} froze after {attempt}/{max_attempts} attempts: {_clip(reason, 1000)}"
+        f"@{step_label} froze after {attempt}/{max_attempts} attempts: {_clip(reason, 1000)}. "
+        f"Primary can reset/retry via hive_scope(action='step_control', scope_id='{scope_id}', "
+        f"step_id={int(step_id)}, op='reset_attempts') or raise/clear limits via "
+        f"hive_scope(action='set_limits', scope_id='{scope_id}', max_attempts=0)."
     )
     if parent_scope_id:
         p_sid = str(parent_scope_id)

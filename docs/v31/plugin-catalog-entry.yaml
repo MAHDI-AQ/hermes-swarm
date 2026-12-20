@@ -12,7 +12,7 @@ subdir: "."
 maintainer: MAHDI-AQ
 tier: community
 category: automation
-version: "0.31.2"
+version: "0.32.0"
 requires_hermes: ">=0.21.4"
 docs_url: https://github.com/MAHDI-AQ/hermes-swarm/tree/main/docs
 readme: true
@@ -71,8 +71,7 @@ capabilities:
     - pre_approval_request
     - post_approval_response
     - gateway_platform_event
-  provides_middleware:
-    - tool_request
+  provides_middleware: null
   requires_env: []
 known_issues:
   - Guarded try/except fallback imports of older host internals remain for hosts without newer public seams (tools.calls, tools.context, agent.title_generator, agent.usage_pricing, agent.subagents.toolsets); they never run on hosts exposing the public plugin API.

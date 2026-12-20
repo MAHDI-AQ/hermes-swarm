@@ -68,9 +68,9 @@ def test_error_code_rules_and_role_aware_fix_example():
     no_scope_fail = json.loads(common._fail("no active scope"))
     assert json.loads(no_scope_fail["fix_example"])["action"] == "launch"
 
-    # Unmatched error from non-submit tool does NOT emit hive_submit outcome='done'.
+    # Unmatched error from non-submit tool emits empty fix_example instead of bogus action='status'.
     generic_fail = json.loads(common._fail("something unexpected happened"))
-    assert "outcome" not in json.loads(generic_fail["fix_example"])
+    assert generic_fail["fix_example"] == ""
 
 
 def test_cmd_satisfies_compat_no_probe_wildcard():

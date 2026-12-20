@@ -1,0 +1,79 @@
+# Draft Hermes Plugin Catalog entry for hermes-swarm (v0.32.0 unified Marketplace package).
+#
+# Target path in NousResearch/hermes-agent: plugin-catalog/hermes-swarm.yaml
+# This file is a DRAFT kept in this repository so packaging stays reviewable before submission.
+# `version` is kept in lockstep with root `plugin.yaml` via `scripts/bump_version.py`.
+# Update `sha` to the tagged v0.32.0 release commit SHA before opening a catalog PR.
+name: hermes-swarm
+title: Hermes Swarm
+repo: https://github.com/MAHDI-AQ/hermes-swarm
+sha: "7d5d4beb7753b442abf2a0fce574fd7f59eefca7"  # pre-v0.32.0 HEAD; pin final v0.32.0 tag commit at release
+subdir: "."
+maintainer: MAHDI-AQ
+tier: community
+category: automation
+version: "0.32.0"
+requires_hermes: ">=0.21.4"
+docs_url: https://github.com/MAHDI-AQ/hermes-swarm/tree/main/docs
+readme: true
+platforms: [linux, macos, windows]
+onboarding: false
+default: false
+description: >-
+  Dynamic, session-bound multi-agent orchestration for Hermes packaged as a single unified
+  Marketplace plugin at the repository root: stays dormant on simple single-step chats and
+  activates Vision-Only Primary + @coordinator teams over 9 static hive_* tools, with native
+  async turn-parking, clean Stop cancellation, Sovereign Primary control plane (0 = unlimited
+  honesty law), Topic Spaces, real RSI/Steward Guild, 3-Tier Brain, time-travel replay and
+  counterfactual fork, hierarchical flamegraph, Artifact Studio, and a multi-placement Desktop
+  cockpit (Sidecar, Composer, In-Chat Overlay) shipped at desktop/plugin.js.
+  Disclosure (Catalog Rule 13) — local SQLite stores only under $HERMES_HOME/plugin-data/
+  (swarm-bus/ and hermes-swarm/), Topic Spaces under $HERMES_HOME/swarm-spaces/, plus optional
+  .swarm/ in project roots; reads Hermes config and the host state.db read-only through the
+  documented plugin API (no direct state.db SQL, no .env/auth.json reads, no stored credentials,
+  no telemetry, no third-party network calls or model calls of its own — model calls go through
+  the host's configured route via ctx.llm / the agent loop); optional dashboard routes
+  (/api/plugins/hermes-swarm/state, /events SSE, /ws, /flamegraph, /say, /fork, /plugin-config)
+  run inside the host gateway on localhost; runs shell/git/terminal commands and creates git
+  worktrees for isolated workers, may run user-configured remote devbox SSH commands, and
+  registers optional idle/watchdog tasks via ctx.register_idle_task; guarded try/except
+  fallback imports remain only for older hosts without newer public seams (listed under
+  known_issues), with zero edits to Hermes core.
+capabilities:
+  provides_tools:
+    - hive_scope
+    - hive_spawn
+    - hive_post
+    - hive_inbox
+    - hive_submit
+    - hive_memory
+    - hive_artifact
+    - hive_task
+    - hive_review
+  provides_hooks:
+    - pre_tool_call
+    - post_tool_call
+    - transform_terminal_output
+    - subagent_start
+    - subagent_stop
+    - pre_verify
+    - pre_llm_call
+    - post_llm_call
+    - pre_api_request
+    - post_api_request
+    - api_request_error
+    - post_compaction
+    - on_session_end
+    - agent_loop_stopped
+    - on_interim_message
+    - on_session_reset
+    - on_session_delete
+    - on_session_finalize
+    - pre_approval_request
+    - post_approval_response
+    - gateway_platform_event
+  provides_middleware: null
+  requires_env: []
+known_issues:
+  - Guarded try/except fallback imports of older host internals remain for hosts without newer public seams (tools.calls, tools.context, agent.title_generator, agent.usage_pricing, agent.subagents.toolsets); they never run on hosts exposing the public plugin API.
+  - Contributors should use scripts/dev-link.py (symlink/Windows junction) for instant Desktop reload on desktop/plugin.js rebuilds; end users use native `hermes plugins install`.

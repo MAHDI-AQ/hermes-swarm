@@ -447,7 +447,8 @@ def test_proj08_git_diff_timeout_is_a_checked_failure(tmp_path, monkeypatch) -> 
     assert "diff --cached timed out" in info
 
 
-def test_proj08_refuses_single_oversized_file(tmp_path) -> None:
+def test_proj08_refuses_single_oversized_file(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(wg, "MAX_SINGLE_FILE_COMMIT_BYTES", 1024 * 1024)
     repo = tmp_path / "repo-big"
     _init_repo(repo)
     big = repo / "dataset.bin"
@@ -461,7 +462,8 @@ def test_proj08_refuses_single_oversized_file(tmp_path) -> None:
     assert _git(repo, "log", "--oneline").stdout.strip().count("\n") == 0  # no new commit
 
 
-def test_proj08_strips_oversized_notebook_outputs_before_commit(tmp_path) -> None:
+def test_proj08_strips_oversized_notebook_outputs_before_commit(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(wg, "NOTEBOOK_OUTPUT_STRIP_BYTES", 512 * 1024)
     repo = tmp_path / "repo-nb"
     _init_repo(repo)
     blob = "A" * (1536 * 1024)  # ~1.5 MiB base64 image output

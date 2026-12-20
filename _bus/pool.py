@@ -125,11 +125,11 @@ MAX_ARTIFACT_BODY, SCOPE_DIGEST_MAX_CHARS, PREVIEW_BODY_CHARS = 512_000, 8_000, 
 
 _BLOB_MAX_BYTES = 25 * 1024 * 1024
 
-DEPTH_LIMIT, CHILDREN_MAX, WORKERS_MAX, TREE_CAP, LIMITS_SOURCE = 6, 24, 24, 0, "fallback"
+DEPTH_LIMIT, CHILDREN_MAX, WORKERS_MAX, TREE_CAP, LIMITS_SOURCE = 0, 16, 16, 0, "fallback"
 
 _TREE_CAP_CONFIGURED = False
 
-SWARM_MAX_MEMBERS, MEMBER_CAP_FLOOR, MEMBER_CAP_CEILING = 16, 2, 0
+SWARM_MAX_MEMBERS, MEMBER_CAP_FLOOR, MEMBER_CAP_CEILING = 0, 2, 0
 
 CLAIM_ENFORCEMENT, CLAIM_MODES, _RETENTION_DAYS = "warn", ("off", "warn", "refuse"), None
 
@@ -1112,7 +1112,7 @@ def set_limits(
         wm = int(workers_max)
         WORKERS_MAX = 0 if wm <= 0 else wm
     elif children_max is not None:
-        WORKERS_MAX = 0 if CHILDREN_MAX == 0 else max(0, CHILDREN_MAX - 1)
+        WORKERS_MAX = 0 if CHILDREN_MAX == 0 else CHILDREN_MAX
     if spawn_depth is not None:
         sd = int(spawn_depth)
         DEPTH_LIMIT = 0 if sd <= 0 else sd

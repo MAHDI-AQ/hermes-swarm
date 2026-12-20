@@ -184,7 +184,8 @@ def test_v19_audit_chain_tier3_approvals_oracle_and_tournaments(v19_env):
             bus.audit_append(conn, "sw-v19-gov", actor_session="sess_w1", role="coder", event_type="pre_tool_call", tool_name="terminal", decision="block", reason="denied", receipt_path=receipt_p)
         ver_ok = bus.audit_verify(conn, "sw-v19-gov", receipt_path=receipt_p)
         assert ver_ok["verified"] is True and ver_ok["entries"] == 5
-        assert any("possible_prompt_injection" in str(a) for a in ver_ok["anomalies"])
+        assert "possible_prompt_injection" not in ver_ok["anomalies"]
+        assert any("possible_prompt_injection" in str(a) for a in ver_ok["behavioral_alerts"])
 
         # Tamper with entry #3 in SQL
         conn.execute("UPDATE audit_chain SET reason='tampered' WHERE seq=3")

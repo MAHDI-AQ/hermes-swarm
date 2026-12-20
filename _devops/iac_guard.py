@@ -136,8 +136,8 @@ _SHELL_WRAPPER_NAMES: frozenset[str] = frozenset({
 _PYTHON_INTERP_RE = re.compile(r"^(?:python(?:\d+(?:\.\d+)*)?|py)$", re.IGNORECASE)
 _NODE_INTERP_RE = re.compile(r"^(?:node|nodejs)$", re.IGNORECASE)
 _INTERP_EXEC_RE = re.compile(
-    r"\b(?:subprocess|os\.system|os\.popen|os\.exec\w*|os\.spawn\w*|pty\.spawn|popen|"
-    r"check_call|check_output|execsync|execfile|spawn|spawnsync|child_process|"
+    r"\b(?:subprocess\s*\.|from\s+subprocess\s+import\b|os\.system|os\.popen|os\.exec\w*|os\.spawn\w*|"
+    r"pty\.spawn|popen|check_call|check_output|execsync|execfile|spawn|spawnsync|child_process|"
     r"execvp|execve|execl)\b",
     re.IGNORECASE,
 )
@@ -476,12 +476,15 @@ def _terraform_like(tokens: list[str], tool: str) -> dict[str, Any]:
     verb = ""
     subverb = ""
     rest: list[str] = []
-    # Global flags may precede the subcommand (e.g. `-chdir=infra`).
+    # Global flags may precede the subcommand (e.g. `-chdir=infra` or `-chdir infra`).
     idx = 0
     while idx < len(args):
         t = args[idx]
         if t.startswith("-"):
-            idx += 1
+            if t == "-chdir" and idx + 1 < len(args):
+                idx += 2
+            else:
+                idx += 1
             continue
         verb = t.lower()
         rest = args[idx + 1 :]
@@ -563,7 +566,11 @@ def _helm_like(tokens: list[str]) -> dict[str, Any]:
     while idx < len(args):
         t = args[idx]
         if t.startswith("-"):
-            if t in ("-n", "--namespace", "--kube-context", "--kubeconfig") and idx + 1 < len(args):
+            if "=" not in t and t in (
+                "-n", "--namespace", "--kube-context", "--kubeconfig",
+                "-f", "--values", "--repo", "--version",
+                "--username", "--password", "--ca-file", "--cert-file", "--key-file", "--timeout",
+            ) and idx + 1 < len(args):
                 idx += 2
             else:
                 idx += 1
@@ -665,7 +672,10 @@ def _classify_cloud(tokens: list[str], tool: str) -> dict[str, Any]:
         if w in _CLOUD_MUTATE_VERBS:
             verb = w
             break
-        if not first_read and w in _CLOUD_READ_VERBS:
+        if not first_read and (
+            w in _CLOUD_READ_VERBS
+            or (w.startswith(("get-", "list-", "describe-")) and w != "get-credentials")
+        ):
             first_read = w
     if not verb:
         verb = first_read
@@ -675,7 +685,10 @@ def _classify_cloud(tokens: list[str], tool: str) -> dict[str, Any]:
         return {"tool": tool, "verb": "", "subverb": "", "decision": _MUTATE, "reason": f"{tool} invocation without a recognised read/plan verb"}
     if dry_run and verb in _CLOUD_MUTATE_VERBS:
         return {"tool": tool, "verb": verb, "subverb": "", "decision": _ALLOW, "reason": f"{tool} {verb} with dry-run/validate/what-if is a preview only"}
-    decision = _ALLOW if verb in _CLOUD_READ_VERBS else _MUTATE
+    is_read_verb = verb in _CLOUD_READ_VERBS or (
+        verb.startswith(("get-", "list-", "describe-")) and verb != "get-credentials"
+    )
+    decision = _ALLOW if is_read_verb else _MUTATE
     # Special-case `gcloud configuration list` and `az group list` etc. handled by generic verb scan.
     return {"tool": tool, "verb": verb, "subverb": "", "decision": decision, "reason": f"{tool} {verb} is {'read-only' if decision == _ALLOW else 'cloud-mutating'}"}
 

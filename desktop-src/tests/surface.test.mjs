@@ -3470,5 +3470,146 @@ check('INV-S18: required dark-theme .hsw-* classes exist in 12-styles.js (zero u
   )
 }
 
+// ── v0.32.0 Iter-7B: budget_summary (∞ Unlimited & freeze_100), Settings Limits & EN/AR parity ──
+{
+  // UI7-01: canonical budget_summary unlimited=true renders ∞ Unlimited (never fake 0%)
+  const unlimState = makeState('all')
+  unlimState.active_scope = {
+    ...unlimState.active_scope,
+    budget_summary: {
+      unlimited: true,
+      status: 'ok',
+      limits: { max_tokens: 0, max_uncached_tokens: 0, max_cost_usd: 0, max_wall_seconds: 0, max_files_changed: 0 },
+      usage: { tokens: 241000, uncached_tokens: 84000, cache_read_tokens: 157000, cost_usd: 0, cost_status: 'unknown', wall_seconds: 120, files_changed: 3 },
+      pct_used: null,
+      binding_limit: '',
+      source: 'none',
+      reserve_locked: false,
+      freeze_reason: '',
+      freeze_action: 'pause_workers'
+    }
+  }
+  unlimState.status = { ...unlimState.status, budget_summary: unlimState.active_scope.budget_summary }
+  queryHandler = ({ queryKey }) => {
+    if (queryKey[1] === 'telemetry') return { data: telemetryFixture, isError: false }
+    return { data: unlimState, isError: false }
+  }
+  cmdComposer.data.run()
+  composerSession = { sessionId: 'rt-1', storedSessionId: 'stored-1' }
+  globalThis.__HSW_ATOM.current = { expanded: { 'stored-1': true }, tab: { 'stored-1': 'overview' }, scopeId: {}, openSteps: {}, pastSwarm: {} }
+  const unlimHtml = renderToStaticMarkup(h(surface, { ctx }))
+  check('UI7-01: unlimited budget_summary renders ∞ Unlimited (never fake 0% cap)',
+    unlimHtml.includes('∞') && /Unlimited/i.test(unlimHtml),
+    `hasInfinity=${unlimHtml.includes('∞')}, hasUnlimited=${/Unlimited/i.test(unlimHtml)}`
+  )
+
+  // UI7-02: freeze_100 PausedScopeCard offers 2× Limit, Remove Limit (∞), Cancel Swarm, and Custom limit…
+  const frozenState = makeState('all')
+  frozenState.active_scope = {
+    ...frozenState.active_scope,
+    budget_summary: {
+      unlimited: false,
+      status: 'freeze_100',
+      limits: { max_tokens: 500000, max_uncached_tokens: 0, max_cost_usd: 0, max_wall_seconds: 0, max_files_changed: 0 },
+      usage: { tokens: 512000, uncached_tokens: 190000, cache_read_tokens: 322000, cost_usd: 0, cost_status: 'unknown', wall_seconds: 240, files_changed: 5 },
+      pct_used: 100,
+      binding_limit: 'max_tokens',
+      source: 'explicit',
+      reserve_locked: true,
+      freeze_reason: 'max_tokens cap reached',
+      freeze_action: 'pause_workers'
+    }
+  }
+  frozenState.status = { ...frozenState.status, run_status: 'paused', budget_summary: frozenState.active_scope.budget_summary }
+  queryHandler = ({ queryKey }) => {
+    if (queryKey[1] === 'telemetry') return { data: telemetryFixture, isError: false }
+    return { data: frozenState, isError: false }
+  }
+  const frozenHtml = renderToStaticMarkup(h(surface, { ctx }))
+  check('UI7-02: freeze_100 PausedScopeCard renders 2× Limit, Remove Limit (∞), Cancel Swarm & Custom limit…',
+    frozenHtml.includes('2×') &&
+    frozenHtml.includes('Remove Limit') &&
+    frozenHtml.includes('Cancel Swarm') &&
+    frozenHtml.includes('Custom limit'),
+    `len=${frozenHtml.length}`
+  )
+
+  // UI7-02: cancelled scope suppresses freeze_100 PausedScopeCard
+  const cancelledFrozen = {
+    ...frozenState,
+    status: { ...frozenState.status, closed: true, run_status: 'cancelled', closed_by: 'cancelled' }
+  }
+  queryHandler = ({ queryKey }) => {
+    if (queryKey[1] === 'telemetry') return { data: telemetryFixture, isError: false }
+    return { data: cancelledFrozen, isError: false }
+  }
+  const cancelledHtml = renderToStaticMarkup(h(surface, { ctx }))
+  check('UI7-02: cancelled scope suppresses freeze_100 PausedScopeCard actions',
+    !cancelledHtml.includes('Remove Limit') && !cancelledHtml.includes('2× Limit'),
+    `len=${cancelledHtml.length}`
+  )
+
+  // UI7-03 & UIS-05: 13b-settings.js exposes Limits & Autonomy controls wired to /plugin-config with error surfacing
+  const settingsSrc = readFileSync(join(HERE, '..', 'src', '13b-settings.js'), 'utf8')
+  const requiredLimitKeys = [
+    'max_scope_tokens_default',
+    'scope_max_uncached_tokens_default',
+    'launch_tokens_per_seat',
+    'budget_freeze_action',
+    'proactive_suggestions',
+    'preflight_cap_ms'
+  ]
+  const hasLimitKeys = requiredLimitKeys.every(k => settingsSrc.includes(`key: '${k}'`))
+  const noSwallowedPlacementSave = !/saveSwarmSettingsValues\(\{ ui_placement: next \}\)\.catch\(\(\) => \{\}\)/.test(settingsSrc)
+  const usesPluginConfig = settingsSrc.includes("'/plugin-config'")
+  check('UI7-03/UIS-05: 13b-settings.js exposes 6 Limits & Autonomy controls via /plugin-config and surfaces save errors',
+    hasLimitKeys && noSwallowedPlacementSave && usesPluginConfig,
+    `hasLimitKeys=${hasLimitKeys}, noSwallow=${noSwallowedPlacementSave}, usesPluginConfig=${usesPluginConfig}`
+  )
+
+  // UI7-04/UIS-07: symmetric EN/AR parity for all v0.32.0 budget/settings/tasks/campaign keys
+  const i18nSrc = readFileSync(join(HERE, '..', 'src', '13-i18n.js'), 'utf8')
+  const arStart = i18nSrc.indexOf('const AR =')
+  const enBlock = i18nSrc.slice(0, arStart)
+  const arBlock = i18nSrc.slice(arStart)
+  const v32Keys = [
+    'unlimitedReadout',
+    'capReadout',
+    'costUnknown',
+    'freezeTitle',
+    'freezeReasonLine',
+    'freezeHint',
+    'raise2x',
+    'removeLimit',
+    'cancelSwarm',
+    'confirmCancel',
+    'customLimitToggle',
+    'customLimitApply',
+    'customLimitPlaceholder',
+    'limitMaxTokens',
+    'limitMaxUncached',
+    'limitMaxCost',
+    'confirmUndo',
+    'actionFailed',
+    'limitsTitle',
+    'limitsHint',
+    'limitsSave',
+    'limitsReset',
+    'limitsSource',
+    'placementSaveFailed',
+    'skipAction',
+    'skipConfirm',
+    'notifyBudgetFreeze',
+    'notifyUserPause',
+    'pausedBy'
+  ]
+  const missingEn = v32Keys.filter(k => !new RegExp(`\\b${k}\\s*:`).test(enBlock))
+  const missingAr = v32Keys.filter(k => !new RegExp(`\\b${k}\\s*:`).test(arBlock))
+  check('UI7-04/UIS-07: all v0.32.0 budget/limits/control i18n keys exist symmetrically in EN and AR',
+    missingEn.length === 0 && missingAr.length === 0,
+    `missingEn=${missingEn.join(',')}, missingAr=${missingAr.join(',')}`
+  )
+}
+
 console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`)
 process.exit(failures === 0 ? 0 : 1)

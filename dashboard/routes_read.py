@@ -349,9 +349,14 @@ def _telemetry_for_conn(
     eff_viewer: str,
     scope_id: str = "",
 ) -> dict[str, Any]:
+    sc_cols = _auth._table_columns(bus, "scopes")
+    sc_extra = [
+        c if c in sc_cols else f"'' AS {c}"
+        for c in ("budget_json", "closed_by", "loop_spec_json", "oracle_manifest_json", "created_ts", "closed_ts")
+    ]
     scope_rows = list(
         bus.execute(
-            "SELECT scope_id, parent_scope_id, scope_path, depth, owner_session, tier, state "
+            f"SELECT scope_id, parent_scope_id, scope_path, depth, owner_session, tier, state, {', '.join(sc_extra)} "
             "FROM scopes WHERE root_swarm_id=? ORDER BY depth ASC, created_ts ASC",
             (root_id,),
         )
@@ -403,7 +408,10 @@ def _telemetry_for_conn(
         sc_fn = getattr(board, "_read_cross_process_sidecar", None)
         if callable(db_key_fn) and callable(sc_fn):
             dk, _ = db_key_fn(bus)
-            sc_data = sc_fn(dk, cur_pid)
+            try:
+                sc_data = sc_fn(dk, cur_pid, root_swarm_id=root_id)
+            except TypeError:
+                sc_data = sc_fn(dk, cur_pid)
             if isinstance(sc_data, dict) and isinstance(sc_data.get("telemetry"), dict):
                 extra_live.append(sc_data["telemetry"])
 
@@ -508,11 +516,41 @@ def _telemetry_for_conn(
             forensics = dict(fx_fn(bus, subtree, root_id) or {})
         except Exception:
             forensics = {}
+    target_row_dict = next(
+        (dict(r) for r in scope_rows if str(r["scope_id"]) == target_root),
+        dict(scope_rows[0]),
+    )
+    tot_cost_val = float(swarm_totals.get("cost") or swarm_totals.get("cost_usd") or 0.0)
+    tot_pure = int(swarm_totals.get("pure") or swarm_totals.get("input_tokens") or 0)
+    tot_out = int(swarm_totals.get("out") or swarm_totals.get("output_tokens") or 0)
+    tot_cached = int(swarm_totals.get("cached") or swarm_totals.get("cache_read_tokens") or 0)
+    cost_status = "priced" if tot_cost_val > 0.0 else ("unknown" if (tot_pure + tot_out + tot_cached) > 0 else "zero")
+    budget_summary: dict[str, Any] | None = None
+    try:
+        from _board.steps_overview import _build_budget_summary as _ro_build_budget_summary
+    except Exception:
+        try:
+            _ro_build_budget_summary = getattr(board, "_build_budget_summary", None)
+        except Exception:
+            _ro_build_budget_summary = None
+    if callable(_ro_build_budget_summary):
+        budget_summary = _ro_build_budget_summary(
+            target_row_dict,
+            cost_usd=tot_cost_val,
+            token_summary={
+                "input_tokens": tot_pure,
+                "output_tokens": tot_out,
+                "cache_read_tokens": tot_cached,
+                "cost_status": cost_status,
+            },
+        )
     return {
         "ok": True,
         "swarm_id": root_id,
         "scope_id": target_root,
         "totals": swarm_totals,
+        "cost_status": cost_status,
+        "budget_summary": budget_summary,
         "scopes": recursive_by_scope,
         "primary": primary,
         "members": members,
@@ -2121,9 +2159,76 @@ def room_settings(
         "interaction_mode": mode,
         "room_composer": mode == "room",
         "direct_say": mode == "room",
+        "effective_config": _effective_plugin_config_snapshot(),
         "hint": (
             "Room mode: direct @agent chat is on."
             if mode == "room"
             else "Pyramid mode: you talk to Primary; the team runs underneath."
         ),
+    }
+
+
+def _hooks_config_module() -> Any:
+    """Resolve ``_hooks.config`` across package, facade, and bare module loads."""
+    for name, mod in list(sys.modules.items()):
+        if name.endswith("._hooks.config") or name == "_hooks.config":
+            return mod
+    for cand in ("hermes_swarm._hooks.config", "plugin._hooks.config", "_hooks.config"):
+        try:
+            return importlib.import_module(cand)
+        except Exception:
+            continue
+    return None
+
+
+def _effective_plugin_config_snapshot() -> dict[str, Any]:
+    """Return compact runtime config snapshot (values/sources/override_path) or empty dict."""
+    mod = _hooks_config_module()
+    fn = getattr(mod, "get_runtime_config_snapshot", None) if mod is not None else None
+    if callable(fn):
+        try:
+            res = fn()
+            if isinstance(res, dict):
+                return res
+        except Exception:
+            pass
+    return {}
+
+
+def plugin_config_get(
+    viewer: str = "",
+    swarm: str = "",
+    stored_session: str = "",
+    request: Request = None,
+    response: Response = None,
+) -> dict[str, Any]:
+    """``GET /plugin-config`` — read effective runtime plugin config, sources, and schema."""
+    board = _auth._board_state()
+    eff_viewer, _aliases, err_payload = _auth._resolve_viewer_or_error(
+        request, viewer, stored_session, response, board=board
+    )
+    if err_payload is not None:
+        return err_payload
+    limited = _auth._rate_limited(
+        request,
+        eff_viewer,
+        response,
+        bucket="read",
+        limit=_auth.READ_PER_MINUTE,
+        peer_limit=_auth.READ_PEER_PER_MINUTE,
+    )
+    if limited is not None:
+        return limited
+    snap = _effective_plugin_config_snapshot()
+    if not snap:
+        return _auth._error_payload(
+            "unavailable",
+            "runtime plugin config snapshot is unavailable",
+            response=response,
+        )
+    return {
+        "ok": True,
+        "v": getattr(board, "API_VERSION", 3),
+        "generated_at": board.now_iso(),
+        **snap,
     }

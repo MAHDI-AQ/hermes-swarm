@@ -466,7 +466,7 @@ def test_mod05_context_overflow_never_burns_an_attempt_and_reshapes_when_repeate
 
 def test_mod06_limits_resolve_coerce_and_clamp(env, tmp_path, monkeypatch):
     lim = profiles_mod.resolve_runaway_limits({"max_tokens_default": "4k", "max_step_turns": "30"})
-    assert lim == {"max_tokens_default": 4000, "max_step_turns": 30}
+    assert lim == {"max_tokens_default": 4000, "child_response_max_tokens": 8192, "max_step_turns": 30}
     assert profiles_mod.apply_turn_budget(250, lim) == 30
     assert profiles_mod.apply_turn_budget(10, {"max_step_turns": 0}) == 10
     assert profiles_mod.resolve_runaway_limits({"max_step_turns": "off"})["max_step_turns"] == 0

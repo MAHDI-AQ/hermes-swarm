@@ -58,6 +58,7 @@ Rules for maintaining this file:
 | **EL-18** | Encoding, Path Canonicalization & Hostile-OS Atomicity | P0 | `LC_ALL=C`/UTF-8, NFC/case/sep/MSYS claim, `GIT_DIR` scrub & binary/CRLF undo tests |
 | **EL-19** | Indirect Prompt-Injection Boundary & Untrusted Stratum Framing | P0 | Confined S1 read, untrusted framing, `iac_guard`/shell-lex & RSI poison tests |
 | **EL-20** | Mutation-Verified Test Integrity | P1 | Zero tautologies, zero swallowed `AssertionError`, real-DOM & CSS-template gates |
+| **EL-21** | `0 = unlimited` Honesty Law, Sovereign Primary Control Plane & Non-Lockout Separation | P0 | Config-unlimited, freeze non-lockout, `args_sha256`/alert & preflight/tempdir tests |
 
 ---
 
@@ -401,6 +402,25 @@ Rules for maintaining this file:
   5. Keep scenario registries lazy-loaded so retiring one optional module never blocks unrelated test collection; tear down background threads (`watchdog._THREAD`) and isolate temp artifacts outside `<REPO_ROOT>` (never `pytest-of-*` inside the repo).
 - **Verification / CI Gate:**
   - Review checklist on new/updated tests: exact exception/error assertions, zero `except Exception: pass` around checks, both lower+upper bounds on pagination tests, real component mounts for UI tests, and clean full-suite collection (`pytest tests`).
+
+---
+
+### EL-21 — `0 = unlimited` Honesty Law, Sovereign Primary Control Plane & Non-Lockout Separation
+
+- **Symptom:** Hidden hardcoded caps silently overrode explicit `0 = unlimited` settings, config/env names collided between per-response and whole-scope token limits, worker budget freezes locked the Primary owner out of control and read-only tools (while conversely an over-broad early unlock risked letting non-owners bypass downstream guards on inactive scopes), behavioral alerts conflated non-security tool blocks with `possible_prompt_injection` or skipped real `args_sha256` digests, preflight fell back to the daemon's `os.getcwd()`, and tests/helpers left `tempfile.gettempdir()` debris dirs (`hermes-swarm-brain-locks`, `hermes-swarm-mem-blobs`, `swarm-golden-repo-*`, `.swarm`) inside `<REPO_ROOT>`.
+- **Systemic Root Cause:** Policy limits, alert telemetry, ownership boundaries, and workspace discovery blurred distinct concerns — treating `0` as "apply hidden fallback", sharing one name for two scopes of token accounting, locking out the sovereign controller alongside workers, collapsing benign refusals into security alerts, and trusting ambient process `cwd` / temp directories.
+- **Generalized Engineering Rule:**
+  1. **`0 = unlimited` honesty law:** When a documented limit accepts `0` for unlimited (or disabled), honor it end-to-end — never silently substitute a hidden hardcoded cap downstream.
+  2. **Distinct names for distinct scopes:** Never share config keys or env var names between per-response token limits and whole-scope token budgets.
+  3. **Sovereign Primary non-lockout (with owner-only unlock):** Worker budget freezes must never lock the Primary owner out of control-plane or read-only tools (e.g., `unfreeze`, status, inspection). Early unlock on inactive scopes applies *strictly* to `_is_scope_owner`; non-owners (workers, judges) remain subject to all downstream sandbox, confinement, and read-only guards.
+  4. **Honest audit & alert provenance:** Record real `args_sha256` digests on tool audit entries and classify only genuine security triggers as `possible_prompt_injection` (never routine non-security/budget/policy refusals).
+  5. **No daemon `os.getcwd()` fallback:** Preflight and root resolution must never fall back to the daemon process's ambient `os.getcwd()`.
+  6. **Zero `<REPO_ROOT>` temp debris:** Never create `tempfile.gettempdir()` scratch dirs, golden repos, lock dirs, or blob stores inside `<REPO_ROOT>`; guard test harnesses to force `TMPDIR`/`TEMP`/`TMP` strictly outside `<REPO_ROOT>` and sweep temp fixtures on exit.
+- **Verification / CI Gate:**
+  - Tests asserting `0` disables/unlimits each configurable cap without hidden clamping, and per-response vs. whole-scope token settings resolve independently.
+  - Hook tests asserting Primary retains control/read-only tools on worker budget freezes, owner unlocks on cancelled/inactive scopes, and read-only judges remain blocked on inactive scopes.
+  - Behavioral-alert tests asserting real `args_sha256` digests and zero `possible_prompt_injection` false positives on non-security blocks.
+  - Preflight test rejecting missing workspace without falling back to `os.getcwd()`, plus `conftest.py` / tempdir isolation test proving `DEBRIS_LEFT=0` in `<REPO_ROOT>` after full suite runs.
 
 ---
 

@@ -40,14 +40,77 @@ import contextlib
 import copy
 import dataclasses
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 from collections import deque
 from typing import Any
 
 import pytest
 
 os.environ.setdefault("HERMES_DISABLE_LAZY_INSTALLS", "1")
+
+_REPO_ROOT = os.path.normcase(
+    os.path.realpath(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+)
+
+
+def _is_inside_repo_root(path: str) -> bool:
+    if not path:
+        return True
+    try:
+        resolved = os.path.normcase(os.path.realpath(os.path.expanduser(os.path.expandvars(path))))
+    except Exception:
+        return True
+    return resolved == _REPO_ROOT or resolved.startswith(_REPO_ROOT + os.sep)
+
+
+def _ensure_safe_tempdir() -> str:
+    """Keep Python's tempdir strictly outside ``<REPO_ROOT>`` (EL-13).
+
+    On Windows, when ``TEMP``/``TMP``/``TMPDIR`` are unset or point inside the checkout,
+    ``tempfile.gettempdir()`` falls back to ``os.getcwd()`` and caches it globally in
+    ``tempfile.tempdir``, polluting the repo root with ``swarm-golden-repo-*``,
+    ``hermes-swarm-brain-locks``, and ``hermes-swarm-mem-blobs``.
+    """
+    candidates: list[str] = []
+    for key in ("TMPDIR", "TEMP", "TMP"):
+        val = (os.environ.get(key) or "").strip()
+        if val:
+            candidates.append(val)
+    local_app = (os.environ.get("LOCALAPPDATA") or "").strip()
+    if local_app:
+        candidates.append(os.path.join(local_app, "Temp"))
+    candidates.append(os.path.join(os.path.expanduser("~"), ".cache", "hermes-swarm-tmp"))
+    if sys.platform != "win32":
+        candidates.append("/tmp")
+
+    chosen = ""
+    for cand in candidates:
+        if _is_inside_repo_root(cand):
+            continue
+        try:
+            os.makedirs(cand, exist_ok=True)
+            if os.path.isdir(cand) and os.access(cand, os.W_OK):
+                chosen = cand
+                break
+        except OSError:
+            continue
+    if not chosen:
+        chosen = os.path.join(os.path.expanduser("~"), ".cache", "hermes-swarm-tmp")
+        os.makedirs(chosen, exist_ok=True)
+
+    for key in ("TMPDIR", "TEMP", "TMP"):
+        cur = (os.environ.get(key) or "").strip()
+        if not cur or _is_inside_repo_root(cur):
+            os.environ[key] = chosen
+    if tempfile.tempdir is None or _is_inside_repo_root(str(tempfile.tempdir)):
+        tempfile.tempdir = chosen
+    return chosen
+
+
+_ensure_safe_tempdir()
 
 _PLUGIN_PKGS = ("swarm_bus_test_pkg", "plugin")
 
@@ -769,3 +832,44 @@ def pytest_runtest_teardown(item, nextitem):
     snap = _STATE_SNAPSHOTS.pop(item.nodeid, None)
     if snap is not None:
         _restore_process(snap)
+
+
+def pytest_configure(config):
+    _ensure_safe_tempdir()
+    config.addinivalue_line(
+        "markers",
+        "serial: timing-sensitive test that should run outside heavy parallel load",
+    )
+
+
+def _sweep_repo_root_golden_repos() -> None:
+    """Best-effort sweep of stale ``swarm-golden-repo-*`` directories inside ``<REPO_ROOT>``."""
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    try:
+        entries = list(os.scandir(repo_root))
+    except OSError:
+        return
+    for entry in entries:
+        if not entry.name.startswith("swarm-golden-repo-"):
+            continue
+        if not entry.is_dir(follow_symlinks=False):
+            continue
+        def _retry(func, target, _exc):
+            with contextlib.suppress(Exception):
+                os.chmod(target, 0o700)
+                func(target)
+        try:
+            shutil.rmtree(entry.path, onexc=_retry)
+        except TypeError:  # Python 3.11 compatibility
+            with contextlib.suppress(Exception):
+                shutil.rmtree(entry.path, onerror=_retry)
+
+
+def pytest_sessionfinish(session, exitstatus):
+    """Clean up golden git templates on worker/session exit instead of relying solely on atexit."""
+    gitkit = sys.modules.get("_gitkit") or sys.modules.get("tests._gitkit")
+    cleanup_fn = getattr(gitkit, "cleanup_templates", None) if gitkit is not None else None
+    if callable(cleanup_fn):
+        with contextlib.suppress(Exception):
+            cleanup_fn()
+    _sweep_repo_root_golden_repos()

@@ -5412,6 +5412,102 @@ try {
     dialogVisible && !escapedTab && !escapedShiftTab && dialogClosedAfterEsc && focusReturned,
     JSON.stringify({ dialogVisible, escapedTab, escapedShiftTab, dialogClosedAfterEsc, focusReturned })
   )
+
+  // ── v0.32.0 Iter-7B: budget_summary (∞ Unlimited + freeze_100 PausedScopeCard) Light Mode & 352px check ──
+  const budgetUnlimitedState = {
+    ...megaScaleState,
+    rev: 950,
+    live_rev: 950,
+    active_scope: {
+      ...megaScaleState.active_scope,
+      budget_summary: {
+        unlimited: true,
+        status: 'ok',
+        limits: { max_tokens: 0, max_uncached_tokens: 0, max_cost_usd: 0, max_wall_seconds: 0, max_files_changed: 0 },
+        usage: { tokens: 241000, uncached_tokens: 84000, cache_read_tokens: 157000, cost_usd: 0, cost_status: 'unknown', wall_seconds: 120, files_changed: 3 },
+        pct_used: null,
+        binding_limit: '',
+        source: 'none',
+        reserve_locked: false,
+        freeze_reason: '',
+        freeze_action: 'pause_workers'
+      }
+    },
+    status: { ...megaScaleState.status, run_status: 'running', closed: false }
+  }
+  budgetUnlimitedState.status.budget_summary = budgetUnlimitedState.active_scope.budget_summary
+  await page.evaluate(st => {
+    window.__HSW_TEST.setLocale('en', 'ltr')
+    window.__HSW_TEST.setWidth(352)
+    window.__HSW_TEST.setScenario(st)
+  }, budgetUnlimitedState)
+  if ((await ovTab.count()) > 0) await ovTab.click()
+  await page.waitForTimeout(100)
+  const unlimDom = await page.evaluate(() => ({
+    text: (document.querySelector('.hsw-panel')?.textContent || ''),
+    scrollW: document.querySelector('.hsw-panel')?.scrollWidth || 0,
+    clientW: document.querySelector('.hsw-panel')?.clientWidth || 0
+  }))
+  const unlimContrast = await measureLightContrast('.hsw-panel')
+  assertCheck(
+    'UI7-01: ∞ Unlimited budget_summary renders cleanly at 352px and passes Light Mode WCAG 4.5:1',
+    unlimDom.text.includes('∞') &&
+      /Unlimited/i.test(unlimDom.text) &&
+      unlimDom.scrollW <= unlimDom.clientW + 2 &&
+      unlimContrast.checked > 0 &&
+      unlimContrast.failCount === 0,
+    JSON.stringify({ hasInf: unlimDom.text.includes('∞'), scrollW: unlimDom.scrollW, clientW: unlimDom.clientW, contrast: unlimContrast })
+  )
+
+  const budgetFrozenState = {
+    ...megaScaleState,
+    rev: 951,
+    live_rev: 951,
+    active_scope: {
+      ...megaScaleState.active_scope,
+      budget_summary: {
+        unlimited: false,
+        status: 'freeze_100',
+        limits: { max_tokens: 500000, max_uncached_tokens: 0, max_cost_usd: 0, max_wall_seconds: 0, max_files_changed: 0 },
+        usage: { tokens: 512000, uncached_tokens: 190000, cache_read_tokens: 322000, cost_usd: 0, cost_status: 'unknown', wall_seconds: 240, files_changed: 5 },
+        pct_used: 100,
+        binding_limit: 'max_tokens',
+        source: 'explicit',
+        reserve_locked: true,
+        freeze_reason: 'max_tokens cap reached',
+        freeze_action: 'pause_workers'
+      }
+    },
+    status: { ...megaScaleState.status, run_status: 'paused', closed: false }
+  }
+  budgetFrozenState.status.budget_summary = budgetFrozenState.active_scope.budget_summary
+  await page.evaluate(st => {
+    window.__HSW_TEST.setScenario(st)
+  }, budgetFrozenState)
+  await page.waitForTimeout(100)
+  const frozenDom = await page.evaluate(() => ({
+    text: (document.querySelector('.hsw-panel')?.textContent || ''),
+    scrollW: document.querySelector('.hsw-panel')?.scrollWidth || 0,
+    clientW: document.querySelector('.hsw-panel')?.clientWidth || 0
+  }))
+  const frozenContrast = await measureLightContrast('.hsw-panel')
+  assertCheck(
+    'UI7-02: freeze_100 PausedScopeCard renders 2× / Remove Limit / Cancel Swarm at 352px and passes Light Mode WCAG 4.5:1',
+    frozenDom.text.includes('2×') &&
+      frozenDom.text.includes('Remove Limit') &&
+      frozenDom.text.includes('Cancel Swarm') &&
+      frozenDom.scrollW <= frozenDom.clientW + 2 &&
+      frozenContrast.checked > 0 &&
+      frozenContrast.failCount === 0,
+    JSON.stringify({
+      has2x: frozenDom.text.includes('2×'),
+      hasRemove: frozenDom.text.includes('Remove Limit'),
+      hasCancel: frozenDom.text.includes('Cancel Swarm'),
+      scrollW: frozenDom.scrollW,
+      clientW: frozenDom.clientW,
+      contrast: frozenContrast
+    })
+  )
 } finally {
   await closeBrowserSafely(browser, browserPid)
   server.close()

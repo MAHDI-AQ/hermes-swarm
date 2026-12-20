@@ -314,7 +314,7 @@ export function LaneDetail({
           method: 'POST',
           body: withStoredSessionBody(viewer, { viewer, scope_id: effectiveScopeId, to: member.session || name, action })
         })
-        if (out && out.ok) {
+        if (out && out.ok !== false) {
           setUnitHint(
             action === 'pause'
               ? t('lane.pausedAck')
@@ -328,7 +328,11 @@ export function LaneDetail({
           )
           if (typeof q.refetch === 'function') q.refetch()
           if (onMutate) onMutate()
+        } else {
+          setUnitHint(t('budget.actionFailed', (out && out.error) || ''))
         }
+      } catch (err) {
+        setUnitHint(t('budget.actionFailed', (err && err.message) || ''))
       } finally {
         setUnitBusy('')
       }

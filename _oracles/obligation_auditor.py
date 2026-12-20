@@ -1816,14 +1816,28 @@ def extract_readme_commands(readme_text: str) -> list[dict[str, Any]]:
     return cmds
 
 
-def verify_readme_commands(candidate_dir: str | Path, commands: Any = None, *, timeout_s: float = 8.0) -> dict[str, Any]:
-    """Execute the runnable commands declared in README (skip destructive/placeholder lines)."""
+def verify_readme_commands(
+    candidate_dir: str | Path,
+    commands: Any = None,
+    *,
+    timeout_s: float = 8.0,
+    allow_exec_probes: bool = False,
+) -> dict[str, Any]:
+    """Execute the runnable commands declared in README when ``allow_exec_probes=True``."""
     root = Path(candidate_dir)
-    out: dict[str, Any] = {"ok": True, "ran": [], "failed": [], "skipped": []}
+    out: dict[str, Any] = {"ok": True, "ran": [], "failed": [], "skipped": [], "truncated_count": 0}
     try:
         readme_path, readme = _readme_text(root)
         entries = list(commands or []) if commands is not None else extract_readme_commands(readme)
-        for entry in entries[:8]:
+        if not allow_exec_probes:
+            out["skipped_execution"] = True
+            out["readme"] = str(readme_path.name) if readme_path else ""
+            out["total_commands"] = len(entries)
+            return out
+        max_entries = 8
+        out["total_commands"] = len(entries)
+        out["truncated_count"] = max(0, len(entries) - max_entries)
+        for entry in entries[:max_entries]:
             if isinstance(entry, dict):
                 cmd = str(entry.get("command") or "")
                 line = int(entry.get("line") or 0)
@@ -1852,6 +1866,8 @@ def verify_readme_commands(candidate_dir: str | Path, commands: Any = None, *, t
                     "env": env,
                     "capture_output": True,
                     "text": True,
+                    "encoding": "utf-8",
+                    "errors": "replace",
                     "timeout": max(1.0, float(timeout_s)),
                 }
                 if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
@@ -1862,8 +1878,8 @@ def verify_readme_commands(candidate_dir: str | Path, commands: Any = None, *, t
                     "line": line,
                     "returncode": int(proc.returncode),
                     "ok": proc.returncode == 0,
-                    "stdout_tail": (proc.stdout or "")[-400:],
-                    "stderr_tail": (proc.stderr or "")[-400:],
+                    "stdout_tail": (proc.stdout or "")[-1500:],
+                    "stderr_tail": (proc.stderr or "")[-1500:],
                 }
                 out["ran"].append(rec)
                 if proc.returncode != 0:
@@ -1897,31 +1913,44 @@ def verify_cli_commands(
     *,
     required_flags: Iterable[str] = (),
     timeout_s: float = 8.0,
+    allow_exec_probes: bool = False,
 ) -> dict[str, Any]:
-    """Run each discovered CLI with ``--help`` and check declared flags are present."""
+    """Run each discovered CLI with ``--help`` when ``allow_exec_probes=True``."""
     root = Path(candidate_dir)
     flags = [f for f in dict.fromkeys(str(x).strip() for x in required_flags if str(x).strip().startswith("--"))]
-    out: dict[str, Any] = {"ok": True, "checked": [], "missing_flags": [], "failed": []}
+    out: dict[str, Any] = {"ok": True, "checked": [], "missing_flags": [], "failed": [], "truncated_count": 0}
     try:
-        for path in _cli_candidates(root)[:6]:
+        candidates = _cli_candidates(root)
+        if not allow_exec_probes:
+            out["skipped_execution"] = True
+            out["total_candidates"] = len(candidates)
+            return out
+        max_cli = 6
+        out["total_candidates"] = len(candidates)
+        out["truncated_count"] = max(0, len(candidates) - max_cli)
+        for path in candidates[:max_cli]:
             rel = _rel(root, path)
             env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
             try:
-                proc = subprocess.run(
-                    [sys.executable, "-B", str(path), "--help"],
-                    cwd=str(root),
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=max(1.0, float(timeout_s)),
-                )
+                _cli_kw: dict[str, Any] = {
+                    "cwd": str(root),
+                    "env": env,
+                    "capture_output": True,
+                    "text": True,
+                    "encoding": "utf-8",
+                    "errors": "replace",
+                    "timeout": max(1.0, float(timeout_s)),
+                }
+                if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+                    _cli_kw["creationflags"] = subprocess.CREATE_NO_WINDOW
+                proc = subprocess.run([sys.executable, "-B", str(path), "--help"], **_cli_kw)
             except Exception as exc:
                 out["failed"].append({"file": rel, "error": f"{type(exc).__name__}: {exc}"})
                 continue
             text = (proc.stdout or "") + "\n" + (proc.stderr or "")
             rec = {"file": rel, "returncode": int(proc.returncode), "flags_expected": flags}
             if proc.returncode != 0 and text.strip():
-                out["failed"].append({**rec, "stderr_tail": (proc.stderr or text)[-300:]})
+                out["failed"].append({**rec, "stderr_tail": (proc.stderr or text)[-1500:]})
                 continue
             missing = [f for f in flags if f not in text]
             if missing:
@@ -2087,9 +2116,13 @@ def cohesion_audit(
         result["readme_present"] = readme_path is not None
         if readme_path is not None:
             required_flags = re.findall(r"--[a-zA-Z][a-zA-Z0-9-]*", (str(requirement_text or "") + "\n" + readme_text))
-            result["cli"] = verify_cli_commands(root, required_flags=required_flags, timeout_s=timeout_s)
+            result["cli"] = verify_cli_commands(
+                root, required_flags=required_flags, timeout_s=timeout_s, allow_exec_probes=run_commands,
+            )
             if run_commands:
-                result["readme_commands"] = verify_readme_commands(root, timeout_s=timeout_s)
+                result["readme_commands"] = verify_readme_commands(
+                    root, timeout_s=timeout_s, allow_exec_probes=True,
+                )
             else:
                 result["readme_commands"] = {"ok": True, "ran": [], "failed": [], "skipped": [], "skipped_execution": True}
             _readme_cmd_obj: Any = result["readme_commands"]

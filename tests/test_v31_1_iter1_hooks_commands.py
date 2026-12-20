@@ -85,10 +85,11 @@ def test_steward_post_close_dispatch_v108_idle_task_and_thread_fallback(tmp_path
         )
         assert res_v108["ok"] is True
         assert res_v108["scheduled"] == "idle_task"
-        assert seen and seen[0][0].startswith("hermes-swarm-stewards-")
-        assert seen[0][1] == pytest.approx(0.25)
+        assert seen and seen[0][0] == "hermes-swarm-stewards"
+        assert seen[0][1] == pytest.approx(1.0)
 
         # 2. If register_idle_task raises TypeError, fall back to daemon thread cleanly.
+        live_wiring._STEWARD_IDLE_REGISTERED = False
         class _BrokenCtx:
             def get_config(self, key, default=None):
                 return "off" if key == "rsi_mode" else default

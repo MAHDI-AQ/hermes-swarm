@@ -274,7 +274,7 @@ def test_nc18_roster_revive_and_guarded_scope_reopen(wave0_env):
         assert re2["ok"] is True and child_ok in re2.get("reopened_children", [])
         assert child_canc not in re2.get("reopened_children", [])
         assert bus.scope_get(conn, child_ok)["state"] == "open"
-        assert bus.scope_get(conn, child_canc)["state"] == "closed"
+        assert bus.scope_get(conn, child_canc)["state"] == "cancelled"
         assert bus.member_row(conn, child_ok, "cs_lead_ok")["state"] == "waiting"
         assert bus.member_row(conn, child_ok, "cs_ch_dorm")["state"] == "waiting"
         assert bus.member_row(conn, child_ok, "cs_ch_ret")["state"] == "retired"

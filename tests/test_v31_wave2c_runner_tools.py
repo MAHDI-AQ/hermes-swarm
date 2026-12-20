@@ -159,8 +159,9 @@ def test_next_hints_reference_real_actions():
     assert "action='list'" not in common._NEXT_HINTS["not_found"]
     assert "action='lease', op='release'" in common._NEXT_HINTS["conflict"]
     assert "claim_release" not in common._NEXT_HINTS["conflict"]
-    assert "action='status'" in common._NEXT_HINTS["budget_exceeded"]
-    assert "action='budget'" not in common._NEXT_HINTS["budget_exceeded"]
+    assert "action='budget'" in common._NEXT_HINTS["budget_exceeded"]
+    assert "action='unfreeze'" in common._NEXT_HINTS["budget_exceeded"]
+    assert "action='set_limits'" in common._NEXT_HINTS["budget_exceeded"]
 
 
 def test_image_handoff_blocks_enforces_path_confinement(tmp_path):
@@ -214,7 +215,7 @@ def test_schemas_parity_for_submit_task_scope():
 
     assert len(schemas.HIVE_SUBMIT["parameters"]["properties"]) == 15
     assert len(schemas.HIVE_TASK["parameters"]["properties"]) == 23
-    assert len(schemas.HIVE_SCOPE["parameters"]["properties"]) == 9
+    assert len(schemas.HIVE_SCOPE["parameters"]["properties"]) == 24
 
     # Inline submit props and request_helper remain advertised in seat micro-schemas.
     micro_submit_props = schemas.MICRO_SUBMIT["parameters"]["properties"]

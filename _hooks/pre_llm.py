@@ -1048,6 +1048,13 @@ def _on_pre_llm_call(
                         lp_ctx = {}
                     if not isinstance(lp_ctx, dict):
                         lp_ctx = {}
+                    _scope_paused_or_frozen = bool(
+                        lp_ctx.get("suspended")
+                        or lp_ctx.get("user_stopped")
+                        or lp_ctx.get("primary_unlocked")
+                        or _rs.is_scope_suspended(scope)
+                        or _rs._get_scope_budget_frozen(scope_id)
+                    )
                     proj_ctx = str(
                         lp_ctx.get("project_root") or lp_ctx.get("cwd") or project_root_hint or ""
                     ).strip()
@@ -1059,41 +1066,22 @@ def _on_pre_llm_call(
                         run_ov_ctx["interaction_mode"] = kwargs.get("interaction_mode")
                     if kwargs.get("proactive_suggestions") is not None:
                         run_ov_ctx["proactive_suggestions"] = kwargs.get("proactive_suggestions")
-                    resolve_iv_fn = getattr(_policies, "resolve_interaction_mode", None)
-                    mode_eff = (
-                        str(resolve_iv_fn(project_root=proj_ctx, run_override=run_ov_ctx) or "pyramid")
-                        if callable(resolve_iv_fn)
-                        else "pyramid"
-                    )
-                    directive_fn = getattr(_policies, "interaction_mode_directive", None)
-                    if callable(directive_fn):
-                        interaction_line = str(directive_fn(mode_eff, teammate=teammate) or "")
-                    if not teammate:
-                        resolve_ps_fn = getattr(_policies, "resolve_proactive_suggestions", None)
-                        ps_mode = (
-                            str(resolve_ps_fn(project_root=proj_ctx, run_override=run_ov_ctx) or "smart")
-                            if callable(resolve_ps_fn)
-                            else "smart"
+                    # CONCIERGE: hard-suppress Concierge pitches and repeating PYRAMID (default)
+                    # boilerplate on open/suspended/frozen swarms (only inject when room mode or
+                    # explicit non-default interaction override is active and scope is not frozen).
+                    if not _scope_paused_or_frozen:
+                        resolve_iv_fn = getattr(_policies, "resolve_interaction_mode", None)
+                        mode_eff = (
+                            str(resolve_iv_fn(project_root=proj_ctx, run_override=run_ov_ctx) or "pyramid")
+                            if callable(resolve_iv_fn)
+                            else "pyramid"
                         )
-                        ps_dir_fn = getattr(_policies, "proactive_suggestions_directive", None)
-                        if callable(ps_dir_fn):
-                            concierge_line = str(ps_dir_fn(ps_mode) or "")
-                        if ps_mode != "off" and "user_message" in kwargs:
-                            fc_mod = _feature_catalog_module()
-                            pitch_fn = getattr(fc_mod, "primary_pitch", None) if fc_mod is not None else None
-                            if callable(pitch_fn):
-                                pitch = pitch_fn(_extract_message_text(user_msg, 800), mode=ps_mode, limit=3)
-                                if isinstance(pitch, dict) and pitch.get("should_pitch"):
-                                    labels: list[str] = []
-                                    for idx_opt, opt in enumerate((pitch.get("options") or [])[:3], 1):
-                                        if isinstance(opt, Mapping):
-                                            labels.append(
-                                                f"{idx_opt}) {opt.get('title')} ({opt.get('invocation')})"
-                                            )
-                                    if labels:
-                                        concierge_line = (
-                                            f"{concierge_line}\nConcierge options: " + "; ".join(labels)
-                                        )
+                        if mode_eff != "pyramid":
+                            directive_fn = getattr(_policies, "interaction_mode_directive", None)
+                            if callable(directive_fn):
+                                interaction_line = str(directive_fn(mode_eff, teammate=teammate) or "")
+                    # Never inject Concierge / catalog pitches on an already-open, suspended, or frozen swarm.
+                    concierge_line = ""
             except Exception as exc:
                 logger.debug("interaction/concierge context skipped: %s", exc)
 
@@ -1504,14 +1492,15 @@ SYSTEM_PROMPT_SECTION_MAX_CHARS = _rs.SYSTEM_PROMPT_SECTION_MAX_CHARS
 DEFERRED_HIVE_SECTION_MAX_CHARS = _rs.DEFERRED_HIVE_SECTION_MAX_CHARS
 
 _ROOT_PROMPT_PREFIX = (
-    "You are the Vision-Only Primary: own the user's goal, architecture, and final delivery. "
-    "Never edit files, write code, run builds/servers/tests/browsers, or call `delegate_task` solo while a swarm "
-    "is open (normal tools resume after `hive_scope(action='close')` or suspend).\n"
-    "Launch work in one call via `hive_scope(action='launch', goal=<verbatim goal>)` — non-blocking async on "
-    "interactive sessions (pass `wait=True` only in one-shot mode). After launching, end your turn cleanly with a "
-    "brief status; do not poll `hive_scope(status)` or `hive_post` — you wake automatically when the team finishes "
-    "or needs you. Keep replies free of internal IDs/tags. On completion, inspect reported proof read-only or push "
-    "gaps back via `hive_post`. Never store swarm rules in persistent memory or edit bundled swarm skills.\n"
+    "You are the Vision-Only Primary: own the goal, architecture, and final delivery. "
+    "Never edit files, run builds/tests/browsers, or call `delegate_task` solo while a swarm is open "
+    "(tools resume on suspend, close, or cancel).\n"
+    "Launch via `hive_scope(action='launch', goal=<verbatim goal>)` (`wait=False` default; `wait=True` "
+    "one-shot only). End your turn cleanly — you wake on close, `needs_you`, or freeze. "
+    "Control: `hive_scope` `budget`/`limits`/`set_limits`/`unfreeze`/`config`/`inspect`/`step_control`/`member_control` "
+    "(`0`=unlimited; Primary stays unlocked under `pause_workers`). "
+    "`cancel` aborts without merge (`state='cancelled'`). Keep replies free of internal IDs/tags. "
+    "Inspect proof read-only or push gaps via `hive_post`. Never edit bundled skills or global memory.\n"
     f"{_rs._AUTHORITY_ORDER}"
 )
 

@@ -86,12 +86,11 @@ _HANDBACK_SKIP_DIRS = frozenset({".git", ".venv", "venv", "node_modules", "__pyc
 
 _HANDBACK_DEFAULT_MAX_BYTES = 20 * 1024 * 1024
 
-#: PROJ-08: a single unignored file above this size is never auto-committed. Generated
-#: datasets/binaries belong in .gitignore or in ``hive_artifact`` (CAS), not in git history.
-MAX_SINGLE_FILE_COMMIT_BYTES = 25 * 1024 * 1024
+#: PROJ-08 / GP7-03: single-file auto-commit byte cap (0 = unlimited; configurable).
+MAX_SINGLE_FILE_COMMIT_BYTES = 0
 
-#: PROJ-08: notebooks above this size get their base64 cell outputs stripped before staging.
-NOTEBOOK_OUTPUT_STRIP_BYTES = 1 * 1024 * 1024
+#: PROJ-08 / GP7-04: notebook output-strip byte threshold (0 = disabled; never silently wipe .ipynb).
+NOTEBOOK_OUTPUT_STRIP_BYTES = 0
 
 
 def _run_git_scaled(
@@ -133,6 +132,8 @@ def _strip_oversized_notebook_outputs(
     wrote; returns a note when rewritten and ``""`` when the notebook was left alone.
     Never raises: a malformed notebook is committed exactly as the worker wrote it.
     """
+    if max_bytes <= 0:
+        return ""
     path = os.path.join(wt_abs, rel)
     try:
         size = os.path.getsize(path)
@@ -929,7 +930,7 @@ def _write_pre_dirty_sidecar(wt_dir: str, fingerprints: dict[str, str], baseline
         )
 
 
-def _copy_pre_dirty_edits(project_root: str, wt_dir: str, *, base_sha: str = "", limit: int = 64) -> dict[str, Any]:
+def _copy_pre_dirty_edits(project_root: str, wt_dir: str, *, base_sha: str = "", limit: int = 0) -> dict[str, Any]:
     """Copy pre-launch working-tree edits into a lane and record them as ``human:external`` (PROJ-07).
 
     A dirty checkout is not a reason to lose work or to hand a lane a tree that differs from the
@@ -942,7 +943,8 @@ def _copy_pre_dirty_edits(project_root: str, wt_dir: str, *, base_sha: str = "",
     pre-launch file whose bytes are still the human's, so an untouched edit can never ride into a
     lane commit and collide with the human's own working tree at integration.
     """
-    files = _pre_dirty_tracked_paths(project_root)[: max(1, int(limit))]
+    all_dirty = _pre_dirty_tracked_paths(project_root)
+    files = all_dirty[: max(1, int(limit))] if int(limit or 0) > 0 else all_dirty
     copied: list[str] = []
     for rel in files:
         src = os.path.join(project_root, rel)
@@ -1029,7 +1031,7 @@ def _record_human_baseline(repo: str, scope_id: str, info: dict[str, Any], *, co
             scope_id,
             "workspace.pre_launch_dirty",
             {
-                "files": list((info or {}).get("files") or [])[:64],
+                "files": list((info or {}).get("files") or []),
                 "count": len(list((info or {}).get("files") or [])),
                 "baseline_commit": sha,
                 "ref": out["ref"],
@@ -1439,17 +1441,19 @@ def _stage_and_commit_worktree(worktree_path: str, commit_msg: str) -> tuple[boo
     if not paths_to_stage:
         return True, "", False
 
-    # PROJ-08: refuse a single oversized binary/dataset before staging it.
+    # PROJ-08 / GP7-03: honor 0 = unlimited; only reject oversized files when explicitly capped.
+    max_file_bytes = int(MAX_SINGLE_FILE_COMMIT_BYTES or 0)
     oversized: list[str] = []
-    for rel in paths_to_stage:
-        try:
-            size = os.path.getsize(os.path.join(wt_abs, rel))
-        except OSError:
-            continue
-        if size > MAX_SINGLE_FILE_COMMIT_BYTES:
-            oversized.append(f"{rel} ({size / (1024 * 1024):.1f} MiB)")
+    if max_file_bytes > 0:
+        for rel in paths_to_stage:
+            try:
+                size = os.path.getsize(os.path.join(wt_abs, rel))
+            except OSError:
+                continue
+            if size > max_file_bytes:
+                oversized.append(f"{rel} ({size / (1024 * 1024):.1f} MiB)")
     if oversized:
-        limit_mib = MAX_SINGLE_FILE_COMMIT_BYTES // (1024 * 1024)
+        limit_mib = max_file_bytes // (1024 * 1024)
         return (
             False,
             (
@@ -1462,13 +1466,14 @@ def _stage_and_commit_worktree(worktree_path: str, commit_msg: str) -> tuple[boo
             False,
         )
 
-    # PROJ-08: an oversized notebook is usually a base64 image pasted into a cell — strip the
-    # outputs so the code the worker wrote can still land.
-    for rel in paths_to_stage:
-        if rel.lower().endswith(".ipynb"):
-            note = _strip_oversized_notebook_outputs(wt_abs, rel)
-            if note:
-                logger.warning("swarm worktree commit: %s", note)
+    # PROJ-08 / GP7-04: honor 0 = disabled; never silently wipe .ipynb cell outputs unless configured.
+    nb_strip_bytes = int(NOTEBOOK_OUTPUT_STRIP_BYTES or 0)
+    if nb_strip_bytes > 0:
+        for rel in paths_to_stage:
+            if rel.lower().endswith(".ipynb"):
+                note = _strip_oversized_notebook_outputs(wt_abs, rel, max_bytes=nb_strip_bytes)
+                if note:
+                    logger.warning("swarm worktree commit: %s", note)
 
     nul_payload = ("\x00".join(paths_to_stage) + "\x00").encode("utf-8")
     try:

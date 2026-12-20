@@ -164,91 +164,29 @@ def _resolve_aimd_db_path() -> str:
     return ""
 
 
+def reset_aimd_state() -> dict[str, Any]:
+    """Clear in-RAM AIMD rate-limit backoff immediately."""
+    with _AIMD_LOCK:
+        _AIMD_STATE["limit"] = 0
+        _AIMD_STATE["consecutive_429"] = 0
+        _AIMD_STATE["consecutive_ok"] = 0
+        _AIMD_STATE["cooldown_until"] = 0.0
+        return dict(_AIMD_STATE)
+
+
 def _persist_aimd_state(snapshot: dict[str, Any], *, conn: Any = None) -> None:
-    own_c = conn is None
-    c = conn
-    close_c = False
-    try:
-        if own_c:
-            dbp = _resolve_aimd_db_path()
-            if not dbp:
-                return
-            c, close_c = _connect_for_scope(dbp)
-        if c is None:
-            return
-        now_m = time.monotonic()
-        rem = max(0.0, float(snapshot.get("cooldown_until") or 0.0) - now_m)
-        lim = int(snapshot.get("limit") or 0)
-        c429 = int(snapshot.get("consecutive_429") or 0)
-        if lim <= 0 and rem <= 0.0 and c429 <= 0:
-            _kv_delete(c, "global", "aimd")
-            return
-        payload = {
-            "limit": lim,
-            "cooldown_until_wall_ts": (time.time() + rem) if rem > 0.0 else 0.0,
-            "consecutive_429": c429,
-            "consecutive_ok": int(snapshot.get("consecutive_ok") or 0),
-        }
-        _kv_set(c, "global", "aimd", payload)
-    except Exception as exc:
-        logger.debug("AIMD runtime_kv persist skipped: %s", exc)
-    finally:
-        if own_c and close_c and c is not None:
-            with contextlib.suppress(Exception):
-                c.close()
+    """No-op: AIMD backoff is strictly ephemeral in-RAM per process (never cripples future runs)."""
+    return None
 
 
 def hydrate_aimd_state(conn: Any = None, *, force: bool = False) -> dict[str, Any]:
-    """Load persisted global:aimd state from runtime_kv so restarts respect active 429 cooldowns."""
-    own_c = conn is None
-    c = conn
-    close_c = False
-    try:
-        if own_c:
-            dbp = _resolve_aimd_db_path()
-            if not dbp:
-                with _AIMD_LOCK:
-                    return dict(_AIMD_STATE)
-            c, close_c = _connect_for_scope(dbp)
-        if c is None:
-            with _AIMD_LOCK:
-                return dict(_AIMD_STATE)
-        cid = _kv_conn_id(c)
-        if not force and cid in _AIMD_HYDRATED_DBS:
-            with _AIMD_LOCK:
-                return dict(_AIMD_STATE)
-        data = _kv_get(c, "global", "aimd")
-        _AIMD_HYDRATED_DBS.add(cid)
-        if isinstance(data, dict):
-            wall_until = float(data.get("cooldown_until_wall_ts") or 0.0)
-            rem = wall_until - time.time()
-            mono_until = (time.monotonic() + rem) if rem > 0.0 else 0.0
-            lim = max(0, int(data.get("limit") or 0))
-            c429 = max(0, int(data.get("consecutive_429") or 0))
-            cok = max(0, int(data.get("consecutive_ok") or 0))
-            with _AIMD_LOCK:
-                if lim > 0:
-                    cur_lim = int(_AIMD_STATE["limit"] or 0)
-                    _AIMD_STATE["limit"] = min(cur_lim, lim) if cur_lim > 0 else lim
-                if mono_until > float(_AIMD_STATE["cooldown_until"] or 0.0):
-                    _AIMD_STATE["cooldown_until"] = mono_until
-                if c429 > int(_AIMD_STATE["consecutive_429"] or 0):
-                    _AIMD_STATE["consecutive_429"] = c429
-                if int(_AIMD_STATE["consecutive_ok"] or 0) == 0 and cok > 0:
-                    _AIMD_STATE["consecutive_ok"] = cok
-                return dict(_AIMD_STATE)
-    except Exception as exc:
-        logger.debug("AIMD runtime_kv hydrate skipped: %s", exc)
-    finally:
-        if own_c and close_c and c is not None:
-            with contextlib.suppress(Exception):
-                c.close()
+    """Return current in-RAM AIMD state (never reloads stale cross-run global:aimd throttles)."""
     with _AIMD_LOCK:
         return dict(_AIMD_STATE)
 
 
 def note_rate_limit_backoff(ctx: Any = None, *, retry_after_s: float = 0.0, conn: Any = None) -> dict[str, Any]:
-    """Apply multiplicative AIMD decrease & brief cooldown on 429/quota rate-limit errors."""
+    """Apply short in-RAM AIMD backoff on 429/quota rate-limit errors with fast recovery."""
     base_cap = _max_concurrent_children_cap(ctx)
     with _AIMD_LOCK:
         cur_lim = int(_AIMD_STATE["limit"] or 0)
@@ -260,7 +198,7 @@ def note_rate_limit_backoff(ctx: Any = None, *, retry_after_s: float = 0.0, conn
         c429 = int(_AIMD_STATE["consecutive_429"] or 0) + 1
         delay = float(retry_after_s or 0.0)
         if delay <= 0.0:
-            delay = min(30.0, 1.0 * (2 ** min(4, c429 - 1)))
+            delay = min(15.0, 1.0 * (2 ** min(3, c429 - 1)))
         _AIMD_STATE["limit"] = new_lim
         _AIMD_STATE["consecutive_429"] = c429
         _AIMD_STATE["consecutive_ok"] = 0
@@ -268,41 +206,24 @@ def note_rate_limit_backoff(ctx: Any = None, *, retry_after_s: float = 0.0, conn
             float(_AIMD_STATE["cooldown_until"] or 0.0),
             time.monotonic() + max(0.25, delay),
         )
-        snap = dict(_AIMD_STATE)
-    _persist_aimd_state(snap, conn=conn)
-    return snap
+        return dict(_AIMD_STATE)
 
 
 def note_request_success(ctx: Any = None, *, conn: Any = None) -> dict[str, Any]:
-    """Apply additive AIMD recovery after clean worker completions."""
-    base_cap = _max_concurrent_children_cap(ctx)
-    changed = False
+    """Apply fast AIMD recovery after clean worker completions (clears throttle after 2 clean wins)."""
     with _AIMD_LOCK:
-        prev_c429 = int(_AIMD_STATE["consecutive_429"] or 0)
         _AIMD_STATE["consecutive_429"] = 0
         cur_lim = int(_AIMD_STATE["limit"] or 0)
         if cur_lim <= 0:
             return dict(_AIMD_STATE)
         ok_n = int(_AIMD_STATE["consecutive_ok"] or 0) + 1
-        new_lim = cur_lim
         if ok_n >= 2:
-            ok_n = 0
-            new_lim += 1
-            if base_cap > 0 and new_lim >= base_cap:
-                new_lim = 0
-            elif base_cap == 0 and new_lim >= 64:
-                new_lim = 0
-            changed = True
-        elif prev_c429 > 0:
-            changed = True
-        _AIMD_STATE["limit"] = new_lim
-        _AIMD_STATE["consecutive_ok"] = ok_n
-        if new_lim == 0:
+            _AIMD_STATE["limit"] = 0
+            _AIMD_STATE["consecutive_ok"] = 0
             _AIMD_STATE["cooldown_until"] = 0.0
-        snap = dict(_AIMD_STATE)
-    if changed:
-        _persist_aimd_state(snap, conn=conn)
-    return snap
+        else:
+            _AIMD_STATE["consecutive_ok"] = ok_n
+        return dict(_AIMD_STATE)
 
 
 def _effective_leaf_concurrency_cap(ctx: Any = None) -> int:

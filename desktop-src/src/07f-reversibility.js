@@ -76,71 +76,169 @@ const revPost = async (ctx, viewer, scopeId, body) => {
   return ctx.rest('/say', { method: 'POST', body: payload })
 }
 
+const revBudgetSummary = data => {
+  if (!data || typeof data !== 'object') return null
+  const active = data.active_scope && typeof data.active_scope === 'object' ? data.active_scope : {}
+  const status = data.status && typeof data.status === 'object' ? data.status : {}
+  const camp = data.campaign && typeof data.campaign === 'object' ? data.campaign : {}
+  if (active.budget_summary && typeof active.budget_summary === 'object') return active.budget_summary
+  if (status.budget_summary && typeof status.budget_summary === 'object') return status.budget_summary
+  if (camp.budget_status && typeof camp.budget_status === 'object') return camp.budget_status
+  return null
+}
+
+const revFormatCap = (dim, val) => {
+  const n = Number(val) || 0
+  if (n <= 0) return '0'
+  if (String(dim || '').includes('cost')) return `$${n.toFixed(2)}`
+  if (n >= 1e6) return `${(n / 1e6).toFixed(2)}M`
+  if (n >= 1000) return `${Math.round(n / 1000)}k`
+  return String(Math.round(n))
+}
+
 const PausedScopeCard = memo(function PausedScopeCard({ t, ctx, viewer, scopeId = '', data, onMutate = null }) {
   const [busy, setBusy] = useState('')
   const [note, setNote] = useState('')
+  const [noteErr, setNoteErr] = useState(false)
+  const [confirmCancel, setConfirmCancel] = useState(false)
+  const [customOpen, setCustomOpen] = useState(false)
+  const [customTokens, setCustomTokens] = useState('')
+  const [customUncached, setCustomUncached] = useState('')
+  const [customCost, setCustomCost] = useState('')
+  useEffect(() => {
+    if (!confirmCancel) return undefined
+    const timer = setTimeout(() => setConfirmCancel(false), 6000)
+    return () => clearTimeout(timer)
+  }, [confirmCancel])
+
   const suspended = revSuspended(data)
   const closed = revClosed(data)
+  const cancelled = isSwarmCancelled(data)
+  const bs = revBudgetSummary(data)
+  const budgetFrozen = Boolean(bs && (bs.frozen || String(bs.status || '').toLowerCase() === 'freeze_100'))
   const target = revScopeId(data, scopeId)
   const canAct = Boolean(ctx && typeof ctx.rest === 'function' && viewer && target)
-  if (!suspended || closed) return null
+  if ((!suspended && !budgetFrozen) || closed || cancelled) return null
 
   const activeScope = (data && data.active_scope) || {}
   const spec = (activeScope.loop_spec && typeof activeScope.loop_spec === 'object' && activeScope.loop_spec) || {}
   const counts = (data && (data.tree_counts || data.counts)) || {}
   const activeCount = Number(counts.active) || 0
-  const suspendReason = String(spec.suspend_reason || (data && data.suspend_reason) || '').trim()
+  const suspendReason = String(spec.suspend_reason || (data && data.suspend_reason) || (bs && bs.freeze_reason) || '').trim()
   const suspendedBy = String(spec.suspended_by || (data && data.suspended_by) || '').trim().toLowerCase()
-  const humanReason = suspendReason
-    ? suspendReason
-        .replace(/^paused_/i, '')
-        .replace(/_/g, ' ')
-    : ''
-  const isWatchdogActive = activeCount > 0 && suspendedBy === 'watchdog'
-  const cardTitle = isWatchdogActive
-    ? `${t('overview.rev.pausedByWatchdogTitle')}${humanReason ? ` · ${humanReason}` : ''}`
-    : suspendedBy === 'user'
-      ? t('overview.rev.pausedByUserTitle')
-      : activeCount > 0
-        ? `${t('overview.rev.pausedTitle')}${humanReason ? ` · ${humanReason}` : ''}`
-        : t('overview.rev.pausedTitle')
-  const cardHint = activeCount > 0
-    ? t('overview.rev.pausedActiveRunning', activeCount)
-    : suspendedBy === 'user'
-      ? t('overview.rev.pausedHint')
-      : humanReason
-        ? `${humanReason}${suspendedBy ? ` (${suspendedBy})` : ''} — ${t('overview.rev.pausedHint')}`
-        : t('overview.rev.pausedHint')
+  const isBudgetPause = budgetFrozen || /budget|freeze_100|cap/i.test(suspendReason)
+  const humanReason = suspendReason ? suspendReason.replace(/^paused_/i, '').replace(/_/g, ' ') : ''
+  const isWatchdogActive = !isBudgetPause && activeCount > 0 && suspendedBy === 'watchdog'
+  const cardTitle = isBudgetPause
+    ? t('budget.freezeTitle')
+    : isWatchdogActive
+      ? `${t('overview.rev.pausedByWatchdogTitle')}${humanReason ? ` · ${humanReason}` : ''}`
+      : suspendedBy === 'user'
+        ? t('overview.rev.pausedByUserTitle')
+        : activeCount > 0
+          ? `${t('overview.rev.pausedTitle')}${humanReason ? ` · ${humanReason}` : ''}`
+          : t('overview.rev.pausedTitle')
 
-  const act = async action => {
+  const usage = (bs && bs.usage && typeof bs.usage === 'object' && bs.usage) || {}
+  const limits = (bs && bs.limits && typeof bs.limits === 'object' && bs.limits) || {}
+  const bindingDim = String((bs && (bs.binding_dim || bs.binding_limit)) || '').trim()
+  const bindingUsed =
+    bindingDim === 'max_uncached_tokens' || bindingDim === 'max_tokens'
+      ? Number(usage.uncached_tokens ?? usage.spent_uncached_tokens) || 0
+      : bindingDim === 'max_cost_usd'
+        ? Number(usage.cost_usd ?? usage.spent_cost_usd) || 0
+        : Number(usage.tokens ?? usage.spent_tokens) || 0
+  const bindingCap =
+    bindingDim && limits[bindingDim] !== undefined
+      ? Number(limits[bindingDim]) || 0
+      : Number(limits.max_uncached_tokens || limits.max_tokens || limits.max_cost_usd || 0) || 0
+  const srcLabel = String((bs && bs.source) || 'config')
+  const cardHint = isBudgetPause
+    ? t('budget.freezeHint')
+    : activeCount > 0
+      ? t('overview.rev.pausedActiveRunning', activeCount)
+      : suspendedBy === 'user'
+        ? t('overview.rev.pausedHint')
+        : humanReason
+          ? `${humanReason}${suspendedBy ? ` (${suspendedBy})` : ''} — ${t('overview.rev.pausedHint')}`
+          : t('overview.rev.pausedHint')
+
+  const showError = (errText, fallbackKey) => {
+    setNoteErr(true)
+    const clean = String(errText || '').trim()
+    setNote(clean ? t('budget.actionFailed', clean) : t(fallbackKey))
+  }
+
+  const runAction = async (busyTag, payload, okText, failKey) => {
     if (!canAct || busy) return
-    if (action === 'cancel_scope' && typeof window !== 'undefined' && typeof window.confirm === 'function') {
-      if (!window.confirm(t('overview.rev.cancelConfirm'))) return
-    }
-    setBusy(action)
+    setBusy(busyTag)
     setNote('')
+    setNoteErr(false)
     try {
-      const out = await revPost(ctx, viewer, target, {
-        action,
-        body: action === 'resume_scope' ? 'resumed from cockpit' : 'cancelled from cockpit'
-      })
-      if (out && out.ok) {
-        setNote(action === 'resume_scope' ? t('overview.rev.resumed') : t('overview.rev.cancelled'))
+      const out = await revPost(ctx, viewer, target, payload)
+      if (out && out.ok !== false) {
+        setNoteErr(false)
+        setNote(okText)
+        setConfirmCancel(false)
+        setCustomOpen(false)
         if (typeof onMutate === 'function') onMutate()
       } else {
-        setNote(action === 'resume_scope' ? t('overview.rev.resumeFailed') : t('overview.rev.cancelFailed'))
+        showError(out && out.error, failKey)
       }
-    } catch {
-      setNote(action === 'resume_scope' ? t('overview.rev.resumeFailed') : t('overview.rev.cancelFailed'))
+    } catch (err) {
+      showError(err && err.message, failKey)
     } finally {
       setBusy('')
     }
   }
 
+  const act = action => {
+    if (action === 'cancel_scope') {
+      if (!confirmCancel) {
+        setConfirmCancel(true)
+        return
+      }
+      return runAction(
+        'cancel_scope',
+        { action: 'cancel_scope', body: 'cancelled from cockpit' },
+        t('overview.rev.cancelled'),
+        'overview.rev.cancelFailed'
+      )
+    }
+    return runAction(
+      'resume_scope',
+      { action: 'resume_scope', body: 'resumed from cockpit' },
+      t('overview.rev.resumed'),
+      'overview.rev.resumeFailed'
+    )
+  }
+
+  const submitCustomLimits = e => {
+    if (e && typeof e.preventDefault === 'function') e.preventDefault()
+    const payload = { action: 'set_limits', resume: true }
+    if (customTokens.trim() !== '') payload.max_tokens = Math.max(0, Number(customTokens) || 0)
+    if (customUncached.trim() !== '') payload.max_uncached_tokens = Math.max(0, Number(customUncached) || 0)
+    if (customCost.trim() !== '') payload.max_cost_usd = Math.max(0, Number(customCost) || 0)
+    runAction('custom_limits', payload, t('overview.rev.resumed'), 'overview.rev.resumeFailed')
+  }
+
+  const onCustomKeyDown = e => {
+    if (e.nativeEvent && e.nativeEvent.isComposing) return
+    if (e.key === 'Escape') {
+      e.stopPropagation()
+      setCustomOpen(false)
+    }
+  }
+
+  const spentTot = Number(usage.tokens ?? usage.spent_tokens) || 0
+  const spentFresh = Number(usage.uncached_tokens ?? usage.spent_uncached_tokens) || 0
+  const spentCached = Number(usage.cache_read_tokens ?? usage.spent_cached_tokens) || 0
+
   return jsxs('section', {
-    className: cn('hsw-card hsw-paused-scope', isWatchdogActive && 'is-watchdog-active'),
+    className: cn('hsw-card hsw-paused-scope', (isWatchdogActive || isBudgetPause) && 'is-watchdog-active'),
     'data-paused-scope': target || '1',
     'data-paused-suspended': '1',
+    'data-budget-frozen': isBudgetPause ? '1' : '0',
     'data-suspended-by': suspendedBy || '',
     'data-suspend-reason': suspendReason || '',
     role: 'status',
@@ -149,43 +247,180 @@ const PausedScopeCard = memo(function PausedScopeCard({ t, ctx, viewer, scopeId 
       jsxs('div', {
         className: 'hsw-paused-head',
         children: [
-          jsx('span', { className: 'hsw-pill hsw-pill-wait', children: isWatchdogActive ? '⚠' : '❚❚' }, 'glyph'),
+          jsx('span', { className: 'hsw-pill hsw-pill-wait', children: isBudgetPause || isWatchdogActive ? '⚠' : '❚❚' }, 'glyph'),
           jsx('strong', { children: cardTitle }, 'title'),
-          suspendedBy ? jsx('span', { className: 'hsw-chip hsw-mono', children: `by ${suspendedBy}` }, 'by') : null,
+          suspendedBy ? jsx('span', { className: 'hsw-chip hsw-mono', children: jsx('bdi', { dir: 'ltr', children: t('overview.rev.pausedBy', suspendedBy) }, 'byb') }, 'by') : null,
           jsx('span', { className: 'hsw-spacer' }, 'sp'),
-          note ? jsx('span', { className: 'hsw-dim hsw-mono', 'data-paused-note': note, children: note }, 'note') : null
+          note ? jsx('span', { className: cn('hsw-mono', noteErr ? 'hsw-inline-err' : 'hsw-dim'), 'data-paused-note': note, role: noteErr ? 'alert' : undefined, children: note }, 'note') : null
         ]
       }, 'head'),
+      isBudgetPause && (bindingDim || bindingCap > 0)
+        ? jsx('p', {
+            className: 'hsw-budget-reason hsw-mono',
+            'data-budget-reason': '1',
+            children: jsx('bdi', {
+              dir: 'ltr',
+              children: t('budget.freezeReasonLine', bindingDim || 'max_tokens', revFormatCap(bindingDim, bindingUsed), revFormatCap(bindingDim, bindingCap), srcLabel)
+            }, 'br')
+          }, 'breason')
+        : null,
+      isBudgetPause && (spentTot > 0 || spentFresh > 0 || spentCached > 0)
+        ? jsx('p', {
+            className: 'hsw-dim hsw-mono',
+            children: jsx('bdi', {
+              dir: 'ltr',
+              children: `${revFormatCap('tokens', spentTot)} tok (${revFormatCap('tokens', spentFresh)} fresh · ${revFormatCap('tokens', spentCached)} cached)`
+            }, 'bs')
+          }, 'bsplit')
+        : null,
       jsx('p', { className: 'hsw-dim', children: cardHint }, 'hint'),
       jsxs('div', {
         className: 'hsw-paused-actions',
         children: [
-          jsx(
-            'button',
-            {
-              type: 'button',
-              className: 'hsw-btn hsw-btn-primary',
-              'data-paused-action': 'resume',
-              disabled: !canAct || Boolean(busy),
-              onClick: () => act('resume_scope'),
-              children: busy === 'resume_scope' ? t('overview.rev.resume') + '…' : t('overview.rev.resume')
-            },
-            'resume'
-          ),
+          isBudgetPause
+            ? jsx(
+                'button',
+                {
+                  type: 'button',
+                  className: 'hsw-btn hsw-btn-primary',
+                  'data-paused-action': 'raise_2x',
+                  disabled: !canAct || Boolean(busy),
+                  onClick: () =>
+                    runAction(
+                      'raise_2x',
+                      { action: 'unfreeze', raise_multiplier: 2, resume: true },
+                      t('overview.rev.resumed'),
+                      'overview.rev.resumeFailed'
+                    ),
+                  children: busy === 'raise_2x' ? t('budget.raise2x') + '…' : t('budget.raise2x')
+                },
+                'raise2x'
+              )
+            : jsx(
+                'button',
+                {
+                  type: 'button',
+                  className: 'hsw-btn hsw-btn-primary',
+                  'data-paused-action': 'resume',
+                  disabled: !canAct || Boolean(busy),
+                  onClick: () => act('resume_scope'),
+                  children: busy === 'resume_scope' ? t('overview.rev.resume') + '…' : t('overview.rev.resume')
+                },
+                'resume'
+              ),
+          isBudgetPause
+            ? jsx(
+                'button',
+                {
+                  type: 'button',
+                  className: 'hsw-btn',
+                  'data-paused-action': 'remove_limit',
+                  disabled: !canAct || Boolean(busy),
+                  onClick: () =>
+                    runAction(
+                      'remove_limit',
+                      { action: 'unfreeze', clear_limits: true, resume: true },
+                      t('overview.rev.resumed'),
+                      'overview.rev.resumeFailed'
+                    ),
+                  children: busy === 'remove_limit' ? t('budget.removeLimit') + '…' : t('budget.removeLimit')
+                },
+                'removelimit'
+              )
+            : null,
+          isBudgetPause
+            ? jsx(
+                'button',
+                {
+                  type: 'button',
+                  className: 'hsw-btn',
+                  'data-paused-action': 'custom_limit',
+                  'aria-expanded': customOpen,
+                  disabled: !canAct || Boolean(busy),
+                  onClick: () => setCustomOpen(v => !v),
+                  children: t('budget.customLimitToggle')
+                },
+                'custombtn'
+              )
+            : null,
           jsx(
             'button',
             {
               type: 'button',
               className: 'hsw-btn hsw-btn-danger',
-              'data-paused-action': 'cancel',
+              'data-paused-action': confirmCancel ? 'confirm_cancel' : 'cancel',
               disabled: !canAct || Boolean(busy),
               onClick: () => act('cancel_scope'),
-              children: busy === 'cancel_scope' ? t('overview.rev.cancel') + '…' : t('overview.rev.cancel')
+              onKeyDown: e => {
+                if (e.key === 'Escape' && confirmCancel) {
+                  e.stopPropagation()
+                  setConfirmCancel(false)
+                }
+              },
+              children: busy === 'cancel_scope' ? t('budget.cancelSwarm') + '…' : confirmCancel ? t('budget.confirmCancel') : t('budget.cancelSwarm')
             },
             'cancel'
           )
         ]
-      }, 'actions')
+      }, 'actions'),
+      customOpen && isBudgetPause
+        ? jsxs('form', {
+            className: 'hsw-budget-custom',
+            onSubmit: submitCustomLimits,
+            onKeyDown: onCustomKeyDown,
+            'data-custom-limits-form': '1',
+            children: [
+              jsxs('label', {
+                className: 'hsw-budget-field',
+                children: [
+                  jsx('span', { children: t('budget.limitMaxTokens') }, 'l'),
+                  jsx('input', {
+                    type: 'number',
+                    min: '0',
+                    step: '1000',
+                    value: customTokens,
+                    placeholder: t('budget.customLimitPlaceholder'),
+                    onChange: e => setCustomTokens(e.target.value)
+                  }, 'i')
+                ]
+              }, 'tok'),
+              jsxs('label', {
+                className: 'hsw-budget-field',
+                children: [
+                  jsx('span', { children: t('budget.limitMaxUncached') }, 'l'),
+                  jsx('input', {
+                    type: 'number',
+                    min: '0',
+                    step: '1000',
+                    value: customUncached,
+                    placeholder: t('budget.customLimitPlaceholder'),
+                    onChange: e => setCustomUncached(e.target.value)
+                  }, 'i')
+                ]
+              }, 'unc'),
+              jsxs('label', {
+                className: 'hsw-budget-field',
+                children: [
+                  jsx('span', { children: t('budget.limitMaxCost') }, 'l'),
+                  jsx('input', {
+                    type: 'number',
+                    min: '0',
+                    step: '0.5',
+                    value: customCost,
+                    placeholder: t('budget.customLimitPlaceholder'),
+                    onChange: e => setCustomCost(e.target.value)
+                  }, 'i')
+                ]
+              }, 'cst'),
+              jsx('button', {
+                type: 'submit',
+                className: 'hsw-btn hsw-btn-primary',
+                disabled: !canAct || Boolean(busy),
+                children: busy === 'custom_limits' ? t('budget.customLimitApply') + '…' : t('budget.customLimitApply')
+              }, 'apply')
+            ]
+          }, 'customform')
+        : null
     ]
   })
 })
@@ -249,6 +484,12 @@ const ProofCapsuleButton = memo(function ProofCapsuleButton({ t, ctx, viewer, sc
 const UndoMergeButton = memo(function UndoMergeButton({ t, ctx, viewer, scopeId = '', data, onMutate = null, force = false }) {
   const [busy, setBusy] = useState(false)
   const [note, setNote] = useState('')
+  const [confirmUndo, setConfirmUndo] = useState(false)
+  useEffect(() => {
+    if (!confirmUndo) return undefined
+    const timer = setTimeout(() => setConfirmUndo(false), 6000)
+    return () => clearTimeout(timer)
+  }, [confirmUndo])
   const target = revScopeId(data, scopeId)
   const canAct = Boolean(ctx && typeof ctx.rest === 'function' && viewer && target)
   const hasLanding = revHasLanding(data) || force
@@ -256,9 +497,11 @@ const UndoMergeButton = memo(function UndoMergeButton({ t, ctx, viewer, scopeId 
 
   const undo = async () => {
     if (busy) return
-    if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
-      if (!window.confirm(t('overview.rev.undoConfirm'))) return
+    if (!confirmUndo) {
+      setConfirmUndo(true)
+      return
     }
+    setConfirmUndo(false)
     setBusy(true)
     setNote('')
     try {
@@ -272,8 +515,8 @@ const UndoMergeButton = memo(function UndoMergeButton({ t, ctx, viewer, scopeId 
       } else {
         setNote((out && out.error) || t('overview.rev.undoFailed'))
       }
-    } catch {
-      setNote(t('overview.rev.undoFailed'))
+    } catch (err) {
+      setNote((err && err.message) || t('overview.rev.undoFailed'))
     } finally {
       setBusy(false)
     }
@@ -290,8 +533,14 @@ const UndoMergeButton = memo(function UndoMergeButton({ t, ctx, viewer, scopeId 
           className: 'hsw-head-btn hsw-head-tool-btn is-danger',
           disabled: busy,
           onClick: undo,
+          onKeyDown: e => {
+            if (e.key === 'Escape' && confirmUndo) {
+              e.stopPropagation()
+              setConfirmUndo(false)
+            }
+          },
           title: t('overview.rev.undo'),
-          children: busy ? t('overview.rev.undoBusy') : t('overview.rev.undo')
+          children: busy ? t('overview.rev.undoBusy') : confirmUndo ? t('budget.confirmUndo') : t('overview.rev.undo')
         },
         'btn'
       ),

@@ -529,6 +529,9 @@ def write_epoch_receipt(receipt_path: str | os.PathLike[str], payload: dict[str,
                 pass
     return digest
 
+_NON_SECURITY_SPIKE_EVENT_TYPES = frozenset({"budget_freeze", "outbox_staged", "scope_paused"})
+
+
 def audit_append(
     conn: sqlite3.Connection,
     scope_id: str = "",
@@ -609,15 +612,19 @@ def audit_append(
             count=int(live.get("count") or 0) + 1,
             head_seq=seq,
             head_hash=entry_h,
+            now=eff_ts,
             reset=reset,
         )
         anchor_state["reset"] = bool(reset)
         anchor_state["generation"] = int(new_anchor.get("generation") or 0)
         denial_spike = False
-        if dec in ("block", "blocked", "deny", "denied") and actor:
+        if dec in ("block", "blocked", "deny", "denied") and actor and ev_t not in _NON_SECURITY_SPIKE_EVENT_TYPES:
+            ph_ns = ",".join("?" * len(_NON_SECURITY_SPIKE_EVENT_TYPES))
             cnt = int(conn.execute(
-                "SELECT COUNT(*) AS n FROM audit_chain WHERE actor_session=? AND decision IN ('block', 'blocked', 'deny', 'denied') AND ts>=?",
-                (actor, eff_ts - 60.0),
+                f"SELECT COUNT(*) AS n FROM audit_chain WHERE scope_id=? AND actor_session=?"
+                f" AND decision IN ('block', 'blocked', 'deny', 'denied')"
+                f" AND event_type NOT IN ({ph_ns}) AND ts>=?",
+                (sc, actor, *_NON_SECURITY_SPIKE_EVENT_TYPES, eff_ts - 60.0),
             ).fetchone()["n"])
             denial_spike = cnt >= 5
         row = conn.execute("SELECT * FROM audit_chain WHERE seq=?", (seq,)).fetchone()
@@ -647,10 +654,13 @@ def audit_append(
                     "prev_hash": res["prev_hash"],
                     "generation": int(anchor_state.get("generation") or 0),
                 })
-            except Exception:
-                pass
+            except Exception as exc:
+                import logging as _logging
+                _logging.getLogger("hermes_swarm.audit").warning("audit_receipt write failed: %s", exc)
     elif receipt_path is not None and res.get("ok") and not getattr(conn, "in_transaction", False):
         try:
+            if anchor_state.get("reset"):
+                audit_anchor.rotate_receipt(receipt_path, int(anchor_state.get("generation") or 0))
             write_epoch_receipt(receipt_path, {
                 "seq": res["seq"],
                 "scope_id": sc,
@@ -660,8 +670,9 @@ def audit_append(
                 "prev_hash": res["prev_hash"],
                 "generation": int(anchor_state.get("generation") or 0),
             })
-        except Exception:
-            pass
+        except Exception as exc:
+            import logging as _logging
+            _logging.getLogger("hermes_swarm.audit").warning("audit_receipt write failed: %s", exc)
     return res
 
 def _scan_chain(conn: sqlite3.Connection, scope_id: str | None = None) -> dict[str, Any]:
@@ -669,9 +680,10 @@ def _scan_chain(conn: sqlite3.Connection, scope_id: str | None = None) -> dict[s
     rows = [dict(r) for r in conn.execute("SELECT * FROM audit_chain ORDER BY seq ASC").fetchall()]
     expected_prev = audit_anchor.ZERO_HASH
     anomalies: list[str] = []
+    behavioral_alerts: list[str] = []
     broken_seq: int | None = None
     verified = True
-    denials_by_actor: dict[str, list[float]] = {}
+    denials_by_actor: dict[tuple[str, str], list[float]] = {}
     scope_entries = 0
     chain_hashes: dict[int, str] = {}
     prev_seq = 0
@@ -713,20 +725,24 @@ def _scan_chain(conn: sqlite3.Connection, scope_id: str | None = None) -> dict[s
             scope_entries += 1
             dec = str(r["decision"] or "").lower()
             act = str(r["actor_session"] or "")
-            if dec in ("block", "blocked", "deny", "denied") and act:
-                ts_list = denials_by_actor.setdefault(act, [])
+            ev_t = str(r["event_type"] or "")
+            r_sc = str(r["scope_id"] or "")
+            if dec in ("block", "blocked", "deny", "denied") and act and ev_t not in _NON_SECURITY_SPIKE_EVENT_TYPES:
+                dkey = (r_sc, act)
+                ts_list = denials_by_actor.setdefault(dkey, [])
                 cur_ts = float(r["ts"] or 0.0)
                 ts_list.append(cur_ts)
                 recent = [t for t in ts_list if cur_ts - t <= 60.0]
-                denials_by_actor[act] = recent
-                if len(recent) >= 5 and "possible_prompt_injection" not in anomalies:
-                    anomalies.append("possible_prompt_injection")
+                denials_by_actor[dkey] = recent
+                if len(recent) >= 5 and "possible_prompt_injection" not in behavioral_alerts:
+                    behavioral_alerts.append("possible_prompt_injection")
 
     return {
         "rows": rows,
         "verified": verified,
         "broken_seq": broken_seq,
         "anomalies": anomalies,
+        "behavioral_alerts": behavioral_alerts,
         "chain_hashes": chain_hashes,
         "entries": scope_entries,
     }
@@ -744,10 +760,18 @@ def _receipt_anomalies(
         return []
     out: list[str] = []
     try:
-        for line in path.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            rec = json.loads(line)
+        raw_lines = [ln for ln in path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+        for idx, line in enumerate(raw_lines):
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError as exc:
+                # Tolerate a single truncated/torn EOF crash line without bricking verify forever.
+                if idx == len(raw_lines) - 1:
+                    import logging as _logging
+                    _logging.getLogger("hermes_swarm.audit").warning("audit_receipt ignored torn EOF line: %s", exc)
+                    continue
+                out.append(f"receipt_parse_error:{exc}")
+                return out
             r_seq = int(rec.get("seq") or 0)
             r_hash = str(rec.get("entry_hash") or "")
             if r_seq > 0 and r_hash and chain_hashes.get(r_seq) != r_hash:
@@ -807,12 +831,17 @@ def audit_verify(
             if anchor is None and all(a == audit_anchor.ERROR_ANCHOR_MISSING for a in anchor_anoms)
             else audit_anchor.ERROR_TAMPERED
         )
+    reset_count = int((anchor or {}).get("reset_count") or 0)
+    chain_reset_detected = bool(reset_count > 0 or (anchor is not None and int(anchor.get("chain_count") or 0) > 0 and len(rows) == 0))
     return {
         "verified": verified,
         "entries": scan["entries"] if scope_id is not None else len(rows),
         "total_chain_entries": len(rows),
         "broken_seq": scan["broken_seq"],
         "anomalies": anomalies,
+        "behavioral_alerts": list(scan.get("behavioral_alerts") or []),
+        "chain_reset_detected": chain_reset_detected,
+        "reset_count": reset_count,
         "error_code": error_code,
         "anchored": anchor is not None,
         "anchor": anchor,

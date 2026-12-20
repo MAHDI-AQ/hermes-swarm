@@ -579,6 +579,7 @@ def _scope_action_retire_cancel(tctx: _ToolCtx, action: str, scope_id: str, *, s
         for csid in affected_scopes:
             _cleanup_scope_headless_tabs(csid)
             _clear_scope_ram_brain(csid)
+            _t._clear_scope_budget_freeze_ram(csid)
             with contextlib.suppress(Exception):
                 _set_susp_fn = getattr(_t._driver, "set_scope_suspended", None)
                 if callable(_set_susp_fn):
@@ -1000,6 +1001,7 @@ def _scope_action_close(tctx: _ToolCtx, scope_id: str, *, session_id: str = "", 
     for closed_sid in [*descendants, scope_id]:
         _cleanup_scope_headless_tabs(closed_sid)
         _clear_scope_ram_brain(closed_sid)
+        _t._clear_scope_budget_freeze_ram(closed_sid)
         _handback_scope_worktrees(conn, closed_sid)
         # Integration already ran (pre-close). Never re-run it here with a suppressed result.
         if hasattr(_t._driver, "cleanup_scope_worktrees"):

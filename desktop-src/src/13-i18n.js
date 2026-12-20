@@ -191,8 +191,9 @@ const EN = {
     replyPlaceholder: n => `Reply to #${n}…`,
     rev: {
       pausedTitle: 'Swarm paused',
-      pausedHint: 'Work is paused and your tools are back. Resume to continue, or stop cleanly.',
+      pausedHint: 'New steps are held while Primary tools stay unlocked. Resume to continue, or stop cleanly.',
       pausedByUserTitle: 'Swarm paused by you',
+      pausedBy: by => `by ${by}`,
       pausedByWatchdogTitle: 'Watchdog alert',
       pausedActiveRunning: n => `${n} agent(s) still running — new steps held.`,
       stoppedSummary: 'Stopped summary',
@@ -485,7 +486,41 @@ const EN = {
     saved: 'Saved — new swarms pick this up immediately.',
     reloaded: 'Settings reloaded live from the gateway.',
     saveFailed: err => `Save failed: ${err}`,
-    reset: 'Reset'
+    reset: 'Reset',
+    limitsTitle: 'Limits & Autonomy',
+    limitsHint: '0 = unlimited. Changes persist live via /plugin-config without editing plugin files.',
+    limitsSave: 'Save Limits',
+    limitsSaving: 'Saving limits…',
+    limitsSaved: 'Limits saved.',
+    limitsReset: 'Reset to Defaults',
+    limitsSource: src => `source: ${src}`,
+    placementSaveFailed: err => `Placement synced locally; gateway save failed: ${err}`
+  },
+  budget: {
+    unlimited: '∞ Unlimited',
+    unlimitedReadout: (tok, fresh) => (fresh ? `∞ Unlimited · ${tok} tok (${fresh} fresh)` : `∞ Unlimited · ${tok} tok`),
+    capReadout: (pct, limit, used, cap) => `${pct}% · ${limit} (${used}/${cap})`,
+    costUnknown: 'cost unknown',
+    sourceLabel: 'Source',
+    freezeTitle: 'Budget limit reached',
+    freezeReasonLine: (dim, used, cap, src) => `${dim} (${used}/${cap}${src ? `, source=${src}` : ''})`,
+    freezeHint: 'Primary tools remain unlocked. Raise or remove the limit to resume workers, or cancel cleanly.',
+    raise2x: '2× Limit & Resume',
+    removeLimit: 'Remove Limit (∞) & Resume',
+    cancelSwarm: 'Cancel Swarm',
+    confirmCancel: 'Click again to cancel',
+    customLimitToggle: 'Custom limit…',
+    customLimitApply: 'Apply & Resume',
+    customLimitPlaceholder: '0 = unlimited',
+    limitMaxTokens: 'Max tokens',
+    limitMaxUncached: 'Max fresh tokens',
+    limitMaxCost: 'Max cost ($)',
+    confirmUndo: 'Click again to undo',
+    actionFailed: err => `Action failed: ${err}`
+  },
+  tasks: {
+    skipAction: 'Skip',
+    skipConfirm: 'Confirm skip'
   },
   blackboard: {
     title: 'Blackboard',
@@ -546,6 +581,8 @@ const EN = {
     statusTitle: 'Overall swarm execution state'
   },
   campaign: {
+    notifyBudgetFreeze: 'Swarm paused at budget limit — primary tools remain unlocked.',
+    notifyUserPause: 'Swarm paused by user.',
     title: 'Campaign',
     running: 'Running',
     paused: 'Paused',
@@ -1013,8 +1050,9 @@ const AR = {
     replyPlaceholder: n => `رد على #${n}…`,
     rev: {
       pausedTitle: 'السرب متوقف مؤقتاً',
-      pausedHint: 'العمل متوقف مؤقتاً وأدواتك عادت إليك. استأنف للمتابعة أو أوقف بهدوء.',
+      pausedHint: 'الخطوات الجديدة متوقفة بينما تبقى أدوات الرئيسي متاحة. استأنف للمتابعة أو أوقف بهدوء.',
       pausedByUserTitle: 'أوقفت السرب مؤقتاً',
+      pausedBy: by => `بواسطة ${by}`,
       pausedByWatchdogTitle: 'تنبيه المراقب',
       pausedActiveRunning: n => `${n} وكيل ما زال يعمل — الخطوات الجديدة متوقفة.`,
       stoppedSummary: 'ملخص التوقف',
@@ -1307,7 +1345,41 @@ const AR = {
     saved: 'تم الحفظ — الأسراب الجديدة ستستخدمه فوراً.',
     reloaded: 'أُعيد تحميل الإعدادات مباشرةً من البوابة.',
     saveFailed: err => `فشل الحفظ: ${err}`,
-    reset: 'إعادة ضبط'
+    reset: 'إعادة ضبط',
+    limitsTitle: 'الحدود والاستقلالية',
+    limitsHint: '0 = بلا حدود. تُطبَّق التغييرات فوراً عبر ‎/plugin-config دون تعديل ملفات الإضافة.',
+    limitsSave: 'حفظ الحدود',
+    limitsSaving: 'جارٍ حفظ الحدود…',
+    limitsSaved: 'تم حفظ الحدود.',
+    limitsReset: 'إعادة الضبط للافتراضي',
+    limitsSource: src => `المصدر: ${src}`,
+    placementSaveFailed: err => `تم التبديل محلياً؛ تعذّر الحفظ في البوابة: ${err}`
+  },
+  budget: {
+    unlimited: '∞ بلا حدود',
+    unlimitedReadout: (tok, fresh) => (fresh ? `∞ بلا حدود · ${tok} رمز (${fresh} جديد)` : `∞ بلا حدود · ${tok} رمز`),
+    capReadout: (pct, limit, used, cap) => `${pct}% · ${limit} (${used}/${cap})`,
+    costUnknown: 'التكلفة غير معروفة',
+    sourceLabel: 'المصدر',
+    freezeTitle: 'تم بلوغ حد الميزانية',
+    freezeReasonLine: (dim, used, cap, src) => `${dim} (${used}/${cap}${src ? `، المصدر=${src}` : ''})`,
+    freezeHint: 'تبقى أدوات الرئيسي متاحة. ارفع الحد أو أزله لاستئناف الوكلاء، أو ألغِ السرب بهدوء.',
+    raise2x: 'مضاعفة الحد (2×) والاستئناف',
+    removeLimit: 'إزالة الحد (∞) والاستئناف',
+    cancelSwarm: 'إلغاء السرب',
+    confirmCancel: 'انقر مجدداً للإلغاء',
+    customLimitToggle: 'حد مخصّص…',
+    customLimitApply: 'تطبيق واستئناف',
+    customLimitPlaceholder: '0 = بلا حدود',
+    limitMaxTokens: 'الحد الأقصى للرموز',
+    limitMaxUncached: 'الحد الأقصى للرموز الجديدة',
+    limitMaxCost: 'الحد الأقصى للتكلفة ($)',
+    confirmUndo: 'انقر مجدداً للتراجع',
+    actionFailed: err => `فشل الإجراء: ${err}`
+  },
+  tasks: {
+    skipAction: 'تخطّي',
+    skipConfirm: 'تأكيد التخطّي'
   },
   blackboard: {
     title: 'السبورة المشتركة',
@@ -1368,6 +1440,8 @@ const AR = {
     statusTitle: 'حالة تنفيذ السرب'
   },
   campaign: {
+    notifyBudgetFreeze: 'توقّف السرب عند حد الميزانية — تبقى أدوات الرئيسي متاحة.',
+    notifyUserPause: 'أوقف المستخدم السرب مؤقتاً.',
     title: 'الحملة',
     running: 'قيد التشغيل',
     paused: 'متوقف مؤقتاً',

@@ -36,10 +36,10 @@ EXPECTED_PROP_COUNTS = {
     "hive_post": 12,
     "hive_inbox": 11,
     "hive_memory": 16,
-    "hive_artifact": 18,
+    "hive_artifact": 19,
     "hive_task": 23,
-    "hive_review": 20,
-    "hive_scope": 9,  # v31 Cut 2: LLM-facing core only; the handler still accepts every legacy kwarg (Loose-In)
+    "hive_review": 18,
+    "hive_scope": 24,  # v32.0: 9 core launch props + Sovereign Primary Control Plane props (Loose-In)
     "hive_spawn": 19,
 }
 
@@ -58,8 +58,10 @@ EXPECTED_ACTIONS = {
     "hive_review": {"open", "critique", "commit", "vote", "resolve", "status"},
     "hive_scope": {
         "status", "list", "retire", "cancel", "open", "launch", "resize", "close",
-        "reopen", "suspend", "resume", "fork", "integrate", "campaign_open",
-        "campaign_status", "campaign_next_epoch", "campaign_pause", "campaign_resume",
+        "reopen", "suspend", "resume", "fork", "integrate",
+        "budget", "limits", "set_limits", "unfreeze", "config", "plugin_config",
+        "inspect", "step_control", "member_control",
+        "campaign_open", "campaign_status", "campaign_next_epoch", "campaign_pause", "campaign_resume",
         "backlog_add", "backlog_list", "audit_verify", "approvals_list",
         "approval_resolve", "ack_root_changes", "history", "inspect_archive", "capabilities",
     },

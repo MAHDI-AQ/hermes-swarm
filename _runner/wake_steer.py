@@ -994,6 +994,21 @@ def _wake_teammate_impl(
                         sc_rc = _bus.scope_get(rc, m_scope_id) or {}
                         if sc_rc.get("state") != "open" or sc_rc.get("closed_ts"):
                             return
+                        if step_id:
+                            st_chk = _step_fetch(rc, m_scope_id, int(step_id))
+                            if st_chk is not None and str(st_chk.get("status") or "").strip().lower() in ("done", "skipped", "cancelled", "canceled", "archived"):
+                                unread_chk = _bus.unread_mentions_for(rc, m_scope_id, canon_sid, include_broadcast=False)
+                                if not unread_chk:
+                                    _clear_pending_wake_payload(rc, m_scope_id, canon_sid)
+                                    with contextlib.suppress(Exception):
+                                        _db_write(
+                                            rc,
+                                            lambda: rc.execute(
+                                                "UPDATE roster SET pending_wake = 0 WHERE scope_id = ? AND child_session = ?",
+                                                (m_scope_id, canon_sid),
+                                            ),
+                                        )
+                                    return
                         wake_teammate(
                             root_id,
                             m_scope_id,
@@ -1165,6 +1180,21 @@ def _wake_teammate_impl(
                         or (root_chk and (root_chk.get("state") != "open" or root_chk.get("closed_ts")))
                     ):
                         return
+                    if step_id:
+                        st_chk = _step_fetch(chk_conn, m_scope_id, int(step_id))
+                        if st_chk is not None and str(st_chk.get("status") or "").strip().lower() in ("done", "skipped", "cancelled", "canceled", "archived"):
+                            unread_chk = _bus.unread_mentions_for(chk_conn, m_scope_id, canon_sid, include_broadcast=False)
+                            if not unread_chk:
+                                _clear_pending_wake_payload(chk_conn, m_scope_id, canon_sid)
+                                with contextlib.suppress(Exception):
+                                    _db_write(
+                                        chk_conn,
+                                        lambda: chk_conn.execute(
+                                            "UPDATE roster SET pending_wake = 0 WHERE scope_id = ? AND child_session = ?",
+                                            (m_scope_id, canon_sid),
+                                        ),
+                                    )
+                                return
                     wake_teammate(
                         root_id,
                         m_scope_id,
@@ -1558,7 +1588,16 @@ def replay_pending_wakes(conn: Any, root_swarm_id: str, *, ctx: Any = None) -> l
         saved_step_id = int(saved_pw.get("step_id") or 0) if isinstance(saved_pw, dict) else 0
         saved_ticket = int(saved_pw.get("ticket") or 0) if isinstance(saved_pw, dict) else 0
         st_id = int(st_row["step_id"]) if st_row is not None else saved_step_id
-        if not st_id and not unread and not saved_text:
+        # Suppress stale assignment replays for steps that already reached a terminal state.
+        saved_step_terminal = False
+        if st_row is None and saved_step_id > 0:
+            sv_row = conn.execute(
+                "SELECT status FROM steps WHERE scope_id = ? AND step_id = ? LIMIT 1",
+                (sid, saved_step_id),
+            ).fetchone()
+            if sv_row is not None and str(sv_row["status"] or "").strip().lower() in ("done", "skipped", "cancelled", "canceled", "archived"):
+                saved_step_terminal = True
+        if (saved_step_terminal and not unread) or (not st_id and not unread and not saved_text):
             with contextlib.suppress(Exception):
                 _db_write(
                     conn,

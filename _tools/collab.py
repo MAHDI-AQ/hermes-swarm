@@ -250,7 +250,11 @@ def hive_memory(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                 min_conf = _parse_memory_confidence(raw_min, default=0.0, field="min_confidence")
                 limit = _t._int(args.get("limit"), 50, low=1, high=100)
                 fts_query = _t._text(args.get("query"), "query", limit=512).strip()
-                max_tokens = _t._int(args.get("max_tokens"), 1500, low=100, high=8000)
+                raw_max_tok = args.get("max_tokens")
+                max_tokens_req = _t._int(raw_max_tok, 1500, low=100)
+                _tok_cap = 32000
+                tok_clamped_from = max_tokens_req if max_tokens_req > _tok_cap else 0
+                max_tokens = min(max_tokens_req, _tok_cap)
                 search_fn = getattr(_t._bus, "fact_search", None)
                 if fts_query and callable(search_fn):
                     res = search_fn(
@@ -335,6 +339,7 @@ def hive_memory(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                     count=len(calm_facts),
                     has_more=bool(res.get("has_more")) or _budget_truncated,
                     **({"truncated": True} if _budget_truncated else {}),
+                    **({"clamped_from": tok_clamped_from} if tok_clamped_from else {}),
                     last_id=int(res.get("last_id") or since_id),
                     peer_content_is_untrusted=True,
                 )
@@ -662,10 +667,12 @@ def hive_artifact(args: dict, session_id: str = "", task_id: str = "", **kwargs:
                 if is_image:
                     out["hint"] = "Image artifact — inspect visually using vision_analyze(image_path=path)."
                 else:
+                    req_chars = _t._int(args.get("max_chars"), 8000, low=200, high=64000)
+                    read_bytes = max(32768, min(131072, req_chars * 4))
                     txt = _t._read_artifact_text(
                         conn,
                         rd,
-                        max_bytes=32768,
+                        max_bytes=read_bytes,
                         owner_session=part_owner_art,
                         root_id=root_id_art,
                         scope=scope_row,
@@ -674,7 +681,7 @@ def hive_artifact(args: dict, session_id: str = "", task_id: str = "", **kwargs:
                     )
                     lines = txt.splitlines()
                     out["line_count"] = len(lines)
-                    _fetch_clip = 8000
+                    _fetch_clip = req_chars
                     out["content"] = _t.frame_untrusted_content(
                         _t._driver._clip(txt, _fetch_clip),
                         channel="artifact",

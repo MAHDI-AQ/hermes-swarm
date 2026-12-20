@@ -232,7 +232,7 @@ def test_manifest_hook_count_parity_and_retired_modules_removed(tmp_path, monkey
     declared_hooks = list(manifest["provides_hooks"])
     assert len(declared_hooks) == 21
     assert not any("kanban" in h for h in declared_hooks)
-    assert manifest["provides_middleware"] == ["tool_request"]
+    assert "provides_middleware" not in manifest
 
     class _Ctx:
         def __init__(self) -> None:

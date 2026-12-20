@@ -327,6 +327,7 @@ const PastSwarmsPanel = memo(function PastSwarmsPanel({
     [controlled, onSelect]
   )
   const [pinBusy, setPinBusy] = useState('')
+  const [pinErr, setPinErr] = useState('')
   const [pinOverrides, setPinOverrides] = useState({})
 
   const list = usePastSwarms(ctx, viewer, storedSession, { repo, query, mine, pinned: pinnedOnly })
@@ -347,6 +348,7 @@ const PastSwarmsPanel = memo(function PastSwarmsPanel({
       const id = pastRowId(row)
       if (!id || pinBusy || !ctx || typeof ctx.rest !== 'function') return
       setPinBusy(id)
+      setPinErr('')
       try {
         const res = await ctx.rest('/swarms/pin', {
           method: 'POST',
@@ -355,14 +357,16 @@ const PastSwarmsPanel = memo(function PastSwarmsPanel({
         if (res && res.ok !== false) {
           // The response is authoritative for the flag; keep it locally until the next load.
           setPinOverrides(prev => ({ ...prev, [id]: Boolean(res.pinned) }))
+        } else {
+          setPinErr(t('budget.actionFailed', (res && res.error) || ''))
         }
-      } catch {
-        /* keep the last known state; the next list load is authoritative */
+      } catch (err) {
+        setPinErr(t('budget.actionFailed', (err && err.message) || ''))
       } finally {
         setPinBusy('')
       }
     },
-    [ctx, viewer, storedSession, pinBusy]
+    [ctx, viewer, storedSession, pinBusy, t]
   )
 
   if (selected) {
@@ -395,6 +399,7 @@ const PastSwarmsPanel = memo(function PastSwarmsPanel({
       jsxs('div', {
         className: 'hsw-past-toolbar',
         children: [
+          pinErr ? jsx('div', { className: 'hsw-inline-err hsw-mono', role: 'alert', children: pinErr }, 'perr') : null,
           jsxs('div', {
             className: 'hsw-past-seg',
             role: 'tablist',

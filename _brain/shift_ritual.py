@@ -397,10 +397,7 @@ def _peek_existing_brain_dir(
     root = Path(root_raw).expanduser()
     if root.name.lower() == layout.BRAIN_DIRNAME:
         return root if root.is_dir() else None
-    if root.is_dir() and (root / layout.SWARM_DIRNAME).is_dir():
-        bd = root / layout.SWARM_DIRNAME / layout.BRAIN_DIRNAME
-        return bd if bd.is_dir() else None
-    if root.name.lower() == layout.SWARM_DIRNAME:
+    if layout._is_external_state_dir(root):
         bd = root / layout.BRAIN_DIRNAME
         return bd if bd.is_dir() else None
     bd = layout.resolve_brain_dir(root)
@@ -688,9 +685,7 @@ def shift_start_packet(
             p = Path(raw).expanduser()
             if p.name.lower() == layout.BRAIN_DIRNAME:
                 bd = p
-            elif p.is_dir() and (p / layout.SWARM_DIRNAME).is_dir():
-                bd = p / layout.SWARM_DIRNAME / layout.BRAIN_DIRNAME
-            elif p.name.lower() == layout.SWARM_DIRNAME:
+            elif layout._is_external_state_dir(p):
                 bd = p / layout.BRAIN_DIRNAME
             else:
                 bd = layout.resolve_brain_dir(p)

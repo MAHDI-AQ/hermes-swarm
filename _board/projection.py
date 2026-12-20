@@ -41,7 +41,11 @@ from .watermarks import (
     _fetch_room_watermarks,
     _get_slice_cache_entry,
 )
-from .steps_overview import _build_steps_slice
+from .steps_overview import (
+    _build_budget_summary,
+    _build_steps_slice,
+    _extract_oracle_project_root,
+)
 from .workstreams import (
     _build_overview_tasks_and_threads,
     _build_registered_workstreams_slice,
@@ -728,27 +732,59 @@ def _compute_waiting_reason(
     active_row: Any,
     closed: bool,
     cancelled: bool,
+    budget_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """OBS-05 structured "why is nothing moving?" for the status block.
 
-    Returns ``None`` while members are active (nothing to explain). Codes, in precedence order:
-    ``workspace_missing``, ``awaiting_human_decision``, ``pod_paused``, ``awaiting_verdict_on_step``,
+    Returns ``None`` while members are active (nothing to explain), unless the scope is
+    budget-frozen. Precedence: ``budget_frozen``, ``workspace_missing``, ``scope_suspended``,
+    ``awaiting_human_decision``, ``pod_paused``, ``awaiting_verdict_on_step``,
     ``provider_paused``, ``rate_limit_cooldown_Xs``, ``capacity_queued``, ``no_active_members``.
     """
+    if closed or cancelled:
+        return None
+    steps = list(waiting_steps) if isinstance(waiting_steps, (list, tuple, set)) else []
+    decisions = list(need_decisions) if isinstance(need_decisions, (list, tuple, set)) else []
+    open_decisions_n = int(need_decisions) if isinstance(need_decisions, int) else len(decisions)
+    waiting_steps_n = int(waiting_steps) if isinstance(waiting_steps, int) else len(steps)
+    pods = [str(p) for p in (paused_pods or []) if str(p or "").strip()]
+    cap = capacity if isinstance(capacity, dict) else {}
+    scope_row = active_row if isinstance(active_row, dict) else {}
+    scope_ls = scope_row.get("loop_spec") if isinstance(scope_row.get("loop_spec"), dict) else {}
+    detail: dict[str, Any] = {"waiting_steps": waiting_steps_n, "open_decisions": open_decisions_n}
+
+    # 0. Budget freeze (fires even while members_active > 0 so UI never hides a freeze!).
+    bs = budget_summary if isinstance(budget_summary, dict) else _build_budget_summary(scope_row)
+    if bs.get("budget_frozen"):
+        b_key = str(bs.get("binding_limit") or "")
+        b_limits = bs.get("limits") if isinstance(bs.get("limits"), dict) else {}
+        b_usage = bs.get("usage") if isinstance(bs.get("usage"), dict) else {}
+        usage_key_map = {
+            "max_tokens": "tokens",
+            "max_uncached_tokens": "uncached_tokens",
+            "max_cost_usd": "cost_usd",
+            "max_wall_seconds": "wall_seconds",
+            "max_files_changed": "files_changed",
+        }
+        detail.update(
+            {
+                "limit_key": b_key,
+                "used": b_usage.get(usage_key_map.get(b_key, "tokens")),
+                "cap": b_limits.get(b_key),
+                "source": str(bs.get("source") or ""),
+                "freeze_reason": str(bs.get("freeze_reason") or ""),
+                "freeze_action": str(bs.get("freeze_action") or "pause_workers"),
+                "primary_unlocked": bool(scope_row.get("primary_unlocked") or scope_ls.get("primary_unlocked") or str(bs.get("freeze_action") or "") != "pause_all"),
+            }
+        )
+        return {"code": "budget_frozen", "label": "Paused at token/cost limit", "detail": detail}
+
     try:
         active = int(members_active or 0)
     except (TypeError, ValueError):
         active = 0
     if active > 0:
         return None
-    if closed or cancelled:
-        return None
-    steps = list(waiting_steps or [])
-    decisions = list(need_decisions or [])
-    pods = [str(p) for p in (paused_pods or []) if str(p or "").strip()]
-    cap = capacity if isinstance(capacity, dict) else {}
-    scope_row = active_row if isinstance(active_row, dict) else {}
-    detail: dict[str, Any] = {"waiting_steps": len(steps), "open_decisions": len(decisions)}
 
     # 1. a vanished project_root pauses the swarm (LIFE2-07 writes watchdog_state_json).
     raw_wd = scope_row.get("watchdog_state_json")
@@ -761,12 +797,15 @@ def _compute_waiting_reason(
         except Exception:
             pass
         return {"code": "workspace_missing", "label": "Project folder is missing", "detail": detail}
-    scope_ls = scope_row.get("loop_spec") if isinstance(scope_row.get("loop_spec"), dict) else {}
     if scope_row.get("state") in ("paused", "suspended") or scope_row.get("suspended") or scope_ls.get("suspended"):
         s_reason = str(scope_row.get("suspend_reason") or scope_ls.get("suspend_reason") or "").strip()
         if s_reason:
             detail["suspend_reason"] = s_reason
-        return {"code": "pod_paused", "label": "Swarm is paused", "detail": detail}
+        s_by = str(scope_row.get("suspended_by") or scope_ls.get("suspended_by") or "").strip()
+        if s_by:
+            detail["suspended_by"] = s_by
+        detail["primary_unlocked"] = bool(scope_row.get("primary_unlocked") or scope_ls.get("primary_unlocked"))
+        return {"code": "scope_suspended", "label": "Swarm is paused", "detail": detail}
     # 2. a human decision is the only thing that can unblock the room.
     if decisions:
         detail["step_ids"] = [int(d.get("step_id") or 0) for d in decisions[:5] if isinstance(d, dict)]
@@ -1422,6 +1461,20 @@ def state_payload(
     capacity_payload = _build_capacity_slice(root_swarm_id)
     slice_revs["capacity"] = _slice_hash(capacity_payload)
 
+    # Canonical budget_summary for every regular and campaign scope (Iter 7 spec §3).
+    created_ts_bs = float(active_row.get("created_ts") or 0.0)
+    end_ts_bs = float(active_row.get("closed_ts") or now) if (closed or root_closed or scope_cancelled) else now
+    wall_s_bs = max(0.0, end_ts_bs - created_ts_bs) if created_ts_bs > 0.0 else None
+    budget_summary = _build_budget_summary(
+        active_row,
+        cost_usd=active_scope.get("cost_usd"),
+        token_summary=cache_efficiency,
+        wall_seconds=wall_s_bs,
+    )
+    oracle_project_root = _extract_oracle_project_root(active_row) or _extract_oracle_project_root(root_scope)
+    active_scope["budget_summary"] = budget_summary
+    active_scope["oracle_project_root"] = oracle_project_root
+
     # OBS-05 / OBS-09 / SILENT-01: "why is nothing moving?", per-scope self-metrics and the config
     # warning banner are all backend facts, so every client (Desktop, /swarm status, CLI) reads one
     # answer instead of re-deriving it.
@@ -1436,6 +1489,7 @@ def state_payload(
         active_row=active_row,
         closed=bool(closed or root_closed),
         cancelled=bool(scope_cancelled or root_cancelled),
+        budget_summary=budget_summary,
     )
     concrete_scope_id = (
         str(root_swarm_id or "").strip()
@@ -1473,6 +1527,21 @@ def state_payload(
     active_scope["interaction_mode"] = interaction_mode
 
     slice_revs["waiting_reason"] = _slice_hash(waiting_reason)
+    # Key budget slice strictly on structural limit/status/oracle fields so pure telemetry
+    # ticks (wall_seconds / token counters) dirty ONLY slice_revs["telemetry"].
+    slice_revs["budget"] = _slice_hash(
+        (
+            bool(budget_summary.get("unlimited")),
+            budget_summary.get("status"),
+            bool(budget_summary.get("budget_frozen")),
+            budget_summary.get("binding_limit"),
+            bool(budget_summary.get("reserve_locked")),
+            budget_summary.get("freeze_reason"),
+            budget_summary.get("freeze_action"),
+            budget_summary.get("limits"),
+            oracle_project_root,
+        )
+    )
     slice_revs["scope_metrics"] = _slice_hash(scope_metrics_payload)
     slice_revs["brain"] = _slice_hash(brain_payload)
     slice_revs["workstreams"] = _slice_hash(registered_workstreams)
@@ -1536,6 +1605,12 @@ def state_payload(
             "board_head_seq": board_head_seq,
             "message_count": total_messages,
             "run_status": run_status,
+            # Canonical Iter 7 budget & suspension truth (visible on ALL regular + campaign scopes).
+            "budget_summary": budget_summary,
+            "budget_frozen": bool(budget_summary.get("budget_frozen")),
+            "freeze_reason": str(budget_summary.get("freeze_reason") or ""),
+            "suspended": bool(active_scope.get("suspended")),
+            "primary_unlocked": bool(active_scope.get("primary_unlocked")),
             # OBS-05: structured "why is nothing moving?" (null while members are active).
             "waiting_reason": waiting_reason,
             # OBS-09: per-scope self metrics (recorded counters merged with derived truth).

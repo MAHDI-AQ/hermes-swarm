@@ -159,8 +159,34 @@ def _match_source(kind: str, claim: str, corpus_norm: str, raw: str, tokens: set
                 if target in _norm_ws(text) and name not in matched_sources:
                     matched_sources.append(name)
         return hit, matched_sources
-    # stat: compare numeric literal tokens; keep the unit in the reason only.
+    # stat: require unit/currency/scale proximity when the claim specifies one
+    # so "$42 million" does not falsely match an unrelated "port 42".
     nums = [m.group(0).replace(",", "") for m in _NUMBER_RE.finditer(claim)]
+    unit_m = re.search(
+        r"(\$|€|£|%|\b(?:million|billion|thousand|percent|pct|ms|sec|seconds|gb|mb|kb)\b)",
+        claim,
+        re.IGNORECASE,
+    )
+    if unit_m and nums:
+        unit_tok = unit_m.group(1).lower()
+        def _has_unit_match(text_blob: str) -> bool:
+            norm = _norm_ws(text_blob).lower()
+            for n in nums:
+                pat = re.escape(n)
+                escaped_u = re.escape(unit_tok)
+                if not re.search(
+                    rf"(?:{escaped_u}\s{{0,8}}{pat}|{pat}\s{{0,8}}{escaped_u})",
+                    norm,
+                    re.IGNORECASE,
+                ):
+                    return False
+            return True
+        hit = _has_unit_match(raw)
+        if hit:
+            for name, text in sources:
+                if _has_unit_match(text) and name not in matched_sources:
+                    matched_sources.append(name)
+        return hit, matched_sources
     hit = bool(nums) and all(n in tokens for n in nums)
     if hit:
         for name, text in sources:
@@ -287,10 +313,15 @@ def badge_summary(result: dict[str, Any]) -> str:
         return ""
     if result.get("error"):
         return str(result["error"])
+    unsupported = [
+        c for c in (result.get("claims") or ())
+        if isinstance(c, dict) and not c.get("supported")
+    ]
+    first = str(unsupported[0].get("claim") or "")[:60] if unsupported else ""
     return (
         f"{result.get('checked', 0)} claims, {result.get('supported', 0)} supported, "
         f"{result.get('unsupported', 0)} unsupported"
-        + (f" (first: {result['claims'][-1]['claim'][:60]})" if result.get("unsupported") and result.get("claims") else "")
+        + (f" (first: {first})" if result.get("unsupported") and first else "")
     )
 
 

@@ -175,6 +175,7 @@ def _complete_builder(env, sid: str, step_id: int, session: str, *, summary: str
     assert res.get("status") in ("done", "waiting"), res
 
 
+@pytest.mark.serial
 def test_v29_01_two_parallel_builders_zero_coordinator_baton_lifecycle(env, monkeypatch):
     conn, ctx, sid = env.conn, env.ctx, "sw-v29-01"
     _open_baton_scope(env, sid)

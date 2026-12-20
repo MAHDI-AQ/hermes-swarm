@@ -483,8 +483,11 @@ def admit_topology(
             reasons.append(f"disjoint_write_roots={len(d_roots)}>=3")
         if greenfield_disjoint:
             reasons.append(f"greenfield_disjoint_builders={len(d_roots)}>=2")
-        raw_max = eff_max_t2 if eff_max_t2 > 0 else max(2, builder_count)
-        max_w = max(2, min(raw_max, max(len(d_roots), 2)))
+        if eff_max_t2 > 0:
+            max_w = max(2, min(eff_max_t2, max(len(d_roots), 2)))
+        else:
+            # 0 = unlimited: never silently clamp fan-out below the requested disjoint roots/builders.
+            max_w = max(2, len(d_roots), builder_count)
         return TopologyAdmission(
             tier="tier_2",
             needs_coordinator=False,

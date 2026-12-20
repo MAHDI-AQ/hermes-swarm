@@ -133,7 +133,7 @@ def test_max_auto_skills_zero_is_unlimited_and_config_parsing(monkeypatch):
     assert router.resolve_max_auto_skills(3) == 3
     assert router.resolve_max_auto_skills(0) == 0
     assert router.resolve_max_auto_skills("0") == 0
-    assert router.resolve_max_auto_skills(99) == router.MAX_AUTO_SKILLS_CAP
+    assert router.resolve_max_auto_skills(99) == 99
     assert router.resolve_max_auto_skills(-4) == router.DEFAULT_MAX_AUTO_SKILLS
     assert router.resolve_max_auto_skills("nonsense") == router.DEFAULT_MAX_AUTO_SKILLS
     assert router.resolve_max_auto_skills(True) == router.DEFAULT_MAX_AUTO_SKILLS

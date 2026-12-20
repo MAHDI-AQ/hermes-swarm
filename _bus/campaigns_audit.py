@@ -1,7 +1,8 @@
 """Swarm bus submodule: campaigns_audit."""
 from __future__ import annotations
 
-import hashlib, json, os, sqlite3, uuid
+import hashlib, json, math, os, sqlite3, uuid
+from collections.abc import Mapping
 from typing import Any
 
 from ._ref import bus_ref as _b
@@ -15,13 +16,13 @@ def _budget_snapshot(conn: sqlite3.Connection, root_swarm_id: str, scope_id: str
                                or conn.execute("SELECT 1 FROM scopes WHERE root_swarm_id=? AND parent_scope_id IS NOT NULL LIMIT 1", (root_swarm_id,)).fetchone()))
     if max_members_override is not None:
         ov = int(max_members_override)
-        default_cap = 0 if ov <= 0 else max(4, ov)
+        default_cap = 0 if ov <= 0 else ov
     elif _b._TREE_CAP_CONFIGURED:
         default_cap = _b.TREE_CAP
     elif _b.SWARM_MAX_MEMBERS <= 0:
         default_cap = 0
     else:
-        default_cap = max(_b.SWARM_MAX_MEMBERS, 32) if (is_tier_c and _b.SWARM_MAX_MEMBERS >= 8) else _b.SWARM_MAX_MEMBERS
+        default_cap = _b.SWARM_MAX_MEMBERS
     tree_cap = int(root["max_members"] or 0) if (root and int(root["max_members"] or 0) > 0) else default_cap
     scope_cap = int(scope["max_members"] or 0) if (scope and int(scope["max_members"] or 0) > 0) else tree_cap
     ok = (tree_cap <= 0 or tree_live < tree_cap) and (scope_cap <= 0 or scope_live < scope_cap)
@@ -70,7 +71,7 @@ def campaign_open(
     goal: str = "",
     mode: str = "bounded",
     target_metric: Any = None,
-    max_epochs: int = 10,
+    max_epochs: int = 0,
     max_wall_seconds: float = 0.0,
     max_cost_usd: float = 0.0,
     base_branch: str = "",
@@ -96,7 +97,7 @@ def campaign_open(
             " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, 0, 0.0, ?, ?)"
             " ON CONFLICT(campaign_id) DO UPDATE SET updated_ts=excluded.updated_ts",
             (cid, str(scope_id or ""), str(root_swarm_id or scope_id or ""), str(owner_session or ""), clean_goal, eff_mode,
-             tm_json, max(1, int(max_epochs or 10)), max(0.0, float(max_wall_seconds or 0.0)), max(0.0, float(max_cost_usd or 0.0)),
+             tm_json, max(0, int(max_epochs if max_epochs is not None else 0)), max(0.0, float(max_wall_seconds or 0.0)), max(0.0, float(max_cost_usd or 0.0)),
              str(base_branch or ""), c_branch, json.dumps(inv_list, ensure_ascii=False), sig, now, now),
         )
         row = conn.execute("SELECT * FROM campaigns WHERE campaign_id=?", (cid,)).fetchone()
@@ -544,9 +545,286 @@ def record_usage_and_check_budget(
         usage["tool_errors"] = int(usage.get("tool_errors") or 0) + max(0, int(tool_errors or 0))
 
         status, warned, exceeded = _eval(usage, eff_lim)
-        new_bud = {"usage": usage, "limits": eff_lim, "status": status, "updated_ts": _b._now()}
+        new_bud = dict(bud)
+        new_bud.update({"usage": usage, "limits": eff_lim, "status": status, "updated_ts": _b._now()})
         conn.execute("UPDATE scopes SET budget_json=? WHERE scope_id=?", (json.dumps(new_bud, ensure_ascii=False), scope_id))
         return {"ok": True, "scope_id": scope_id, "status": status, "usage": usage, "limits": eff_lim, "warned": warned, "exceeded": exceeded}
+
+    return _b._run_immediate(conn, _op)
+
+
+_BUDGET_LIMIT_ALIASES: dict[str, str] = {
+    "max_errors": "max_tool_errors",
+    "max_tokens": "max_tokens",
+    "max_uncached_tokens": "max_uncached_tokens",
+    "max_cost_usd": "max_cost_usd",
+    "max_wall_seconds": "max_wall_seconds",
+    "max_files_changed": "max_files_changed",
+    "max_loc_churn": "max_loc_churn",
+    "max_tool_errors": "max_tool_errors",
+    "max_wakes_per_member": "max_wakes_per_member",
+    "max_step_turns": "max_step_turns",
+    "max_attempts": "max_attempts",
+}
+_BUDGET_DIM_PAIRS: tuple[tuple[str, str], ...] = (
+    ("cost_usd", "max_cost_usd"),
+    ("uncached_tokens", "max_uncached_tokens"),
+    ("uncached_tokens", "max_tokens"),
+    ("wall_seconds", "max_wall_seconds"),
+    ("files_changed", "max_files_changed"),
+    ("loc_churn", "max_loc_churn"),
+    ("tool_errors", "max_tool_errors"),
+)
+_BUDGET_NUMERIC_CLEAR_KEYS: tuple[str, ...] = (
+    "max_tokens",
+    "max_uncached_tokens",
+    "max_cost_usd",
+    "max_wall_seconds",
+    "max_files_changed",
+    "max_loc_churn",
+    "max_tool_errors",
+)
+
+
+def _num_float(val: Any) -> float:
+    if val is None or isinstance(val, bool):
+        return 0.0
+    try:
+        f = float(val)
+        return 0.0 if (math.isnan(f) or math.isinf(f) or f < 0.0) else f
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def build_budget_summary(
+    scope_row: Mapping[str, Any] | None,
+    *,
+    runtime_cfg: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Canonical ``budget_summary`` contract shared by hive_scope, /state, /telemetry & Desktop UI."""
+    sc = scope_row if isinstance(scope_row, Mapping) else {}
+    rc = runtime_cfg if isinstance(runtime_cfg, Mapping) else {}
+    bud = _b._parse_meta(sc.get("budget_json")) if sc else {}
+    raw_lim = bud.get("limits") if isinstance(bud.get("limits"), Mapping) else {}
+    raw_use = bud.get("usage") if isinstance(bud.get("usage"), Mapping) else {}
+    env_meta = bud.get("launch_envelope") if isinstance(bud.get("launch_envelope"), Mapping) else {}
+
+    eff_cost_lim = _num_float(raw_lim.get("max_cost_usd") or raw_lim.get("cost_usd"))
+    eff_tok_lim = int(_num_float(raw_lim.get("max_tokens")))
+    eff_unc_lim = int(_num_float(raw_lim.get("max_uncached_tokens") or raw_lim.get("uncached_tokens")))
+    eff_wall_lim = _num_float(raw_lim.get("max_wall_seconds") or raw_lim.get("wall_seconds"))
+    eff_files_lim = int(_num_float(raw_lim.get("max_files_changed") or raw_lim.get("files_changed")))
+    eff_loc_lim = int(_num_float(raw_lim.get("max_loc_churn") or raw_lim.get("loc_churn")))
+    eff_err_lim = int(_num_float(raw_lim.get("max_tool_errors") or raw_lim.get("tool_errors")))
+
+    cfg_applied = False
+    if eff_cost_lim <= 0.0 and _num_float(rc.get("max_cost_usd_default")) > 0.0:
+        eff_cost_lim = _num_float(rc.get("max_cost_usd_default"))
+        cfg_applied = True
+    if eff_tok_lim <= 0 and int(_num_float(rc.get("max_scope_tokens_default"))) > 0:
+        eff_tok_lim = int(_num_float(rc.get("max_scope_tokens_default")))
+        cfg_applied = True
+    if eff_unc_lim <= 0 and int(_num_float(rc.get("scope_max_uncached_tokens_default"))) > 0:
+        eff_unc_lim = int(_num_float(rc.get("scope_max_uncached_tokens_default")))
+        cfg_applied = True
+
+    limits_out = {
+        "max_tokens": eff_tok_lim,
+        "max_uncached_tokens": eff_unc_lim,
+        "max_cost_usd": round(eff_cost_lim, 6),
+        "max_wall_seconds": round(eff_wall_lim, 3),
+        "max_files_changed": eff_files_lim,
+        "max_loc_churn": eff_loc_lim,
+        "max_tool_errors": eff_err_lim,
+    }
+    uncached_used = int(_num_float(raw_use.get("uncached_tokens")))
+    cache_read_used = int(_num_float(raw_use.get("cache_read_tokens")))
+    total_tokens_used = int(_num_float(raw_use.get("tokens"))) or (uncached_used + cache_read_used)
+    cost_used = round(_num_float(raw_use.get("cost_usd")), 6)
+    cost_status = str(raw_use.get("cost_status") or ("reported" if cost_used > 0 else "unknown"))
+    usage_out = {
+        "tokens": total_tokens_used,
+        "uncached_tokens": uncached_used,
+        "cache_read_tokens": cache_read_used,
+        "cost_usd": cost_used,
+        "cost_status": cost_status,
+        "wall_seconds": round(_num_float(raw_use.get("wall_seconds")), 3),
+        "files_changed": int(_num_float(raw_use.get("files_changed"))),
+        "loc_churn": int(_num_float(raw_use.get("loc_churn"))),
+        "tool_errors": int(_num_float(raw_use.get("tool_errors"))),
+    }
+
+    has_any_limit = any(float(v or 0) > 0 for v in limits_out.values())
+    if not has_any_limit:
+        unlimited = True
+        pct_used: float | None = None
+        binding_dim = ""
+        phase = "unlimited"
+        status = "ok"
+        source = "none"
+    else:
+        unlimited = False
+        best_ratio = 0.0
+        binding_dim = ""
+        for ukey, lkey in _BUDGET_DIM_PAIRS:
+            lim_v = float(limits_out.get(lkey) or 0)
+            if lim_v <= 0:
+                continue
+            cur_v = float(usage_out.get(ukey) or 0)
+            r = cur_v / lim_v
+            if r >= best_ratio or not binding_dim:
+                best_ratio = r
+                binding_dim = lkey
+        pct_used = round(best_ratio * 100.0, 2)
+        if best_ratio >= 1.0:
+            phase, status = "exhausted", "freeze_100"
+        elif best_ratio >= 0.85:
+            phase, status = "wrapup", "reserve_locked"
+        elif best_ratio >= 0.80:
+            phase, status = "downshift", "warn_80"
+        elif best_ratio >= 0.75:
+            phase, status = "downshift", "ok"
+        else:
+            phase, status = "ok", "ok"
+        if str(bud.get("limit_source") or "").strip():
+            source = str(bud.get("limit_source")).strip()
+        elif env_meta and env_meta.get("enforced", True) and not raw_lim.get("_explicit"):
+            source = "launch_envelope"
+        elif cfg_applied and not any(float(raw_lim.get(k) or 0) > 0 for k in _BUDGET_NUMERIC_CLEAR_KEYS):
+            source = "config"
+        else:
+            source = "explicit"
+
+    explicit_status = str(bud.get("status") or "").strip()
+    if explicit_status == "ok" and bool(bud.get("frozen") is False) and not unlimited and status == "freeze_100":
+        frozen = False
+    else:
+        frozen = bool(status == "freeze_100")
+    freeze_reason = str(bud.get("freeze_reason") or "")
+    if frozen and not freeze_reason and binding_dim:
+        freeze_reason = f"{binding_dim} limit reached ({pct_used}%)"
+    freeze_action = str(
+        raw_lim.get("freeze_action")
+        or bud.get("freeze_action")
+        or rc.get("budget_freeze_action")
+        or "pause_workers"
+    ).strip().lower()
+    if freeze_action not in ("warn", "pause_workers", "pause_all"):
+        freeze_action = "pause_workers"
+
+    return {
+        "unlimited": unlimited,
+        "status": status,
+        "phase": phase,
+        "frozen": frozen,
+        "freeze_reason": freeze_reason if frozen else "",
+        "reserve_locked": bool(status == "reserve_locked" or phase == "wrapup"),
+        "limits": limits_out,
+        "usage": usage_out,
+        "pct_used": pct_used,
+        "binding_dim": binding_dim,
+        "binding_limit": binding_dim,
+        "cost_status": cost_status,
+        "source": source,
+        "freeze_action": freeze_action,
+    }
+
+
+def budget_update_scope_limits(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    patch: Mapping[str, Any] | None = None,
+    *,
+    clear_all: bool = False,
+    raise_multiplier: float | None = None,
+    unfreeze: bool = True,
+) -> dict[str, Any]:
+    """Atomically update, multiply, or clear a scope's budget limits and optionally unfreeze."""
+    sid = str(scope_id or "").strip()
+    if not sid:
+        return {"ok": False, "error": "scope_id is required"}
+
+    def _op() -> dict[str, Any]:
+        sc = _b.scope_get(conn, sid)
+        if sc is None:
+            return {"ok": False, "error": f"no such scope {sid!r}", "error_code": "scope_not_found"}
+        bud = _b._parse_meta(sc.get("budget_json"))
+        usage = dict(bud.get("usage")) if isinstance(bud.get("usage"), Mapping) else {}
+        limits = dict(bud.get("limits")) if isinstance(bud.get("limits"), Mapping) else {}
+        env_meta = dict(bud.get("launch_envelope")) if isinstance(bud.get("launch_envelope"), Mapping) else None
+
+        if clear_all:
+            for k in _BUDGET_NUMERIC_CLEAR_KEYS:
+                limits[k] = 0
+            limits["_explicit"] = True
+            bud["limit_source"] = "explicit"
+            if env_meta is not None:
+                env_meta["enforced"] = False
+                bud["launch_envelope"] = env_meta
+
+        if raise_multiplier is not None:
+            mult = _num_float(raise_multiplier)
+            if mult > 0.0:
+                for ukey, lkey in _BUDGET_DIM_PAIRS:
+                    cur_lim = _num_float(limits.get(lkey))
+                    if cur_lim <= 0.0:
+                        continue
+                    cur_use = _num_float(usage.get(ukey))
+                    base = max(cur_lim, cur_use) if cur_use >= cur_lim else cur_lim
+                    new_val = base * mult
+                    if lkey in ("max_cost_usd", "max_wall_seconds"):
+                        limits[lkey] = round(new_val, 6)
+                    else:
+                        limits[lkey] = int(math.ceil(new_val))
+                limits["_explicit"] = True
+                bud["limit_source"] = "explicit"
+
+        if isinstance(patch, Mapping):
+            for raw_k, raw_v in patch.items():
+                if raw_v is None:
+                    continue
+                k_low = str(raw_k).strip().lower()
+                if k_low == "freeze_action":
+                    fa = str(raw_v).strip().lower()
+                    if fa in ("warn", "pause_workers", "pause_all"):
+                        limits["freeze_action"] = fa
+                        bud["freeze_action"] = fa
+                    continue
+                canon_k = _BUDGET_LIMIT_ALIASES.get(k_low)
+                if not canon_k:
+                    continue
+                val = _num_float(raw_v)
+                limits[canon_k] = round(val, 6) if canon_k in ("max_cost_usd", "max_wall_seconds") else int(val)
+                limits["_explicit"] = True
+                bud["limit_source"] = "explicit"
+                if env_meta is not None:
+                    env_meta["enforced"] = False
+                    bud["launch_envelope"] = env_meta
+
+        bud["limits"] = limits
+        bud["usage"] = usage
+        if unfreeze:
+            bud["status"] = "ok"
+            bud["frozen"] = False
+            bud["freeze_reason"] = ""
+            bud["reserve_locked"] = False
+        bud["updated_ts"] = _b._now()
+
+        conn.execute(
+            "UPDATE scopes SET budget_json=? WHERE scope_id=?",
+            (json.dumps(bud, ensure_ascii=False), sid),
+        )
+        updated = _b.scope_get(conn, sid)
+        summary = build_budget_summary(updated)
+        return {
+            "ok": True,
+            "scope_id": sid,
+            "limits": summary["limits"],
+            "usage": summary["usage"],
+            "status": summary["status"],
+            "unfrozen": bool(unfreeze),
+            "budget_summary": summary,
+        }
 
     return _b._run_immediate(conn, _op)
 

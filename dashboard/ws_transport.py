@@ -158,12 +158,6 @@ def _hub_resubscribe(
     return new_id, new_room, new_q
 
 
-#: Schemes that carry no trustworthy origin: a sandboxed iframe, a data:/blob: page
-#: and a packaged webview all present one of these, so they are only honoured when
-#: the host itself attested the connection (API-03).
-_OPAQUE_WS_SCHEMES = frozenset({"file", "app", "tauri", "capacitor", "vscode-webview"})
-
-
 class _WsFatal(Exception):
     """Raised after a fatal protocol-error frame was sent; ends the socket cleanly."""
 
@@ -171,6 +165,26 @@ class _WsFatal(Exception):
 def _ws_origin_allowed(websocket: Any, *, host_authenticated: bool = False) -> bool:
     """Reject cross-site and opaque-origin handshakes unless the host vouched for the caller."""
     return _auth._origin_allowed(websocket, host_authenticated=host_authenticated)
+
+
+def _budget_sig(bs: Any) -> Any:
+    if not isinstance(bs, dict):
+        return None
+    lim = bs.get("limits") if isinstance(bs.get("limits"), dict) else {}
+    return (
+        bool(bs.get("unlimited")),
+        bs.get("status"),
+        bool(bs.get("budget_frozen") or bs.get("frozen")),
+        bs.get("binding_limit"),
+        bs.get("pct_used"),
+        bs.get("freeze_reason"),
+        bool(bs.get("reserve_locked")),
+        lim.get("max_tokens"),
+        lim.get("max_uncached_tokens"),
+        lim.get("max_cost_usd"),
+        lim.get("max_wall_seconds"),
+        lim.get("max_files_changed"),
+    )
 
 
 def _tele_signature(tele: dict[str, Any] | None) -> Any:
@@ -187,7 +201,11 @@ def _tele_signature(tele: dict[str, Any] | None) -> Any:
                 mt.get("calls"),
                 mt.get("tool_calls"),
                 mt.get("proc"),
+                mt.get("pure"),
+                mt.get("cached"),
+                mt.get("out"),
                 mt.get("cost"),
+                mt.get("cost_status"),
                 round(float(mem_cache or 0.0), 4),
             )
         )
@@ -195,8 +213,13 @@ def _tele_signature(tele: dict[str, Any] | None) -> Any:
         t.get("calls"),
         t.get("tool_calls"),
         t.get("proc"),
+        t.get("pure"),
+        t.get("cached"),
+        t.get("out"),
         t.get("cost"),
+        tele.get("cost_status") or t.get("cost_status"),
         round(float(t.get("cacheHitRate") or 0.0), 4),
+        _budget_sig(tele.get("budget_summary")),
         tuple(mem_sigs),
     )
 
@@ -225,7 +248,7 @@ def _extract_patch_data(st: dict[str, Any], changed_slices: list[str]) -> dict[s
             )
         )
     if "telemetry" in changed:
-        _copy_keys(("live_rev", "counts", "metrics"))
+        _copy_keys(("live_rev", "counts", "metrics", "status", "active_scope"))
         ov = st.get("overview")
         if isinstance(ov, dict):
             ov_patch: dict[str, Any] = {}
@@ -295,12 +318,17 @@ def _extract_patch_data(st: dict[str, Any], changed_slices: list[str]) -> dict[s
     if "interaction_mode" in changed:
         _copy_keys(("interaction_mode",))
     if "waiting_reason" in changed:
-        _copy_keys(("status",))
+        _copy_keys(("status", "active_scope"))
         st_status = st.get("status")
         if isinstance(st_status, dict) and "waiting_reason" in st_status:
             data["waiting_reason"] = st_status["waiting_reason"]
         elif "waiting_reason" in st:
             data["waiting_reason"] = st["waiting_reason"]
+    if "budget" in changed:
+        _copy_keys(("status", "active_scope"))
+        st_status = st.get("status")
+        if isinstance(st_status, dict) and "budget_summary" in st_status:
+            data["budget_summary"] = st_status["budget_summary"]
     if "scope_metrics" in changed:
         _copy_keys(("status",))
         st_status = st.get("status")
@@ -914,6 +942,31 @@ async def ws_events(
                             last_tx_head = int(lane["head"])
                             last_lane_sig = lane["sig"]
                             last_ping = time.monotonic()
+                elif last_sent_ok:
+                    err_code = str(st.get("error_code") or st.get("error") or "no_room")
+                    http_st = int(st.get("http_status") or (403 if err_code == "forbidden" else 200))
+                    if err_code == "no_room":
+                        await websocket.send_json({"type": "no_room", "ok": False, "error": "no_room"})
+                    else:
+                        await websocket.send_json(
+                            {
+                                "type": "error",
+                                "ok": False,
+                                "error": str(st.get("error") or err_code),
+                                "error_code": err_code,
+                                "http_status": http_st,
+                            }
+                        )
+                    last_sent_ok = False
+                    last_slices = {}
+                    last_tele_sig = None
+                    last_ping = time.monotonic()
+                    if http_st == 403 or err_code == "forbidden":
+                        try:
+                            await websocket.close(code=1008)
+                        except Exception:
+                            pass
+                        raise _WsFatal()
 
             now = time.monotonic()
             if (now - last_ping) >= float(_auth.WS_HEARTBEAT_S):

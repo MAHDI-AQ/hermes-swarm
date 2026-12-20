@@ -599,10 +599,12 @@ def _check_html(
             broken.append(value)
     checks.append(("relative_assets", not broken, ("missing local asset(s): " + ", ".join(broken[:5])) if broken else ""))
     if scan.scripts:
+        max_inline = 32
+        skipped_scripts = max(0, len(scan.scripts) - max_inline)
         if node:
             ok_all, details = True, []
             with tempfile.TemporaryDirectory(prefix="swarm-oracle-") as tmp:
-                for idx, body in enumerate(scan.scripts[:8]):
+                for idx, body in enumerate(scan.scripts[:max_inline]):
                     js_path = Path(tmp) / f"inline-{idx}.js"
                     try:
                         js_path.write_text(body, encoding="utf-8")
@@ -614,17 +616,21 @@ def _check_html(
                     if not ok:
                         ok_all = False
                         details.append(f"script #{idx + 1}: {detail}")
+            if skipped_scripts:
+                details.append(f"{skipped_scripts} extra inline script(s) skipped")
             checks.append(("inline_scripts", ok_all, "; ".join(details)[:600]))
         else:
             ok_all, details = True, []
-            for idx, body in enumerate(scan.scripts[:8]):
+            for idx, body in enumerate(scan.scripts[:max_inline]):
                 ok, detail = _check_js_structure(body)
                 if not ok:
                     ok_all = False
                     details.append(f"script #{idx + 1}: {detail}")
+            if skipped_scripts:
+                details.append(f"{skipped_scripts} extra inline script(s) skipped")
             checks.append(("inline_scripts", ok_all, "; ".join(details)[:600]))
     if browser and include_console:
-        ok, detail = _console_pass(browser, abs_p, timeout_s=min(20.0, max(8.0, timeout_s)))
+        ok, detail = _console_pass(browser, abs_p, timeout_s=max(8.0, timeout_s))
         checks.append(("console_errors", ok, detail))
     return checks
 
@@ -813,14 +819,21 @@ def resolve_pack_specs(manifest: Any = None, plan: Any = None) -> tuple[str, lis
         return pack_id, []
 
 
-def _doc_candidates(file_paths: dict[str, Any], base: Path) -> list[dict[str, Any]]:
-    """Readable document deliverables in the plan (bounded)."""
+def _doc_candidates_with_meta(file_paths: dict[str, Any], base: Path) -> tuple[list[dict[str, Any]], int]:
+    """Readable document deliverables in the plan plus count of skipped oversized/capped docs."""
     docs: list[dict[str, Any]] = []
+    skipped = 0
     for kind in DOC_KINDS:
         for abs_p in file_paths.get(kind) or []:
+            if len(docs) >= MAX_DOC_FILES:
+                skipped += 1
+                continue
             path = Path(str(abs_p))
             try:
-                if not path.is_file() or path.stat().st_size > MAX_DOC_BYTES:
+                if not path.is_file():
+                    continue
+                if path.stat().st_size > MAX_DOC_BYTES:
+                    skipped += 1
                     continue
             except OSError:
                 continue
@@ -832,8 +845,12 @@ def _doc_candidates(file_paths: dict[str, Any], base: Path) -> list[dict[str, An
             except Exception:
                 rel = path.as_posix()
             docs.append({"path": str(path), "rel": rel, "text": text, "kind": kind})
-            if len(docs) >= MAX_DOC_FILES:
-                return docs
+    return docs, skipped
+
+
+def _doc_candidates(file_paths: dict[str, Any], base: Path) -> list[dict[str, Any]]:
+    """Readable document deliverables in the plan (bounded)."""
+    docs, _ = _doc_candidates_with_meta(file_paths, base)
     return docs
 
 
@@ -1389,6 +1406,8 @@ def run_visual_check(
         meta.update({"reason": f"visual oracle error: {exc}"[:300], "degraded": True})
         return {"checks": [], "meta": meta, "degraded": True}
     shots = result.get("screenshots") or {}
+    all_errs = list(result.get("errors") or [])
+    all_res_errs = list(result.get("resource_errors") or [])
     meta = {
         "required": True,
         "ok": bool(result.get("ok")),
@@ -1397,8 +1416,10 @@ def run_visual_check(
         "backend": str(result.get("backend") or ""),
         "url": str(result.get("url") or ""),
         "reason": str(result.get("reason") or result.get("fatal") or ""),
-        "errors": list(result.get("errors") or [])[:5],
-        "resource_errors": list(result.get("resource_errors") or [])[:5],
+        "errors": all_errs[:5],
+        "total_errors": len(all_errs),
+        "resource_errors": all_res_errs[:5],
+        "total_resource_errors": len(all_res_errs),
         "screenshots": {k: v for k, v in (shots or {}).items() if v},
         "base_url": str(result.get("base_url") or ""),
         "prev_url": str(result.get("prev_url") or ""),
@@ -1746,17 +1767,22 @@ def run_plan(
     pack_id, pack_specs = resolve_pack_specs(manifest, plan_doc)
     pack_checks: list[dict[str, Any]] = []
     if pack_specs:
-        docs = _doc_candidates(file_paths, base)
+        docs, skipped_docs = _doc_candidates_with_meta(file_paths, base)
         pack_checks = run_pack_checks(pack_specs, docs, base)
         for entry in pack_checks:
             checks.append(entry)
             if entry.get("degraded"):
                 degraded = True
+        if skipped_docs:
+            checks.append(_pack_check(
+                "skipped_docs", True,
+                f"{skipped_docs} document(s) skipped due to MAX_DOC_FILES={MAX_DOC_FILES}/MAX_DOC_BYTES={MAX_DOC_BYTES}",
+            ))
 
     # --- Visual QA for a web/HTML step (VER-10 / VER-05 / SILENT-03) -----------
     visual = run_visual_check(
         plan, manifest, file_paths, base,
-        timeout_s=min(45.0, max(8.0, deadline - time.monotonic())),
+        timeout_s=max(8.0, deadline - time.monotonic()),
         require=require_visual_qa,
         options=visual_options,
     )

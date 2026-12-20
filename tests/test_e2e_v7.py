@@ -290,7 +290,7 @@ def test_wave3_self_explaining_prompts_and_swarm_command(tmp_path, monkeypatch):
         assert root_sec and len(root_sec) <= 1200
         assert "@coordinator" in root_sec.lower()
         assert "end your turn" in root_sec.lower()
-        assert "hive_scope(action='close')" in root_sec
+        assert "hive_scope(action='launch'" in root_sec
         assert not re.search(r"\b(?:CEO|CTO)\b", root_sec)
         assert init._system_prompt_section({"platform": "subagent", "session_id": "sess_primary_prompts"}) == ""
 

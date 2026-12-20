@@ -23,7 +23,14 @@ const notifySeenOrder = []
 /** root_swarm_id → last derived snapshot. */
 const notifyRootSnapshots = new Map()
 
-const NOTIFY_TRANSITIONS = { closed: 'closed', converged: 'converged', needs_you: 'needs_you', paused: 'paused', epoch: 'epoch' }
+const NOTIFY_TRANSITIONS = {
+  closed: 'closed',
+  converged: 'converged',
+  needs_you: 'needs_you',
+  budget_freeze: 'budget_freeze',
+  paused: 'paused',
+  epoch: 'epoch'
+}
 
 /** Root swarm id of a state payload (falls back to the active scope, then the room label). */
 function resolveNotifyRootId(data) {
@@ -58,7 +65,16 @@ export function deriveNotifySnapshot(data) {
   const camp = data.campaign && typeof data.campaign === 'object' ? data.campaign : null
   const prefs = data.ui_prefs && typeof data.ui_prefs === 'object' ? data.ui_prefs : {}
   const prog = overview.summary_progress || {}
-  const budgetSt = camp && camp.budget_status ? String(camp.budget_status.status || '').toLowerCase() : ''
+  const activeScope = data.active_scope && typeof data.active_scope === 'object' ? data.active_scope : {}
+  const budgetSummary =
+    (activeScope.budget_summary && typeof activeScope.budget_summary === 'object' && activeScope.budget_summary) ||
+    (status.budget_summary && typeof status.budget_summary === 'object' && status.budget_summary) ||
+    null
+  const budgetSt = String(
+    (budgetSummary && budgetSummary.status) ||
+      (camp && camp.budget_status && camp.budget_status.status) ||
+      ''
+  ).toLowerCase()
   const closed = Boolean(status.closed)
   return {
     budgetSt,
@@ -87,7 +103,10 @@ const notifyMessage = (t, snapshot, transition) => {
     return label('campaign.notifyConverged', `Campaign converged at Epoch E${snapshot.epoch}.`, snapshot.epoch)
   }
   if (transition === NOTIFY_TRANSITIONS.needs_you) return label('campaign.notifyNeedsYou', 'Swarm needs your decision.')
-  if (transition === NOTIFY_TRANSITIONS.paused) return label('campaign.notifyPaused', 'Campaign paused (budget or user stop).')
+  if (transition === NOTIFY_TRANSITIONS.budget_freeze) {
+    return label('campaign.notifyBudgetFreeze', 'Swarm paused at budget limit — primary tools remain unlocked.')
+  }
+  if (transition === NOTIFY_TRANSITIONS.paused) return label('campaign.notifyUserPause', 'Swarm paused by user.')
   return ''
 }
 
@@ -101,10 +120,9 @@ export function deriveRootSwarmTransitions(prev, next) {
   else if (prev.campState !== next.campState && (next.campState === 'converged' || next.campState === 'completed')) {
     out.push({ transition: NOTIFY_TRANSITIONS.converged, seq })
   } else if (!prev.needsYou && next.needsYou) out.push({ transition: NOTIFY_TRANSITIONS.needs_you, seq })
-  else if (
-    (prev.budgetSt !== 'freeze_100' && next.budgetSt === 'freeze_100') ||
-    (prev.campState !== 'paused' && next.campState === 'paused')
-  ) {
+  else if (prev.budgetSt !== 'freeze_100' && next.budgetSt === 'freeze_100') {
+    out.push({ transition: NOTIFY_TRANSITIONS.budget_freeze, seq })
+  } else if (prev.campState !== 'paused' && next.campState === 'paused') {
     out.push({ transition: NOTIFY_TRANSITIONS.paused, seq })
   } else if (next.epoch > prev.epoch && prev.epoch > 0) {
     out.push({ transition: NOTIFY_TRANSITIONS.epoch, seq, fromEpoch: prev.epoch })
@@ -119,7 +137,9 @@ function activeRootSwarmTransitions(snapshot) {
   if (snapshot.closed) out.push({ transition: NOTIFY_TRANSITIONS.closed, seq: snapshot.seq })
   if (!snapshot.closed && snapshot.campState === 'converged') out.push({ transition: NOTIFY_TRANSITIONS.converged, seq: snapshot.seq })
   if (snapshot.needsYou) out.push({ transition: NOTIFY_TRANSITIONS.needs_you, seq: snapshot.seq })
-  if (snapshot.campState === 'paused' || snapshot.budgetSt === 'freeze_100') {
+  if (snapshot.budgetSt === 'freeze_100') {
+    out.push({ transition: NOTIFY_TRANSITIONS.budget_freeze, seq: snapshot.seq })
+  } else if (snapshot.campState === 'paused') {
     out.push({ transition: NOTIFY_TRANSITIONS.paused, seq: snapshot.seq })
   }
   return out

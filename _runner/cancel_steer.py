@@ -1128,7 +1128,7 @@ def cancel_scope_runners(
         if cancel_active_runner(sc, cs, reason=reason):
             count += 1
     if drain_s > 0 and keys:
-        deadline = time.monotonic() + min(float(drain_s), 2.0)
+        deadline = time.monotonic() + min(float(drain_s), 10.0)
         while time.monotonic() < deadline:
             with _RUNNERS_LOCK:
                 still_running = any(k in _ACTIVE_RUNNERS for k in keys)
@@ -1172,10 +1172,16 @@ def cancel_scope_runners(
             "abandoned": list(stuck_report.get("detached") or []),
         }
     if still_registered:
-        logger.warning(
-            "cancel_scope_runners: %d runner(s) still registered in %s after %.1fs drain (%s)",
-            len(still_registered), scope_id, float(drain_s or 0.0), reason,
-        )
+        if float(drain_s or 0.0) > 0.0:
+            logger.warning(
+                "cancel_scope_runners: %d runner(s) still registered in %s after %.1fs drain (%s)",
+                len(still_registered), scope_id, float(drain_s or 0.0), reason,
+            )
+        else:
+            logger.debug(
+                "cancel_scope_runners: %d runner(s) still exiting in %s after immediate signal (%s)",
+                len(still_registered), scope_id, reason,
+            )
     # A stopped lane must not keep holding path leases: even when active/queued `keys` is empty,
     # sweep all non-excluded scope sessions so parked members never keep stale claims locked.
     if release_claims:

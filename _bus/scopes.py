@@ -1334,7 +1334,7 @@ def scope_close(
         child_scope_ids: list[str] = []
         child_session_ids: list[str] = []
         open_children = [str(r["scope_id"]) for r in conn.execute(
-            "SELECT scope_id FROM scopes WHERE parent_scope_id=? AND state!='closed' AND closed_ts IS NULL ORDER BY created_ts ASC", (scope_id,),
+            "SELECT scope_id FROM scopes WHERE parent_scope_id=? AND state NOT IN ('closed', 'cancelled', 'canceled') AND closed_ts IS NULL ORDER BY created_ts ASC", (scope_id,),
         ).fetchall()]
         if open_children:
             if not force:
@@ -1344,11 +1344,16 @@ def scope_close(
                 child_scope_ids.extend(cres.get("scope_ids") or [cid])
                 child_session_ids.extend(cres.get("session_ids") or [])
         steps = _b.step_list(conn, scope_id)
-        open_steps, unverified = [], []
+        open_steps, unverified, auto_placeholders = [], [], []
         for st in steps:
             status = st["status"] or "pending"
             if status in ("skipped", "cancelled", "canceled"):
                 continue
+            if status == "pending" and not str(st.get("child_session") or "").strip() and int(st.get("attempt") or 0) <= 1 and not st.get("started_ts"):
+                st_pkt = _b._parse_meta(st.get("work_packet_json"))
+                if st_pkt.get("auto_placeholder"):
+                    auto_placeholders.append(int(st["step_id"]))
+                    continue
             ev = _b.gate_eval(conn, scope_id, int(st["step_id"]))
             if status in _b.STEP_OPEN or status in ("failed", "blocked"):
                 open_steps.append({"step_id": int(st["step_id"]), "name": st["name"], "status": status, "gate_ok": ev["ok"], "reason": ev.get("reason", "")})
@@ -1380,6 +1385,19 @@ def scope_close(
                 f"UPDATE steps SET status='skipped', ended_ts=COALESCE(ended_ts, ?) WHERE scope_id=? AND status IN ({ph_nt})",
                 (now, scope_id, *_b.STEP_NON_TERMINAL),
             )
+            steps = _b.step_list(conn, scope_id)
+        elif auto_placeholders:
+            ph_ap = ",".join("?" * len(auto_placeholders))
+            for ap_row in conn.execute(
+                f"SELECT step_id, work_packet_json FROM steps WHERE scope_id=? AND step_id IN ({ph_ap})",
+                (scope_id, *auto_placeholders),
+            ).fetchall():
+                ap_pkt = _b._parse_meta(ap_row["work_packet_json"])
+                ap_pkt["auto_superseded"] = True
+                conn.execute(
+                    "UPDATE steps SET status='skipped', ended_ts=COALESCE(ended_ts, ?), work_packet_json=? WHERE scope_id=? AND step_id=?",
+                    (now, json.dumps(ap_pkt, ensure_ascii=False), scope_id, int(ap_row["step_id"])),
+                )
             steps = _b.step_list(conn, scope_id)
         sum_arg = (summary or digest_summary or "").strip()
         digest = _b._compile_scope_digest(scope, steps, sum_arg or scope.get("summary") or "", verified)
@@ -1545,7 +1563,7 @@ def scope_cancel(conn: sqlite3.Connection, scope_id: str, *, reason: str = "canc
         for rr in rel_rows:
             _b._log_claim_history(conn, str(rr["scope_id"]), str(rr["item"]), holder_session=str(rr["holder_session"] or ""), action="release", actor_session="scope_cancelled", lease_gen=int(rr["lease_gen"] or 1), ts=now, expires_ts=float(rr["expires_ts"] or 0.0))
         conn.execute(
-            f"UPDATE scopes SET state='closed', closed_ts=COALESCE(closed_ts, ?),"
+            f"UPDATE scopes SET state='cancelled', closed_ts=COALESCE(closed_ts, ?),"
             f" closed_by='cancelled',"
             f" watchdog_muted=1, summary=CASE WHEN summary='' THEN ? ELSE summary END"
             f" WHERE scope_id IN ({ph})",
@@ -1572,7 +1590,7 @@ def scope_cancel(conn: sqlite3.Connection, scope_id: str, *, reason: str = "canc
         _set_closing_mark(conn, sid, False)
     r_id = str(res.get("root_swarm_id") or scope_id)
     root_own = _scope_root_owner(conn, scope_id)
-    _b._partition_sync_close(conn, scope_id, r_id, root_own)
+    _b._partition_sync_close(conn, scope_id, r_id, root_own, state="cancelled")
     _publish_scope_event(
         conn,
         "scope.closed",

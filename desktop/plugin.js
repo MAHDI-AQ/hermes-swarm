@@ -33,7 +33,14 @@ const notifySeenOrder = []
 /** root_swarm_id → last derived snapshot. */
 const notifyRootSnapshots = new Map()
 
-const NOTIFY_TRANSITIONS = { closed: 'closed', converged: 'converged', needs_you: 'needs_you', paused: 'paused', epoch: 'epoch' }
+const NOTIFY_TRANSITIONS = {
+  closed: 'closed',
+  converged: 'converged',
+  needs_you: 'needs_you',
+  budget_freeze: 'budget_freeze',
+  paused: 'paused',
+  epoch: 'epoch'
+}
 
 /** Root swarm id of a state payload (falls back to the active scope, then the room label). */
 function resolveNotifyRootId(data) {
@@ -68,7 +75,16 @@ function deriveNotifySnapshot(data) {
   const camp = data.campaign && typeof data.campaign === 'object' ? data.campaign : null
   const prefs = data.ui_prefs && typeof data.ui_prefs === 'object' ? data.ui_prefs : {}
   const prog = overview.summary_progress || {}
-  const budgetSt = camp && camp.budget_status ? String(camp.budget_status.status || '').toLowerCase() : ''
+  const activeScope = data.active_scope && typeof data.active_scope === 'object' ? data.active_scope : {}
+  const budgetSummary =
+    (activeScope.budget_summary && typeof activeScope.budget_summary === 'object' && activeScope.budget_summary) ||
+    (status.budget_summary && typeof status.budget_summary === 'object' && status.budget_summary) ||
+    null
+  const budgetSt = String(
+    (budgetSummary && budgetSummary.status) ||
+      (camp && camp.budget_status && camp.budget_status.status) ||
+      ''
+  ).toLowerCase()
   const closed = Boolean(status.closed)
   return {
     budgetSt,
@@ -97,7 +113,10 @@ const notifyMessage = (t, snapshot, transition) => {
     return label('campaign.notifyConverged', `Campaign converged at Epoch E${snapshot.epoch}.`, snapshot.epoch)
   }
   if (transition === NOTIFY_TRANSITIONS.needs_you) return label('campaign.notifyNeedsYou', 'Swarm needs your decision.')
-  if (transition === NOTIFY_TRANSITIONS.paused) return label('campaign.notifyPaused', 'Campaign paused (budget or user stop).')
+  if (transition === NOTIFY_TRANSITIONS.budget_freeze) {
+    return label('campaign.notifyBudgetFreeze', 'Swarm paused at budget limit — primary tools remain unlocked.')
+  }
+  if (transition === NOTIFY_TRANSITIONS.paused) return label('campaign.notifyUserPause', 'Swarm paused by user.')
   return ''
 }
 
@@ -111,10 +130,9 @@ function deriveRootSwarmTransitions(prev, next) {
   else if (prev.campState !== next.campState && (next.campState === 'converged' || next.campState === 'completed')) {
     out.push({ transition: NOTIFY_TRANSITIONS.converged, seq })
   } else if (!prev.needsYou && next.needsYou) out.push({ transition: NOTIFY_TRANSITIONS.needs_you, seq })
-  else if (
-    (prev.budgetSt !== 'freeze_100' && next.budgetSt === 'freeze_100') ||
-    (prev.campState !== 'paused' && next.campState === 'paused')
-  ) {
+  else if (prev.budgetSt !== 'freeze_100' && next.budgetSt === 'freeze_100') {
+    out.push({ transition: NOTIFY_TRANSITIONS.budget_freeze, seq })
+  } else if (prev.campState !== 'paused' && next.campState === 'paused') {
     out.push({ transition: NOTIFY_TRANSITIONS.paused, seq })
   } else if (next.epoch > prev.epoch && prev.epoch > 0) {
     out.push({ transition: NOTIFY_TRANSITIONS.epoch, seq, fromEpoch: prev.epoch })
@@ -129,7 +147,9 @@ function activeRootSwarmTransitions(snapshot) {
   if (snapshot.closed) out.push({ transition: NOTIFY_TRANSITIONS.closed, seq: snapshot.seq })
   if (!snapshot.closed && snapshot.campState === 'converged') out.push({ transition: NOTIFY_TRANSITIONS.converged, seq: snapshot.seq })
   if (snapshot.needsYou) out.push({ transition: NOTIFY_TRANSITIONS.needs_you, seq: snapshot.seq })
-  if (snapshot.campState === 'paused' || snapshot.budgetSt === 'freeze_100') {
+  if (snapshot.budgetSt === 'freeze_100') {
+    out.push({ transition: NOTIFY_TRANSITIONS.budget_freeze, seq: snapshot.seq })
+  } else if (snapshot.campState === 'paused') {
     out.push({ transition: NOTIFY_TRANSITIONS.paused, seq: snapshot.seq })
   }
   return out
@@ -459,7 +479,7 @@ const STATE_API_VERSION = 3
 const MD_CACHE_MAX = 600
 const STREAM_MAX_CHARS = 64000
 const STREAM_BASE_CAP = 256
-const PLUGIN_VERSION_FALLBACK = '0.31.2'
+const PLUGIN_VERSION_FALLBACK = '0.32.0'
 const UI_KEY = 'ui.v3'
 const UI_CAP = 40
 const MIN_H = 300
@@ -11478,9 +11498,10 @@ const WorkstreamCard = memo(function WorkstreamCard({
     if (!canSteerPod || podBusy) return
     const nextPaused = !isPodPaused
     setPodBusy(true)
+    setWhisperNote('')
     setLocalPaused(nextPaused)
     try {
-      await ctx.rest('/say', {
+      const out = await ctx.rest('/say', {
         method: 'POST',
         body: {
           viewer,
@@ -11489,9 +11510,15 @@ const WorkstreamCard = memo(function WorkstreamCard({
           pod_label: podLabel
         }
       })
-      if (typeof onMutate === 'function') onMutate()
-    } catch {
+      if (out && out.ok !== false) {
+        if (typeof onMutate === 'function') onMutate()
+      } else {
+        setLocalPaused(!nextPaused)
+        setWhisperNote(t('budget.actionFailed', (out && out.error) || ''))
+      }
+    } catch (err) {
       setLocalPaused(!nextPaused)
+      setWhisperNote(t('budget.actionFailed', (err && err.message) || ''))
     } finally {
       setPodBusy(false)
     }
@@ -11504,7 +11531,7 @@ const WorkstreamCard = memo(function WorkstreamCard({
     if (!canSteerPod || !msg || podBusy) return
     setPodBusy(true)
     try {
-      await ctx.rest('/say', {
+      const out = await ctx.rest('/say', {
         method: 'POST',
         body: {
           viewer,
@@ -11514,12 +11541,16 @@ const WorkstreamCard = memo(function WorkstreamCard({
           message: msg
         }
       })
-      setWhisperDraft('')
-      setWhisperOpen(false)
-      setWhisperNote(t('v20.podWhisperSent'))
-      if (typeof onMutate === 'function') onMutate()
-    } catch {
-      setWhisperNote(t('v20.actionFailed'))
+      if (out && out.ok !== false) {
+        setWhisperDraft('')
+        setWhisperOpen(false)
+        setWhisperNote(t('v20.podWhisperSent'))
+        if (typeof onMutate === 'function') onMutate()
+      } else {
+        setWhisperNote(t('budget.actionFailed', (out && out.error) || ''))
+      }
+    } catch (err) {
+      setWhisperNote(t('budget.actionFailed', (err && err.message) || ''))
     } finally {
       setPodBusy(false)
     }
@@ -12907,6 +12938,7 @@ const CampaignTrajectoryStrip = memo(function CampaignTrajectoryStrip({
   onMutate = null
 }) {
   const [busyAction, setBusyAction] = useState('')
+  const [ctrlErr, setCtrlErr] = useState('')
   const [briefOpen, setBriefOpen] = useState(null)
   const [fetchedBrief, setFetchedBrief] = useState(null)
 
@@ -12962,14 +12994,19 @@ const CampaignTrajectoryStrip = memo(function CampaignTrajectoryStrip({
   const sendControl = async action => {
     if (!ctx || typeof ctx.rest !== 'function' || busyAction) return
     setBusyAction(action)
+    setCtrlErr('')
     try {
-      await ctx.rest('/campaign/control', {
+      const out = await ctx.rest('/campaign/control', {
         method: 'POST',
         body: { viewer, scope_id: scopeId || '', campaign_id: campId, action }
       })
-      if (typeof onMutate === 'function') onMutate()
-    } catch {
-      /* ignore transient error */
+      if (out && out.ok !== false) {
+        if (typeof onMutate === 'function') onMutate()
+      } else {
+        setCtrlErr(t('budget.actionFailed', (out && out.error) || ''))
+      }
+    } catch (err) {
+      setCtrlErr(t('budget.actionFailed', (err && err.message) || ''))
     } finally {
       setBusyAction('')
     }
@@ -13061,34 +13098,51 @@ const CampaignTrajectoryStrip = memo(function CampaignTrajectoryStrip({
             'strip'
           )
         : null,
+      ctrlErr
+        ? jsx('div', { className: 'hsw-inline-err hsw-mono', role: 'alert', children: ctrlErr }, 'ctrl-err')
+        : null,
       budget
-        ? jsxs(
-            'div',
-            {
-              className: cn('hsw-budget-gauge', budgetState === 'freeze_100' && 'is-freeze', budgetState === 'warn_80' && 'is-warn'),
-              'data-budget-status': budgetState,
-              children: [
-                jsx('span', { className: 'hsw-dim', children: t('campaign.budget') }, 'bl'),
-                jsx(
-                  'span',
-                  {
-                    className: 'hsw-budget-track',
-                    children: jsx('span', { className: 'hsw-budget-fill', style: { width: `${pctBudget}%` } }, 'bf')
-                  },
-                  'bt'
-                ),
-                jsx(
-                  'span',
-                  {
-                    className: 'hsw-mono hsw-dim',
-                    children: budgetState === 'freeze_100' ? t('campaign.budgetFreeze') : budgetState === 'warn_80' ? t('campaign.budgetWarn') : `${pctBudget}%`
-                  },
-                  'bs'
-                )
-              ]
-            },
-            'bdg'
-          )
+        ? (() => {
+            const bLimits = budget.limits && typeof budget.limits === 'object' ? budget.limits : budget
+            const hasFiniteCap =
+              Number(bLimits.max_tokens || 0) > 0 ||
+              Number(bLimits.max_uncached_tokens || 0) > 0 ||
+              Number(bLimits.max_cost_usd || budget.cap_usd || 0) > 0
+            if (budget.unlimited === true || !hasFiniteCap) {
+              return jsx('div', {
+                className: 'hsw-budget-summary is-unlimited',
+                'data-budget-status': 'unlimited',
+                children: jsx('span', { className: 'hsw-chip hsw-mono', children: t('budget.unlimited') }, 'unl')
+              }, 'bdg')
+            }
+            return jsxs(
+              'div',
+              {
+                className: cn('hsw-budget-gauge', budgetState === 'freeze_100' && 'is-freeze', budgetState === 'warn_80' && 'is-warn'),
+                'data-budget-status': budgetState,
+                children: [
+                  jsx('span', { className: 'hsw-dim', children: t('campaign.budget') }, 'bl'),
+                  jsx(
+                    'span',
+                    {
+                      className: 'hsw-budget-track',
+                      children: jsx('span', { className: 'hsw-budget-fill', style: { width: `${pctBudget}%` } }, 'bf')
+                    },
+                    'bt'
+                  ),
+                  jsx(
+                    'span',
+                    {
+                      className: 'hsw-mono hsw-dim',
+                      children: budgetState === 'freeze_100' ? t('campaign.budgetFreeze') : budgetState === 'warn_80' ? t('campaign.budgetWarn') : `${pctBudget}%`
+                    },
+                    'bs'
+                  )
+                ]
+              },
+              'bdg'
+            )
+          })()
         : null,
       jsxs(
         'div',
@@ -13192,6 +13246,7 @@ const GovernanceAndDomainStrip = memo(function GovernanceAndDomainStrip({
   const [auditLive, setAuditLive] = useState(null)
   const [auditBusy, setAuditBusy] = useState(false)
   const [resolvedMap, setResolvedMap] = useState({})
+  const [approvalErrMap, setApprovalErrMap] = useState({})
   const [resolvingId, setResolvingId] = useState(null)
 
   const pack = data && data.domain_pack && typeof data.domain_pack === 'object' && data.domain_pack.label ? data.domain_pack : null
@@ -13230,15 +13285,25 @@ const GovernanceAndDomainStrip = memo(function GovernanceAndDomainStrip({
   const resolveApproval = async (id, action) => {
     if (!ctx || typeof ctx.rest !== 'function' || resolvingId === id) return
     setResolvingId(id)
+    setApprovalErrMap(prev => {
+      if (!prev[id]) return prev
+      const next = { ...prev }
+      delete next[id]
+      return next
+    })
     try {
-      await ctx.rest('/approvals/resolve', {
+      const out = await ctx.rest('/approvals/resolve', {
         method: 'POST',
         body: { viewer, scope_id: scopeId || '', id, action }
       })
-      setResolvedMap(prev => ({ ...prev, [id]: action }))
-      if (typeof onMutate === 'function') onMutate()
-    } catch {
-      /* isolate transient error */
+      if (out && out.ok !== false) {
+        setResolvedMap(prev => ({ ...prev, [id]: action }))
+        if (typeof onMutate === 'function') onMutate()
+      } else {
+        setApprovalErrMap(prev => ({ ...prev, [id]: t('budget.actionFailed', (out && out.error) || '') }))
+      }
+    } catch (err) {
+      setApprovalErrMap(prev => ({ ...prev, [id]: t('budget.actionFailed', (err && err.message) || '') }))
     } finally {
       setResolvingId(null)
     }
@@ -13469,7 +13534,10 @@ const GovernanceAndDomainStrip = memo(function GovernanceAndDomainStrip({
                                       children: handled === 'reject' ? t('v19.rejected') : t('v19.reject')
                                     },
                                     'rj'
-                                  )
+                                  ),
+                                  approvalErrMap[id]
+                                    ? jsx('span', { className: 'hsw-inline-err hsw-mono', role: 'alert', children: approvalErrMap[id] }, 'err')
+                                    : null
                                 ]
                               },
                               'act'
@@ -13511,9 +13579,13 @@ const Overview = memo(function Overview({
   const [tasksOpen, setTasksOpen] = useState(false)
   const [goalExpanded, setGoalExpanded] = useState(false)
   const [escHandled, setEscHandled] = useState({})
+  const [escErrMap, setEscErrMap] = useState({})
   const [escReplySeq, setEscReplySeq] = useState(null)
   const [escReplyDraft, setEscReplyDraft] = useState('')
   const [escSending, setEscSending] = useState(null)
+  const [skipConfirmId, setSkipConfirmId] = useState('')
+  const [skipBusyId, setSkipBusyId] = useState('')
+  const [taskErr, setTaskErr] = useState('')
   const [ovCompletedOpen, setOvCompletedOpen] = useState(null)
   const [wsLimit, setWsLimit] = useState(0)
   const [wsQuery, setWsQuery] = useState('')
@@ -13636,6 +13708,12 @@ const Overview = memo(function Overview({
   const submitWatchdogAction = async (esc, action, statusTag) => {
     if (!ctx || typeof ctx.rest !== 'function' || !viewer || escSending === esc.seq) return
     setEscSending(esc.seq)
+    setEscErrMap(prev => {
+      if (!prev[esc.seq]) return prev
+      const next = { ...prev }
+      delete next[esc.seq]
+      return next
+    })
     try {
       const out = await ctx.rest('/say', {
         method: 'POST',
@@ -13646,10 +13724,14 @@ const Overview = memo(function Overview({
           reply_to_seq: esc.seq
         })
       })
-      if (out && out.ok) {
+      if (out && out.ok !== false) {
         setEscHandled(prev => ({ ...prev, [esc.seq]: statusTag }))
         if (onMutate) onMutate()
+      } else {
+        setEscErrMap(prev => ({ ...prev, [esc.seq]: t('budget.actionFailed', (out && out.error) || '') }))
       }
+    } catch (err) {
+      setEscErrMap(prev => ({ ...prev, [esc.seq]: t('budget.actionFailed', (err && err.message) || '') }))
     } finally {
       setEscSending(null)
     }
@@ -13659,6 +13741,12 @@ const Overview = memo(function Overview({
     const body = String(bodyText || '').trim()
     if (!body || !ctx || typeof ctx.rest !== 'function' || !viewer || escSending === esc.seq) return
     setEscSending(esc.seq)
+    setEscErrMap(prev => {
+      if (!prev[esc.seq]) return prev
+      const next = { ...prev }
+      delete next[esc.seq]
+      return next
+    })
     try {
       const out = await ctx.rest('/say', {
         method: 'POST',
@@ -13673,16 +13761,54 @@ const Overview = memo(function Overview({
           body
         })
       })
-      if (out && out.ok) {
+      if (out && out.ok !== false) {
         setEscHandled(prev => ({ ...prev, [esc.seq]: statusTag }))
         if (escReplySeq === esc.seq) {
           setEscReplySeq(null)
           setEscReplyDraft('')
         }
         if (onMutate) onMutate()
+      } else {
+        setEscErrMap(prev => ({ ...prev, [esc.seq]: t('budget.actionFailed', (out && out.error) || '') }))
       }
+    } catch (err) {
+      setEscErrMap(prev => ({ ...prev, [esc.seq]: t('budget.actionFailed', (err && err.message) || '') }))
     } finally {
       setEscSending(null)
+    }
+  }
+
+  const skipPendingStep = async step => {
+    const sid = String((step && (step.id ?? step.step_id)) || '').trim()
+    const targetScope = String((step && step.scope_id) || (data.active_scope && data.active_scope.scope_id) || (scopeId === 'all' ? '' : scopeId) || '').trim()
+    if (!sid || !targetScope || !ctx || typeof ctx.rest !== 'function' || !viewer || skipBusyId) return
+    if (skipConfirmId !== sid) {
+      setSkipConfirmId(sid)
+      return
+    }
+    setSkipConfirmId('')
+    setSkipBusyId(sid)
+    setTaskErr('')
+    try {
+      const out = await ctx.rest('/say', {
+        method: 'POST',
+        body: withStoredSessionBody(viewer, {
+          viewer,
+          scope_id: targetScope,
+          action: 'step_control',
+          step_id: Number(sid) || sid,
+          op: 'skip'
+        })
+      })
+      if (out && out.ok !== false) {
+        if (onMutate) onMutate()
+      } else {
+        setTaskErr(t('budget.actionFailed', (out && out.error) || ''))
+      }
+    } catch (err) {
+      setTaskErr(t('budget.actionFailed', (err && err.message) || ''))
+    } finally {
+      setSkipBusyId('')
     }
   }
 
@@ -13721,6 +13847,52 @@ const Overview = memo(function Overview({
     className: 'hsw-rows hsw-overview',
     children: [
       jsx(PausedScopeCard, { t, ctx, viewer, scopeId, data, onMutate }, 'paused-scope'),
+      (() => {
+        const bs =
+          (data.active_scope && data.active_scope.budget_summary && typeof data.active_scope.budget_summary === 'object' && data.active_scope.budget_summary) ||
+          (data.status && data.status.budget_summary && typeof data.status.budget_summary === 'object' && data.status.budget_summary) ||
+          null
+        if (!bs || bs.status === 'freeze_100' || bs.frozen) return null
+        const usage = bs.usage && typeof bs.usage === 'object' ? bs.usage : {}
+        const limits = bs.limits && typeof bs.limits === 'object' ? bs.limits : {}
+        const totTok = Number(usage.tokens ?? usage.spent_tokens) || 0
+        const freshTok = Number(usage.uncached_tokens ?? usage.spent_uncached_tokens) || 0
+        const fmtK = n => (n >= 1e6 ? `${(n / 1e6).toFixed(2)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(Math.round(n)))
+        if (bs.unlimited === true) {
+          return jsx('div', {
+            className: 'hsw-budget-summary is-unlimited',
+            'data-budget-summary': 'unlimited',
+            children: jsx('span', {
+              className: 'hsw-chip hsw-mono',
+              children: jsx('bdi', { dir: 'ltr', children: t('budget.unlimitedReadout', fmtK(totTok), fmtK(freshTok)) }, 'b')
+            }, 'u')
+          }, 'budget-summary')
+        }
+        const bDim = String(bs.binding_dim || bs.binding_limit || 'max_tokens')
+        const bUsed = bDim === 'max_uncached_tokens' || bDim === 'max_tokens' ? freshTok : bDim === 'max_cost_usd' ? Number(usage.cost_usd || 0) : totTok
+        const bCap = Number(limits[bDim] || 0) || 0
+        const pctRaw = bs.pct_used !== null && bs.pct_used !== undefined ? Math.min(100, Math.round(Number(bs.pct_used))) : bCap > 0 ? Math.min(100, Math.round((bUsed / bCap) * 100)) : 0
+        const usedStr = bDim === 'max_cost_usd' ? `$${bUsed.toFixed(2)}` : fmtK(bUsed)
+        const capStr = bDim === 'max_cost_usd' ? `$${bCap.toFixed(2)}` : fmtK(bCap)
+        const warn = String(bs.status || '').toLowerCase() === 'warn_80'
+        return jsxs('div', {
+          className: cn('hsw-budget-summary', warn && 'is-warn'),
+          'data-budget-summary': String(bs.status || 'ok'),
+          children: [
+            jsx('span', {
+              className: 'hsw-budget-track',
+              children: jsx('span', { className: 'hsw-budget-fill', style: { width: `${pctRaw}%` } }, 'f')
+            }, 't'),
+            jsx('span', {
+              className: 'hsw-mono hsw-dim',
+              children: jsx('bdi', { dir: 'ltr', children: t('budget.capReadout', pctRaw, bDim, usedStr, capStr) }, 'cb')
+            }, 'lbl'),
+            usage.cost_status === 'unknown'
+              ? jsx('span', { className: 'hsw-chip hsw-mono', children: t('budget.costUnknown') }, 'cu')
+              : null
+          ]
+        }, 'budget-summary')
+      })(),
       jsx(GovernanceAndDomainStrip, { t, ctx, viewer, scopeId, data, onMutate, onlyApprovals: true }, 'gov-approvals'),
       jsx(MissionPhaseHud, { t, data }, 'mission-hud'),
       needsYou
@@ -13878,6 +14050,9 @@ const Overview = memo(function Overview({
                                             },
                                             'rrow'
                                           )
+                                        : null,
+                                      escErrMap[esc.seq]
+                                        ? jsx('div', { className: 'hsw-inline-err hsw-mono', role: 'alert', children: escErrMap[esc.seq] }, 'eerr')
                                         : null
                                     ]
                                   },
@@ -14083,8 +14258,14 @@ const Overview = memo(function Overview({
                       {
                         className: 'hsw-accordion-body',
                         children: [
+                          taskErr
+                            ? jsx('div', { className: 'hsw-inline-err hsw-mono', role: 'alert', children: taskErr }, 'terr')
+                            : null,
                           ...steps.map(s => {
                             const sub = s.sub_progress || null
+                            const sid = String(s.id ?? s.step_id ?? '')
+                            const isPendingStep = String(s.status || '').toLowerCase() === 'pending' && !isClosed && !scopeCancelled
+                            const isConfirmingSkip = skipConfirmId === sid
                             return jsxs(
                               'div',
                               {
@@ -14097,6 +14278,22 @@ const Overview = memo(function Overview({
                                   s.attempt > 1 ? jsx('span', { className: 'hsw-mono hsw-muted', children: `×${s.attempt}` }, 'att') : null,
                                   sub && sub.frozen ? jsx('span', { className: 'hsw-freeze-badge', children: t('steps.freeze') }, 'frz') : null,
                                   jsx('span', { className: 'hsw-spacer' }, 'sp'),
+                                  isPendingStep && ctx && viewer && sid
+                                    ? jsx('button', {
+                                        type: 'button',
+                                        className: cn('hsw-task-skip-btn', isConfirmingSkip && 'is-confirm'),
+                                        'data-step-skip': sid,
+                                        disabled: skipBusyId === sid,
+                                        onClick: () => skipPendingStep(s),
+                                        onKeyDown: ev => {
+                                          if (ev.key === 'Escape' && isConfirmingSkip) {
+                                            ev.stopPropagation()
+                                            setSkipConfirmId('')
+                                          }
+                                        },
+                                        children: isConfirmingSkip ? t('tasks.skipConfirm') : t('tasks.skipAction')
+                                      }, 'skp')
+                                    : null,
                                   jsx('span', { className: 'hsw-task-state', children: stateWord(t, s) }, 'st')
                                 ]
                               },
@@ -14965,6 +15162,7 @@ const PastSwarmsPanel = memo(function PastSwarmsPanel({
     [controlled, onSelect]
   )
   const [pinBusy, setPinBusy] = useState('')
+  const [pinErr, setPinErr] = useState('')
   const [pinOverrides, setPinOverrides] = useState({})
 
   const list = usePastSwarms(ctx, viewer, storedSession, { repo, query, mine, pinned: pinnedOnly })
@@ -14985,6 +15183,7 @@ const PastSwarmsPanel = memo(function PastSwarmsPanel({
       const id = pastRowId(row)
       if (!id || pinBusy || !ctx || typeof ctx.rest !== 'function') return
       setPinBusy(id)
+      setPinErr('')
       try {
         const res = await ctx.rest('/swarms/pin', {
           method: 'POST',
@@ -14993,14 +15192,16 @@ const PastSwarmsPanel = memo(function PastSwarmsPanel({
         if (res && res.ok !== false) {
           // The response is authoritative for the flag; keep it locally until the next load.
           setPinOverrides(prev => ({ ...prev, [id]: Boolean(res.pinned) }))
+        } else {
+          setPinErr(t('budget.actionFailed', (res && res.error) || ''))
         }
-      } catch {
-        /* keep the last known state; the next list load is authoritative */
+      } catch (err) {
+        setPinErr(t('budget.actionFailed', (err && err.message) || ''))
       } finally {
         setPinBusy('')
       }
     },
-    [ctx, viewer, storedSession, pinBusy]
+    [ctx, viewer, storedSession, pinBusy, t]
   )
 
   if (selected) {
@@ -15033,6 +15234,7 @@ const PastSwarmsPanel = memo(function PastSwarmsPanel({
       jsxs('div', {
         className: 'hsw-past-toolbar',
         children: [
+          pinErr ? jsx('div', { className: 'hsw-inline-err hsw-mono', role: 'alert', children: pinErr }, 'perr') : null,
           jsxs('div', {
             className: 'hsw-past-seg',
             role: 'tablist',
@@ -15317,71 +15519,169 @@ const revPost = async (ctx, viewer, scopeId, body) => {
   return ctx.rest('/say', { method: 'POST', body: payload })
 }
 
+const revBudgetSummary = data => {
+  if (!data || typeof data !== 'object') return null
+  const active = data.active_scope && typeof data.active_scope === 'object' ? data.active_scope : {}
+  const status = data.status && typeof data.status === 'object' ? data.status : {}
+  const camp = data.campaign && typeof data.campaign === 'object' ? data.campaign : {}
+  if (active.budget_summary && typeof active.budget_summary === 'object') return active.budget_summary
+  if (status.budget_summary && typeof status.budget_summary === 'object') return status.budget_summary
+  if (camp.budget_status && typeof camp.budget_status === 'object') return camp.budget_status
+  return null
+}
+
+const revFormatCap = (dim, val) => {
+  const n = Number(val) || 0
+  if (n <= 0) return '0'
+  if (String(dim || '').includes('cost')) return `$${n.toFixed(2)}`
+  if (n >= 1e6) return `${(n / 1e6).toFixed(2)}M`
+  if (n >= 1000) return `${Math.round(n / 1000)}k`
+  return String(Math.round(n))
+}
+
 const PausedScopeCard = memo(function PausedScopeCard({ t, ctx, viewer, scopeId = '', data, onMutate = null }) {
   const [busy, setBusy] = useState('')
   const [note, setNote] = useState('')
+  const [noteErr, setNoteErr] = useState(false)
+  const [confirmCancel, setConfirmCancel] = useState(false)
+  const [customOpen, setCustomOpen] = useState(false)
+  const [customTokens, setCustomTokens] = useState('')
+  const [customUncached, setCustomUncached] = useState('')
+  const [customCost, setCustomCost] = useState('')
+  useEffect(() => {
+    if (!confirmCancel) return undefined
+    const timer = setTimeout(() => setConfirmCancel(false), 6000)
+    return () => clearTimeout(timer)
+  }, [confirmCancel])
+
   const suspended = revSuspended(data)
   const closed = revClosed(data)
+  const cancelled = isSwarmCancelled(data)
+  const bs = revBudgetSummary(data)
+  const budgetFrozen = Boolean(bs && (bs.frozen || String(bs.status || '').toLowerCase() === 'freeze_100'))
   const target = revScopeId(data, scopeId)
   const canAct = Boolean(ctx && typeof ctx.rest === 'function' && viewer && target)
-  if (!suspended || closed) return null
+  if ((!suspended && !budgetFrozen) || closed || cancelled) return null
 
   const activeScope = (data && data.active_scope) || {}
   const spec = (activeScope.loop_spec && typeof activeScope.loop_spec === 'object' && activeScope.loop_spec) || {}
   const counts = (data && (data.tree_counts || data.counts)) || {}
   const activeCount = Number(counts.active) || 0
-  const suspendReason = String(spec.suspend_reason || (data && data.suspend_reason) || '').trim()
+  const suspendReason = String(spec.suspend_reason || (data && data.suspend_reason) || (bs && bs.freeze_reason) || '').trim()
   const suspendedBy = String(spec.suspended_by || (data && data.suspended_by) || '').trim().toLowerCase()
-  const humanReason = suspendReason
-    ? suspendReason
-        .replace(/^paused_/i, '')
-        .replace(/_/g, ' ')
-    : ''
-  const isWatchdogActive = activeCount > 0 && suspendedBy === 'watchdog'
-  const cardTitle = isWatchdogActive
-    ? `${t('overview.rev.pausedByWatchdogTitle')}${humanReason ? ` · ${humanReason}` : ''}`
-    : suspendedBy === 'user'
-      ? t('overview.rev.pausedByUserTitle')
-      : activeCount > 0
-        ? `${t('overview.rev.pausedTitle')}${humanReason ? ` · ${humanReason}` : ''}`
-        : t('overview.rev.pausedTitle')
-  const cardHint = activeCount > 0
-    ? t('overview.rev.pausedActiveRunning', activeCount)
-    : suspendedBy === 'user'
-      ? t('overview.rev.pausedHint')
-      : humanReason
-        ? `${humanReason}${suspendedBy ? ` (${suspendedBy})` : ''} — ${t('overview.rev.pausedHint')}`
-        : t('overview.rev.pausedHint')
+  const isBudgetPause = budgetFrozen || /budget|freeze_100|cap/i.test(suspendReason)
+  const humanReason = suspendReason ? suspendReason.replace(/^paused_/i, '').replace(/_/g, ' ') : ''
+  const isWatchdogActive = !isBudgetPause && activeCount > 0 && suspendedBy === 'watchdog'
+  const cardTitle = isBudgetPause
+    ? t('budget.freezeTitle')
+    : isWatchdogActive
+      ? `${t('overview.rev.pausedByWatchdogTitle')}${humanReason ? ` · ${humanReason}` : ''}`
+      : suspendedBy === 'user'
+        ? t('overview.rev.pausedByUserTitle')
+        : activeCount > 0
+          ? `${t('overview.rev.pausedTitle')}${humanReason ? ` · ${humanReason}` : ''}`
+          : t('overview.rev.pausedTitle')
 
-  const act = async action => {
+  const usage = (bs && bs.usage && typeof bs.usage === 'object' && bs.usage) || {}
+  const limits = (bs && bs.limits && typeof bs.limits === 'object' && bs.limits) || {}
+  const bindingDim = String((bs && (bs.binding_dim || bs.binding_limit)) || '').trim()
+  const bindingUsed =
+    bindingDim === 'max_uncached_tokens' || bindingDim === 'max_tokens'
+      ? Number(usage.uncached_tokens ?? usage.spent_uncached_tokens) || 0
+      : bindingDim === 'max_cost_usd'
+        ? Number(usage.cost_usd ?? usage.spent_cost_usd) || 0
+        : Number(usage.tokens ?? usage.spent_tokens) || 0
+  const bindingCap =
+    bindingDim && limits[bindingDim] !== undefined
+      ? Number(limits[bindingDim]) || 0
+      : Number(limits.max_uncached_tokens || limits.max_tokens || limits.max_cost_usd || 0) || 0
+  const srcLabel = String((bs && bs.source) || 'config')
+  const cardHint = isBudgetPause
+    ? t('budget.freezeHint')
+    : activeCount > 0
+      ? t('overview.rev.pausedActiveRunning', activeCount)
+      : suspendedBy === 'user'
+        ? t('overview.rev.pausedHint')
+        : humanReason
+          ? `${humanReason}${suspendedBy ? ` (${suspendedBy})` : ''} — ${t('overview.rev.pausedHint')}`
+          : t('overview.rev.pausedHint')
+
+  const showError = (errText, fallbackKey) => {
+    setNoteErr(true)
+    const clean = String(errText || '').trim()
+    setNote(clean ? t('budget.actionFailed', clean) : t(fallbackKey))
+  }
+
+  const runAction = async (busyTag, payload, okText, failKey) => {
     if (!canAct || busy) return
-    if (action === 'cancel_scope' && typeof window !== 'undefined' && typeof window.confirm === 'function') {
-      if (!window.confirm(t('overview.rev.cancelConfirm'))) return
-    }
-    setBusy(action)
+    setBusy(busyTag)
     setNote('')
+    setNoteErr(false)
     try {
-      const out = await revPost(ctx, viewer, target, {
-        action,
-        body: action === 'resume_scope' ? 'resumed from cockpit' : 'cancelled from cockpit'
-      })
-      if (out && out.ok) {
-        setNote(action === 'resume_scope' ? t('overview.rev.resumed') : t('overview.rev.cancelled'))
+      const out = await revPost(ctx, viewer, target, payload)
+      if (out && out.ok !== false) {
+        setNoteErr(false)
+        setNote(okText)
+        setConfirmCancel(false)
+        setCustomOpen(false)
         if (typeof onMutate === 'function') onMutate()
       } else {
-        setNote(action === 'resume_scope' ? t('overview.rev.resumeFailed') : t('overview.rev.cancelFailed'))
+        showError(out && out.error, failKey)
       }
-    } catch {
-      setNote(action === 'resume_scope' ? t('overview.rev.resumeFailed') : t('overview.rev.cancelFailed'))
+    } catch (err) {
+      showError(err && err.message, failKey)
     } finally {
       setBusy('')
     }
   }
 
+  const act = action => {
+    if (action === 'cancel_scope') {
+      if (!confirmCancel) {
+        setConfirmCancel(true)
+        return
+      }
+      return runAction(
+        'cancel_scope',
+        { action: 'cancel_scope', body: 'cancelled from cockpit' },
+        t('overview.rev.cancelled'),
+        'overview.rev.cancelFailed'
+      )
+    }
+    return runAction(
+      'resume_scope',
+      { action: 'resume_scope', body: 'resumed from cockpit' },
+      t('overview.rev.resumed'),
+      'overview.rev.resumeFailed'
+    )
+  }
+
+  const submitCustomLimits = e => {
+    if (e && typeof e.preventDefault === 'function') e.preventDefault()
+    const payload = { action: 'set_limits', resume: true }
+    if (customTokens.trim() !== '') payload.max_tokens = Math.max(0, Number(customTokens) || 0)
+    if (customUncached.trim() !== '') payload.max_uncached_tokens = Math.max(0, Number(customUncached) || 0)
+    if (customCost.trim() !== '') payload.max_cost_usd = Math.max(0, Number(customCost) || 0)
+    runAction('custom_limits', payload, t('overview.rev.resumed'), 'overview.rev.resumeFailed')
+  }
+
+  const onCustomKeyDown = e => {
+    if (e.nativeEvent && e.nativeEvent.isComposing) return
+    if (e.key === 'Escape') {
+      e.stopPropagation()
+      setCustomOpen(false)
+    }
+  }
+
+  const spentTot = Number(usage.tokens ?? usage.spent_tokens) || 0
+  const spentFresh = Number(usage.uncached_tokens ?? usage.spent_uncached_tokens) || 0
+  const spentCached = Number(usage.cache_read_tokens ?? usage.spent_cached_tokens) || 0
+
   return jsxs('section', {
-    className: cn('hsw-card hsw-paused-scope', isWatchdogActive && 'is-watchdog-active'),
+    className: cn('hsw-card hsw-paused-scope', (isWatchdogActive || isBudgetPause) && 'is-watchdog-active'),
     'data-paused-scope': target || '1',
     'data-paused-suspended': '1',
+    'data-budget-frozen': isBudgetPause ? '1' : '0',
     'data-suspended-by': suspendedBy || '',
     'data-suspend-reason': suspendReason || '',
     role: 'status',
@@ -15390,43 +15690,180 @@ const PausedScopeCard = memo(function PausedScopeCard({ t, ctx, viewer, scopeId 
       jsxs('div', {
         className: 'hsw-paused-head',
         children: [
-          jsx('span', { className: 'hsw-pill hsw-pill-wait', children: isWatchdogActive ? '⚠' : '❚❚' }, 'glyph'),
+          jsx('span', { className: 'hsw-pill hsw-pill-wait', children: isBudgetPause || isWatchdogActive ? '⚠' : '❚❚' }, 'glyph'),
           jsx('strong', { children: cardTitle }, 'title'),
-          suspendedBy ? jsx('span', { className: 'hsw-chip hsw-mono', children: `by ${suspendedBy}` }, 'by') : null,
+          suspendedBy ? jsx('span', { className: 'hsw-chip hsw-mono', children: jsx('bdi', { dir: 'ltr', children: t('overview.rev.pausedBy', suspendedBy) }, 'byb') }, 'by') : null,
           jsx('span', { className: 'hsw-spacer' }, 'sp'),
-          note ? jsx('span', { className: 'hsw-dim hsw-mono', 'data-paused-note': note, children: note }, 'note') : null
+          note ? jsx('span', { className: cn('hsw-mono', noteErr ? 'hsw-inline-err' : 'hsw-dim'), 'data-paused-note': note, role: noteErr ? 'alert' : undefined, children: note }, 'note') : null
         ]
       }, 'head'),
+      isBudgetPause && (bindingDim || bindingCap > 0)
+        ? jsx('p', {
+            className: 'hsw-budget-reason hsw-mono',
+            'data-budget-reason': '1',
+            children: jsx('bdi', {
+              dir: 'ltr',
+              children: t('budget.freezeReasonLine', bindingDim || 'max_tokens', revFormatCap(bindingDim, bindingUsed), revFormatCap(bindingDim, bindingCap), srcLabel)
+            }, 'br')
+          }, 'breason')
+        : null,
+      isBudgetPause && (spentTot > 0 || spentFresh > 0 || spentCached > 0)
+        ? jsx('p', {
+            className: 'hsw-dim hsw-mono',
+            children: jsx('bdi', {
+              dir: 'ltr',
+              children: `${revFormatCap('tokens', spentTot)} tok (${revFormatCap('tokens', spentFresh)} fresh · ${revFormatCap('tokens', spentCached)} cached)`
+            }, 'bs')
+          }, 'bsplit')
+        : null,
       jsx('p', { className: 'hsw-dim', children: cardHint }, 'hint'),
       jsxs('div', {
         className: 'hsw-paused-actions',
         children: [
-          jsx(
-            'button',
-            {
-              type: 'button',
-              className: 'hsw-btn hsw-btn-primary',
-              'data-paused-action': 'resume',
-              disabled: !canAct || Boolean(busy),
-              onClick: () => act('resume_scope'),
-              children: busy === 'resume_scope' ? t('overview.rev.resume') + '…' : t('overview.rev.resume')
-            },
-            'resume'
-          ),
+          isBudgetPause
+            ? jsx(
+                'button',
+                {
+                  type: 'button',
+                  className: 'hsw-btn hsw-btn-primary',
+                  'data-paused-action': 'raise_2x',
+                  disabled: !canAct || Boolean(busy),
+                  onClick: () =>
+                    runAction(
+                      'raise_2x',
+                      { action: 'unfreeze', raise_multiplier: 2, resume: true },
+                      t('overview.rev.resumed'),
+                      'overview.rev.resumeFailed'
+                    ),
+                  children: busy === 'raise_2x' ? t('budget.raise2x') + '…' : t('budget.raise2x')
+                },
+                'raise2x'
+              )
+            : jsx(
+                'button',
+                {
+                  type: 'button',
+                  className: 'hsw-btn hsw-btn-primary',
+                  'data-paused-action': 'resume',
+                  disabled: !canAct || Boolean(busy),
+                  onClick: () => act('resume_scope'),
+                  children: busy === 'resume_scope' ? t('overview.rev.resume') + '…' : t('overview.rev.resume')
+                },
+                'resume'
+              ),
+          isBudgetPause
+            ? jsx(
+                'button',
+                {
+                  type: 'button',
+                  className: 'hsw-btn',
+                  'data-paused-action': 'remove_limit',
+                  disabled: !canAct || Boolean(busy),
+                  onClick: () =>
+                    runAction(
+                      'remove_limit',
+                      { action: 'unfreeze', clear_limits: true, resume: true },
+                      t('overview.rev.resumed'),
+                      'overview.rev.resumeFailed'
+                    ),
+                  children: busy === 'remove_limit' ? t('budget.removeLimit') + '…' : t('budget.removeLimit')
+                },
+                'removelimit'
+              )
+            : null,
+          isBudgetPause
+            ? jsx(
+                'button',
+                {
+                  type: 'button',
+                  className: 'hsw-btn',
+                  'data-paused-action': 'custom_limit',
+                  'aria-expanded': customOpen,
+                  disabled: !canAct || Boolean(busy),
+                  onClick: () => setCustomOpen(v => !v),
+                  children: t('budget.customLimitToggle')
+                },
+                'custombtn'
+              )
+            : null,
           jsx(
             'button',
             {
               type: 'button',
               className: 'hsw-btn hsw-btn-danger',
-              'data-paused-action': 'cancel',
+              'data-paused-action': confirmCancel ? 'confirm_cancel' : 'cancel',
               disabled: !canAct || Boolean(busy),
               onClick: () => act('cancel_scope'),
-              children: busy === 'cancel_scope' ? t('overview.rev.cancel') + '…' : t('overview.rev.cancel')
+              onKeyDown: e => {
+                if (e.key === 'Escape' && confirmCancel) {
+                  e.stopPropagation()
+                  setConfirmCancel(false)
+                }
+              },
+              children: busy === 'cancel_scope' ? t('budget.cancelSwarm') + '…' : confirmCancel ? t('budget.confirmCancel') : t('budget.cancelSwarm')
             },
             'cancel'
           )
         ]
-      }, 'actions')
+      }, 'actions'),
+      customOpen && isBudgetPause
+        ? jsxs('form', {
+            className: 'hsw-budget-custom',
+            onSubmit: submitCustomLimits,
+            onKeyDown: onCustomKeyDown,
+            'data-custom-limits-form': '1',
+            children: [
+              jsxs('label', {
+                className: 'hsw-budget-field',
+                children: [
+                  jsx('span', { children: t('budget.limitMaxTokens') }, 'l'),
+                  jsx('input', {
+                    type: 'number',
+                    min: '0',
+                    step: '1000',
+                    value: customTokens,
+                    placeholder: t('budget.customLimitPlaceholder'),
+                    onChange: e => setCustomTokens(e.target.value)
+                  }, 'i')
+                ]
+              }, 'tok'),
+              jsxs('label', {
+                className: 'hsw-budget-field',
+                children: [
+                  jsx('span', { children: t('budget.limitMaxUncached') }, 'l'),
+                  jsx('input', {
+                    type: 'number',
+                    min: '0',
+                    step: '1000',
+                    value: customUncached,
+                    placeholder: t('budget.customLimitPlaceholder'),
+                    onChange: e => setCustomUncached(e.target.value)
+                  }, 'i')
+                ]
+              }, 'unc'),
+              jsxs('label', {
+                className: 'hsw-budget-field',
+                children: [
+                  jsx('span', { children: t('budget.limitMaxCost') }, 'l'),
+                  jsx('input', {
+                    type: 'number',
+                    min: '0',
+                    step: '0.5',
+                    value: customCost,
+                    placeholder: t('budget.customLimitPlaceholder'),
+                    onChange: e => setCustomCost(e.target.value)
+                  }, 'i')
+                ]
+              }, 'cst'),
+              jsx('button', {
+                type: 'submit',
+                className: 'hsw-btn hsw-btn-primary',
+                disabled: !canAct || Boolean(busy),
+                children: busy === 'custom_limits' ? t('budget.customLimitApply') + '…' : t('budget.customLimitApply')
+              }, 'apply')
+            ]
+          }, 'customform')
+        : null
     ]
   })
 })
@@ -15490,6 +15927,12 @@ const ProofCapsuleButton = memo(function ProofCapsuleButton({ t, ctx, viewer, sc
 const UndoMergeButton = memo(function UndoMergeButton({ t, ctx, viewer, scopeId = '', data, onMutate = null, force = false }) {
   const [busy, setBusy] = useState(false)
   const [note, setNote] = useState('')
+  const [confirmUndo, setConfirmUndo] = useState(false)
+  useEffect(() => {
+    if (!confirmUndo) return undefined
+    const timer = setTimeout(() => setConfirmUndo(false), 6000)
+    return () => clearTimeout(timer)
+  }, [confirmUndo])
   const target = revScopeId(data, scopeId)
   const canAct = Boolean(ctx && typeof ctx.rest === 'function' && viewer && target)
   const hasLanding = revHasLanding(data) || force
@@ -15497,9 +15940,11 @@ const UndoMergeButton = memo(function UndoMergeButton({ t, ctx, viewer, scopeId 
 
   const undo = async () => {
     if (busy) return
-    if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
-      if (!window.confirm(t('overview.rev.undoConfirm'))) return
+    if (!confirmUndo) {
+      setConfirmUndo(true)
+      return
     }
+    setConfirmUndo(false)
     setBusy(true)
     setNote('')
     try {
@@ -15513,8 +15958,8 @@ const UndoMergeButton = memo(function UndoMergeButton({ t, ctx, viewer, scopeId 
       } else {
         setNote((out && out.error) || t('overview.rev.undoFailed'))
       }
-    } catch {
-      setNote(t('overview.rev.undoFailed'))
+    } catch (err) {
+      setNote((err && err.message) || t('overview.rev.undoFailed'))
     } finally {
       setBusy(false)
     }
@@ -15531,8 +15976,14 @@ const UndoMergeButton = memo(function UndoMergeButton({ t, ctx, viewer, scopeId 
           className: 'hsw-head-btn hsw-head-tool-btn is-danger',
           disabled: busy,
           onClick: undo,
+          onKeyDown: e => {
+            if (e.key === 'Escape' && confirmUndo) {
+              e.stopPropagation()
+              setConfirmUndo(false)
+            }
+          },
           title: t('overview.rev.undo'),
-          children: busy ? t('overview.rev.undoBusy') : t('overview.rev.undo')
+          children: busy ? t('overview.rev.undoBusy') : confirmUndo ? t('budget.confirmUndo') : t('overview.rev.undo')
         },
         'btn'
       ),
@@ -19598,7 +20049,7 @@ function LaneDetail({
           method: 'POST',
           body: withStoredSessionBody(viewer, { viewer, scope_id: effectiveScopeId, to: member.session || name, action })
         })
-        if (out && out.ok) {
+        if (out && out.ok !== false) {
           setUnitHint(
             action === 'pause'
               ? t('lane.pausedAck')
@@ -19612,7 +20063,11 @@ function LaneDetail({
           )
           if (typeof q.refetch === 'function') q.refetch()
           if (onMutate) onMutate()
+        } else {
+          setUnitHint(t('budget.actionFailed', (out && out.error) || ''))
         }
+      } catch (err) {
+        setUnitHint(t('budget.actionFailed', (err && err.message) || ''))
       } finally {
         setUnitBusy('')
       }
@@ -20875,6 +21330,7 @@ const Members = memo(function Members({
   const [retiredOpen, setRetiredOpen] = useState(null)
   const [cancelledOpen, setCancelledOpen] = useState(null)
   const [isWide, setIsWide] = useState(false)
+  const [recoverErr, setRecoverErr] = useState('')
   // Bounded dynamic window: 10 full cards or 36 compact matrix cells, growing on explicit "Show more".
   const [windowCap, setWindowCap] = useState(memPageCards)
   const membersRootRef = useRef(null)
@@ -21176,6 +21632,7 @@ const Members = memo(function Members({
     async m => {
       if (!m || !viewer || closed || !ctx || typeof ctx.rest !== 'function') return
       const targetScope = m.scope_id || scopeId || ''
+      setRecoverErr('')
       try {
         const res = await ctx.rest('/say', {
           method: 'POST',
@@ -21187,12 +21644,16 @@ const Members = memo(function Members({
             body: 'Recover interrupted session and resume.'
           })
         })
-        if (res && res.ok && onMutate) onMutate()
-      } catch {
-        /* non-fatal */
+        if (res && res.ok !== false) {
+          if (onMutate) onMutate()
+        } else {
+          setRecoverErr(t('budget.actionFailed', (res && res.error) || ''))
+        }
+      } catch (err) {
+        setRecoverErr(t('budget.actionFailed', (err && err.message) || ''))
       }
     },
-    [ctx, viewer, scopeId, closed, onMutate]
+    [ctx, viewer, scopeId, closed, onMutate, t]
   )
   const detailMember = selectedMember
   const highlightedSession = detailMember ? detailMember.session : cursorSession
@@ -21232,6 +21693,7 @@ const Members = memo(function Members({
   const listPane = jsxs('div', {
     className: cn('hsw-members-wrap', isWide && detailMember && 'hsw-members-master'),
     children: [
+      recoverErr ? jsx('div', { className: 'hsw-inline-err hsw-mono', role: 'alert', children: recoverErr }, 'rec-err') : null,
       jsxs(
         'div',
         {
@@ -29790,6 +30252,17 @@ const CSS = `
 .hsw-fork-btn{flex:none}
 .hsw-cluster-zoom-btn{display:inline-flex;align-items:center;gap:4px;min-height:24px;padding:0 8px;border:1px solid var(--ui-stroke-tertiary);border-radius:6px;background:color-mix(in srgb,var(--ui-bg-tertiary) 85%,var(--hsw-chip-bg-mix));color:var(--ui-text-secondary);font-size:.64rem;font-weight:600;cursor:pointer}
 .hsw-seq-ltr{direction:ltr;unicode-bidi:isolate}
+.hsw-budget-summary{display:flex;align-items:center;flex-wrap:wrap;gap:6px 8px;padding:5px 10px;border:1px solid var(--ui-stroke-tertiary);border-radius:8px;background:color-mix(in srgb,var(--ui-bg-secondary) 82%,var(--hsw-chip-bg-mix));font-size:.66rem;min-width:0}
+.hsw-budget-summary.is-unlimited{padding:2px 0;border:0;background:transparent}
+.hsw-budget-summary.is-warn{border-color:color-mix(in srgb,var(--hsw-warn-fg) 42%,transparent);background:color-mix(in srgb,var(--hsw-warn-fg) 10%,var(--hsw-chip-bg-mix))}
+.hsw-budget-reason{margin:2px 0;font-size:.68rem;color:var(--hsw-warn-fg);min-width:0;overflow-wrap:anywhere}
+.hsw-budget-custom{display:flex;flex-wrap:wrap;align-items:flex-end;gap:8px;margin-top:8px;padding:8px;border:1px solid var(--ui-stroke-tertiary);border-radius:8px;background:var(--hsw-sink-1);min-width:0}
+.hsw-budget-field{display:flex;flex-direction:column;gap:3px;min-width:110px;flex:1 1 110px;font-size:.64rem;color:var(--ui-text-secondary)}
+.hsw-budget-field input{min-height:26px;padding:2px 7px;border:1px solid var(--ui-stroke-secondary);border-radius:6px;background:var(--ui-bg-base);color:var(--ui-text-primary);font-family:var(--dt-font-mono,monospace);font-size:.7rem;min-width:0}
+.hsw-inline-err{font-size:.64rem;color:var(--hsw-bad-fg);overflow-wrap:anywhere;min-width:0}
+.hsw-task-skip-btn{appearance:none;min-height:24px;padding:0 7px;border:1px solid var(--ui-stroke-tertiary);border-radius:5px;background:transparent;color:var(--ui-text-tertiary);font-size:.62rem;font-weight:600;cursor:pointer;flex:none}
+.hsw-task-skip-btn:hover:not(:disabled){border-color:var(--ui-stroke-secondary);color:var(--ui-text-primary);background:var(--ui-row-hover-background)}
+.hsw-task-skip-btn.is-confirm{border-color:color-mix(in srgb,var(--hsw-warn-fg) 52%,transparent);color:var(--hsw-warn-fg);background:color-mix(in srgb,var(--hsw-warn-fg) 12%,var(--hsw-chip-bg-mix))}
 .hsw-cluster-zoom-btn:hover{background:var(--ui-row-hover-background);color:var(--ui-text-primary)}
 .hsw-mentions-stage{position:relative;width:100%;min-width:0;overflow:hidden}
 .hsw-companion-pill{display:inline-flex;align-items:center;gap:7px;max-width:100%;height:26px;padding:0 10px;border:1px solid var(--ui-stroke-secondary);border-radius:999px;background:color-mix(in srgb,var(--ui-bg-elevated) 88%,var(--hsw-chip-bg-mix));color:var(--ui-text-secondary);font-size:.68rem}
@@ -30011,8 +30484,9 @@ const EN = {
     replyPlaceholder: n => `Reply to #${n}…`,
     rev: {
       pausedTitle: 'Swarm paused',
-      pausedHint: 'Work is paused and your tools are back. Resume to continue, or stop cleanly.',
+      pausedHint: 'New steps are held while Primary tools stay unlocked. Resume to continue, or stop cleanly.',
       pausedByUserTitle: 'Swarm paused by you',
+      pausedBy: by => `by ${by}`,
       pausedByWatchdogTitle: 'Watchdog alert',
       pausedActiveRunning: n => `${n} agent(s) still running — new steps held.`,
       stoppedSummary: 'Stopped summary',
@@ -30305,7 +30779,41 @@ const EN = {
     saved: 'Saved — new swarms pick this up immediately.',
     reloaded: 'Settings reloaded live from the gateway.',
     saveFailed: err => `Save failed: ${err}`,
-    reset: 'Reset'
+    reset: 'Reset',
+    limitsTitle: 'Limits & Autonomy',
+    limitsHint: '0 = unlimited. Changes persist live via /plugin-config without editing plugin files.',
+    limitsSave: 'Save Limits',
+    limitsSaving: 'Saving limits…',
+    limitsSaved: 'Limits saved.',
+    limitsReset: 'Reset to Defaults',
+    limitsSource: src => `source: ${src}`,
+    placementSaveFailed: err => `Placement synced locally; gateway save failed: ${err}`
+  },
+  budget: {
+    unlimited: '∞ Unlimited',
+    unlimitedReadout: (tok, fresh) => (fresh ? `∞ Unlimited · ${tok} tok (${fresh} fresh)` : `∞ Unlimited · ${tok} tok`),
+    capReadout: (pct, limit, used, cap) => `${pct}% · ${limit} (${used}/${cap})`,
+    costUnknown: 'cost unknown',
+    sourceLabel: 'Source',
+    freezeTitle: 'Budget limit reached',
+    freezeReasonLine: (dim, used, cap, src) => `${dim} (${used}/${cap}${src ? `, source=${src}` : ''})`,
+    freezeHint: 'Primary tools remain unlocked. Raise or remove the limit to resume workers, or cancel cleanly.',
+    raise2x: '2× Limit & Resume',
+    removeLimit: 'Remove Limit (∞) & Resume',
+    cancelSwarm: 'Cancel Swarm',
+    confirmCancel: 'Click again to cancel',
+    customLimitToggle: 'Custom limit…',
+    customLimitApply: 'Apply & Resume',
+    customLimitPlaceholder: '0 = unlimited',
+    limitMaxTokens: 'Max tokens',
+    limitMaxUncached: 'Max fresh tokens',
+    limitMaxCost: 'Max cost ($)',
+    confirmUndo: 'Click again to undo',
+    actionFailed: err => `Action failed: ${err}`
+  },
+  tasks: {
+    skipAction: 'Skip',
+    skipConfirm: 'Confirm skip'
   },
   blackboard: {
     title: 'Blackboard',
@@ -30366,6 +30874,8 @@ const EN = {
     statusTitle: 'Overall swarm execution state'
   },
   campaign: {
+    notifyBudgetFreeze: 'Swarm paused at budget limit — primary tools remain unlocked.',
+    notifyUserPause: 'Swarm paused by user.',
     title: 'Campaign',
     running: 'Running',
     paused: 'Paused',
@@ -30833,8 +31343,9 @@ const AR = {
     replyPlaceholder: n => `رد على #${n}…`,
     rev: {
       pausedTitle: 'السرب متوقف مؤقتاً',
-      pausedHint: 'العمل متوقف مؤقتاً وأدواتك عادت إليك. استأنف للمتابعة أو أوقف بهدوء.',
+      pausedHint: 'الخطوات الجديدة متوقفة بينما تبقى أدوات الرئيسي متاحة. استأنف للمتابعة أو أوقف بهدوء.',
       pausedByUserTitle: 'أوقفت السرب مؤقتاً',
+      pausedBy: by => `بواسطة ${by}`,
       pausedByWatchdogTitle: 'تنبيه المراقب',
       pausedActiveRunning: n => `${n} وكيل ما زال يعمل — الخطوات الجديدة متوقفة.`,
       stoppedSummary: 'ملخص التوقف',
@@ -31127,7 +31638,41 @@ const AR = {
     saved: 'تم الحفظ — الأسراب الجديدة ستستخدمه فوراً.',
     reloaded: 'أُعيد تحميل الإعدادات مباشرةً من البوابة.',
     saveFailed: err => `فشل الحفظ: ${err}`,
-    reset: 'إعادة ضبط'
+    reset: 'إعادة ضبط',
+    limitsTitle: 'الحدود والاستقلالية',
+    limitsHint: '0 = بلا حدود. تُطبَّق التغييرات فوراً عبر ‎/plugin-config دون تعديل ملفات الإضافة.',
+    limitsSave: 'حفظ الحدود',
+    limitsSaving: 'جارٍ حفظ الحدود…',
+    limitsSaved: 'تم حفظ الحدود.',
+    limitsReset: 'إعادة الضبط للافتراضي',
+    limitsSource: src => `المصدر: ${src}`,
+    placementSaveFailed: err => `تم التبديل محلياً؛ تعذّر الحفظ في البوابة: ${err}`
+  },
+  budget: {
+    unlimited: '∞ بلا حدود',
+    unlimitedReadout: (tok, fresh) => (fresh ? `∞ بلا حدود · ${tok} رمز (${fresh} جديد)` : `∞ بلا حدود · ${tok} رمز`),
+    capReadout: (pct, limit, used, cap) => `${pct}% · ${limit} (${used}/${cap})`,
+    costUnknown: 'التكلفة غير معروفة',
+    sourceLabel: 'المصدر',
+    freezeTitle: 'تم بلوغ حد الميزانية',
+    freezeReasonLine: (dim, used, cap, src) => `${dim} (${used}/${cap}${src ? `، المصدر=${src}` : ''})`,
+    freezeHint: 'تبقى أدوات الرئيسي متاحة. ارفع الحد أو أزله لاستئناف الوكلاء، أو ألغِ السرب بهدوء.',
+    raise2x: 'مضاعفة الحد (2×) والاستئناف',
+    removeLimit: 'إزالة الحد (∞) والاستئناف',
+    cancelSwarm: 'إلغاء السرب',
+    confirmCancel: 'انقر مجدداً للإلغاء',
+    customLimitToggle: 'حد مخصّص…',
+    customLimitApply: 'تطبيق واستئناف',
+    customLimitPlaceholder: '0 = بلا حدود',
+    limitMaxTokens: 'الحد الأقصى للرموز',
+    limitMaxUncached: 'الحد الأقصى للرموز الجديدة',
+    limitMaxCost: 'الحد الأقصى للتكلفة ($)',
+    confirmUndo: 'انقر مجدداً للتراجع',
+    actionFailed: err => `فشل الإجراء: ${err}`
+  },
+  tasks: {
+    skipAction: 'تخطّي',
+    skipConfirm: 'تأكيد التخطّي'
   },
   blackboard: {
     title: 'السبورة المشتركة',
@@ -31188,6 +31733,8 @@ const AR = {
     statusTitle: 'حالة تنفيذ السرب'
   },
   campaign: {
+    notifyBudgetFreeze: 'توقّف السرب عند حد الميزانية — تبقى أدوات الرئيسي متاحة.',
+    notifyUserPause: 'أوقف المستخدم السرب مؤقتاً.',
     title: 'الحملة',
     running: 'قيد التشغيل',
     paused: 'متوقف مؤقتاً',
@@ -33036,6 +33583,95 @@ function swarmSettingsValuesFromDraft(fields, draft) {
   return { errors, values }
 }
 
+const SWARM_CONTROL_LIMIT_FALLBACK = [
+  {
+    key: 'max_scope_tokens_default',
+    label: 'Max Scope Tokens',
+    description: 'Default whole-scope total token ceiling (0 = unlimited).',
+    type: 'number',
+    min: 0,
+    default: 0
+  },
+  {
+    key: 'scope_max_uncached_tokens_default',
+    label: 'Max Uncached Tokens',
+    description: 'Default whole-scope fresh/uncached token ceiling (0 = unlimited).',
+    type: 'number',
+    min: 0,
+    default: 0
+  },
+  {
+    key: 'launch_tokens_per_seat',
+    label: 'Launch Tokens Per Seat',
+    description: 'Automatic per-seat launch envelope (0 = unlimited / disabled).',
+    type: 'number',
+    min: 0,
+    default: 0
+  },
+  {
+    key: 'budget_freeze_action',
+    label: 'Budget Freeze Action',
+    description: 'Action when an explicit budget cap is hit (Primary tools stay unlocked under pause_workers/warn).',
+    type: 'enum',
+    choices: ['warn', 'pause_workers', 'pause_all'],
+    default: 'pause_workers'
+  },
+  {
+    key: 'proactive_suggestions',
+    label: 'Proactive Suggestions',
+    description: 'Concierge hints in chat (off by default to prevent noise).',
+    type: 'enum',
+    choices: ['off', 'smart', 'always'],
+    default: 'off'
+  },
+  {
+    key: 'preflight_cap_ms',
+    label: 'Preflight Timeout (ms)',
+    description: 'Wall-clock budget for launch preflight probes (0 = no cap).',
+    type: 'number',
+    min: 0,
+    default: 2000
+  }
+]
+
+async function fetchPluginConfigSnapshot(ctx) {
+  if (!ctx || typeof ctx.rest !== 'function') return { ok: false, error: 'gateway_unavailable' }
+  try {
+    const res = await ctx.rest('/plugin-config')
+    if (!res || res.ok === false) return { ok: false, error: String((res && res.error) || 'plugin_config_unavailable') }
+    return {
+      ok: true,
+      values: res.values && typeof res.values === 'object' ? res.values : {},
+      sources: res.sources && typeof res.sources === 'object' ? res.sources : {}
+    }
+  } catch (err) {
+    return { ok: false, error: String((err && err.message) || err || 'request failed') }
+  }
+}
+
+async function savePluginConfigOverride(ctx, key, value, { reset = false } = {}) {
+  if (ctx && typeof ctx.rest === 'function') {
+    try {
+      const res = await ctx.rest('/plugin-config', {
+        method: 'POST',
+        body: reset ? { op: 'reset', key } : { op: 'set', key, value }
+      })
+      if (res && res.ok !== false) {
+        return {
+          ok: true,
+          values: res.values && typeof res.values === 'object' ? res.values : {},
+          sources: res.sources && typeof res.sources === 'object' ? res.sources : {}
+        }
+      }
+      return { ok: false, error: String((res && res.error) || 'save_failed') }
+    } catch (err) {
+      return { ok: false, error: String((err && err.message) || err || 'request failed') }
+    }
+  }
+  if (!reset) return saveSwarmSettingsValues({ [key]: value })
+  return { ok: false, error: 'gateway_unavailable' }
+}
+
 /** `plugins.manage` is the backend door Desktop's own schema form uses. */
 async function requestSwarmPluginSettings(params) {
   if (!host || typeof host.request !== 'function') return { error: 'gateway_unavailable', ok: false }
@@ -33233,6 +33869,10 @@ function SwarmSettingsPage({ ctx }) {
   const [status, setStatus] = useState({ kind: 'idle', text: '' })
   const [reloadTick, setReloadTick] = useState(0)
   const [delegation, setDelegation] = useState(() => ({ ...SWARM_DELEGATION_VIEW_EMPTY(), loaded: false }))
+  const [limitValues, setLimitValues] = useState({})
+  const [limitSources, setLimitSources] = useState({})
+  const [limitDraft, setLimitDraft] = useState({})
+  const [limitStatus, setLimitStatus] = useState({ kind: 'idle', text: '' })
   const activePlacement = typeof useUiPlacement === 'function' ? useUiPlacement() : 'sidecar'
 
   const onSelectPlacement = useCallback(
@@ -33240,11 +33880,91 @@ function SwarmSettingsPage({ ctx }) {
       const next = typeof setUiPlacement === 'function'
         ? setUiPlacement(choice, { persist: true, storage: ctx && ctx.storage ? ctx.storage : null })
         : choice
-      // Best-effort gateway sync; local switch already took effect immediately.
-      saveSwarmSettingsValues({ ui_placement: next }).catch(() => {})
+      // Best-effort gateway sync; surface real errors honestly (UIS-05) instead of swallowing.
+      saveSwarmSettingsValues({ ui_placement: next })
+        .then(res => {
+          if (res && res.ok === false) {
+            setStatus({ kind: 'error', text: t('settings.placementSaveFailed', res.error || 'gateway_unavailable') })
+          }
+        })
+        .catch(err => {
+          setStatus({ kind: 'error', text: t('settings.placementSaveFailed', String((err && err.message) || err || 'gateway_unavailable')) })
+        })
     },
-    [ctx]
+    [ctx, t]
   )
+
+  useEffect(() => {
+    let live = true
+    ;(async () => {
+      const res = await fetchPluginConfigSnapshot(ctx)
+      if (!live || !res.ok) return
+      setLimitValues(res.values || {})
+      setLimitSources(res.sources || {})
+    })()
+    return () => {
+      live = false
+    }
+  }, [ctx, reloadTick])
+
+  const controlFields = useMemo(
+    () =>
+      SWARM_CONTROL_LIMIT_FALLBACK.map(base => {
+        const curVal = limitValues[base.key] !== undefined ? limitValues[base.key] : base.default
+        const src = limitSources[base.key] || 'default'
+        return {
+          ...base,
+          value: curVal,
+          source: src,
+          description: `${base.description} (${t('settings.limitsSource', src)})`
+        }
+      }),
+    [limitValues, limitSources, t]
+  )
+  const limitDraftFor = field => (limitDraft[field.key] !== undefined ? limitDraft[field.key] : swarmSettingDraftValue(field))
+  const dirtyLimitKeys = controlFields.filter(f => limitDraft[f.key] !== undefined && limitDraft[f.key] !== swarmSettingDraftValue(f)).map(f => f.key)
+
+  const onSaveLimits = useCallback(async () => {
+    const { values, errors } = swarmSettingsValuesFromDraft(controlFields, limitDraft)
+    if (errors.length) {
+      setLimitStatus({ kind: 'error', text: `${errors[0].label}: ${errors[0].error}` })
+      return
+    }
+    const keys = Object.keys(values)
+    if (!keys.length) {
+      setLimitStatus({ kind: 'idle', text: '' })
+      return
+    }
+    setLimitStatus({ kind: 'saving', text: t('settings.limitsSaving') })
+    let latestValues = { ...limitValues }
+    let latestSources = { ...limitSources }
+    for (const k of keys) {
+      const out = await savePluginConfigOverride(ctx, k, values[k])
+      if (!out.ok) {
+        setLimitStatus({ kind: 'error', text: t('settings.saveFailed', out.error || 'gateway_unavailable') })
+        return
+      }
+      latestValues = { ...latestValues, ...(out.values || {}), [k]: values[k] }
+      latestSources = { ...latestSources, ...(out.sources || {}) }
+    }
+    setLimitValues(latestValues)
+    setLimitSources(latestSources)
+    setLimitDraft({})
+    setLimitStatus({ kind: 'saved', text: t('settings.limitsSaved') })
+  }, [controlFields, ctx, limitDraft, limitSources, limitValues, t])
+
+  const onResetLimits = useCallback(async () => {
+    setLimitStatus({ kind: 'saving', text: t('settings.limitsSaving') })
+    const out = await savePluginConfigOverride(ctx, null, null, { reset: true })
+    if (!out.ok) {
+      setLimitStatus({ kind: 'error', text: t('settings.saveFailed', out.error || 'gateway_unavailable') })
+      return
+    }
+    setLimitValues(out.values || {})
+    setLimitSources(out.sources || {})
+    setLimitDraft({})
+    setLimitStatus({ kind: 'saved', text: t('settings.limitsSaved') })
+  }, [ctx, t])
 
   const groups = useMemo(() => resolveSwarmSettingsFields(fields.length ? fields : null), [fields])
   const allFields = useMemo(() => [...groups.quick, ...groups.advanced], [groups])
@@ -33417,6 +34137,77 @@ function SwarmSettingsPage({ ctx }) {
           ]
         },
         'placement'
+      ),
+      jsxs(
+        'section',
+        {
+          className: 'hsw-settings-group',
+          'aria-labelledby': 'hsw-settings-limits',
+          'data-hsw-settings-limits': 'root',
+          children: [
+            jsx('h3', { id: 'hsw-settings-limits', className: 'hsw-section-label', children: t('settings.limitsTitle') }, 'h'),
+            jsx('div', { className: 'hsw-dim hsw-settings-hint', children: t('settings.limitsHint') }, 'hint'),
+            ...controlFields.map(field =>
+              jsx(
+                SwarmSettingRow,
+                {
+                  field,
+                  idPrefix: 'hsw-limit',
+                  onChange: value => setLimitDraft(prev => ({ ...prev, [field.key]: value })),
+                  raw: limitDraftFor(field),
+                  t
+                },
+                field.key
+              )
+            ),
+            jsxs(
+              'div',
+              {
+                className: 'hsw-settings-foot',
+                children: [
+                  limitStatus.text
+                    ? jsx(
+                        'span',
+                        {
+                          className: cn('hsw-settings-status', limitStatus.kind === 'error' && 'is-error', limitStatus.kind === 'saved' && 'is-saved'),
+                          role: limitStatus.kind === 'error' ? 'alert' : 'status',
+                          'data-hsw-limits-status': limitStatus.kind,
+                          children: limitStatus.text
+                        },
+                        'st'
+                      )
+                    : jsx('span', { className: 'hsw-spacer' }, 'sp'),
+                  jsx(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'hsw-settings-btn',
+                      disabled: limitStatus.kind === 'saving',
+                      'data-hsw-limits-reset': '1',
+                      onClick: onResetLimits,
+                      children: t('settings.limitsReset')
+                    },
+                    'rst'
+                  ),
+                  jsx(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'hsw-settings-btn is-primary',
+                      disabled: !dirtyLimitKeys.length || limitStatus.kind === 'saving',
+                      'data-hsw-limits-save': dirtyLimitKeys.length ? 'dirty' : 'clean',
+                      onClick: onSaveLimits,
+                      children: limitStatus.kind === 'saving' ? t('settings.limitsSaving') : t('settings.limitsSave')
+                    },
+                    'sv'
+                  )
+                ]
+              },
+              'lfoot'
+            )
+          ]
+        },
+        'limits'
       ),
       jsxs(
         'section',
@@ -33682,9 +34473,9 @@ function SwarmSettingsPage({ ctx }) {
     ]
   })
 }
-return { SWARM_QUICK_SETTING_KEYS, SWARM_QUICK_SETTING_FALLBACK, DELEGATION_CONFIG_COMMAND, normalizeDelegationRoutes, normalizeSwarmSettingField, resolveSwarmSettingsFields, coerceSwarmSettingValue, saveSwarmSettingsValues, currentSwarmSettingsRevision, subscribeSwarmSettingsChanged, applySwarmSettingsChanged, SwarmSettingsPage }
+return { SWARM_QUICK_SETTING_KEYS, SWARM_QUICK_SETTING_FALLBACK, DELEGATION_CONFIG_COMMAND, normalizeDelegationRoutes, normalizeSwarmSettingField, resolveSwarmSettingsFields, coerceSwarmSettingValue, SWARM_CONTROL_LIMIT_FALLBACK, saveSwarmSettingsValues, currentSwarmSettingsRevision, subscribeSwarmSettingsChanged, applySwarmSettingsChanged, SwarmSettingsPage }
 })()
-const { SWARM_QUICK_SETTING_KEYS, SWARM_QUICK_SETTING_FALLBACK, DELEGATION_CONFIG_COMMAND, normalizeDelegationRoutes, normalizeSwarmSettingField, resolveSwarmSettingsFields, coerceSwarmSettingValue, saveSwarmSettingsValues, currentSwarmSettingsRevision, subscribeSwarmSettingsChanged, applySwarmSettingsChanged, SwarmSettingsPage } = __HSW_MODULE_31
+const { SWARM_QUICK_SETTING_KEYS, SWARM_QUICK_SETTING_FALLBACK, DELEGATION_CONFIG_COMMAND, normalizeDelegationRoutes, normalizeSwarmSettingField, resolveSwarmSettingsFields, coerceSwarmSettingValue, SWARM_CONTROL_LIMIT_FALLBACK, saveSwarmSettingsValues, currentSwarmSettingsRevision, subscribeSwarmSettingsChanged, applySwarmSettingsChanged, SwarmSettingsPage } = __HSW_MODULE_31
 
 // ── module 14-index.js ──────────────────────────────────────────────────────
 const __HSW_MODULE_32 = (() => {
@@ -34020,5 +34811,5 @@ return { __HSW_DEFAULT_EXPORT__ }
 const { __HSW_DEFAULT_EXPORT__ } = __HSW_MODULE_32
 
 // ── exports ──────────────────────────────────────────────────────────────
-export { rootNotificationKey, deriveNotifySnapshot, deriveRootSwarmTransitions, observeRootSwarmState, flushRootSwarmNotifications, resetRootSwarmNotifications, isRtlLocale, resolveTextDir, compareStatePatchOrder, mergeStatePatch, mergeTranscriptData, PX_SIZE, MASCOT_VIEWBOX, MASCOT_STATES, IDLE_VARIANTS, CORE_INK, WORKSTATION_SURFACE, SKIN_TONES, FACE_STYLES, HAIR_RAMPS, CODER_PERSONAS, MASCOT_ROLES, normalizeAvatarRole, getMemberPersona, getPersonaMeta, getAvatarPalette, resolveIdleVariant, resolveAvatarAnimState, createPixelGrid, createPixelGrid64, setPx, fillRect, drawSprite, compileGridToPaths, buildCharacterLayers, buildWorkstationLayers, createReactPixelMascot, createReactMascotGlyph, attachPixelMascotWaapi, collectMascotWaapiAnims, attachMascotWaapi, getMascotMicroDataUri, RoleAvatar, splitUnifiedDiff, windowDiffHunks, resolveInteractionMode, LaneDetail, GraphTab, COCKPIT_SHORTCUT_KEYS, TAB_NUMBER_KEYS, LAZY_TAB_BOOT_BUDGET_BYTES, LAZY_TAB_KEYS, LAZY_TAB_HYDRATION, isEditableTarget, resolveCockpitShortcut, isImeComposing, trapDialogTabKey, cycleCockpitTab, resolveTablistNavigation, parentScopeOf, markTabHydrated, isTabHydrated, hydratedTabCount, hydratedTabKeys, subscribeTabHydration, resetTabHydration, isBinaryArtifact, artifactRenameInfo, SwarmSectionFallback, SwarmSectionBoundary, SwarmSection, lookupSwarmCopy, hasChatOverlayArea, resolveEffectivePlacement, SwarmCompanionPill, SwarmComposerSurface, SwarmSidecarSurface, SwarmChatOverlaySurface, SwarmStatusBarControl, createPlacementController, SWARM_QUICK_SETTING_KEYS, SWARM_QUICK_SETTING_FALLBACK, DELEGATION_CONFIG_COMMAND, normalizeDelegationRoutes, normalizeSwarmSettingField, resolveSwarmSettingsFields, coerceSwarmSettingValue, currentSwarmSettingsRevision, subscribeSwarmSettingsChanged, applySwarmSettingsChanged, SwarmSettingsPage }
+export { rootNotificationKey, deriveNotifySnapshot, deriveRootSwarmTransitions, observeRootSwarmState, flushRootSwarmNotifications, resetRootSwarmNotifications, isRtlLocale, resolveTextDir, compareStatePatchOrder, mergeStatePatch, mergeTranscriptData, PX_SIZE, MASCOT_VIEWBOX, MASCOT_STATES, IDLE_VARIANTS, CORE_INK, WORKSTATION_SURFACE, SKIN_TONES, FACE_STYLES, HAIR_RAMPS, CODER_PERSONAS, MASCOT_ROLES, normalizeAvatarRole, getMemberPersona, getPersonaMeta, getAvatarPalette, resolveIdleVariant, resolveAvatarAnimState, createPixelGrid, createPixelGrid64, setPx, fillRect, drawSprite, compileGridToPaths, buildCharacterLayers, buildWorkstationLayers, createReactPixelMascot, createReactMascotGlyph, attachPixelMascotWaapi, collectMascotWaapiAnims, attachMascotWaapi, getMascotMicroDataUri, RoleAvatar, splitUnifiedDiff, windowDiffHunks, resolveInteractionMode, LaneDetail, GraphTab, COCKPIT_SHORTCUT_KEYS, TAB_NUMBER_KEYS, LAZY_TAB_BOOT_BUDGET_BYTES, LAZY_TAB_KEYS, LAZY_TAB_HYDRATION, isEditableTarget, resolveCockpitShortcut, isImeComposing, trapDialogTabKey, cycleCockpitTab, resolveTablistNavigation, parentScopeOf, markTabHydrated, isTabHydrated, hydratedTabCount, hydratedTabKeys, subscribeTabHydration, resetTabHydration, isBinaryArtifact, artifactRenameInfo, SwarmSectionFallback, SwarmSectionBoundary, SwarmSection, lookupSwarmCopy, hasChatOverlayArea, resolveEffectivePlacement, SwarmCompanionPill, SwarmComposerSurface, SwarmSidecarSurface, SwarmChatOverlaySurface, SwarmStatusBarControl, createPlacementController, SWARM_QUICK_SETTING_KEYS, SWARM_QUICK_SETTING_FALLBACK, DELEGATION_CONFIG_COMMAND, normalizeDelegationRoutes, normalizeSwarmSettingField, resolveSwarmSettingsFields, coerceSwarmSettingValue, SWARM_CONTROL_LIMIT_FALLBACK, currentSwarmSettingsRevision, subscribeSwarmSettingsChanged, applySwarmSettingsChanged, SwarmSettingsPage }
 export default __HSW_DEFAULT_EXPORT__

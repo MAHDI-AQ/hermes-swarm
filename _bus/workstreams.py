@@ -816,22 +816,28 @@ def workstream_land(
         if not proj or not os.path.isdir(proj) or _git_rev(proj, "HEAD") == "":
             return {"ok": False, "error": "project root is not a git repository", "error_code": "not_a_repo"}
     slug = rec["slug"]
-    id_args = [
-        "-c", "user.name=hermes-swarm",
-        "-c", "user.email=hermes-swarm@localhost",
-        "-c", "commit.gpgsign=false",
-    ]
+    id_args: list[str] = []
+    if not (_git(["config", "user.name"], proj, timeout=5).stdout or "").strip():
+        id_args.extend(["-c", "user.name=hermes-swarm"])
+    if not (_git(["config", "user.email"], proj, timeout=5).stdout or "").strip():
+        id_args.extend(["-c", "user.email=hermes-swarm@localhost"])
     with _ws_repo_lock(proj):
         head_before = _git_rev(proj, "HEAD")
-        # Check for uncommitted tracked dirty edits on project_root that could be clobbered or left half-merged.
-        st_chk = _git(["status", "--porcelain", "--untracked-files=no"], proj, timeout=15)
+        # Check for uncommitted dirty edits (tracked + untracked) using -z and quotepath=false.
+        st_chk = _git(["-c", "core.quotepath=false", "status", "--porcelain", "-z"], proj, timeout=15)
         dirty_paths: set[str] = set()
         if int(st_chk.returncode or 0) == 0:
-            for ln in (st_chk.stdout or "").splitlines():
-                if len(ln) >= 4:
-                    raw_p = ln[3:].strip()
-                    if " -> " in raw_p:
-                        raw_p = raw_p.split(" -> ", 1)[1].strip()
+            entries = (st_chk.stdout or "").split("\0")
+            i = 0
+            while i < len(entries):
+                rec_ln = entries[i]
+                i += 1
+                if len(rec_ln) >= 4:
+                    xy = rec_ln[:2]
+                    raw_p = rec_ln[3:]
+                    if ("R" in xy or "C" in xy) and i < len(entries):
+                        raw_p = entries[i]
+                        i += 1
                     dirty_paths.add(os.path.normcase(raw_p.replace("\\", "/")))
         candidates: list[str] = []
         requested = str(branch or "").strip()
@@ -904,11 +910,11 @@ def workstream_land(
             if _git_ancestor(proj, cand, "HEAD"):
                 landed.append({"branch": cand, "commit": _git_rev(proj, cand), "already_landed": True})
                 continue
-            diff_chk = _git(["diff", "--name-only", f"HEAD...{cand}"], proj, timeout=15)
+            diff_chk = _git(["-c", "core.quotepath=false", "diff", "--name-only", "-z", f"HEAD...{cand}"], proj, timeout=15)
             cand_files = [
-                ln.strip().replace("\\", "/")
-                for ln in (diff_chk.stdout or "").splitlines()
-                if ln.strip()
+                ln.replace("\\", "/")
+                for ln in (diff_chk.stdout or "").split("\0")
+                if ln
             ]
             if dirty_paths:
                 cand_norm = {os.path.normcase(p) for p in cand_files}

@@ -646,4 +646,4 @@ def test_stop_command_still_ends_the_swarm(env):
         state = conn.execute("SELECT state FROM scopes WHERE scope_id=?", (scope_id,)).fetchone()[0]
     finally:
         conn.close()
-    assert state == "closed"
+    assert state == "cancelled"

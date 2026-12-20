@@ -329,9 +329,39 @@ def _get_rlock(key: str) -> threading.RLock:
         return lock
 
 
+_LOCK_PRUNE_LAST_TS = 0.0
+_LOCK_PRUNE_INTERVAL_S = 3600.0
+_LOCK_STALE_AGE_S = 86400.0
+
+
+def _brain_lock_dir() -> Path:
+    """Resolve brain lock dir under ``external_state_root()/tmp/brain-locks`` (never ``<REPO_ROOT>``)."""
+    try:
+        lock_dir = external_state_root() / "tmp" / "brain-locks"
+    except Exception:
+        lock_dir = Path(tempfile.gettempdir()) / "hermes-swarm-brain-locks"
+    return lock_dir
+
+
+def _prune_stale_locks(lock_dir: Path) -> None:
+    global _LOCK_PRUNE_LAST_TS
+    now = time.time()
+    if now - _LOCK_PRUNE_LAST_TS < _LOCK_PRUNE_INTERVAL_S:
+        return
+    _LOCK_PRUNE_LAST_TS = now
+    with contextlib.suppress(OSError):
+        cutoff = now - _LOCK_STALE_AGE_S
+        for entry in lock_dir.iterdir():
+            if entry.suffix == ".lock" and entry.is_file():
+                with contextlib.suppress(OSError):
+                    if entry.stat().st_mtime < cutoff:
+                        entry.unlink()
+
+
 def _lock_file_for(path: Path) -> Path:
-    """Lock files live in the OS temp dir, never inside the user's git tree."""
-    lock_dir = Path(tempfile.gettempdir()) / "hermes-swarm-brain-locks"
+    """Lock files live under external ``plugin-data/.../state/tmp/brain-locks``, never inside git trees."""
+    lock_dir = _brain_lock_dir()
+    _prune_stale_locks(lock_dir)
     key = hashlib.sha256(os.path.normcase(realpath_str(path)).encode("utf-8", "replace")).hexdigest()[:24]
     return lock_dir / f"{key}.lock"
 

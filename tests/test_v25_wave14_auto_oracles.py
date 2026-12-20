@@ -188,7 +188,7 @@ def test_preflight_reports_exact_commands_and_hard_cap(tmp_path, monkeypatch):
 
     manifest = preflight.run_preflight(str(repo))
     assert manifest["schema"] == preflight.SCHEMA
-    assert manifest["cap_ms"] == 200
+    assert manifest["cap_ms"] == 2000
     assert manifest["elapsed_ms"] >= 0 and manifest["capped"] is False
     assert f"{sys.executable} -m pytest -q" in manifest["commands"] or "python -m pytest -q" in manifest["commands"]
     assert manifest["has_test_suite"] is True
@@ -240,7 +240,7 @@ def test_scope_manifest_is_cached_persisted_and_renderable(env, monkeypatch):
     assert calls["n"] == 1
     assert doc["custom"] == {"kept": True}, "preflight must merge into the existing manifest doc"
     entry = doc["toolchain"]
-    assert entry["cap_ms"] == 200
+    assert entry["cap_ms"] == 2000
     stored = json.loads(conn.execute("SELECT oracle_manifest_json FROM scopes WHERE scope_id=?", (sid,)).fetchone()[0])
     assert stored["toolchain"]["project_root"].endswith("workspace")
 
