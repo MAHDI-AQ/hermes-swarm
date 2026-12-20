@@ -114,12 +114,10 @@ def test_fresh_install_writes_manifests_enables_gateway_injection_and_verifies_z
     desktop_dst = home / "desktop-plugins" / "hermes-swarm"
     skills_root = home / "skills"
 
-    # Verify .install-manifest.json exists and has valid schema + SHA-256 hashes for plugin, desktop, and skills
+    # Verify .install-manifest.json exists and has valid schema + SHA-256 hashes for plugin (incl. bundled skills) and desktop
     expected_targets = [
         plugin_dst,
         desktop_dst,
-        skills_root / "swarm",
-        skills_root / "swarm-cooperation",
     ]
     for target in expected_targets:
         mpath = target / ".install-manifest.json"
@@ -135,6 +133,14 @@ def test_fresh_install_writes_manifests_enables_gateway_injection_and_verifies_z
             assert fpath.is_file(), f"manifest file missing on disk: {fpath}"
             assert len(expected_hash) == 64
             assert _sha256(fpath) == expected_hash
+
+    # Bundled skills live inside plugins/hermes-swarm/skills/ (registered via ctx.register_skill as
+    # hermes-swarm:swarm / hermes-swarm:swarm-cooperation) and must NOT be duplicated into
+    # $HERMES_HOME/skills/, where bare `swarm` shadows the `/swarm` plugin slash command.
+    assert (plugin_dst / "skills" / "swarm" / "SKILL.md").is_file()
+    assert (plugin_dst / "skills" / "swarm-cooperation" / "SKILL.md").is_file()
+    assert not (skills_root / "swarm").exists()
+    assert not (skills_root / "swarm-cooperation").exists()
 
     # Excluded dev/test/build files must NOT be copied into installed dirs
     assert not (plugin_dst / "tests").exists()
@@ -228,8 +234,8 @@ def test_verify_enforces_gateway_injection_version_lockstep_and_namespaces(tmp_p
     proc_ns_ok = _run_script(INSTALL_SCRIPT, "--verify", "--hermes-home", str(home))
     assert proc_ns_ok.returncode == 0, f"expected disjoint namespace pass:\n{proc_ns_ok.stdout}\n{proc_ns_ok.stderr}"
 
-    # (c) Skill version drift fails --verify (derive the canonical version, never hardcode it)
-    skill_md = home / "skills" / "swarm" / "SKILL.md"
+    # (c) Skill version drift inside bundled plugin skills fails --verify (derive canonical version, never hardcode it)
+    skill_md = home / "plugins" / "hermes-swarm" / "skills" / "swarm" / "SKILL.md"
     orig_skill = skill_md.read_text(encoding="utf-8")
     declared = re.search(r'^version:\s*"([^"]+)"', orig_skill, re.MULTILINE)
     assert declared is not None, "installed skill declares no version"
@@ -240,6 +246,28 @@ def test_verify_enforces_gateway_injection_version_lockstep_and_namespaces(tmp_p
     proc_ver = _run_script(INSTALL_SCRIPT, "--verify", "--hermes-home", str(home))
     assert proc_ver.returncode == 1
     assert "version mismatch" in proc_ver.stdout
+    skill_md.write_text(orig_skill, encoding="utf-8")
+
+    # (d) Legacy duplicate skill copy under $HERMES_HOME/skills/swarm fails --verify and is reaped on reinstall,
+    # while unrelated user skills in $HERMES_HOME/skills/ are left untouched.
+    legacy_dup = home / "skills" / "swarm"
+    legacy_dup.mkdir(parents=True, exist_ok=True)
+    (legacy_dup / "SKILL.md").write_text("---\nname: swarm\n---\nuses hive_scope\n", encoding="utf-8")
+    custom_skill = home / "skills" / "my-custom-skill"
+    custom_skill.mkdir(parents=True, exist_ok=True)
+    (custom_skill / "SKILL.md").write_text("---\nname: my-custom-skill\n---\nuser skill\n", encoding="utf-8")
+    proc_dup = _run_script(INSTALL_SCRIPT, "--verify", "--hermes-home", str(home))
+    assert proc_dup.returncode == 1
+    assert "duplicate legacy skill" in proc_dup.stdout.lower()
+
+    proc_fix = _run_script(INSTALL_SCRIPT, "--verify", "--hermes-home", str(home))
+    # --verify alone does not delete the legacy duplicate; a normal install reaps it.
+    assert proc_fix.returncode == 1
+    proc_reinstall = _run_script(INSTALL_SCRIPT, "--hermes-home", str(home))
+    assert proc_reinstall.returncode == 0, proc_reinstall.stdout + proc_reinstall.stderr
+    assert not legacy_dup.exists()
+    assert (custom_skill / "SKILL.md").is_file()
+    assert _run_script(INSTALL_SCRIPT, "--verify", "--hermes-home", str(home)).returncode == 0
 
 
 # ---------------------------------------------------------------------------
@@ -456,7 +484,7 @@ def test_uninstall_removes_readonly_files_preserves_comments_and_reports_locks(t
     ro_files = [
         home / "plugins" / "hermes-swarm" / "dashboard" / "plugin_api.py",
         home / "desktop-plugins" / "hermes-swarm" / "plugin.js",
-        home / "skills" / "swarm" / "SKILL.md",
+        home / "plugins" / "hermes-swarm" / "skills" / "swarm" / "SKILL.md",
     ]
     for rf in ro_files:
         assert rf.is_file()

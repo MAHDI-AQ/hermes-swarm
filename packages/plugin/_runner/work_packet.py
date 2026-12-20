@@ -2528,7 +2528,7 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
             "Coordinator scaling & lifecycle rules:\n"
             "- Follow the QA taxonomy below (it is the single gate ladder); pre-wire edges_json for QA->Fix cycles, and advance epochs via campaign_next_epoch.\n"
             "- On Wave 1, record host runtime paths (Python/Node/Playwright) via hive_memory(action='set', key='env_runtime', ...) so QA never wastes turns creating venvs.\n"
-            "- For complex topologies, non-SWE domains, or 10+ agent @lead pods, load on demand via skill_view('swarm', file_path='references/topologies.md' | 'references/domain-playbooks.md' | 'references/qa-and-verification.md').\n"
+            "- For complex topologies, non-SWE domains, or 10+ agent @lead pods, load on demand via skill_view('hermes-swarm:swarm', file_path='references/topologies.md' | 'references/domain-playbooks.md' | 'references/qa-and-verification.md').\n"
             "- If >= 6 lanes, >= 2 distinct domains, or reopened feedback arises, consider Coordinator Helpers "
             "(@planner / @lead via parent_scope_id / @secretary) rather than serializing all rounds alone.\n"
             "- Reuse warm teammates on follow-up rounds with hive_spawn(name='existing', role=..., brief=...) "

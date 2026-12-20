@@ -373,13 +373,13 @@ _add(
         "skill:swarm", "skill", "organize_customize",
         "Swarm skill", "Primary and teammate operating contract for Vision-Only Primary and @coordinator teams.",
         ("skill", "swarm", "primary", "coordinator", "operating"),
-        "skill_view('swarm')",
+        "skill_view('hermes-swarm:swarm')",
     ),
     _feature(
         "skill:swarm-cooperation", "skill", "organize_customize",
         "Swarm cooperation skill", "Coordination playbook for @coordinator, helper roles, disjoint claims and verified QA.",
         ("skill", "cooperation", "coordinator", "helper", "claims", "qa"),
-        "skill_view('swarm-cooperation')",
+        "skill_view('hermes-swarm:swarm-cooperation')",
     ),
 )
 

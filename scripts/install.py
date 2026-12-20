@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Install, verify, or remove the Hermes Swarm plugin halves.
 
-    python scripts/install.py            # copy plugin, desktop, and all skills into $HERMES_HOME & enable
+    python scripts/install.py            # copy plugin (with bundled skills) and desktop into $HERMES_HOME & enable
     python scripts/install.py --dry-run  # show the plan, touch nothing
     python scripts/install.py --verify   # verify SHA-256 parity, manifests, config, versions, namespaces, imports
     python scripts/install.py --uninstall
@@ -1131,8 +1131,62 @@ def _installed_targets(home: Path) -> list[Path]:
     return [
         home / "plugins" / ID,
         home / "desktop-plugins" / ID,
-        *(home / "skills" / d.name for d in discover_skill_dirs()),
     ]
+
+
+def _is_legacy_bundled_skill_copy(skill_dir: Path, expected_name: str) -> bool:
+    """True when ``$HERMES_HOME/skills/<expected_name>`` is a legacy copy written by this plugin.
+
+    Bundled skills live inside ``plugins/hermes-swarm/skills/`` and are registered natively via
+    ``ctx.register_skill(...)`` as ``hermes-swarm:<name>``. A bare copy in ``$HERMES_HOME/skills/swarm``
+    creates a filesystem skill ``/swarm`` that collides with the ``/swarm`` plugin slash command and
+    reclassifies it under SKILLS instead of COMMANDS in Hermes Desktop. Only remove directories we
+    clearly own (our ``.install-manifest.json`` or a ``SKILL.md`` naming ``<expected_name>`` with
+    ``hive_`` references) so an unrelated user skill is never touched.
+    """
+    if not skill_dir.is_dir():
+        return False
+    if (skill_dir / MANIFEST_FILENAME).is_file():
+        return True
+    md = skill_dir / "SKILL.md"
+    if not md.is_file():
+        return False
+    try:
+        head = md.read_text(encoding="utf-8", errors="replace")[:4000]
+    except OSError:
+        return False
+    return bool(re.search(rf"^name:\s*{re.escape(expected_name)}\s*$", head, re.MULTILINE) and "hive_" in head)
+
+
+def reap_legacy_skill_copies(home: Path, *, dry: bool = False) -> tuple[list[Path], list[str]]:
+    """Remove legacy duplicate copies of bundled skills from ``$HERMES_HOME/skills/``."""
+    removed: list[Path] = []
+    locked: list[str] = []
+    for sdir in discover_skill_dirs():
+        legacy = home / "skills" / sdir.name
+        if not _is_legacy_bundled_skill_copy(legacy, sdir.name):
+            continue
+        rel = f"skills/{sdir.name}"
+        if dry:
+            print(
+                f"files: would remove legacy duplicate {rel} "
+                f"(served natively as {ID}:{sdir.name} from plugins/{ID}/skills/{sdir.name})"
+            )
+            continue
+        residue = _quarantine_and_remove(home, legacy)
+        if residue:
+            locked.extend(f"legacy-skill:{sdir.name}:{r}" for r in residue)
+            print(
+                f"warn: [LEGACY_SKILL_LOCKED] could not remove duplicate {rel}: {', '.join(residue)}",
+                file=sys.stderr,
+            )
+        else:
+            removed.append(legacy)
+            print(
+                f"files: removed legacy duplicate {rel} "
+                f"(served natively as {ID}:{sdir.name} from plugins/{ID}/skills/{sdir.name})"
+            )
+    return removed, locked
 
 
 def find_swap_leftovers(home: Path) -> list[SwapLeftover]:
@@ -1773,16 +1827,20 @@ def verify_install(home: Path) -> int:
         issues.append(f"missing desktop bundle: {repo_desktop_js}")
 
     for sdir in skills:
-        sfile = home / "skills" / sdir.name / "SKILL.md"
+        sfile = plugin_dst / "skills" / sdir.name / "SKILL.md"
         if not sfile.is_file():
-            issues.append(f"missing skill: {sfile}")
+            issues.append(f"missing bundled skill: {sfile}")
+        legacy = home / "skills" / sdir.name
+        if _is_legacy_bundled_skill_copy(legacy, sdir.name):
+            issues.append(
+                f"duplicate legacy skill copy at {legacy} shadows /{sdir.name} command; "
+                f"re-run scripts/install.py to remove it"
+            )
 
-    # SHA-256 manifest + repo parity verification across plugin, desktop, and all skills
+    # SHA-256 manifest + repo parity verification across plugin (incl. bundled skills) and desktop
     total_verified = 0
     total_verified += _verify_target_tree(plugin_dst, PLUGIN_SRC, "plugin", issues)
     total_verified += _verify_target_tree(desktop_dst, DESKTOP_SRC, "desktop", issues)
-    for sdir in skills:
-        total_verified += _verify_target_tree(home / "skills" / sdir.name, sdir, f"skill:{sdir.name}", issues)
 
     # Version lockstep: plugin.yaml <-> .hermes-package.json <-> skills/*/SKILL.md
     py_yaml_ver = ""
@@ -1813,7 +1871,7 @@ def verify_install(home: Path) -> int:
         elif py_yaml_ver and js_ver != py_yaml_ver:
             issues.append(f"version mismatch: plugin.yaml={py_yaml_ver} vs desktop/plugin.js={js_ver}")
     for sdir in skills:
-        sfile = home / "skills" / sdir.name / "SKILL.md"
+        sfile = plugin_dst / "skills" / sdir.name / "SKILL.md"
         if sfile.is_file():
             sver = _extract_frontmatter_version(sfile)
             if not sver:
@@ -1976,15 +2034,20 @@ def _run(args: argparse.Namespace, home: Path) -> int:
     # INS-08: reap a crashed run's duplicate trees BEFORE staging, so staging can
     # never sit next to a second hermes-swarm manifest discovery could win with.
     _, stale_locked = reap_swap_leftovers(home, dry=args.dry_run)
+    # Bundled skills live inside plugins/hermes-swarm/skills/ and are registered by the plugin
+    # via ctx.register_skill(...) as namespaced read-only skills (hermes-swarm:swarm,
+    # hermes-swarm:swarm-cooperation). Never copy bare skill dirs into $HERMES_HOME/skills/,
+    # where a bare `swarm` filesystem skill collides with the `/swarm` plugin slash command.
     all_locked: list[str] = []
     for label, src, dst in [
         ("plugin", PLUGIN_SRC, plugin_dst),
         ("desktop", DESKTOP_SRC, desktop_dst),
-        *((f"skill:{sdir.name}", sdir, home / "skills" / sdir.name) for sdir in skill_dirs),
     ]:
         locked = copy_tree(src, dst, args.dry_run, version=canonical_ver)
         for rel in locked:
             all_locked.append(f"{label}:{rel}")
+    _, legacy_skill_locked = reap_legacy_skill_copies(home, dry=args.dry_run)
+    all_locked.extend(legacy_skill_locked)
 
     patch_config(home, enable=True, dry=args.dry_run)
 

@@ -229,7 +229,7 @@ def test_fresh_install_is_complete_verifiable_and_free_of_dev_files(tmp_path):
     plugin_dst = home / "plugins" / ID
     desktop_dst = home / "desktop-plugins" / ID
 
-    for target in (plugin_dst, desktop_dst, home / "skills" / "swarm", home / "skills" / "swarm-cooperation"):
+    for target in (plugin_dst, desktop_dst):
         assert target.is_dir(), f"missing install target {target}"
         data = _manifest(target)
         assert data["schema_version"] == 1
@@ -241,6 +241,10 @@ def test_fresh_install_is_complete_verifiable_and_free_of_dev_files(tmp_path):
             fpath = target / Path(*rel.split("/"))
             assert fpath.is_file(), f"manifest lists a missing file: {fpath}"
             assert _sha256(fpath) == expected, f"manifest hash drift on {fpath}"
+    assert (plugin_dst / "skills" / "swarm" / "SKILL.md").is_file()
+    assert (plugin_dst / "skills" / "swarm-cooperation" / "SKILL.md").is_file()
+    assert not (home / "skills" / "swarm").exists()
+    assert not (home / "skills" / "swarm-cooperation").exists()
 
     _wait_for_quiet_repo()
     _assert_repo_parity(plugin_dst, PLUGIN_SRC, "plugin")
@@ -287,7 +291,7 @@ def test_reinstall_is_idempotent_across_trees_and_config(tmp_path):
 
     plugin_dst = home / "plugins" / ID
     desktop_dst = home / "desktop-plugins" / ID
-    targets = (plugin_dst, desktop_dst, home / "skills" / "swarm", home / "skills" / "swarm-cooperation")
+    targets = (plugin_dst, desktop_dst)
 
     before = {str(t.relative_to(home)): _tree_hashes(t) for t in targets}
     manifests_before = {str(t.relative_to(home)): _manifest(t)["files"] for t in targets}
@@ -381,9 +385,11 @@ def test_uninstall_removes_every_half_and_only_disables_our_plugin(tmp_path):
     (home / "config.yaml").write_text(user_cfg, encoding="utf-8")
 
     assert _install_verify(home).returncode == 0
-    installed = [home / "plugins" / ID, home / "desktop-plugins" / ID, home / "skills" / "swarm", home / "skills" / "swarm-cooperation"]
+    installed = [home / "plugins" / ID, home / "desktop-plugins" / ID]
     for path in installed:
         assert path.is_dir()
+    assert not (home / "skills" / "swarm").exists()
+    assert not (home / "skills" / "swarm-cooperation").exists()
 
     # A read-only file must not block removal.
     for ro in (home / "plugins" / ID / "dashboard" / "plugin_api.py", home / "desktop-plugins" / ID / "plugin.js"):
@@ -600,7 +606,7 @@ def test_real_windows_locked_file_uninstall_exits_3_then_completes(tmp_path):
         assert _sha256(locked) == locked_sha
         assert _tree_hashes(home / "plugins") == tree_before, "a refused uninstall removed files"
         assert desktop_dst.exists()
-        assert (home / "skills" / "swarm").exists()
+        assert (plugin_dst / "skills" / "swarm" / "SKILL.md").is_file()
         cfg = yaml.safe_load((home / "config.yaml").read_text(encoding="utf-8"))
         assert ID in (cfg["plugins"].get("enabled") or []), "uninstall disabled a still-present install"
         assert not (home / ".hermes-swarm-quarantine").exists()
