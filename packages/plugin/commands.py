@@ -377,29 +377,29 @@ def _strip_workflow_flag(raw: str) -> tuple[str, str]:
 
 
 def _primary_dispatch_content(goal: str, facts_text: str, *, topology: str = "", run_mode: str = "") -> str:
-    """The Primary turn delivered by ``/swarm <goal>``: goal + factual workspace snapshot."""
+    """The Primary turn delivered by ``/swarm <goal>``: lean Turn-1 launch dispatch."""
     prefs: list[str] = []
     if topology:
         prefs.append(f"pinned topology preference from --mode: {topology}")
     if run_mode in ("room", "pyramid"):
         prefs.append(f"pinned interaction preference: {run_mode}")
     pref_line = ("Pinned run preferences: " + "; ".join(prefs) + "\n") if prefs else ""
+    clean_facts = str(facts_text or "").strip()
+    if len(clean_facts) > 1200:
+        clean_facts = clean_facts[:1200].rstrip() + "\n... (facts trimmed)"
+    facts_block = f"\n{clean_facts}\n" if (clean_facts and prefs) else ""
     return (
-        "[System note: /swarm armed — Primary cognitive dispatch]\n"
-        f"Goal:\n{goal}\n\n"
-        f"{facts_text}\n\n"
+        "[System note: /swarm armed — Primary dispatch]\n"
+        f"Goal:\n{goal}\n"
+        f"{facts_block}\n"
         f"{pref_line}"
-        "You are Primary. Decide topology and whether @coordinator is needed from the goal + "
-        "workspace facts using the swarm skill rubric, then initiate on Turn 1 with ONE call:\n"
-        "hive_scope(action='launch', goal=<goal>, needs_coordinator=<bool>, topology=<canonical>, "
-        "pin_sources=[<exact spec/schema/contract files>], steps=[{role, persona, objective, paths, "
-        "spec_sections, depends_on_indices, evidence_cmd}])\n"
-        "Use needs_coordinator=False with explicit steps for a cohesive single-service build, focused "
-        "feature/bugfix, Builder->Verifier pair, map-reduce shards, council, or iterative refinement. "
-        "Use needs_coordinator=True for multi-workstream or open-ended discovery. "
-        "Honor pinned prefs from .swarm/project.yaml and CLI flags above. "
-        "Never paraphrase pinned source files — list them in pin_sources so Python mounts them verbatim "
-        "in Stratum 1. Do not ask the human to re-run /swarm."
+        "You are Primary. Launch immediately on Turn 1 with ONE call:\n"
+        "hive_scope(action='launch', goal=<verbatim goal>, wait=True)\n"
+        "Omit `steps`, `topology`, and `needs_coordinator` on standard tasks — Python sizes "
+        "the workspace deterministically and runs [maker -> verifier] with the verbatim goal "
+        "and a precomputed verify bundle. Only pass `needs_coordinator=True` or custom `steps` "
+        "when the user explicitly asked for a multi-workstream/coordinator run (e.g. `--coordinator`) "
+        "or pinned prefs require it. Do not read repo files before launching; do not ask the human to re-run /swarm."
     )
 
 

@@ -1340,7 +1340,20 @@ def gate_eval(conn: sqlite3.Connection, scope_id: str, step_id: int, *, require_
     ).fetchall()
     need_raw, evidence_ok, ev_reason = (step.get("evidence_cmd") or "").strip(), True, ""
     step_prof = _b._policies.resolve_role_profile(str(step.get("role_profile") or ""))
+    is_ro_judge = bool(getattr(step_prof, "can_judge", False)) and (not step_prof.allow_write_by_default)
     is_ro_no_cmd = (not step_prof.allow_write_by_default) and (not need_raw)
+    # A read-only judge (verifier/critic/breaker) proves completion by recording an independent
+    # verdict artifact against the precomputed bundle/probes; never require it to replay the
+    # builder's exact evidence_cmd word-for-word at close time.
+    judge_has_verdict = False
+    if is_ro_judge:
+        j_sess = str(step.get("child_session") or "").strip()
+        if j_sess:
+            v_hit = conn.execute(
+                "SELECT 1 FROM artifacts WHERE scope_id=? AND type='verdict' AND producer_session=? LIMIT 1",
+                (scope_id, j_sess),
+            ).fetchone()
+            judge_has_verdict = v_hit is not None
     # VER-03 anti-gaming: an undeclared acceptance command on a writer step cannot be proven by a
     # probe. Whenever the step actually recorded evidence, at least one row must be a recognized
     # test/build/typecheck/lint runner (or a passing auto-oracle artifact from ``_oracles/glue.py``);
@@ -1350,8 +1363,8 @@ def gate_eval(conn: sqlite3.Connection, scope_id: str, step_id: int, *, require_
     runner_required = bool(not need_raw and _is_writer_profile(step_prof) and ev_rows)
     # Opt-in fail-closed rule (close gate): a step that produced a delta wrote files, so it always needs
     # exit=0 evidence even when it declares no acceptance command and no evidence rows were recorded yet.
-    delta_needs_evidence = bool(delta_present and require_delta_evidence and not is_ro_no_cmd)
-    if need_raw or runner_required or delta_needs_evidence or (ev_rows and not is_ro_no_cmd):
+    delta_needs_evidence = bool(delta_present and require_delta_evidence and not is_ro_no_cmd and not judge_has_verdict)
+    if (not judge_has_verdict) and (need_raw or runner_required or delta_needs_evidence or (ev_rows and not is_ro_no_cmd)):
         evidence_ok = False
         latest_by_cmd: dict[tuple[str, str], sqlite3.Row] = {}
         for r in ev_rows:

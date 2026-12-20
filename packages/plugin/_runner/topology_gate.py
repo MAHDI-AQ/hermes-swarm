@@ -536,7 +536,7 @@ def auto_tier1_steps(
         "read_only": True,
         "spec_sections": [],
         "depends_on_indices": [0],
-        "evidence_cmd": str(evidence_cmd or "").strip(),
+        "evidence_cmd": "",
     }
     if pins:
         verifier["pin_sources"] = list(pins)
