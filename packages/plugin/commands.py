@@ -387,11 +387,16 @@ def _primary_dispatch_content(goal: str, facts_text: str, *, topology: str = "",
     clean_facts = str(facts_text or "").strip()
     if len(clean_facts) > 1200:
         clean_facts = clean_facts[:1200].rstrip() + "\n... (facts trimmed)"
-    facts_block = f"\n{clean_facts}\n" if (clean_facts and prefs) else ""
+    if clean_facts and prefs:
+        facts_block = f"\n\n{clean_facts}\n\n"
+    else:
+        # Preserve the <workspace_facts> delimiter so transcript/prompt extractors
+        # cleanly isolate the verbatim Goal above the dispatch footer with zero bloat.
+        facts_block = "\n\n<workspace_facts>\nauto-sized in Python at launch\n</workspace_facts>\n\n"
     return (
-        "[System note: /swarm armed — Primary dispatch]\n"
-        f"Goal:\n{goal}\n"
-        f"{facts_block}\n"
+        "[System note: /swarm armed — Primary cognitive dispatch]\n"
+        f"Goal:\n{goal}"
+        f"{facts_block}"
         f"{pref_line}"
         "You are Primary. Launch immediately on Turn 1 with ONE call:\n"
         "hive_scope(action='launch', goal=<verbatim goal>, wait=True)\n"
@@ -399,7 +404,9 @@ def _primary_dispatch_content(goal: str, facts_text: str, *, topology: str = "",
         "the workspace deterministically and runs [maker -> verifier] with the verbatim goal "
         "and a precomputed verify bundle. Only pass `needs_coordinator=True` or custom `steps` "
         "when the user explicitly asked for a multi-workstream/coordinator run (e.g. `--coordinator`) "
-        "or pinned prefs require it. Do not read repo files before launching; do not ask the human to re-run /swarm."
+        "or pinned prefs require it. Do not read repo files before launching; once `launch` returns "
+        "`status='closed'`, present the concise verified summary immediately without re-reading files "
+        "or re-running tests. Do not ask the human to re-run /swarm."
     )
 
 
