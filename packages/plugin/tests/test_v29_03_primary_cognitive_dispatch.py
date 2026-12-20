@@ -425,10 +425,10 @@ def test_primary_launch_needs_coordinator_false_runs_direct_baton_and_verbatim_p
     assert env.conn.execute("SELECT COUNT(*) FROM steps WHERE scope_id=? AND LOWER(role_profile)='coordinator'", (sid,)).fetchone()[0] == 0
     assert len(integrate_calls) == 1 and integrate_calls[0] == sid
     assert any("scope_closed" in msg for _, msg in env.ctx.injected)
-    # Primary packet teaches the rubric.
+    # Primary packet teaches the slim v31 contract: one launch call, steps omitted, resume on wait.
     guide = primary_packet.guidance({"goal": "x"})
-    assert "needs_coordinator=False" in guide and "needs_coordinator=True" in guide
-    assert "pin_sources" in guide and "Obligation Verifier" in guide
+    assert "[maker -> verifier]" in guide and "Omit steps" in guide
+    assert "pin_sources" in guide and "continue_wait" in guide
 
 
 def test_primary_launch_needs_coordinator_true_spawns_coordinator(env):
@@ -440,6 +440,7 @@ def test_primary_launch_needs_coordinator_true_spawns_coordinator(env):
             "wait": False,
             "project_root": str(env.project),
             "needs_coordinator": True,
+            "coordinator_opt_in": True,
             "topology": "parallel",
             "profile": "P5",
         },

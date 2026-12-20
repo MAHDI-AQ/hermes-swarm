@@ -629,8 +629,12 @@ def test_hive_scope_schema_exposes_history_actions():
     schema = load("schemas")
     actions = schema.HIVE_SCOPE["parameters"]["properties"]["action"]["enum"]
     assert "history" in actions and "inspect_archive" in actions
+    # v31 Cut 2: only the 27-action enum stays LLM-facing; history/inspect kwargs (repo, query,
+    # mine_only, pinned, target_swarm_id, repo_mode) are still parsed by the handler (Loose-In).
     props = schema.HIVE_SCOPE["parameters"]["properties"]
-    assert {"repo", "query", "mine_only", "pinned", "target_swarm_id", "repo_mode"} <= set(props)
-    assert set(props["repo_mode"]["enum"]) == {"attach", "queue", "isolated_branch"}
+    assert not ({"repo", "query", "mine_only", "pinned", "target_swarm_id", "repo_mode"} & set(props))
+    scope_src = (Path(__file__).resolve().parent.parent / "_tools" / "scope.py").read_text(encoding="utf-8")
+    for kw in ("repo", "query", "mine_only", "pinned", "target_swarm_id", "repo_mode"):
+        assert f'"{kw}"' in scope_src, kw
     assert store_schema.LINEAGE_SCHEMA_VERSION == 2
     assert bus.LINEAGE_SCHEMA_VERSION == 2

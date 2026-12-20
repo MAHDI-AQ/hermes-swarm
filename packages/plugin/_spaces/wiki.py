@@ -380,28 +380,79 @@ def normalize_swarm_dir(path: str | os.PathLike[str]) -> Path:
     return p
 
 
+def _layout_resolve_swarm_dir(
+    project_root: str | os.PathLike[str],
+    *,
+    scope_id: Any = None,
+    in_repo_state: bool | None = None,
+) -> Path | None:
+    """Delegate to ``_brain.layout.resolve_swarm_dir`` (package or flat mode)."""
+    try:
+        from .._brain import layout as _layout  # type: ignore
+    except Exception:
+        try:
+            from _brain import layout as _layout  # type: ignore
+        except Exception:
+            _layout = None  # type: ignore[assignment]
+    if _layout is not None and callable(getattr(_layout, "resolve_swarm_dir", None)):
+        try:
+            return Path(_layout.resolve_swarm_dir(project_root, scope_id=scope_id, in_repo_state=in_repo_state))
+        except Exception:
+            pass
+    return None
+
+
 def resolve_swarm_dir(
     *,
     project_root: str | os.PathLike[str] | None = None,
     swarm_dir: str | os.PathLike[str] | None = None,
     home: str | os.PathLike[str] | None = None,
     data_dir: str | os.PathLike[str] | None = None,
+    scope_id: Any = None,
+    in_repo_state: bool | None = None,
 ) -> Path:
-    """Resolve a workspace's ``.swarm`` directory from explicit inputs (cwd fallback)."""
+    """Resolve a workspace's swarm state directory without polluting clean repos.
+
+    Routes clean repos (no pre-existing ``<project_root>/.swarm``) to
+    ``_brain.layout.resolve_swarm_dir`` under ``$HERMES_HOME/plugins/hermes-swarm/state/...``.
+    Preserves Ghost Mode (``hidden_in_bus``) and explicit ``in_repo_state=True`` / existing ``.swarm``.
+    """
     if swarm_dir is not None and str(swarm_dir).strip():
         return normalize_swarm_dir(str(swarm_dir))
     if project_root is not None and str(project_root).strip():
         root = Path(str(project_root)).expanduser()
+        if in_repo_state is True:
+            return root / ".swarm"
         try:
             mode = _cascade.project_storage_mode(root, home=home)
         except Exception:
             mode = "project_dir"
-        try:
-            got = _cascade.resolve_swarm_dir(root, project_storage=mode, data_dir=data_dir, home=home)
-            return Path(got)
-        except Exception:
+        if mode == "hidden_in_bus":
+            try:
+                return Path(_cascade.project_dna_dir(root, data_dir=data_dir))
+            except Exception:
+                pass
+        routed = _layout_resolve_swarm_dir(root, scope_id=scope_id, in_repo_state=in_repo_state)
+        if routed is not None:
+            return routed
+        if (root / ".swarm").exists():
             return root / ".swarm"
-    return normalize_swarm_dir(Path.cwd() / ".swarm")
+        base = Path(home).expanduser() if home is not None else _cascade.hermes_home_dir()
+        if scope_id is not None and str(scope_id).strip():
+            return base / "plugins" / "hermes-swarm" / "state" / "scopes" / str(scope_id).strip()
+        h12 = hashlib.sha256(os.path.normcase(os.path.realpath(str(root))).encode("utf-8", "replace")).hexdigest()[:12]
+        return base / "plugins" / "hermes-swarm" / "state" / "projects" / h12
+    cwd = Path.cwd()
+    routed_cwd = _layout_resolve_swarm_dir(cwd, scope_id=scope_id, in_repo_state=in_repo_state)
+    if routed_cwd is not None:
+        return routed_cwd
+    if (cwd / ".swarm").exists():
+        return normalize_swarm_dir(cwd / ".swarm")
+    base = Path(home).expanduser() if home is not None else _cascade.hermes_home_dir()
+    if scope_id is not None and str(scope_id).strip():
+        return base / "plugins" / "hermes-swarm" / "state" / "scopes" / str(scope_id).strip()
+    h12 = hashlib.sha256(os.path.normcase(os.path.realpath(str(cwd))).encode("utf-8", "replace")).hexdigest()[:12]
+    return base / "plugins" / "hermes-swarm" / "state" / "projects" / h12
 
 
 def wiki_dir(swarm_dir: str | os.PathLike[str]) -> Path:

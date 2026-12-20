@@ -728,6 +728,11 @@ def _observe_focus_after_tool(
         if spin_mod is not None:
             with contextlib.suppress(Exception):
                 spin_mod.bind_scope(session_id, scope_id)
+        tier1_lean = False
+        with contextlib.suppress(Exception):
+            from .pre_llm import _scope_is_tier1_lean
+
+            tier1_lean = bool(_scope_is_tier1_lean(scope))
         for em in entry_meta:
             em_name = str(em.get("name") or "")
             em_args = em.get("args")
@@ -749,7 +754,7 @@ def _observe_focus_after_tool(
                         )
                         if isinstance(obs, Mapping) and obs.get("intervene") and obs.get("prompt"):
                             _rs._role_hint_put(session_id, str(obs["prompt"]))
-                elif role_kind == "coordinator":
+                elif role_kind == "coordinator" and not tier1_lean:
                     with contextlib.suppress(Exception):
                         reminder = spin_mod.observe_orchestrator(
                             session_id,

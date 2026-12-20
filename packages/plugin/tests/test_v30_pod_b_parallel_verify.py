@@ -108,7 +108,7 @@ def test_plan_parallel_verify_enables_for_concrete_spec_and_two_slices(env):
         conn,
         sid,
         project_root=str(proj),
-        loop_spec={"pin_sources": ["SPEC.md"], "scope_scratch": str(tmp / "scope-scratch")},
+        loop_spec={"pin_sources": ["SPEC.md"], "scope_scratch": str(tmp / "scope-scratch"), "posture": "adversarial"},
     )
     st1 = _coder_step(conn, sid, "coder-1", str(proj))
     steps = bus.step_list(conn, sid)
@@ -144,7 +144,7 @@ def test_plan_parallel_verify_concrete_interface_variants(env):
         conn,
         sid,
         project_root=str(proj),
-        loop_spec={"design_contract": {"requires_verdict": True, "interfaces": ["cli"]}},
+        loop_spec={"design_contract": {"requires_verdict": True, "interfaces": ["cli"]}, "posture": "adversarial"},
     )
     _coder_step(conn, sid, "coder-1", str(proj))
     assert pv.plan_parallel_verify(conn, scope, bus.step_list(conn, sid)).enabled is True
@@ -166,7 +166,7 @@ def test_plan_parallel_verify_concrete_interface_variants(env):
         conn,
         sid3,
         project_root=str(proj),
-        loop_spec={"cli_contract": "--input PATH --max-records N; exit codes documented in spec"},
+        loop_spec={"cli_contract": "--input PATH --max-records N; exit codes documented in spec", "posture": "adversarial"},
     )
     _coder_step(conn, sid3, "coder-1", str(proj))
     plan3 = pv.plan_parallel_verify(conn, scope3, bus.step_list(conn, sid3))
@@ -194,7 +194,7 @@ def test_coder_and_spec_tester_run_concurrently_at_t0(env, monkeypatch):
         conn,
         sid,
         project_root=str(proj),
-        loop_spec={"pin_sources": ["SPEC.md"], "scope_scratch": str(scratch)},
+        loop_spec={"pin_sources": ["SPEC.md"], "scope_scratch": str(scratch), "posture": "adversarial"},
     )
     coder_sid = _coder_step(conn, sid, "coder-1", str(proj))
 

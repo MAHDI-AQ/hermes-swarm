@@ -1,7 +1,7 @@
 """Wave 28.5 — Manus-style recency-window goal recitation.
 
 The engine keeps a tiny per-session tool-call counter and, every
-``recitation_interval_calls`` completed tool calls (default ``5``, ``0 = off``) —
+``recitation_interval_calls`` completed tool calls (default ``5``, silent through 30 calls on an active Tier-1 scope, ``0 = off``) —
 or immediately after a compaction / a ``> 12 KB`` spilled terminal output — renders
 a crisp (``<= 160`` token) ``[COMPASS & FOCUS PULSE]`` from the live desk files:
 
@@ -33,6 +33,11 @@ except ImportError:  # pragma: no cover - flat fallback
     import ledger  # type: ignore
     import lease_desk  # type: ignore
 
+#: Tier-1 silence (v31 Cut 2): on an active Tier-1 (lean direct) scope a normal short execution stays
+#: pulse-free. The pulse window opens only once more than ``TIER1_SILENT_CALLS`` tool calls completed
+#: (long-run drift insurance) or right after a context compaction. Non-Tier-1 seats keep the classic
+#: cadence, and an operator who sets ``recitation_interval_calls`` explicitly opts every seat back in.
+TIER1_SILENT_CALLS = 30
 DEFAULT_RECITATION_INTERVAL_CALLS = 5
 DEFAULT_REPEAT_ERROR_THRESHOLD = 4
 DEFAULT_HANDOVER_MAX_ENTRIES = getattr(layout, "DEFAULT_HANDOVER_MAX_ENTRIES", 10)
@@ -166,11 +171,8 @@ def _clamp_int(value: Any, default: int) -> int:
     return max(0, parsed)
 
 
-def get_int_setting(name: str, default: int, *, env_names: tuple[str, ...] = ()) -> int:
-    """Resolve an int setting from env / plugin ctx / runtime config / config.yaml / overrides.
-
-    ``0`` is preserved as ``off`` / ``unlimited`` per the v28 contract.
-    """
+def _explicit_setting(name: str, env_names: tuple[str, ...] = ()) -> Any:
+    """Raw operator-provided value for *name* (env / override / ctx / config.yaml), else ``None``."""
     candidates: list[str] = list(env_names) + [
         f"HERMES_SWARM_{name.upper()}",
         name.upper(),
@@ -178,17 +180,26 @@ def get_int_setting(name: str, default: int, *, env_names: tuple[str, ...] = ())
     for env_name in candidates:
         raw = os.environ.get(env_name)
         if raw is not None and str(raw).strip() != "":
-            return _clamp_int(raw, default)
+            return raw
     with _CONFIG_LOCK:
         if name in _OVERRIDES and _OVERRIDES[name] is not None:
-            return _clamp_int(_OVERRIDES[name], default)
+            return _OVERRIDES[name]
     ctx = _ctx_overrides()
     if name in ctx and ctx[name] is not None:
-        return _clamp_int(ctx[name], default)
+        return ctx[name]
     yml = _yaml_overrides()
     if name in yml and yml[name] is not None:
-        return _clamp_int(yml[name], default)
-    return _clamp_int(default, default)
+        return yml[name]
+    return None
+
+
+def get_int_setting(name: str, default: int, *, env_names: tuple[str, ...] = ()) -> int:
+    """Resolve an int setting from env / plugin ctx / runtime config / config.yaml / overrides.
+
+    ``0`` is preserved as ``off`` / ``unlimited`` per the v28 contract.
+    """
+    raw = _explicit_setting(name, env_names)
+    return _clamp_int(raw if raw is not None else default, default)
 
 
 def set_setting(name: str, value: Any) -> None:
@@ -202,6 +213,11 @@ def set_setting(name: str, value: Any) -> None:
 
 def get_recitation_interval_calls() -> int:
     return get_int_setting("recitation_interval_calls", DEFAULT_RECITATION_INTERVAL_CALLS)
+
+
+def recitation_interval_is_explicit() -> bool:
+    """True when an operator configured ``recitation_interval_calls`` (opts out of Tier-1 silence)."""
+    return _explicit_setting("recitation_interval_calls") is not None
 
 
 def get_repeat_error_threshold() -> int:
@@ -318,15 +334,29 @@ def note_spill(session_id: str) -> None:
         st["spill"] = True
 
 
-def maybe_take_pulse(session_id: str) -> bool:
-    """Return True when a recitation pulse is due for this session and consume the trigger."""
+def maybe_take_pulse(session_id: str, *, tier1: bool = False) -> bool:
+    """Return True when a recitation pulse is due for this session and consume the trigger.
+
+    ``tier1=True`` marks an active Tier-1 (lean direct) scope, where a pulse is due only after a
+    context compaction or once more than ``TIER1_SILENT_CALLS`` tool calls completed since the last
+    pulse (a bare >12KB spill is not enough). An explicitly configured
+    ``recitation_interval_calls`` overrides the silence; every other seat keeps the classic cadence.
+    """
     sid = str(session_id or "").strip()
     if not sid:
         return False
     interval = get_recitation_interval_calls()
+    silent = bool(tier1) and not recitation_interval_is_explicit()
+    if silent:
+        interval = max(interval, TIER1_SILENT_CALLS + 1)
     with _STATE_LOCK:
         st = _state_for(sid)
         forced = bool(st.get("force"))
+        if forced and silent and not st.get("compaction"):
+            # Tier-1 silence: a bare spill (already digested by the output middleware) is not a pulse.
+            st["force"] = False
+            st["spill"] = False
+            forced = False
         if not forced:
             if interval <= 0:
                 return False
@@ -465,7 +495,7 @@ def classify_role_kind(
 
 # ── desk-file readers ────────────────────────────────────────────────────────
 def _primary_pulse(project_root: str) -> list[str]:
-    brain = Path(project_root) / layout.SWARM_DIRNAME / layout.BRAIN_DIRNAME if project_root else None
+    brain = layout.resolve_brain_dir(project_root) if project_root else None
     north = ""
     ledger_counts = ""
     if brain is not None:
@@ -693,6 +723,8 @@ __all__ = [
     "DEFAULT_REPEAT_ERROR_THRESHOLD",
     "DEFAULT_SPILL_THRESHOLD_CHARS",
     "MAX_PULSE_TOKENS",
+    "TIER1_SILENT_CALLS",
+    "recitation_interval_is_explicit",
     "bind_scope",
     "build_pulse",
     "cap_tokens",

@@ -1386,6 +1386,103 @@ def _norm_contract_topology(raw: Any) -> str:
     return text.lower().replace(" ", "_")
 
 
+def _topology_gate_mod() -> Any:
+    """Lazy ``_runner.topology_gate`` (v0.31.0 Cut 1 admission control), fail-safe."""
+    root = (__package__ or "").rpartition(".")[0]
+    for dotted in ([f"{root}._runner.topology_gate"] if root else []) + ["_runner.topology_gate"]:
+        try:
+            return importlib.import_module(dotted)
+        except Exception:
+            pass
+    for name, loaded in list(sys.modules.items()):
+        if name.endswith("._runner.topology_gate") and loaded is not None:
+            return loaded
+    return None
+
+
+_SCOPE_RESPONSE_MAX_CHARS = 8_000
+_SCOPE_KEEP_KEYS = (
+    "ok", "action", "scope_id", "status", "state", "closed", "verified", "closed_by",
+    "error", "error_code", "reason", "hint", "rollup", "suspended", "paused_step_ids",
+    "diff_stat", "check_summary", "needs_you", "next", "summary",
+    "changed_files", "resumption_idle_gap_s", "frozen", "reused_existing",
+    "completion_receipt", "sync_wait", "timeout_s", "elapsed_s",
+)
+
+
+def _trim_value_for_cap(val: Any, limit: int = 800) -> Any:
+    if isinstance(val, str):
+        return val if len(val) <= limit else val[:limit] + f"... [+{len(val) - limit} chars]"
+    if isinstance(val, list):
+        kept = [_trim_value_for_cap(x, 240) for x in val[:25]]
+        if len(val) > 25:
+            kept.append(f"... [+{len(val) - 25} more items]")
+        return kept
+    if isinstance(val, dict):
+        out: dict[str, Any] = {}
+        for k, v in list(val.items())[:20]:
+            if k in ("raw_output", "transcript", "work_packet", "work_packet_json", "unified_diff", "messages"):
+                continue
+            out[str(k)] = _trim_value_for_cap(v, 360)
+        return out
+    return val
+
+
+def _cap_scope_response_json(raw: str, *, action: str, scope_id: str, max_chars: int = _SCOPE_RESPONSE_MAX_CHARS) -> str:
+    """Bound ``hive_scope(close/resume)`` responses to ``<= max_chars`` compact JSON."""
+    if not isinstance(raw, str) or len(raw) <= max_chars:
+        return raw
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        return json.dumps({
+            "ok": False,
+            "action": action,
+            "scope_id": scope_id,
+            "truncated": True,
+            "original_chars": len(raw),
+            "summary": raw[: max(200, max_chars - 240)],
+        }, ensure_ascii=False, separators=(",", ":"))
+    if not isinstance(parsed, dict):
+        return raw[:max_chars]
+    original_chars = len(raw)
+    slim: dict[str, Any] = {}
+    for k in _SCOPE_KEEP_KEYS:
+        if k in parsed:
+            slim[k] = _trim_value_for_cap(parsed[k], 600 if k in ("summary", "diff_stat", "next", "error") else 360)
+    slim.setdefault("action", action)
+    slim.setdefault("scope_id", scope_id)
+    slim["truncated"] = True
+    slim["original_chars"] = original_chars
+    compact = json.dumps(slim, ensure_ascii=False, separators=(",", ":"))
+    if len(compact) <= max_chars:
+        return compact
+    # Second pass: tighten completion_receipt / check_summary / summary aggressively.
+    for drop_key in ("completion_receipt", "check_summary", "needs_you", "diff_stat"):
+        if drop_key in slim and len(json.dumps(slim, ensure_ascii=False, separators=(",", ":"))) > max_chars:
+            slim[drop_key] = _trim_value_for_cap(slim[drop_key], 180)
+    for k in list(slim.keys()):
+        if isinstance(slim[k], str) and len(slim[k]) > 400 and len(json.dumps(slim, ensure_ascii=False, separators=(",", ":"))) > max_chars:
+            slim[k] = slim[k][:300] + "..."
+    compact = json.dumps(slim, ensure_ascii=False, separators=(",", ":"))
+    if len(compact) <= max_chars:
+        return compact
+    minimal = {
+        "ok": bool(parsed.get("ok", True)),
+        "action": action,
+        "scope_id": scope_id,
+        "status": parsed.get("status") or parsed.get("state") or "",
+        "verified": parsed.get("verified"),
+        "truncated": True,
+        "original_chars": original_chars,
+        "next": str(parsed.get("next") or "")[:300],
+    }
+    for _mk in ("closed", "rollup", "hint"):
+        if _mk in parsed:
+            minimal[_mk] = _trim_value_for_cap(parsed[_mk], 240)
+    return json.dumps(minimal, ensure_ascii=False, separators=(",", ":"))
+
+
 def _resolve_launch_contract(
     args: dict[str, Any],
     project_root: str,
@@ -1444,11 +1541,12 @@ def _resolve_launch_contract(
                 pin_sources.append(rel)
         if raw_pref_pins:
             origins.append("pin_sources:.swarm/project.yaml")
-    for p in _t._str_list(args.get("pin_sources")):
+    raw_pins_arg = args.get("pin_sources") if args.get("pin_sources") is not None else args.get("pinned_paths")
+    for p in _t._str_list(raw_pins_arg):
         rel = str(p or "").strip().replace("\\", "/").lstrip("./")
         if rel and rel not in pin_sources:
             pin_sources.append(rel)
-    if args.get("pin_sources"):
+    if raw_pins_arg:
         origins.append("pin_sources:primary")
 
     pin_budget = 0
@@ -1457,6 +1555,58 @@ def _resolve_launch_contract(
     elif prefs.get("pin_budget_chars") not in (None, ""):
         pin_budget = max(0, int(prefs.get("pin_budget_chars") or 0))
     raw_steps = args.get("steps") if isinstance(args.get("steps"), list) else []
+    verify_cmd = str(args.get("verify_cmd") or args.get("evidence_cmd") or "").strip()
+    goal_text = _t._text(
+        args.get("goal") if args.get("goal") is not None else (args.get("brief") or args.get("objective")),
+        "goal",
+        limit=65536,
+    ).strip()
+
+    # v0.31.0 Cut 1: deterministic <10ms topology admission control.
+    admission_dict: dict[str, Any] = {}
+    allow_spec_tester = False
+    tgate = _topology_gate_mod()
+    if tgate is not None:
+        with contextlib.suppress(Exception):
+            adm = tgate.admit_topology(
+                project_root=project_root,
+                args=args,
+                prefs=prefs,
+                steps=raw_steps,
+            )
+            admission_dict = adm.to_dict()
+            allow_spec_tester = bool(adm.allow_spec_tester)
+            origins.append(f"admission:{adm.tier}")
+            if adm.tier == "tier_1":
+                nc = False
+                if adm.auto_plan_pair and goal_text:
+                    raw_steps = tgate.auto_tier1_steps(
+                        goal_text,
+                        paths=_t._str_list(args.get("paths") if args.get("paths") is not None else args.get("allowed_paths")),
+                        evidence_cmd=verify_cmd,
+                        pinned_sources=pin_sources,
+                    )
+                    origins.append("admission:auto_tier1_pair")
+                elif adm.collapse_to_pair and goal_text:
+                    raw_steps = tgate.collapse_to_tier1_pair(
+                        raw_steps,
+                        goal=goal_text,
+                        paths=_t._str_list(args.get("paths") if args.get("paths") is not None else args.get("allowed_paths")),
+                        evidence_cmd=verify_cmd,
+                        pinned_sources=pin_sources,
+                    )
+                    origins.append("admission:collapsed_tier1_pair")
+            elif adm.tier == "tier_2":
+                nc = False
+                if adm.auto_plan_pair and goal_text:
+                    raw_steps = tgate.auto_tier1_steps(
+                        goal_text,
+                        paths=_t._str_list(args.get("paths") if args.get("paths") is not None else args.get("allowed_paths")),
+                        evidence_cmd=verify_cmd,
+                        pinned_sources=pin_sources,
+                    )
+            elif adm.tier == "tier_3":
+                nc = True
     return {
         "needs_coordinator": nc,
         "explicit_needs_coordinator": explicit_nc or ("needs_coordinator" in prefs),
@@ -1464,6 +1614,9 @@ def _resolve_launch_contract(
         "pin_sources": pin_sources,
         "pin_budget_chars": pin_budget,
         "steps": raw_steps,
+        "verify_cmd": verify_cmd,
+        "allow_spec_tester": allow_spec_tester,
+        "admission": admission_dict,
         "workflow": str(args.get("workflow") or prefs.get("workflow") or "").strip().lower(),
         "profile_pref": str(prefs.get("profile") or "").strip(),
         "interaction_pref": str(prefs.get("interaction_mode") or "").strip(),
@@ -1605,11 +1758,18 @@ def _scope_action_launch(
     if pin_sources:
         lp_contract["pin_sources"] = pin_sources
     lp_contract["pin_budget_chars"] = pin_budget_chars
+    lp_contract["allow_spec_tester"] = bool(contract.get("allow_spec_tester"))
+    if isinstance(contract.get("admission"), dict) and contract["admission"]:
+        lp_contract["admission"] = dict(contract["admission"])
+    for _opt_flag in ("operator_opt_in", "allow_coordinator", "coordinator_opt_in"):
+        if _t._parse_bool(args.get(_opt_flag), False):
+            lp_contract[_opt_flag] = True
     lp_contract["launch_contract"] = {
         "needs_coordinator": needs_coordinator,
         "topology": topology_contract,
         "pin_sources": pin_sources,
         "pin_budget_chars": pin_budget_chars,
+        "allow_spec_tester": bool(contract.get("allow_spec_tester")),
         "origins": list(contract.get("origins") or []),
         "steps": len(contract.get("steps") or []),
     }
@@ -2747,8 +2907,12 @@ def _hive_scope_body(
                 if sync_res is not None:
                     merged = {"ok": True, **resp_fields}
                     merged.update(sync_res)
-                    return json.dumps(merged, ensure_ascii=False)
-        return _t._ok(**resp_fields)
+                    return _cap_scope_response_json(
+                        json.dumps(merged, ensure_ascii=False),
+                        action="resume",
+                        scope_id=scope_id,
+                    )
+        return _cap_scope_response_json(_t._ok(**resp_fields), action=action, scope_id=scope_id)
 
     if action == "audit_verify":
         av_fn = getattr(_t._bus, "audit_verify", None)
@@ -3231,7 +3395,7 @@ def _hive_scope_body(
         _scope_sync_catalog_verified(conn, res_raw)
         _cancel_scope_resumption_retries(res_raw, scope_id)
         _notify_sync_state(scope_id, reason="closed")
-        return res_raw
+        return _cap_scope_response_json(res_raw, action="close", scope_id=scope_id)
 
     if action == "reopen":
         res_raw = _t._scope_action_reopen(tctx, scope_id, session_id=session_id, **kwargs)

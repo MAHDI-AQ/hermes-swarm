@@ -701,6 +701,13 @@ def test_os07_read_only_verifier_blocks_the_wrapper_payloads(env):
     _step, wt, _wtp = _lane(
         conn, scope, repo, base / "bus", base_sha, "lane-os07e", "cs_os07e", role="verifier"
     )
+    # This test asserts 8 wrapper/read-only shell checks; disable the Cut 3 probe cap explicitly.
+    import json as _json
+    _wp_row = conn.execute("SELECT work_packet_json FROM steps WHERE scope_id=? AND step_id=?", (scope, _step)).fetchone()
+    _wp = _json.loads((_wp_row["work_packet_json"] if _wp_row else None) or "{}")
+    _wp["max_tool_calls"] = 0
+    conn.execute("UPDATE steps SET work_packet_json=? WHERE scope_id=? AND step_id=?", (_json.dumps(_wp), scope, _step))
+    conn.commit()
 
     for cmd in (
         'bash -lc "rm -f src/app.py"',

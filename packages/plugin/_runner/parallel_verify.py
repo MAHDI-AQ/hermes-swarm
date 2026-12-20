@@ -90,6 +90,7 @@ MAX_DIFF_CHARS = 20_000
 MAX_STAT_CHARS = 4_000
 MAX_TEST_OUTPUT_CHARS = 6_000
 MAX_PROBE_OUTPUT_CHARS = 6_000
+MAX_PASSING_TEST_OUTPUT_CHARS = 800
 MAX_SPEC_FILE_CHARS = 16_000
 MAX_SPEC_TOTAL_CHARS = 56_000
 DEFAULT_CMD_TIMEOUT_S = 25.0
@@ -488,19 +489,77 @@ def _spec_tester_step(steps: list[dict[str, Any]]) -> dict[str, Any] | None:
 # ---------------------------------------------------------------------------
 
 
+def _explicit_adversarial_posture(scope: Mapping[str, Any], step_rows: list[dict[str, Any]]) -> bool:
+    """True only when adversarial posture or spec-tester opt-in is explicitly declared."""
+    spec = _scope_spec(dict(scope))
+    containers: list[dict[str, Any]] = [dict(scope), spec]
+    admission = spec.get("admission")
+    if isinstance(admission, dict) and admission.get("allow_spec_tester") is True:
+        return True
+    for container in containers:
+        posture = str(container.get("posture") or container.get("verification_posture") or "").strip().lower()
+        if posture == "adversarial":
+            return True
+        for flag in ("allow_spec_tester", "enable_spec_tester", "parallel_spec_tester"):
+            val = container.get(flag)
+            if val is True or str(val or "").strip().lower() in ("1", "true", "yes", "on"):
+                return True
+    for st in step_rows or ():
+        pkt = _jload((st or {}).get("work_packet_json"), {})
+        if isinstance(pkt, dict):
+            if str(pkt.get("posture") or pkt.get("verification_posture") or "").strip().lower() == "adversarial":
+                return True
+            if pkt.get("enable_spec_tester") is True or pkt.get("allow_spec_tester") is True:
+                return True
+    return False
+
+
+def _summarize_passing_output(text: Any, limit: int = MAX_PASSING_TEST_OUTPUT_CHARS) -> str:
+    """Trim noisy green test stdout to concise summary lines while keeping failures intact."""
+    raw = str(text or "").strip()
+    if len(raw) <= limit:
+        return raw
+    lines = raw.splitlines()
+    # Keep last few non-empty summary lines (e.g., pytest '42 passed in 0.8s').
+    tail_lines = [ln for ln in lines[-12:] if ln.strip()]
+    tail = "\n".join(tail_lines)
+    if len(tail) >= limit:
+        return tail[-limit:]
+    head_budget = max(80, limit - len(tail) - 48)
+    head = "\n".join(lines[:3])[:head_budget].rstrip()
+    omitted = max(0, len(raw) - len(head) - len(tail))
+    return f"{head}\n...[passing output trimmed: {omitted} chars]...\n{tail}"
+
+
+def _workspace_hygiene_warnings(candidate_dir: str) -> tuple[str, ...]:
+    """Flag accidental untracked ``.swarm/`` plugin state inside a candidate worktree."""
+    if not candidate_dir or not os.path.isdir(candidate_dir):
+        return ()
+    swarm_dir = Path(candidate_dir) / ".swarm"
+    if not swarm_dir.exists():
+        return ()
+    # Only warn if untracked in git (don't penalize repos with committed .swarm/ fixtures).
+    rc, status_txt, _ = _git(candidate_dir, ["status", "--porcelain", "--", ".swarm"], timeout=5.0)
+    if rc == 0 and any(ln.startswith("??") for ln in (status_txt or "").splitlines()):
+        return ("workspace_hygiene: untracked .swarm/ directory left inside candidate worktree",)
+    return ()
+
+
 def plan_parallel_verify(conn: Any, scope: Any, steps: Any) -> ParallelVerifyPlan:
     """Decide whether this launch should run ``@coder || @spec_test_author`` at t=0.
 
-    Enabled when a scope launches with concrete requirements/interfaces — a
-    pinned/verbatim spec file, CLI contract, schema, API spec, or a
-    ``DESIGN_CONTRACT`` with ``requires_verdict=True`` — and at most two
-    cohesive builder slices.  Never raises.
+    v0.31.0 Razor default: disabled unless explicit adversarial posture
+    (``posture="adversarial"`` or explicit ``enable_spec_tester``/``allow_spec_tester``
+    opt-in) is declared alongside concrete requirements and at most two cohesive
+    builder slices. Never raises.
     """
     try:
         scope_id = str(_as_dict(scope).get("scope_id") or "").strip()
         sc = _scope_row(conn, scope, scope_id)
         step_rows = _steps_for_scope(conn, str(sc.get("scope_id") or scope_id), steps)
         spec_sources, concrete, dc_requires_verdict, _project_root = _collect_spec_sources(sc, step_rows)
+        if not _explicit_adversarial_posture(sc, step_rows):
+            return ParallelVerifyPlan(enabled=False, spec_sources=tuple(spec_sources), spec_tester_step_id=None)
         builders = [st for st in step_rows if _is_builder_step(st)]
         if not concrete:
             return ParallelVerifyPlan(enabled=False, spec_sources=tuple(spec_sources), spec_tester_step_id=None)
@@ -1193,14 +1252,16 @@ def precompute_verify_bundle(
             if isinstance(pkt, dict):
                 base_sha = str(pkt.get("base_sha") or "").strip()
 
-        # (c) git diff --stat + bounded unified diff + tamper scan
+        # (c) git diff --stat + bounded unified diff + tamper scan + workspace hygiene
         diff_stat, unified_diff, scan_diff, _head = _collect_diff(candidate_dir, base_sha)
-        tamper = _test_integrity_findings(scan_diff)
+        tamper = tuple(dict.fromkeys((*_test_integrity_findings(scan_diff), *_workspace_hygiene_warnings(candidate_dir))))
 
         # (a) builder declared evidence_cmd / unit suite
         test_cmd = _resolve_test_cmd(conn, sid, sc, target, builders)
         if test_cmd:
             test_rc, test_output = _run_builder_tests(test_cmd, candidate_dir, DEFAULT_CMD_TIMEOUT_S)
+            if int(test_rc) == 0:
+                test_output = _summarize_passing_output(test_output, MAX_PASSING_TEST_OUTPUT_CHARS)
         else:
             test_rc, test_output = -1, ""
 
@@ -1208,6 +1269,8 @@ def precompute_verify_bundle(
         probe_path = _find_probe_path(conn, sc, sid, spec_step, step_rows)
         if probe_path and os.path.isfile(probe_path):
             probe_rc, probe_output = _run_obligation_probe(probe_path, candidate_dir, DEFAULT_PROBE_TIMEOUT_S)
+            if int(probe_rc) == 0:
+                probe_output = _summarize_passing_output(probe_output, MAX_PASSING_TEST_OUTPUT_CHARS)
             obligation_script = probe_path
         else:
             probe_rc, probe_output, obligation_script = None, "", ""
@@ -1325,15 +1388,25 @@ def render_verify_bundle(bundle: Any) -> str:
             )
         if b.builder_test_cmd.strip():
             status = "GREEN (rc=0)" if b.builder_tests_green else f"FAILED (rc={b.builder_test_rc})"
+            out_txt = (
+                _summarize_passing_output(b.builder_test_output, MAX_PASSING_TEST_OUTPUT_CHARS)
+                if b.builder_tests_green
+                else b.builder_test_output.strip()[:MAX_TEST_OUTPUT_CHARS]
+            )
             lines.append(
                 f"Builder tests (ALREADY EXECUTED IN PYTHON): {status}\n$ {b.builder_test_cmd.strip()}"
-                + (f"\n{b.builder_test_output.strip()[:MAX_TEST_OUTPUT_CHARS]}" if b.builder_test_output.strip() else "")
+                + (f"\n{out_txt}" if out_txt else "")
             )
         if b.has_obligation:
             status = "GREEN (rc=0)" if b.obligation_green else f"FAILED (rc={b.obligation_rc})"
+            probe_txt = (
+                _summarize_passing_output(b.obligation_output, MAX_PASSING_TEST_OUTPUT_CHARS)
+                if b.obligation_green
+                else b.obligation_output.strip()[:MAX_PROBE_OUTPUT_CHARS]
+            )
             lines.append(
                 f"Obligation probe (ALREADY EXECUTED IN PYTHON): {status}\n$ python {Path(b.obligation_script_path).name} <candidate_dir>"
-                + (f"\n{b.obligation_output.strip()[:MAX_PROBE_OUTPUT_CHARS]}" if b.obligation_output.strip() else "")
+                + (f"\n{probe_txt}" if probe_txt else "")
             )
         if b.tamper_warnings:
             lines.append(

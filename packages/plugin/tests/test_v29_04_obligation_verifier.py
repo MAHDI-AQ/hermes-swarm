@@ -421,7 +421,8 @@ def test_judge_packet_carries_obligation_and_cohesion_gates():
     assert "Obligation Falsification Matrix" in pkt
     assert "Precedence & Ordering Rules" in pkt
     assert "Concurrency & Idempotency Under Contention" in pkt
-    assert "real concurrent contention probe" in pkt
+    assert "probe the explicit spec clauses" in pkt
+    assert "On a violated clause submit FAIL" in pkt
     assert "Cohesion & Operability Checklist" in pkt
     assert "README / CLI operability commands verified by actual execution" in pkt
     assert "Fast 1-turn Cohesion Finisher" in pkt

@@ -59,8 +59,9 @@ def test_tier_layout_ensure_brain_and_ownership_keys(env):
 
     info = brain.ensure_project_brain(project, primary_session="sess-primary", domain="Inference Cache")
     assert info["ok"], info
-    bdir = project / ".swarm" / "brain"
+    bdir = layout.brain_dir(project)
     assert Path(info["brain_dir"]) == bdir
+    assert not (project / ".swarm").exists()
     assert (bdir / "NORTH_STAR.md").is_file()
     assert (bdir / "ledger.json").is_file()
     assert (bdir / "HANDOVER.md").is_file()
@@ -165,8 +166,8 @@ def test_helpers_are_stateless_and_create_zero_lease_dirs(env):
 # ── Ledger anti-amnesia & atomicity ─────────────────────────────────────────
 def test_ledger_is_atomic_and_blocks_deletion_and_rewrite(env):
     project = env["project"]
-    brain.ensure_project_brain(project, primary_session="sess-primary", domain="auth")
-    bdir = project / ".swarm" / "brain"
+    info = brain.ensure_project_brain(project, primary_session="sess-primary", domain="auth")
+    bdir = Path(info["brain_dir"])
 
     ledger.upsert_ledger_items(
         project,
@@ -459,9 +460,9 @@ def test_scope_close_leaves_zero_lease_folders_and_domain_knowledge(env):
     project = env["project"]
     bus = env["bus"]
     scope = env["scope"]
-    bdir = project / ".swarm" / "brain"
     info = brain.ensure_project_brain(project, primary_session="sess-primary", domain="auth")
     assert info["ok"]
+    bdir = Path(info["brain_dir"])
     brain.ensure_mission(bus, scope, workstreams=["auth", "cache"])
     ledger.upsert_ledger_items(
         project,
@@ -579,8 +580,8 @@ def test_scope_close_leaves_zero_lease_folders_and_domain_knowledge(env):
 # ── HANDOVER rolling window ─────────────────────────────────────────────────
 def test_handover_rolling_window_and_zero_unlimited(env):
     project = env["project"]
-    brain.ensure_project_brain(project, primary_session="sess-primary", domain="auth")
-    bdir = project / ".swarm" / "brain"
+    info = brain.ensure_project_brain(project, primary_session="sess-primary", domain="auth")
+    bdir = Path(info["brain_dir"])
     base = 1765670000.0  # 2025-12-14 UTC
     for i in range(12):
         res = brain.append_handover(

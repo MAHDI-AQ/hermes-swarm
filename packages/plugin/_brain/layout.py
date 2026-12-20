@@ -452,42 +452,106 @@ def build_domain_brief(domain: str) -> str:
     )
 
 
+def _hermes_home() -> Path:
+    """Resolve ``$HERMES_HOME`` directly so throwaway test/benchmark homes stay isolated."""
+    env_home = str(os.environ.get("HERMES_HOME") or "").strip()
+    return Path(env_home).expanduser() if env_home else Path.home() / ".hermes"
+
+
+def external_scope_state_dir(
+    scope_id: Any = None,
+    project_root: str | os.PathLike[str] | None = None,
+) -> Path:
+    """External state dir under ``$HERMES_HOME/plugins/hermes-swarm/state/`` (zero repo pollution).
+
+    When *scope_id* is given, resolves to ``.../state/scopes/<scope_id>/``.
+    Otherwise derives a stable 12-char hash slug from resolved *project_root* under
+    ``.../state/projects/<hash12>/``. Pure path resolver (never creates directories).
+    """
+    state_root = _hermes_home() / "plugins" / "hermes-swarm" / "state"
+    raw_scope = str(scope_id or "").strip() if scope_id is not None else ""
+    if raw_scope:
+        return state_root / "scopes" / scope_segment(raw_scope)
+    if project_root is not None and str(project_root).strip():
+        resolved = os.path.normcase(realpath_str(project_root))
+        h12 = hashlib.sha256(resolved.encode("utf-8", "replace")).hexdigest()[:12]
+        return state_root / "projects" / h12
+    return state_root / "projects" / "default"
+
+
+def _is_external_state_dir(p: Path) -> bool:
+    """True when *p* already points at ``.../state/(scopes|projects)/<id>``."""
+    try:
+        return (
+            p.parent.name.lower() in ("scopes", "projects")
+            and p.parent.parent.name.lower() == "state"
+            and p.parent.parent.parent.name.lower() == "hermes-swarm"
+        )
+    except Exception:
+        return False
+
+
 def resolve_swarm_dir(
     project_root_or_space: str | os.PathLike[str],
+    scope_id: Any = None,
+    in_repo_state: bool | None = None,
     *,
     swarm_dir: str | os.PathLike[str] | None = None,
 ) -> Path:
+    """Resolve the swarm state dir for *project_root_or_space*.
+
+    Returns ``<project_root>/.swarm`` only when *in_repo_state* is ``True`` or when
+    ``<project_root>/.swarm`` already exists (with *in_repo_state* unset). Clean repos
+    without pre-existing ``.swarm/`` route to :func:`external_scope_state_dir` under
+    ``$HERMES_HOME/plugins/hermes-swarm/state/...`` so zero ``.swarm/`` files pollute
+    deliverables. Never creates directories.
+    """
     p = Path(project_root_or_space).expanduser()
     name = p.name.lower()
     if name == SWARM_DIRNAME:
         return p
-    if name == BRAIN_DIRNAME and p.parent.name.lower() == SWARM_DIRNAME:
+    if name == BRAIN_DIRNAME and (p.parent.name.lower() == SWARM_DIRNAME or _is_external_state_dir(p.parent)):
         return p.parent
+    if _is_external_state_dir(p):
+        return p
     if swarm_dir is not None:
         return Path(swarm_dir).expanduser()
-    return p / SWARM_DIRNAME
+    if in_repo_state is True or (in_repo_state is None and (p / SWARM_DIRNAME).exists()):
+        return p / SWARM_DIRNAME
+    return external_scope_state_dir(scope_id=scope_id, project_root=p)
 
 
 def brain_dir(
     project_root_or_space: str | os.PathLike[str],
+    scope_id: Any = None,
+    in_repo_state: bool | None = None,
     *,
     swarm_dir: str | os.PathLike[str] | None = None,
 ) -> Path:
-    """``<project_or_space>/.swarm/brain`` (or the explicit *swarm_dir* + ``/brain``)."""
+    """``<swarm_state_dir>/brain`` (in-repo ``.swarm/brain`` only when opted in or pre-existing)."""
     p = Path(project_root_or_space).expanduser()
-    if p.name.lower() == BRAIN_DIRNAME and p.parent.name.lower() == SWARM_DIRNAME:
+    if p.name.lower() == BRAIN_DIRNAME and (p.parent.name.lower() == SWARM_DIRNAME or _is_external_state_dir(p.parent)):
         return p
-    return resolve_swarm_dir(p, swarm_dir=swarm_dir) / BRAIN_DIRNAME
+    return (
+        resolve_swarm_dir(p, scope_id=scope_id, in_repo_state=in_repo_state, swarm_dir=swarm_dir)
+        / BRAIN_DIRNAME
+    )
 
 
-def resolve_brain_dir(target: str | os.PathLike[str], *, swarm_dir: str | os.PathLike[str] | None = None) -> Path:
-    """Forgiving resolver: project root, ``.swarm`` dir, brain dir, or any brain file."""
+def resolve_brain_dir(
+    target: str | os.PathLike[str],
+    *,
+    swarm_dir: str | os.PathLike[str] | None = None,
+    scope_id: Any = None,
+    in_repo_state: bool | None = None,
+) -> Path:
+    """Forgiving resolver: project root, ``.swarm`` dir, external state dir, brain dir, or any brain file."""
     p = Path(target).expanduser()
     if p.name.lower() in (LEDGER_FILENAME, HANDOVER_FILENAME, NORTH_STAR_FILENAME):
         p = p.parent
     if (p / SWARM_DIRNAME).is_dir():
         return p / SWARM_DIRNAME / BRAIN_DIRNAME
-    if p.name.lower() == SWARM_DIRNAME:
+    if p.name.lower() == SWARM_DIRNAME or _is_external_state_dir(p):
         return p / BRAIN_DIRNAME
     if p.name.lower() == BRAIN_DIRNAME:
         return p
@@ -500,27 +564,46 @@ def resolve_brain_dir(target: str | os.PathLike[str], *, swarm_dir: str | os.Pat
         return p
     if swarm_dir is not None:
         return Path(swarm_dir).expanduser() / BRAIN_DIRNAME
-    return p / SWARM_DIRNAME / BRAIN_DIRNAME
+    return resolve_swarm_dir(p, scope_id=scope_id, in_repo_state=in_repo_state) / BRAIN_DIRNAME
 
 
 def domains_dir(
     project_root_or_space: str | os.PathLike[str],
     *,
     swarm_dir: str | os.PathLike[str] | None = None,
+    scope_id: Any = None,
+    in_repo_state: bool | None = None,
 ) -> Path:
-    return brain_dir(project_root_or_space, swarm_dir=swarm_dir) / DOMAINS_DIRNAME
+    return (
+        brain_dir(project_root_or_space, scope_id=scope_id, in_repo_state=in_repo_state, swarm_dir=swarm_dir)
+        / DOMAINS_DIRNAME
+    )
 
 
 def domain_brief_path(
-    project_root_or_space: str | os.PathLike[str], domain: Any, *, swarm_dir: str | os.PathLike[str] | None = None
+    project_root_or_space: str | os.PathLike[str],
+    domain: Any,
+    *,
+    swarm_dir: str | os.PathLike[str] | None = None,
+    scope_id: Any = None,
+    in_repo_state: bool | None = None,
 ) -> Path:
-    return domains_dir(project_root_or_space, swarm_dir=swarm_dir) / domain_slug(domain) / BRIEF_FILENAME
+    return (
+        domains_dir(project_root_or_space, swarm_dir=swarm_dir, scope_id=scope_id, in_repo_state=in_repo_state)
+        / domain_slug(domain)
+        / BRIEF_FILENAME
+    )
 
 
 def tier1_paths(
-    project_root_or_space: str | os.PathLike[str], *, swarm_dir: str | os.PathLike[str] | None = None, domain: Any = ""
+    project_root_or_space: str | os.PathLike[str],
+    *,
+    swarm_dir: str | os.PathLike[str] | None = None,
+    domain: Any = "",
+    scope_id: Any = None,
+    in_repo_state: bool | None = None,
 ) -> dict[str, Path | None]:
-    bd = brain_dir(project_root_or_space, swarm_dir=swarm_dir)
+    bd = brain_dir(project_root_or_space, scope_id=scope_id, in_repo_state=in_repo_state, swarm_dir=swarm_dir)
     dom = str(domain or "").strip()
     return {
         "brain_dir": bd,
@@ -538,11 +621,15 @@ def ensure_project_brain(
     domain: Any = "",
     *,
     swarm_dir: str | os.PathLike[str] | None = None,
+    scope_id: Any = None,
+    in_repo_state: bool | None = None,
 ) -> dict[str, Any]:
     """Idempotently provision Tier 1; never clobbers an existing writer's file.
 
     A missing or unwritable project root is a hard no-op: the brain never creates
     the project directory (or a ``.swarm`` tree) for a workspace that does not exist.
+    Clean repos without a pre-existing ``.swarm/`` route to the external state dir
+    under ``$HERMES_HOME/plugins/hermes-swarm/state/...``.
     """
     raw_root = str(project_root_or_space or "").strip()
     if not raw_root:
@@ -552,9 +639,15 @@ def ensure_project_brain(
         return {
             "ok": False,
             "error": f"project root is missing: {root_path}",
-            "brain_dir": str(brain_dir(root_path, swarm_dir=swarm_dir)),
+            "brain_dir": str(brain_dir(root_path, scope_id=scope_id, in_repo_state=in_repo_state, swarm_dir=swarm_dir)),
         }
-    paths = tier1_paths(project_root_or_space, swarm_dir=swarm_dir, domain=domain)
+    paths = tier1_paths(
+        project_root_or_space,
+        swarm_dir=swarm_dir,
+        domain=domain,
+        scope_id=scope_id,
+        in_repo_state=in_repo_state,
+    )
     bd = paths["brain_dir"]
     assert bd is not None
     created: list[str] = []
@@ -720,7 +813,15 @@ def owner_for(path: str | os.PathLike[str]) -> str | None:
     parts = list(p.parts)
     lower = [seg.lower() for seg in parts]
     for i in range(len(parts) - 2, -1, -1):
-        if lower[i] == SWARM_DIRNAME and lower[i + 1] == BRAIN_DIRNAME:
+        is_in_repo_brain = lower[i] == SWARM_DIRNAME and lower[i + 1] == BRAIN_DIRNAME
+        is_ext_brain = (
+            i >= 3
+            and lower[i + 1] == BRAIN_DIRNAME
+            and lower[i - 1] in ("scopes", "projects")
+            and lower[i - 2] == "state"
+            and lower[i - 3] == "hermes-swarm"
+        )
+        if is_in_repo_brain or is_ext_brain:
             rel = parts[i + 2 :]
             if not rel:
                 return None
@@ -1452,10 +1553,10 @@ def flush_ram_brain_to_disk(
         root = str(lp.get("project_root") or lp.get("cwd") or "").strip()
     written: list[str] = []
     if root and Path(root).is_dir():
-        info = ensure_project_brain(root)
+        info = ensure_project_brain(root, scope_id=sid)
         if info.get("ok"):
             written.extend(info.get("created") or [])
-        bd = Path(info.get("brain_dir") or (Path(root) / SWARM_DIRNAME / BRAIN_DIRNAME))
+        bd = Path(info.get("brain_dir") or brain_dir(root, scope_id=sid))
         goal_txt = str(st.get("goal") or st.get("objective") or "").strip()
         dead = _dedupe_strs(st.get("dead_ends"))
         findings = _dedupe_strs(st.get("findings"))

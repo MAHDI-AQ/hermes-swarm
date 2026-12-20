@@ -299,7 +299,6 @@ def test_push_only_leaf_prompts_and_schemas_and_mode_gating(env):
     )
 
     pkt = work_packet.compile_work_packet(env.conn, sid, leaf)
-    assert "Push-only lane" in pkt
     assert "Contract required fields: files_ready" in pkt
     assert "Pushed steers" in pkt and "keep the public API stable" in pkt
     assert "Upstream predecessor digest" in pkt
@@ -307,7 +306,6 @@ def test_push_only_leaf_prompts_and_schemas_and_mode_gating(env):
     tail = pkt.split("You are @", 1)[-1]
     assert "hive_inbox" not in tail and "hive_task" not in tail
     assert "do not poll the board" in tail
-    assert "auto-harvests" in tail
 
     # Seat micro-schemas: push-only worker omits hive_inbox/hive_task, keeps hive_submit/hive_post.
     push_names = [s["name"] for s in schemas.micro_schemas_for_seat("worker", push_only=True)]

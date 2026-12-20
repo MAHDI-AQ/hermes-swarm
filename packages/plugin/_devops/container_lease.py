@@ -416,9 +416,30 @@ class ComposeLease:
         self.teardown_result: dict[str, Any] | None = None
         self._owns_manager = False
 
+    def _default_lease_db(self) -> Path:
+        cwd = Path.cwd()
+        sid = str(self.scope_id).strip() if self.scope_id is not None else ""
+        try:
+            from .._brain import layout as _layout  # type: ignore
+        except Exception:
+            try:
+                from _brain import layout as _layout  # type: ignore
+            except Exception:
+                _layout = None  # type: ignore[assignment]
+        if _layout is not None and callable(getattr(_layout, "resolve_swarm_dir", None)):
+            return Path(_layout.resolve_swarm_dir(cwd, scope_id=sid or None)) / "port_leases.sqlite"
+        if (cwd / ".swarm").exists():
+            return cwd / ".swarm" / "port_leases.sqlite"
+        env_home = str(os.environ.get("HERMES_HOME") or "").strip()
+        home = Path(env_home).expanduser() if env_home else Path.home() / ".hermes"
+        if sid:
+            return home / "plugins" / "hermes-swarm" / "state" / "scopes" / sid / "port_leases.sqlite"
+        h12 = hashlib.sha256(os.path.normcase(os.path.realpath(str(cwd))).encode("utf-8", "replace")).hexdigest()[:12]
+        return home / "plugins" / "hermes-swarm" / "state" / "projects" / h12 / "port_leases.sqlite"
+
     def __enter__(self) -> "ComposeLease":
         if self.manager is None:
-            self.manager = PortLeaseManager(Path.cwd() / ".swarm" / "port_leases.sqlite")
+            self.manager = PortLeaseManager(self._default_lease_db())
             self._owns_manager = True
         res = self.manager.acquire(
             self.scope_id,

@@ -317,8 +317,34 @@ def _brain_prepare_launch(
             },
             ((root,), (root, scope_id)),
         )
-        project_dir = _brain_path(ensure_res, ("project_dir", "brain_dir", "project_brain_dir", "path", "root")) or os.path.join(root, ".swarm", "brain")
-        if ensure_fn is not None and root and os.path.isdir(os.path.join(root, ".git")):
+        project_dir = _brain_path(ensure_res, ("project_dir", "brain_dir", "project_brain_dir", "path", "root"))
+        if not project_dir:
+            _bdir_fn = _brain_fn("brain_dir")
+            if callable(_bdir_fn):
+                with contextlib.suppress(Exception):
+                    project_dir = str(_bdir_fn(root, scope_id=scope_id))
+        if not project_dir:
+            _rsw_fn = _brain_fn("resolve_swarm_dir")
+            if callable(_rsw_fn):
+                with contextlib.suppress(Exception):
+                    project_dir = os.path.join(str(_rsw_fn(root, scope_id=scope_id)), "brain")
+        if not project_dir:
+            if os.path.exists(os.path.join(root, ".swarm")):
+                project_dir = os.path.join(root, ".swarm", "brain")
+            else:
+                _env_h = str(os.environ.get("HERMES_HOME") or "").strip()
+                _home = Path(_env_h).expanduser() if _env_h else Path.home() / ".hermes"
+                _seg = str(scope_id or "").strip()
+                if _seg:
+                    project_dir = str(_home / "plugins" / "hermes-swarm" / "state" / "scopes" / _seg / "brain")
+                else:
+                    project_dir = str(_home / "plugins" / "hermes-swarm" / "state" / "projects" / "default" / "brain")
+        _in_repo_brain = False
+        with contextlib.suppress(Exception):
+            _in_repo_brain = os.path.normcase(os.path.abspath(project_dir)).startswith(
+                os.path.normcase(os.path.abspath(os.path.join(root, ".swarm")))
+            )
+        if ensure_fn is not None and _in_repo_brain and root and os.path.isdir(os.path.join(root, ".git")):
             with contextlib.suppress(Exception):
                 _git_info = os.path.join(root, ".git", "info")
                 if os.path.isdir(_git_info):

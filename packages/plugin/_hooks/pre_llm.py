@@ -99,6 +99,44 @@ def _brain_focus_module(name: str) -> Any:
     return None
 
 
+#: Ephemeral hints that stay allowed on an active Tier-1 (lean direct) scope: loop-breakers and
+#: safety notices. Everything else (arming hints, reminders, concierge/interaction text) is silenced.
+_TIER1_URGENT_HINT_MARKERS = (
+    "SPIN DETECTED",
+    "project_root_escape",
+    "ack_root_changes",
+    "read-tracking lockout",
+)
+
+
+def _scope_is_tier1_lean(scope: Any) -> bool:
+    """True for an open, un-suspended Lean Direct Graph scope (``needs_coordinator=False``).
+
+    Tier-1 scopes run a deterministic Python baton; per-turn ephemeral prose adds only noise there.
+    """
+    if not isinstance(scope, Mapping):
+        return False
+    if str(scope.get("state") or "open") != "open" or scope.get("closed_ts"):
+        return False
+    raw = scope.get("loop_spec_json")
+    spec: Any = raw
+    if isinstance(raw, str):
+        try:
+            spec = json.loads(raw) if raw.strip() else {}
+        except Exception:
+            spec = {}
+    if not isinstance(spec, Mapping) or spec.get("suspended"):
+        return False
+    nc = spec.get("needs_coordinator")
+    if nc is False:
+        return True
+    return nc is None and str(spec.get("launch_mode") or "").strip().lower() == "primary_direct"
+
+
+def _tier1_hint_is_urgent(text: str) -> bool:
+    return any(marker in str(text or "") for marker in _TIER1_URGENT_HINT_MARKERS)
+
+
 def _feature_catalog_module() -> Any:
     """Lazy, fail-safe loader for the Wave 28.6 ``_policies.feature_catalog``."""
     with contextlib.suppress(Exception):
@@ -754,6 +792,13 @@ def _on_pre_llm_call(
 
             scope_id = _rs._resolve_scope_for_session(conn, session_id)
             scope = _rs._scope_get(conn, scope_id) if scope_id else None
+            # v31 Cut 2: on an active Tier-1 scope only an urgent steer, a compaction re-arm or a
+            # long-run (>30 calls) recitation may reach the model; chatty ephemeral prose is dropped.
+            tier1_lean = _scope_is_tier1_lean(scope)
+            if tier1_lean and role_hint and not _tier1_hint_is_urgent(role_hint):
+                role_hint = ""
+            if tier1_lean:
+                cold_hint = ""
             if scope_id and scope:
                 root_id = str(scope.get("root_swarm_id") or scope_id)
                 scope_open = str(scope.get("state") or "") == "open" and not scope.get("closed_ts")
@@ -838,7 +883,7 @@ def _on_pre_llm_call(
                 )
                 if rec_mod is not None and scope_active:
                     rec_mod.bind_scope(session_id, scope_id)
-                    if rec_mod.maybe_take_pulse(session_id):
+                    if rec_mod.maybe_take_pulse(session_id, tier1=tier1_lean):
                         member_p = _rs._roster_row(conn, scope_id, session_id)
                         canon_p = str((member_p or {}).get("child_session") or session_id)
                         step_p = _rs._step_for_session(conn, scope_id, canon_p)
@@ -911,7 +956,7 @@ def _on_pre_llm_call(
                 logger.debug("focus pulse skipped: %s", exc)
 
             dyn_reminder = ""
-            if not is_subagent:
+            if not is_subagent and not tier1_lean:
                 with _rs._OPT_IN_LOCK:
                     sticky_val = _rs._STICKY_PROMPT_MODE.get(session_id)
                     prev_dyn = _rs._DYN_REMINDER_SENT.get(session_id)
@@ -947,6 +992,7 @@ def _on_pre_llm_call(
                     scope_id
                     and scope
                     and not pulse_line
+                    and not tier1_lean
                     and not is_slash_swarm_cmd
                     and not steer_line
                     and not has_notice
@@ -1474,9 +1520,12 @@ def _deferred_hive_tool_section(session_info: Mapping[str, Any]) -> str:
     sid = str(session_info.get("session_id") or "").strip()
     if not sid:
         return ""
+    # Pin first (Turn-0 immutability): the deferred section must follow the same frozen sticky
+    # decision as ``_system_prompt_section`` and never re-evaluate live DB state mid-session.
+    _system_prompt_section(session_info)
     with _rs._OPT_IN_LOCK:
         sticky = _rs._STICKY_PROMPT_MODE.get(sid)
-    armed = sticky if sticky is not None else _session_is_armed(sid)
+    armed = bool(sticky) if sticky is not None else _session_is_armed(sid)
     return _HOST_DEFERRED_HIVE_HINT if armed else ""
 
 

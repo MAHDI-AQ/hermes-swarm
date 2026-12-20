@@ -442,7 +442,7 @@ def test_v17_forensic_hive_fixes_and_scratch_guards(v17_env, monkeypatch):
         bus.step_claim_cas(conn, scope_id, "sess_c", step_id=int(st_c))
         bus.step_submit(conn, scope_id, st_c, "sess_c", status="done", summary="Done")
 
-        st_v = bus.step_create(conn, scope_id, name="qa", role_profile="verifier", work_packet={"objective": "Verify"})
+        st_v = bus.step_create(conn, scope_id, name="qa", role_profile="verifier", work_packet={"objective": "Verify", "max_tool_calls": 0})
         bus.roster_upsert(conn, scope_id, ver, subagent_id="sa-v", role_name="qa", role_profile="verifier", state="active")
         bus.step_claim_cas(conn, scope_id, ver, step_id=int(st_v))
 
@@ -450,7 +450,7 @@ def test_v17_forensic_hive_fixes_and_scratch_guards(v17_env, monkeypatch):
         ver_scratch.mkdir(parents=True, exist_ok=True)
         conn.execute(
             "UPDATE steps SET work_packet_json=? WHERE scope_id=? AND step_id=?",
-            (json.dumps({"objective": "Verify", "scratch_dir": str(ver_scratch)}), scope_id, int(st_v)),
+            (json.dumps({"objective": "Verify", "scratch_dir": str(ver_scratch), "max_tool_calls": 0}), scope_id, int(st_v)),
         )
         shot = ver_scratch / "check.png"
         shot.write_bytes(_TINY_PNG)

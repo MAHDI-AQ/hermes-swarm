@@ -1187,7 +1187,7 @@ def test_v13_1_windows_write_lockout_shield_primary_guard_and_junk_evidence_filt
         st_id = bus.step_create(conn, scope_id, name="worker-patch", role_profile="coder", work_packet={"objective": "Edit cleanly", "paths": [str(ws_dir)]})
         pkt = loop_driver.compile_work_packet(conn, scope_id, st_id)
         pkt_txt = json.dumps(pkt)
-        assert "Prefer patch for targeted edits to existing files" in pkt_txt and "hive_post" in pkt_txt
+        assert "hive_submit" in pkt_txt and "hive_post" in pkt_txt
     finally:
         bus.close_pooled(bus.db_path_for_owner(sid))
 

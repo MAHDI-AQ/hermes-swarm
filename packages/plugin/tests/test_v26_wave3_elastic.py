@@ -276,9 +276,9 @@ def test_fused_launch_opens_preflights_plans_and_dispatches_in_one_call(env):
     assert out["action"] == "launch"
     scope_id = out["scope_id"]
 
-    # Sized automatically (unset profile -> estimate), and recorded on the scope.
-    assert out["requested_profile"] == "auto"
-    assert out["profile"]["source"] == "auto"
+    # Sized automatically as a Tier-1 Lean Direct Graph (v0.31.0 Cut 1).
+    assert out["requested_profile"] == "primary_direct"
+    assert out["profile"]["source"] == "primary_direct"
     assert out["profile"]["profile"] in profiles.PROFILE_NAMES
     assert _loop_spec(scope_id, PRIMARY)["profile"] == out["profile"]["profile"]
     assert _loop_spec(scope_id, PRIMARY)["ui_surface"] == out["profile"]["ui_surface"]
@@ -297,10 +297,10 @@ def test_fused_launch_opens_preflights_plans_and_dispatches_in_one_call(env):
 
     # Turn 1 was dispatched by the same call: a live coordinator lane exists.
     assert out["dispatch"]["attempted"] is True
-    assert out["dispatch"]["mode"] == "spawn"
+    assert out["dispatch"]["mode"] == "direct_spawn"
     assert out["dispatch"]["ok"] is True and out["dispatch"]["launched"] is True
     roster = _roster(scope_id)
-    assert any(str(r["role_name"]) == COORD for r in roster), roster
+    assert any(str(r["role_name"]) == "maker" for r in roster), roster
     assert "end your turn" in out["next"].lower()
 
 
@@ -309,17 +309,17 @@ def test_fused_launch_pocket_sizes_p3_and_dispatches_the_builder(env):
     assert out["ok"] is True, out
     assert out["profile"]["profile"] == "P3"
     assert out["profile"]["ui_surface"] == "status"
-    assert out["team"]["lanes"] == ["builder-1"]
+    assert out["team"]["lanes"] == ["maker"]
     assert out["plan"]["planned"] is True and len(out["plan"]["created_step_ids"]) == 2
     # A flat pocket has no coordinator seat, so Primary dispatches the builder lane itself
     # (v26.0 Wave 3.3 pocket allowance) instead of dead-ending on the Vision-Only guard.
     assert out["dispatch"]["attempted"] is True
     assert out["dispatch"]["ok"] is True, out["dispatch"]
-    assert out["dispatch"]["mode"] == "spawn"
+    assert out["dispatch"]["mode"] == "direct_spawn"
     assert out["dispatch"]["launched"] is True
-    assert out["dispatch"]["role"] == "coder" and out["dispatch"]["name"] == "builder-1"
+    assert out["dispatch"]["role"] == "coder" and out["dispatch"]["name"] == "maker"
     roster = _roster(out["scope_id"])
-    assert any(str(r["role_name"]) == "builder-1" for r in roster), roster
+    assert any(str(r["role_name"]) == "maker" for r in roster), roster
     assert "end your turn" in out["next"].lower()
 
 

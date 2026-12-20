@@ -631,7 +631,7 @@ def test_sync_launch_timeout_never_hangs(env, monkeypatch):
 
 
 def test_default_wait_returns_resumable_timeout_payload_at_slice(env, monkeypatch):
-    """A host-timeout-safe slice returns a clean resumable status, never blocks past the cap."""
+    """A host-timeout-safe slice returns continue_wait (no alarming 'timeout'), never blocks past the cap."""
     monkeypatch.setattr(sync_baton, "_SYNC_WAIT_SLICE_S", 0.2)
     sid = "sw-v30-slice"
     _write_brain(env, sid)
@@ -641,7 +641,9 @@ def test_default_wait_returns_resumable_timeout_payload_at_slice(env, monkeypatc
     result = _tool(tools.hive_scope, _launch_args(env, sid))
     elapsed = time.monotonic() - t0
     assert result.get("ok") is True, json.dumps(result, default=str)[:4000]
-    assert result.get("status") == "timeout", result
+    assert result.get("status") == "continue_wait", result
+    assert "timeout" not in str(result.get("status") or "").lower(), result
+    assert "timeout" not in str(result.get("next") or "").lower(), result
     assert "resume" in str(result.get("next") or "").lower()
     assert 0.15 <= elapsed < 1.5, elapsed
     sim.stop_all()

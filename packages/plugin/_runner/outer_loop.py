@@ -840,6 +840,31 @@ def _promotion_already_done(conn: Any, scope: dict) -> bool:
     return False
 
 
+def _scope_brain_dir(project_root: str, scope_id: str = "") -> str:
+    """Resolve brain directory via ``_brain.layout.brain_dir`` (external state default for clean repos)."""
+    root = str(project_root or "").strip()
+    if not root:
+        return ""
+    layout_mod = None
+    pkg = (__package__ or "").rpartition(".")[0]
+    for dotted in ([f"{pkg}._brain.layout"] if pkg else []) + ["_brain.layout"]:
+        try:
+            layout_mod = importlib.import_module(dotted)
+            break
+        except Exception:
+            layout_mod = None
+    fn = getattr(layout_mod, "brain_dir", None) if layout_mod is not None else None
+    if callable(fn):
+        try:
+            return str(fn(root, scope_id=str(scope_id or "").strip() or None))
+        except TypeError:
+            with contextlib.suppress(Exception):
+                return str(fn(root))
+        except Exception:
+            pass
+    return os.path.join(root, ".swarm", "brain")
+
+
 def _write_promotion_notes(
     scope: dict,
     scope_id: str,
@@ -853,7 +878,8 @@ def _write_promotion_notes(
     project_root = str(_baton_project_root(scope) or "").strip()
     if not project_root or not os.path.isdir(project_root):
         return ""
-    path = os.path.join(project_root, ".swarm", "brain", "missions", scope_id, "coordinator", "NOTES.md")
+    bdir = _scope_brain_dir(project_root, scope_id)
+    path = os.path.join(bdir, "missions", scope_id, "coordinator", "NOTES.md")
     with contextlib.suppress(Exception):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8") as fh:
@@ -912,9 +938,8 @@ def _promotion_notes(
     )
     if not project_root or not os.path.isdir(project_root):
         return ""
-    mission_path = os.path.join(
-        project_root, ".swarm", "brain", "missions", scope_id, "coordinator", "NOTES.md"
-    )
+    bdir = _scope_brain_dir(project_root, scope_id)
+    mission_path = os.path.join(bdir, "missions", scope_id, "coordinator", "NOTES.md")
     try:
         os.makedirs(os.path.dirname(mission_path), exist_ok=True)
         with open(mission_path, "w", encoding="utf-8") as fh:
@@ -923,7 +948,7 @@ def _promotion_notes(
         logger.debug("promotion NOTES.md write failed (%s): %s", scope_id, exc)
         return ""
     with contextlib.suppress(Exception):
-        root_notes = os.path.join(project_root, ".swarm", "brain", "NOTES.md")
+        root_notes = os.path.join(bdir, "NOTES.md")
         os.makedirs(os.path.dirname(root_notes), exist_ok=True)
         with open(root_notes, "w", encoding="utf-8") as fh:
             fh.write(notes)
@@ -962,6 +987,19 @@ def promote_primary_led_scope(
     if _promotion_already_done(conn, scope):
         return None
     if _baton_has_live_coordinator(conn, scope_id):
+        return None
+    # v0.31.0 Cut 1: prevent silent Tier-1 mid-flight promotion flipping needs_coordinator=True
+    # unless a genuine cross-slice merge conflict or explicit operator opt-in occurred.
+    lp_guard = _scope_loop_spec(scope)
+    admission = lp_guard.get("admission") if isinstance(lp_guard.get("admission"), dict) else {}
+    tier_val = str(admission.get("tier") or "").strip().lower()
+    operator_ok = bool(
+        lp_guard.get("operator_opt_in")
+        or lp_guard.get("allow_coordinator")
+        or lp_guard.get("coordinator_opt_in")
+    )
+    if tier_val == "tier_1" and trigger != "cross_slice_merge_conflict" and not operator_ok:
+        logger.debug("suppressed silent Tier-1 promotion (%s, trigger=%s)", scope_id, trigger)
         return None
     steps = _steps_in_scope(conn, scope_id)
     notes_path = _promotion_notes(
@@ -1265,6 +1303,9 @@ def _p3_autochain_verifier(
         extra["worktree_path"] = wt_path
     if branch:
         extra["verify_branch"] = branch
+    p3_bundle = _precompute_verifier_bundle(ctx, conn, scope, scope_id, step, [step])
+    if p3_bundle and isinstance(p3_bundle.get("fields"), dict) and p3_bundle["fields"]:
+        extra["precomputed_verify_bundle"] = p3_bundle["fields"]
     v_step_id = _create_step(
         conn,
         scope_id,
@@ -1734,7 +1775,8 @@ def _baton_required_items_status(scope: dict, scope_id: str, steps: list[dict]) 
     if not proj or not os.path.isdir(proj):
         return {"ok": True, "pending": pending, "checked": checked, "project_root": proj}
     # Ledger: every declared item must have passes=true.
-    ledger_path = os.path.join(proj, ".swarm", "brain", "ledger.json")
+    bdir = _scope_brain_dir(proj, scope_id)
+    ledger_path = os.path.join(bdir, "ledger.json")
     if os.path.isfile(ledger_path):
         with contextlib.suppress(Exception):
             data = json.loads(open(ledger_path, encoding="utf-8", errors="replace").read())
@@ -1751,9 +1793,9 @@ def _baton_required_items_status(scope: dict, scope_id: str, steps: list[dict]) 
                         pending.append(f"ledger:{lid}")
     # PLAN.json: required workstreams / items must be done/passed.
     plan_candidates = (
-        os.path.join(proj, ".swarm", "brain", "missions", scope_id, "coordinator", "PLAN.json"),
-        os.path.join(proj, ".swarm", "brain", "coordinator", "PLAN.json"),
-        os.path.join(proj, ".swarm", "brain", "PLAN.json"),
+        os.path.join(bdir, "missions", scope_id, "coordinator", "PLAN.json"),
+        os.path.join(bdir, "coordinator", "PLAN.json"),
+        os.path.join(bdir, "PLAN.json"),
     )
     done_words = {"done", "passed", "pass", "verified", "complete", "completed"}
 
@@ -2710,6 +2752,15 @@ def _on_step_completed_impl(ctx: Any, conn: Any, scope_id: str, step_id: int) ->
                 "ORDER BY started_ts ASC LIMIT 1",
                 (scope_id, coder_sid, str(scope.get("owner_session") or "")),
             ).fetchone()
+            rv_bundle = _precompute_verifier_bundle(ctx, conn, scope, scope_id, step, [step])
+            rv_extra: dict[str, Any] = {
+                "verify_of_step": int(step_id),
+                "target_step_id": int(step_id),
+                "verify_of_attempt": int(attempt),
+                "coder_session": coder_sid,
+            }
+            if rv_bundle and isinstance(rv_bundle.get("fields"), dict) and rv_bundle["fields"]:
+                rv_extra["precomputed_verify_bundle"] = rv_bundle["fields"]
             v_step_id = _create_step(
                 conn,
                 scope_id,
@@ -2721,12 +2772,7 @@ def _on_step_completed_impl(ctx: Any, conn: Any, scope_id: str, step_id: int) ->
                 ),
                 acceptance_cmd=str(step.get("evidence_cmd") or packet.get("acceptance_cmd") or ""),
                 lane_key=str(existing_v["role_name"]) if existing_v and existing_v["role_name"] else f"verify-{step_id}-a{attempt}",
-                extra_packet={
-                    "verify_of_step": int(step_id),
-                    "target_step_id": int(step_id),
-                    "verify_of_attempt": int(attempt),
-                    "coder_session": coder_sid,
-                },
+                extra_packet=rv_extra,
             )
             spawn_res = spawn_step(ctx, conn, scope_id, v_step_id)
             return {
@@ -2782,6 +2828,19 @@ def _on_step_completed_impl(ctx: Any, conn: Any, scope_id: str, step_id: int) ->
                 crashed_count = _crashed_verifier_count(conn, scope_id, target_step_id, target_attempt)
                 if crashed_count < max_v_attempts:
                     t_pkt = _json_loads((target_step or {}).get("work_packet_json"), {})
+                    cr_bundle = (
+                        _precompute_verifier_bundle(ctx, conn, scope, scope_id, target_step, [target_step])
+                        if target_step
+                        else {}
+                    )
+                    cr_extra: dict[str, Any] = {
+                        "verify_of_step": target_step_id,
+                        "target_step_id": target_step_id,
+                        "verify_of_attempt": target_attempt,
+                        "coder_session": (target_step or {}).get("child_session") or "",
+                    }
+                    if cr_bundle and isinstance(cr_bundle.get("fields"), dict) and cr_bundle["fields"]:
+                        cr_extra["precomputed_verify_bundle"] = cr_bundle["fields"]
                     v_step_id = _create_step(
                         conn,
                         scope_id,
@@ -2793,12 +2852,7 @@ def _on_step_completed_impl(ctx: Any, conn: Any, scope_id: str, step_id: int) ->
                         ),
                         acceptance_cmd=str((target_step or {}).get("evidence_cmd") or t_pkt.get("acceptance_cmd") or ""),
                         lane_key=f"verify-{target_step_id}-a{target_attempt}-r{crashed_count + 1}",
-                        extra_packet={
-                            "verify_of_step": target_step_id,
-                            "target_step_id": target_step_id,
-                            "verify_of_attempt": target_attempt,
-                            "coder_session": (target_step or {}).get("child_session") or "",
-                        },
+                        extra_packet=cr_extra,
                     )
                     spawn_res = spawn_step(ctx, conn, scope_id, v_step_id)
                     return {
@@ -2999,6 +3053,20 @@ def _on_step_completed_impl(ctx: Any, conn: Any, scope_id: str, step_id: int) ->
                     if callable(prep_fn):
                         with contextlib.suppress(Exception):
                             prep_fn(ctx, conn, scope, scope_id, ps, _steps_in_scope(conn, scope_id))
+                    ps_fresh = _step_fetch(conn, scope_id, ps_id) or ps
+                    ps_fresh_pkt = _json_loads(ps_fresh.get("work_packet_json"), {})
+                    ps_role = str(ps_fresh.get("role_profile") or "")
+                    if resolve_role_profile(ps_role).can_judge and not ps_fresh_pkt.get("precomputed_verify_bundle"):
+                        all_cur = _steps_in_scope(conn, scope_id)
+                        b_list = _baton_builders(all_cur)
+                        tgt_b = b_list[0] if b_list else step
+                        ds_bundle = _precompute_verifier_bundle(ctx, conn, scope, scope_id, tgt_b, b_list or [step])
+                        if ds_bundle and isinstance(ds_bundle.get("fields"), dict) and ds_bundle["fields"]:
+                            patch_p: dict[str, Any] = {"precomputed_verify_bundle": ds_bundle["fields"]}
+                            if not ps_fresh_pkt.get("verify_of_step"):
+                                patch_p["verify_of_step"] = int(tgt_b.get("step_id") or step_id)
+                                patch_p["target_step_id"] = int(tgt_b.get("step_id") or step_id)
+                            _update_step_packet(conn, scope_id, ps_id, patch_p)
                     try:
                         sp_res = spawn_step(ctx, conn, scope_id, ps_id)
                     except Exception as exc:

@@ -187,7 +187,7 @@ def test_v90_five_tool_24_param_contract_and_calm_schemas(v9_env):
         for s in schemas.ALL_SCHEMAS
         for p in s["parameters"]["properties"].values()
     )
-    assert {"force", "domain"} <= set(schemas.HIVE_SCOPE["parameters"]["properties"].keys())
+    assert {"force"} <= set(schemas.HIVE_SCOPE["parameters"]["properties"].keys())
     assert "step_id" in schemas.HIVE_SPAWN["parameters"]["properties"]
     assert "channel" in schemas.HIVE_POST["parameters"]["properties"]
     assert "targets" in schemas.HIVE_SUBMIT["parameters"]["properties"]

@@ -100,9 +100,12 @@ def test_wave2_schema_completeness_loose_in_and_handler_parity():
     assert by_name["hive_task"]["step_id"]["type"] == "integer" and by_name["hive_task"]["step_id"]["minimum"] == 1
 
     scope_p = by_name["hive_scope"]
-    for k in ("campaign_id", "status", "reason", "limit", "include_vision", "include_messages", "include_children"):
+    # v31 Cut 2: only the 9 LLM-facing core props are declared; legacy kwargs stay accepted (Loose-In).
+    for k in ("action", "goal", "steps", "pin_sources", "scope_id", "target", "mode", "wait", "force"):
         assert k in scope_p, f"HIVE_SCOPE missing {k}"
-    assert scope_p["status"]["enum"] == ["approved", "rejected", "pending"]
+    assert len(scope_p) <= 10
+    assert scope_p["mode"]["enum"] == ["bounded", "metric", "overnight"]
+    assert schemas.HIVE_SCOPE["parameters"]["required"] == ["action"], "steps must stay optional"
 
     assert by_name["hive_post"]["kind"]["enum"] == ["info", "need_decision", "verdict", "steer"]
     assert by_name["hive_submit"]["step_id"]["type"] == "integer"

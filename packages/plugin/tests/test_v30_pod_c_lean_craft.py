@@ -21,7 +21,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from _kit import load
+from _kit import PLUGIN_DIR, load
 
 bus = load("bus")
 tools = load("tools")
@@ -175,7 +175,8 @@ def test_single_wave_creates_zero_disk_brain_files_until_promotion(env):
     recitation.bind_scope("w-ram", sid)
     recitation.note_compaction("w-ram")
     assert layout.resolve_scope_storage_mode(sid, conn=conn) == "disk_durable"
-    brain_dir = project / ".swarm" / "brain"
+    brain_dir = layout.brain_dir(project, scope_id=sid)
+    assert not (project / ".swarm").exists()
     assert (brain_dir / "NORTH_STAR.md").is_file()
     assert (brain_dir / "ledger.json").is_file()
     handover = (brain_dir / "HANDOVER.md").read_text(encoding="utf-8")
@@ -209,7 +210,8 @@ def test_retry_promotes_single_wave_scope_to_disk(env):
     lease_dir = layout.lease_dir(None, sid, step_id, "coder")
     assert lease_dir is not None
     assert (lease_dir / "COMPASS.md").is_file()
-    assert (project / ".swarm" / "brain" / "HANDOVER.md").is_file()
+    assert (layout.brain_dir(project, scope_id=sid) / "HANDOVER.md").is_file()
+    assert not (project / ".swarm").exists()
 
 
 # ── 3. <= 3 hive_* calls across Primary -> Maker -> Judge -> Close ───────────
@@ -223,20 +225,20 @@ def test_three_call_protocol_and_zero_bounce_submit(env, monkeypatch):
     # Primary guidance: exactly one launch call, no status/close polling or chatter.
     primary_guidance = load("_runner.packets.primary").guidance({})
     assert "ONE hive_* call" in primary_guidance
-    assert "hive_scope(action='launch', wait=True)" in primary_guidance
+    assert "hive_scope(action='launch', goal='<the full task, spec included>', wait=True)" in primary_guidance
     assert "Do NOT poll hive_scope(action='status')" in primary_guidance
-    assert "pocket_full" in primary_guidance
-    assert "detach=False" in primary_guidance
+    assert "continue_wait" in primary_guidance and "hive_scope(action='resume'" in primary_guidance
+    assert "Omit steps" in primary_guidance
     # Coordinator sees the lean protocol too.
     coord_guidance = load("_runner.packets.coordinator").guidance({})
     assert "Lean protocol" in coord_guidance and "hive_post(kind='info')" in coord_guidance
     # Worker proportional craft guidance.
     worker_mod = load("_runner.packets.worker")
     worker_guidance = worker_mod.guidance({"push_only": True, "can_write": True})
-    assert "Proportional craft" in worker_guidance
-    assert "25-45 tests" in worker_guidance
-    assert "hive_post is strictly for a real blocker" in worker_guidance
-    assert "never routine hive_post(kind='info')" in worker_guidance
+    assert "Craft:" in worker_guidance
+    assert "proportional, high-signal tests" in worker_guidance and "without padding" in worker_guidance
+    assert "consolidated passes" in worker_guidance
+    assert "hive_post only for a real blocker" in worker_guidance
     # Role tool projection: push-only leaf -> submit (+ blocker post); judge -> submit only.
     worker_names = [s["name"] for s in schemas.micro_schemas_for_seat("worker", push_only=True)]
     assert "hive_submit" in worker_names and "hive_post" in worker_names
@@ -245,12 +247,13 @@ def test_three_call_protocol_and_zero_bounce_submit(env, monkeypatch):
     assert judge_names == ["hive_submit"]
     assert [s["name"] for s in schemas.micro_schemas_for_seat("judge", judge_projected=True)] == ["hive_submit"]
 
-    # Scope launch options schema (0 = unlimited).
+    # Scope launch options schema: v31 Cut 2 keeps only ``wait`` LLM-facing (detach/timeout_s are
+    # still parsed by the handler, Loose-In).
     scope_props = schemas.HIVE_SCOPE["parameters"]["properties"]
     assert scope_props["wait"]["type"] == "boolean" and scope_props["wait"]["default"] is True
-    assert scope_props["detach"]["type"] == "boolean" and scope_props["detach"]["default"] is False
-    assert scope_props["timeout_s"]["type"] == "number" and scope_props["timeout_s"]["default"] == 0
-    assert "unlimited" in scope_props["timeout_s"]["description"]
+    assert "detach" not in scope_props and "timeout_s" not in scope_props
+    scope_src = (PLUGIN_DIR / "_tools" / "scope.py").read_text(encoding="utf-8")
+    assert '"detach"' in scope_src and '"timeout_s"' in scope_src
 
     # ── call 1: modeled Primary launch (scope + step already opened above) ──
     protocol_calls = 0

@@ -100,7 +100,7 @@ def test_hive_inbox_default_8000_clip_and_explicit_compact_false(wave2_env):
     bus.post_msg(conn, sid, "w_i", "worker", "info", "Short hello update")
     short_ibx = json.loads(tools.hive_inbox({"scope_id": sid, "since_seq": 0, "advance": False}, session_id="coord_i"))
     assert short_ibx["ok"] is True
-    assert short_ibx["max_chars"] == 8000
+    assert short_ibx["max_chars"] == 3000
     assert short_ibx["compact"] is True
     assert any("Short hello update" in m.get("body", "") for m in short_ibx["messages"])
     assert all(
@@ -122,7 +122,9 @@ def test_hive_inbox_default_8000_clip_and_explicit_compact_false(wave2_env):
     assert full_ibx["compact"] is False
     full_big = [m for m in full_ibx["messages"] if "AAAA" in m.get("body", "")]
     assert len(full_big) == 1
-    assert big_body in full_big[0]["body"], "the full 15,000-char payload must survive inside the envelope"
+    # v0.31.0 Cut 2 hard-caps hive_inbox return payloads to <= 6,000 chars even with compact=False.
+    assert len(full_big[0]["body"]) <= 6000
+    assert full_big[0].get("truncated") is True
 
     # 3. Explicit compact=True omits raw body cleanly
     strict_ibx = json.loads(tools.hive_inbox({"scope_id": sid, "since_seq": 0, "compact": True, "advance": False}, session_id="coord_i"))

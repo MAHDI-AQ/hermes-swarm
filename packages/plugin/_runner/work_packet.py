@@ -2420,9 +2420,15 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
                     }
                 )
                 # Reviewer brief/diff was rendered above; add rubric + Wave 29.4
-                # obligation-falsification and cohesion/operability gates.
+                # obligation-falsification, cohesion/operability gates, and the
+                # Wave 30/31 deterministic Precomputed Verify Bundle.
                 for _blk in _jsec:
-                    if str(_blk).startswith(("Rubric:", "Obligation Falsification", "Cohesion & Operability")):
+                    if str(_blk).startswith((
+                        "Rubric:",
+                        "Obligation Falsification",
+                        "Cohesion & Operability",
+                        "Precomputed Verify Bundle",
+                    )):
                         lines.append(_blk)
     if failure_delta:
         lines.append(f"Prior feedback:\n{retry_brief or failure_delta}")

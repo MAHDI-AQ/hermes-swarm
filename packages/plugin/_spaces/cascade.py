@@ -185,7 +185,7 @@ def project_storage_mode(
         if isinstance(nested_cfg, Mapping):
             candidates.append(nested_cfg.get("project_storage"))
     if project_root:
-        mode_file = resolve_swarm_dir(project_root, project_storage="project_dir", home=home)
+        mode_file = resolve_swarm_dir(project_root, project_storage="project_dir", home=home, in_repo_state=True)
         # Only consult an already-present project tree; never create one to read it.
         py = _watcher.SIGNATURE_CACHE.yaml(Path(mode_file) / "project.yaml", {})
         if isinstance(py, Mapping):
@@ -198,18 +198,43 @@ def project_storage_mode(
     return "project_dir"
 
 
+def _layout_resolve_swarm_dir(
+    project_root: str | os.PathLike[str],
+    *,
+    scope_id: Any = None,
+    in_repo_state: bool | None = None,
+) -> Path | None:
+    try:
+        layout = plugin_module("_brain.layout")
+        fn = getattr(layout, "resolve_swarm_dir", None)
+        if callable(fn):
+            return Path(fn(project_root, scope_id=scope_id, in_repo_state=in_repo_state))
+    except Exception:
+        pass
+    return None
+
+
 def resolve_swarm_dir(
     project_root: str | os.PathLike[str],
     *,
     project_storage: str | None = None,
     data_dir: str | os.PathLike[str] | None = None,
     home: str | os.PathLike[str] | int | None = None,
+    scope_id: Any = None,
+    in_repo_state: bool | None = None,
 ) -> Path:
-    """The ``.swarm`` directory for *project_root* (project tree or Ghost Mode DNA)."""
+    """The swarm state directory for *project_root* (external state dir by default for clean repos)."""
     del home  # kept for call-site symmetry; storage mode is resolved by the caller.
     mode = str(project_storage or "").strip().lower()
     if mode == "hidden_in_bus":
         return project_dna_dir(project_root, data_dir=data_dir)
+    if in_repo_state is True:
+        return Path(project_root).expanduser() / ".swarm"
+    if mode == "project_dir" and in_repo_state is not False:
+        return Path(project_root).expanduser() / ".swarm"
+    routed = _layout_resolve_swarm_dir(project_root, scope_id=scope_id, in_repo_state=in_repo_state)
+    if routed is not None:
+        return routed
     return Path(project_root).expanduser() / ".swarm"
 
 
@@ -262,7 +287,13 @@ def ensure_swarm_tree(
     elif root is not None:
         mode = project_storage or project_storage_mode(root, home=home)
         hidden = mode == "hidden_in_bus"
-        target = resolve_swarm_dir(root, project_storage=mode, data_dir=data_dir, home=home)
+        target = resolve_swarm_dir(
+            root,
+            project_storage=mode,
+            data_dir=data_dir,
+            home=home,
+            in_repo_state=(None if hidden else True),
+        )
     else:
         raise ValueError("ensure_swarm_tree requires project_root or swarm_dir")
     try:

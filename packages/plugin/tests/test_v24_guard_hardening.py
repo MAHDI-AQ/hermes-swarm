@@ -313,11 +313,13 @@ def test_nc3_b07_oracle_real_schema_roles_and_scoped_judge_scratch(guard_env):
         bus.step_claim_cas(conn, sc_id, ver_sid, role_name="verifier", step_id=st_id)
         guard_env["init"]._session_coords_set(ver_sid, sc_id, sc_id)
 
-        assert ctx.hooks["pre_tool_call"](
+        blk_scratch = ctx.hooks["pre_tool_call"](
             tool_name="write_file",
             args={"path": str(scratch_d / "repro.py"), "content": "print('ok')"},
             session_id=ver_sid,
-        ) is None
+        )
+        # v0.31.0 Cut 3: read-only verifier cannot invoke mutating write_file tools.
+        assert isinstance(blk_scratch, dict) and blk_scratch.get("action") == "block"
         blocked_proj = ctx.hooks["pre_tool_call"](
             tool_name="write_file",
             args={"path": str(proj / "src" / "app.py"), "content": "x = 1"},

@@ -104,6 +104,106 @@ _PRIMARY_TOKEN_HINTS: frozenset[str] = frozenset({"primary", "owner", "primary_s
 _COORD_TOKEN_HINTS: frozenset[str] = frozenset(
     {"coordinator", "orchestrator", "lead", "manager", "parent", "sub-coordinator"}
 )
+_ACTIVE_ROSTER_STATES: frozenset[str] = frozenset(
+    {"active", "spawning", "starting", "running", "working"}
+)
+
+
+def _sync_wait_active_for_scope(scope_id: str) -> bool:
+    """Best-effort, fail-safe check for an active in-tool wait=True baton slice."""
+    sid = str(scope_id or "").strip()
+    if not sid:
+        return False
+    with contextlib.suppress(Exception):
+        import importlib
+
+        root = (__package__ or "").rpartition(".")[0]
+        for dotted in ([f"{root}._runner.sync_baton"] if root else []) + ["_runner.sync_baton"]:
+            try:
+                mod = importlib.import_module(dotted)
+            except Exception:
+                mod = None
+            if mod is not None:
+                fn = getattr(mod, "sync_wait_active", None)
+                if callable(fn):
+                    return bool(fn(sid))
+    return False
+
+
+def _ff_is_primary_row(row: Mapping[str, Any]) -> bool:
+    if _ff_bucket_for_seat(row) == "primary_session_tokens":
+        return True
+    sid = str(row.get("session_id") or "").strip().lower()
+    return sid in ("primary", "local", "owner", "primary_session")
+
+
+def _ff_merge_seat_pair(dst: dict[str, Any], src: Mapping[str, Any]) -> dict[str, Any]:
+    """Fold *src* seat counters/tools into *dst*, preferring the richer active identity."""
+    dst_tok = int(dst.get("total_tokens") or _ff_tokens_total(dst))
+    src_tok = int(src.get("total_tokens") or _ff_tokens_total(src))
+    dst_act = float(dst.get("wall_active_s") or 0.0)
+    src_act = float(src.get("wall_active_s") or 0.0)
+    src_richer = (src_tok > dst_tok) or (src_tok == dst_tok and src_act > dst_act)
+    if src_richer:
+        for meta_k in ("session_id", "role", "role_profile"):
+            val = str(src.get(meta_k) or "").strip()
+            if val:
+                dst[meta_k] = val
+    else:
+        for meta_k in ("role", "role_profile"):
+            if not str(dst.get(meta_k) or "").strip():
+                val = str(src.get(meta_k) or "").strip()
+                if val:
+                    dst[meta_k] = val
+    dst["is_orchestrator"] = bool(dst.get("is_orchestrator") or src.get("is_orchestrator"))
+    for k in FINOPS_COUNTER_KEYS:
+        _ff_bump(dst, k, src.get(k))
+    dst["total_tokens"] = _ff_tokens_total(dst)
+    dst["orchestration_overhead_ratio"] = _ff_overhead_ratio(dst)
+    pt = dst.setdefault("protocol_tools", {})
+    for name, cnt in (src.get("protocol_tools") or {}).items():
+        pt[name] = int(pt.get(name) or 0) + int(cnt or 0)
+    dt = dst.setdefault("domain_tools", {})
+    for name, cnt in (src.get("domain_tools") or {}).items():
+        dt[name] = int(dt.get(name) or 0) + int(cnt or 0)
+    return dst
+
+
+def _ff_dedupe_seats(seats: Iterable[Mapping[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Deduplicate identical session_ids and duplicate Primary rows (e.g. active=0 wait-slice row)."""
+    deduped: list[dict[str, Any]] = []
+    by_sid: dict[str, dict[str, Any]] = {}
+    primary_row: dict[str, Any] | None = None
+    for raw in seats or ():
+        if not isinstance(raw, Mapping):
+            continue
+        row = dict(raw)
+        row["protocol_tools"] = dict(raw.get("protocol_tools") or {})
+        row["domain_tools"] = dict(raw.get("domain_tools") or {})
+        sid = str(row.get("session_id") or "").strip() or "unknown"
+        row["session_id"] = sid
+        row["total_tokens"] = _ff_tokens_total(row)
+        row["orchestration_overhead_ratio"] = _ff_overhead_ratio(row)
+        is_primary = _ff_is_primary_row(row)
+        if sid in by_sid:
+            _ff_merge_seat_pair(by_sid[sid], row)
+            continue
+        if is_primary:
+            if primary_row is None:
+                primary_row = row
+                by_sid[sid] = row
+                deduped.append(row)
+            else:
+                old_sid = str(primary_row.get("session_id") or "")
+                _ff_merge_seat_pair(primary_row, row)
+                new_sid = str(primary_row.get("session_id") or old_sid)
+                if new_sid != old_sid:
+                    by_sid.pop(old_sid, None)
+                    by_sid[new_sid] = primary_row
+            continue
+        by_sid[sid] = row
+        deduped.append(row)
+    return deduped, by_sid
 
 
 def finops_merge_active_intervals(intervals: Any) -> list[tuple[float, float]]:
@@ -251,6 +351,13 @@ def _ff_seat(store: dict[str, Any], session_id: str, *, role: str = "", role_pro
         sessions = {}
         store["by_session"] = sessions
     seat = sessions.get(sid)
+    if not isinstance(seat, dict) and _ff_is_primary_row(
+        {"session_id": sid, "role": role, "role_profile": role_profile}
+    ):
+        for existing in sessions.values():
+            if isinstance(existing, dict) and _ff_is_primary_row(existing):
+                seat = existing
+                break
     if not isinstance(seat, dict):
         seat = {
             "session_id": sid,
@@ -384,8 +491,16 @@ def _ff_report_from_store(scope_id: str, raw: Any) -> dict[str, Any]:
             max(0.0, min(float(span_d.get("resumption_idle_gap_s") or 0.0), float(span_d.get("scope_wall_s") or 0.0))),
             6,
         )
-    seats: list[dict[str, Any]] = []
-    by_session: dict[str, Any] = {}
+    raw_seats: list[dict[str, Any]] = []
+    span_diag = store.get("span") if isinstance(store.get("span"), dict) else None
+    max_gap = (
+        round(
+            max(0.0, min(float(span_diag.get("resumption_idle_gap_s") or 0.0), float(span_diag.get("scope_wall_s") or 0.0))),
+            6,
+        )
+        if span_diag
+        else None
+    )
     for sid, seat in (store.get("by_session") or {}).items():
         if not isinstance(seat, dict):
             continue
@@ -401,8 +516,12 @@ def _ff_report_from_store(scope_id: str, raw: Any) -> dict[str, Any]:
             "protocol_tools": dict(seat.get("protocol_tools") or {}),
             "domain_tools": dict(seat.get("domain_tools") or {}),
         }
-        by_session[str(sid)] = row
-        seats.append(row)
+        raw_seats.append(row)
+    seats, by_session = _ff_dedupe_seats(raw_seats)
+    if max_gap is not None:
+        for row in seats:
+            if float(row.get("resumption_idle_gap_s") or 0.0) > max_gap:
+                row["resumption_idle_gap_s"] = max_gap
     seats.sort(key=lambda r: (-int(r.get("total_tokens") or 0), str(r.get("session_id") or "")))
     by_role: dict[str, Any] = {}
     for rk, rec in (store.get("by_role") or {}).items():
@@ -419,12 +538,8 @@ def _ff_report_from_store(scope_id: str, raw: Any) -> dict[str, Any]:
             "domain_tools": dict(rec.get("domain_tools") or {}),
         }
     out = finops_empty_report(scope_id)
-    span_diag = store.get("span") if isinstance(store.get("span"), dict) else None
-    if span_diag:
-        totals["resumption_idle_gap_s"] = round(
-            max(0.0, min(float(span_diag.get("resumption_idle_gap_s") or 0.0), float(span_diag.get("scope_wall_s") or 0.0))),
-            6,
-        )
+    if max_gap is not None:
+        totals["resumption_idle_gap_s"] = max_gap
     bucket_sums = finops_token_role_sums(seats, totals.get("total_tokens"))
     totals_with_buckets = {**totals, **bucket_sums}
     out.update(
@@ -941,14 +1056,25 @@ def finops_queue_usage(
 
 
 def finops_compute_resumption_idle_gap(conn: Any, scope_id: str, *, now: Any = None, exclude_session: str = "") -> float:
-    """Seconds between the latest seat finish (``last_turn_end_ts``/``stopped_ts``) and ``now``."""
+    """Seconds between the latest seat finish (``last_turn_end_ts``/``stopped_ts``) and ``now``.
+
+    Returns ``0.0`` while an in-tool ``wait=True`` baton slice is active for *scope_id* or while
+    any non-excluded subagent is actively executing (``state`` active/running/working/spawning
+    with ``0 < started_ts <= now`` and not yet stopped/turn-finished), so wait slices and active
+    LLM thinking/tool execution are never miscounted as idle resumption gaps.
+    """
     sid = str(scope_id or "").strip()
     if conn is None or not sid:
+        return 0.0
+    if _sync_wait_active_for_scope(sid):
         return 0.0
     now_ts = float(now) if now is not None else float(_b._now())
     try:
         rows = conn.execute(
-            "SELECT child_session, COALESCE(last_turn_end_ts, 0.0) AS turn_end, COALESCE(stopped_ts, 0.0) AS stop_ts"
+            "SELECT child_session, COALESCE(started_ts, 0.0) AS start_ts,"
+            " COALESCE(last_turn_end_ts, 0.0) AS turn_end,"
+            " COALESCE(stopped_ts, 0.0) AS stop_ts,"
+            " COALESCE(state, '') AS st"
             " FROM roster WHERE scope_id=?",
             (sid,),
         ).fetchall()
@@ -959,12 +1085,23 @@ def finops_compute_resumption_idle_gap(conn: Any, scope_id: str, *, now: Any = N
     for row in rows or []:
         try:
             cs = str(row[0] if not hasattr(row, "keys") else row["child_session"])
-            turn_end = float(row[1] if not hasattr(row, "keys") else row["turn_end"])
-            stop_ts = float(row[2] if not hasattr(row, "keys") else row["stop_ts"])
+            start_ts = float((row[1] if not hasattr(row, "keys") else row["start_ts"]) or 0.0)
+            turn_end = float((row[2] if not hasattr(row, "keys") else row["turn_end"]) or 0.0)
+            stop_ts = float((row[3] if not hasattr(row, "keys") else row["stop_ts"]) or 0.0)
+            state_low = str((row[4] if not hasattr(row, "keys") else row["st"]) or "").strip().lower()
         except Exception:
             continue
         if ex and cs == ex:
             continue
+        # Active subagent execution (including thinking/decoding before first tool call) is NOT idle.
+        still_running = (
+            state_low in _ACTIVE_ROSTER_STATES
+            and 0.0 < start_ts <= now_ts
+            and (stop_ts <= 0.0 or stop_ts > now_ts)
+            and (turn_end <= 0.0 or turn_end < start_ts)
+        )
+        if still_running:
+            return 0.0
         finished = max(turn_end or 0.0, stop_ts or 0.0)
         if 0.0 < finished <= now_ts:
             latest = max(latest, finished)
@@ -1038,6 +1175,16 @@ def finops_compute_bounded_idle_gap(
                 scope_created = float((row["created_ts"] if hasattr(row, "keys") else row[0]) or 0.0)
                 scope_closed = float((row["closed_ts"] if hasattr(row, "keys") else row[1]) or 0.0)
         if intervals is None:
+            def _append_span(raw_st: float, raw_end: float) -> None:
+                if raw_st <= 0.0:
+                    return
+                st = max(raw_st, scope_created) if scope_created > 0.0 else raw_st
+                end = raw_end if raw_end > 0.0 else now_ts
+                if scope_closed > scope_created > 0.0:
+                    end = min(end, scope_closed)
+                if end > st:
+                    spans.append({"start_ts": st, "end_ts": min(end, max(now_ts, end))})
+
             with contextlib.suppress(Exception):
                 rows = conn.execute(
                     "SELECT started_ts, COALESCE(last_turn_end_ts, 0.0) AS turn_end, COALESCE(stopped_ts, 0.0) AS stop_ts"
@@ -1047,13 +1194,27 @@ def finops_compute_bounded_idle_gap(
                 for r in rows or []:
                     try:
                         st = float((r["started_ts"] if hasattr(r, "keys") else r[0]) or 0.0)
-                        if st <= 0.0:
-                            continue
                         te = float((r["turn_end"] if hasattr(r, "keys") else r[1]) or 0.0)
                         ts = float((r["stop_ts"] if hasattr(r, "keys") else r[2]) or 0.0)
+                        # Full subagent lifecycle span (started_ts/spawn -> stopped_ts/stop),
+                        # covering LLM thinking/decoding before the first tool call.
                         end = max(te, ts) or now_ts
-                        if end > st:
-                            spans.append({"start_ts": st, "end_ts": min(end, max(now_ts, end))})
+                        _append_span(st, end)
+                    except (TypeError, ValueError):
+                        continue
+            # Additive step-level spawn->stop lifecycle fallback for any step whose roster row
+            # lacked timestamps or ended before its stop event.
+            with contextlib.suppress(Exception):
+                srows = conn.execute(
+                    "SELECT COALESCE(started_ts, 0.0) AS start_ts, COALESCE(completed_ts, 0.0) AS done_ts"
+                    " FROM steps WHERE scope_id = ?",
+                    (sid,),
+                ).fetchall()
+                for r in srows or []:
+                    try:
+                        st = float((r["start_ts"] if hasattr(r, "keys") else r[0]) or 0.0)
+                        dt = float((r["done_ts"] if hasattr(r, "keys") else r[1]) or 0.0)
+                        _append_span(st, dt or now_ts)
                     except (TypeError, ValueError):
                         continue
     if wall_s is not None:
@@ -1082,13 +1243,23 @@ def finops_record_active_spans(
     )
 
     def _mutate(store: dict[str, Any]) -> None:
+        max_gap = round(float(metrics["resumption_idle_gap_s"] or 0.0), 6)
         store["span"] = {
             "scope_wall_s": metrics["scope_wall_s"],
             "active_union_s": metrics["active_union_s"],
-            "resumption_idle_gap_s": metrics["resumption_idle_gap_s"],
+            "resumption_idle_gap_s": max_gap,
             "merged_intervals": metrics["merged_intervals"],
         }
-        store["totals"]["resumption_idle_gap_s"] = metrics["resumption_idle_gap_s"]
+        store["totals"]["resumption_idle_gap_s"] = max_gap
+        for group_key in ("by_session", "by_role"):
+            grp = store.get(group_key)
+            if not isinstance(grp, dict):
+                continue
+            for rec in grp.values():
+                if isinstance(rec, dict) and isinstance(rec.get("counters"), dict):
+                    cur_g = float(rec["counters"].get("resumption_idle_gap_s") or 0.0)
+                    if cur_g > max_gap:
+                        rec["counters"]["resumption_idle_gap_s"] = max_gap
 
     res = _ff_mutate(conn, sid, _mutate)
     if isinstance(res, dict):

@@ -13,10 +13,10 @@ from typing import Any
 SEAT = "judge"
 
 DEFAULT_RUBRIC: tuple[str, ...] = (
-    "The change satisfies the stated acceptance criteria (not just the author's summary).",
-    "Checks actually ran on the candidate tree and their evidence matches the candidate SHA.",
-    "No test weakening, skipped assertions, or hidden regressions were introduced.",
-    "Edge cases and failure paths named by the spec were exercised independently.",
+    "Acceptance criteria are met (not just the author's summary).",
+    "Checks ran on the candidate tree; evidence matches the candidate SHA.",
+    "No test weakening, skipped assertions, or hidden regressions.",
+    "Spec edge cases and failure paths were exercised independently.",
 )
 
 #: Wave 29.4 — source clauses the verifier must falsify, not merely re-test.
@@ -189,35 +189,27 @@ def header(ctx: dict[str, Any] | None = None, **_: Any) -> str:
 def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
     c = {**(ctx or {}), **overrides}
     can_write = bool(c.get("can_write", False))
-    is_blinded = bool(c.get("is_blinded", True))
     target_hint = _s(c.get("target_hint")).lstrip("@")
     target_part = f", target='@{target_hint}'" if target_hint else ""
     scratch_dir = _s(c.get("scratch_dir"))
-    ro_shell_line = (
-        "- Read-only: do not modify files or redirect/background shell output.\n"
-        if not can_write
-        else ""
+    lines = ["How to finish:"]
+    if can_write and scratch_dir:
+        lines.append(f"- Use {scratch_dir} for temporary scripts only; never edit the deliverable.")
+    else:
+        lines.append("- Read-only: do NOT edit files, redirect shell output, or launch background commands.")
+    lines.append(
+        "- Audit the precomputed bundle (diff, tests, probes already ran) against the spec in <=3 probe calls; "
+        "do not re-run green suites or build secondary fuzzers."
     )
-    blind_note = (
-        "- Blinded review: rely strictly on the specification, diff and live checks only; probe adversarial edges yourself.\n"
-        if is_blinded
-        else "- Independently inspect deliverables (read-only) and run verification checks.\n"
+    lines.append(
+        "- FAIL only for a concrete violation of an explicit prompt/spec requirement, a reproducible "
+        "crash or error-precedence bug, or a failing test. Never FAIL for style, nitpicks, or unrequested features."
     )
-    scratch_line = (
-        ro_shell_line
-        if not can_write
-        else f"- Use {scratch_dir} for temporary scripts or screenshots, "
+    lines.append(
+        f"- Submit once: hive_submit(outcome='pass'|'fail'|'needs_info'{target_part}, summary=..., evidence=[...]). "
+        "Blocked? hive_post(to='coordinator', decision=True, message=...)."
     )
-    return (
-        "How to finish:\n"
-        + blind_note
-        + scratch_line
-        + ("submit your findings via " if not can_write else "and submit your findings via ")
-        + f"hive_submit(outcome='pass'|'fail'|'needs_info'{target_part}, summary=..., evidence=[...], attachments=[...]).\n"
-        "- Blocked? hive_post(to='coordinator', decision=True, message=...).\n"
-        "- Ending your turn waits."
-    )
-
+    return "\n".join(lines)
 
 def review_sections(ctx: dict[str, Any] | None = None, **overrides: Any) -> list[str]:
     """Render review-brief sections from structured context (cwd, diff, tamper, rubric, oracle)."""
@@ -257,10 +249,8 @@ def review_sections(ctx: dict[str, Any] | None = None, **overrides: Any) -> list
     # Wave 29.4 — Source-Obligation Falsification Matrix.
     obligations = c.get("obligations") or c.get("source_obligations") or c.get("obligation_matrix")
     obligation_lines: list[str] = [
-        "Obligation Falsification Matrix — falsify pinned clauses, not just happy paths:",
-        "Classes: " + "; ".join(OBLIGATION_FALSIFICATION_CLASSES) + ".",
-        "- Map every high-risk pinned clause to a concrete adversarial probe; for shared state/DB/files include a real concurrent contention probe (parallel writers, dup keys, idempotency).",
-        "- On any violated clause submit FAIL with verdict_data={failed_checks, falsifier:'<file>:<line> — observed vs clause', source_clause}; never PASS without a direct falsifying check.",
+        "Obligation Falsification Matrix — probe the explicit spec clauses: " + "; ".join(c.split(" (")[0] for c in OBLIGATION_FALSIFICATION_CLASSES) + ".",
+        "- On a violated clause submit FAIL with verdict_data={failed_checks, falsifier:'<file>:<line> — observed vs clause', source_clause}.",
     ]
     if isinstance(obligations, (list, tuple)) and obligations:
         obligation_lines.append("Extracted source obligations:")
@@ -296,8 +286,7 @@ def review_sections(ctx: dict[str, Any] | None = None, **overrides: Any) -> list
     sections.append("\n".join(obligation_lines))
 
     # Wave 29.4 — Cohesion & Operability Checklist.
-    cohesion_lines: list[str] = ["Cohesion & Operability Checklist:"]
-    cohesion_lines.extend(f"- {item}" for item in COHESION_CHECKLIST)
+    cohesion_lines: list[str] = ["Cohesion & Operability Checklist: " + " ".join(COHESION_CHECKLIST[:3])]
     builders_n = int(c.get("builders_in_round") or c.get("builders_count") or c.get("builder_count") or 0)
     if builders_n >= 2:
         cohesion_lines.append(

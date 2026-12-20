@@ -339,6 +339,16 @@ def test_v23_e4_g1_obfuscation_read_only_and_ntfs_ads(v23_env):
     pri = "sess_v23_e4_pri"
     coord_sid = _spawn_coord_and_scope(ctx, pri, "sw-v23-e4", "E4 guard")
     _, ver_sid = _spawn_worker(pri, coord_sid, "sw-v23-e4", role="verifier", name="ver-e4", brief="Verify only")
+    # This test exercises obfuscation guards across 12 probes; disable the Cut 3 probe cap explicitly.
+    _bconn = bus.connect(bus.db_path_for_owner(pri))
+    try:
+        for _sr in _bconn.execute("SELECT step_id, work_packet_json FROM steps WHERE scope_id='sw-v23-e4' AND child_session=?", (ver_sid,)).fetchall():
+            _wp = json.loads(_sr["work_packet_json"] or "{}")
+            _wp["max_tool_calls"] = 0
+            _bconn.execute("UPDATE steps SET work_packet_json=? WHERE scope_id='sw-v23-e4' AND step_id=?", (json.dumps(_wp), _sr["step_id"]))
+        _bconn.commit()
+    finally:
+        _bconn.close()
     (ws_dir / "src.py").write_text("a = 1\n", encoding="utf-8")
 
     # Mutating / obfuscated shells & python snippets MUST be blocked for read-only verifier

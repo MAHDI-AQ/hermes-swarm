@@ -1073,7 +1073,7 @@ def test_wave34_new_surface_is_discoverable_in_the_tool_schemas():
         "dag", "claim", "split", "plan_steps", "cancel", "reparent", "skip", "requeue",
         "lease", "checkpoint", "adopt_winner",
     } <= task_actions
-    scope_props = schemas_mod.HIVE_SCOPE["parameters"]["properties"]
-    assert scope_props["workflow"]["type"] == "string"
-    assert "tdd" in scope_props["workflow"]["description"]
+    # v31 Cut 2: ``workflow`` is no longer LLM-facing on hive_scope (the handler still parses it).
+    assert "workflow" not in schemas_mod.HIVE_SCOPE["parameters"]["properties"]
+    assert '"workflow"' in (Path(__file__).resolve().parent.parent / "_tools" / "scope.py").read_text(encoding="utf-8")
     assert "workflow" not in schemas_mod.HIVE_TASK["parameters"]["properties"]

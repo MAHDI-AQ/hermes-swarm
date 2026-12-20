@@ -1,4 +1,4 @@
-"""Tool schemas for hermes-swarm — 9 orthogonal hive_* tools across 3 toolsets.
+"""Tool schemas for hermes-swarm â€” 9 orthogonal hive_* tools across 3 toolsets.
 
 Cold-chat token diet (v27 CTX-01/CTX-10): every tool, action, and property is preserved.
 Property descriptions survive only where the name alone is ambiguous (enum semantics,
@@ -33,7 +33,7 @@ def _o() -> dict:
 
 
 def _arr() -> dict:
-    """Fresh ``array``; element types are named by the property (paths, files, targets…)."""
+    """Fresh ``array``; element types are named by the property (paths, files, targetsâ€¦)."""
     return {"type": "array"}
 
 
@@ -291,7 +291,7 @@ HIVE_REVIEW = {
 
 HIVE_SCOPE = {
     "name": "hive_scope",
-    "description": "Manage swarms, Primary isolation, campaigns, forks, audits, approvals.",
+    "description": "Launch and manage swarm scopes: launch(goal, wait=True) runs maker->verifier to a receipt; resume continues a wait.",
     "parameters": {
         "type": "object",
         "properties": {
@@ -306,85 +306,22 @@ HIVE_SCOPE = {
                     "ack_root_changes", "history", "inspect_archive", "capabilities",
                 ],
             },
-            "target": {"type": ["string", "null"]},
-            "repo": {"type": "string", "enum": ["current", "all"]},
-            "intent": _s(),
-            "query": _s(),
-            "mine_only": _b(),
-            "pinned": _b(),
-            "target_swarm_id": _s(),
-            "repo_mode": {"type": "string", "enum": ["attach", "queue", "isolated_branch"]},
-            "from_seq": _i(),
-            "steer_note": _s(),
-            "targets": {"type": "array"},
-            "force": _b(),
-            "compact": _b(),
-            "limit": {"type": "integer"},
-            "include_vision": _b(),
-            "include_messages": _b(),
-            "include_children": _b(),
-            "include_claim_history": _b(),
-            "record_globs": {"type": "array"},
-            "tree_cap": {"type": "integer"},
-            "domain": {"type": "string", "enum": ["auto", "software", "research", "planning", "design", "writing", "ops"]},
-            "domain_pack": _s(),
-            "approval_id": {"type": "integer"},
-            "status": {"type": "string", "enum": ["approved", "rejected", "pending"]},
-            "reason": _s(),
-            "campaign_id": _s(),
-            "goal": _s(),
-            "profile": {"type": "string", "description": "P3..P128 or 'auto'."},
-            "workflow": {"type": "string", "description": "Workflow template: tdd, bugfix-fast, security-audit, map-reduce, race-best-of-3, research-brief, or .swarm/workflows/<name>.yaml."},
-            "auto_team": {"type": "boolean", "description": "'launch': plan DAG + dispatch turn 1 (default true)."},
-            "needs_coordinator": {
-                "type": "boolean",
-                "description": "Primary launch contract: false = lean direct step graph (Python baton), true = spawn @coordinator.",
-            },
-            "topology": {
-                "type": "string",
-                "description": "Primary-chosen canonical topology (solo, sequential, parallel, router, hierarchical, generator_critic, iterative_refinement, handoff, group_chat, magentic, blackboard, hitl).",
-            },
-            "orchestration_mode": _s(),
-            "pin_sources": _arr(),
-            "pin_budget_chars": _i(),
+            "goal": {"type": "string", "description": "launch/open: the full task, spec included."},
             "steps": {
                 "type": "array",
-                "description": "Primary DAG steps when needs_coordinator=false: role/persona/objective/paths/spec_sections/depends_on_indices/evidence_cmd.",
-                "items": {"type": "object", "properties": _STEP_ITEM_PROPS},
+                "description": "Optional launch DAG [{role, objective, paths, depends_on_indices}]; omit on standard tasks (maker->verifier is built for you).",
+                "items": {"type": "object"},
             },
-            "converging": _b(),
-            "apply": _b(),
-            "constraints": _s(),
-            "summary": _s(),
-            "attachments": _ATTACHMENTS_PROP,
-            "parent_scope_id": _s(),
-            "parent_step_id": {"type": "integer"},
+            "pin_sources": {"type": "array", "description": "Spec/contract file paths to pin verbatim."},
             "scope_id": _s(),
+            "target": {"type": ["string", "null"]},
             "mode": {"type": "string", "enum": ["bounded", "metric", "overnight"]},
-            "max_epochs": _i(),
-            "max_cost_usd": {"type": "number"},
-            "target_metric": _o(),
-            "backlog_items": _arr(),
-            "wait": {
-                "type": "boolean",
-                "default": True,
-                "description": "launch: run the DAG synchronously in-tool and return the final verified receipt (default true).",
-            },
-            "detach": {
-                "type": "boolean",
-                "default": False,
-                "description": "launch: return queued immediately instead of waiting (default false).",
-            },
-            "timeout_s": {
-                "type": "number",
-                "default": 0,
-                "description": "launch: wait timeout in seconds; 0 = unlimited.",
-            },
+            "wait": {"type": "boolean", "default": True, "description": "launch/resume: block until the verified receipt (default true)."},
+            "force": _b(),
         },
         "required": ["action"],
     },
 }
-
 _ROLES_ENUM = [
     "coordinator", "lead", "planner", "secretary", "coder", "architect", "debugger",
     "security", "perf", "devops", "refinery", "verifier", "auditor", "breaker",
@@ -460,7 +397,7 @@ TOOLSET_SCHEMAS = {
     TOOLSET_MANAGE: MANAGE_SCHEMAS,
 }
 
-# ── Wave 28.18 — seat-scoped micro-schemas (< 800 tokens) ────────────────────
+# â”€â”€ Wave 28.18 â€” seat-scoped micro-schemas (< 800 tokens) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 # Small standalone models (``radix_shared_prefix: false``) receive a compact schema per seat;
 # parallel waves keep the full Radix-identical Stratum-0 schemas by default.
 MICRO_SCHEMA_MAX_TOKENS = 800
@@ -588,7 +525,7 @@ def micro_schema(name: str) -> dict:
     return dict(MICRO_SCHEMAS.get(str(name or "").strip(), {}))
 
 
-# ── Wave 29.2 / Wave 30.1C — Silent Craftsman push-only leaf schemas ────────
+# â”€â”€ Wave 29.2 / Wave 30.1C â€” Silent Craftsman push-only leaf schemas â”€â”€â”€â”€â”€â”€â”€â”€
 #: Management/polling/scratchpad tools omitted from leaf-builder schemas in structured modes.
 #: Wave 30.1C: the leaf protocol diet is hive_submit (+ hive_post strictly for a real blocker).
 PUSH_ONLY_EXCLUDED_TOOLS: tuple[str, ...] = (
@@ -599,7 +536,7 @@ PUSH_ONLY_EXCLUDED_TOOLS: tuple[str, ...] = (
     "hive_review",
 )
 
-#: Judge projection: a verifier sees only ``hive_submit`` — ``hive_submit(verdict=...)``
+#: Judge projection: a verifier sees only ``hive_submit`` â€” ``hive_submit(verdict=...)``
 #: already posts the verdict card automatically, so no inbox/post narration is needed.
 JUDGE_PROJECTED_TOOLS: tuple[str, ...] = ("hive_submit",)
 
@@ -628,7 +565,7 @@ _MODE_ALIASES = {
 
 
 def normalize_leaf_mode(value: object) -> str:
-    """Normalize a topology/mode name (``P4-Ring``, ``baton``, ``hierarchical`` …)."""
+    """Normalize a topology/mode name (``P4-Ring``, ``baton``, ``hierarchical`` â€¦)."""
     raw = str(value or "").strip().lower()
     if not raw or raw == "auto":
         return ""
@@ -641,8 +578,8 @@ def is_push_only_leaf_mode(mode: object) -> bool:
 
     Decentralized peer topologies (``group_chat``/``handoff``/``blackboard``) keep
     ``hive_inbox``/``hive_task``; every structured mode (``solo``/``sequential``/``parallel``/
-    ``pyramid``/``p4_ring``/``generator_critic``/``iterative_refinement`` …) is push-only. An
-    unset/``auto`` topology defaults to structured (``solo``) — the historical default.
+    ``pyramid``/``p4_ring``/``generator_critic``/``iterative_refinement`` â€¦) is push-only. An
+    unset/``auto`` topology defaults to structured (``solo``) â€” the historical default.
     """
     norm = normalize_leaf_mode(mode)
     if not norm:
@@ -744,7 +681,7 @@ def seat_schemas(seat: str, *, radix_shared_prefix: bool = True, push_only: bool
     return micro_schemas_for_seat(seat, push_only=push_only)
 
 
-# ── Wave 28.19 — canonical Radix Stratum-0 tool schema ─────────────────────────
+# â”€â”€ Wave 28.19 â€” canonical Radix Stratum-0 tool schema â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 # Every agent of every seat shares the same canonical schema bytes at the head of its prompt
 # (Stratum 0). ``sort_keys`` + compact separators + the fixed PUBLIC_SCHEMAS order make the
 # rendered JSON byte-for-byte deterministic across seats and processes.

@@ -3330,6 +3330,433 @@ def _resume_provider_pause_for_owner(conn: Any, scope_id: str, root_swarm_id: st
         _child_turn.resume_after_provider_outage(conn, root_swarm_id or scope_id, scope_id)
 
 
+_SEAT_BUDGET_LOCK = threading.Lock()
+_SEAT_DOMAIN_CALLS: dict[tuple[str, str], int] = {}
+_SEAT_MAKER_REMINDED: set[tuple[str, str]] = set()
+_SEAT_BUDGET_CAP = 4096
+
+_VERIFIER_GATE_ROLES = frozenset(
+    {"verifier", "judge", "critic", "auditor", "breaker", "reviewer", "security"}
+)
+_SPEC_TEST_ROLES = frozenset({"spec_test_author", "spec-tester", "spec_tester"})
+_MAKER_GATE_ROLES = frozenset(
+    {"coder", "builder", "maker", "implementer", "developer", "engineer", "fixer", "worker", "writer", "refactorer"}
+)
+_SEAT_BUDGET_EXEMPT_TOOLS = frozenset({"hive_submit", "hive_post", "hive_escalate"})
+_READONLY_BLOCKED_WRITE_TOOLS = frozenset(
+    {
+        *getattr(_rs, "WRITE_TOOLS", ()),
+        "write_file",
+        "patch",
+        "edit_file",
+        "multi_edit",
+        "apply_patch",
+        "create_file",
+        "delete_file",
+        "notebook_edit",
+        "str_replace",
+        "move_file",
+        "copy_file",
+        "replace_in_file",
+        "insert_text",
+        "append_file",
+    }
+)
+_TIER1_GATE_NAMES = frozenset({"1", "T1", "TIER1", "A", "B"})
+_TIER1_FLAT_TOPOLOGIES = frozenset({"sequential", "pipeline", "builder-verifier", "single"})
+_DIRECT_SSH_RE = re.compile(r"^\s*(?:ssh|scp|sftp|rsync)(?:\.exe)?\b", re.IGNORECASE)
+
+_VERIFIER_PROBE_BUDGET_MSG = (
+    "Verification probe budget reached; submit your spec-grounded verdict via hive_submit now."
+)
+
+
+def _is_direct_ssh_call(wrapped_calls: list[tuple[str, Any]]) -> bool:
+    """True when every wrapped call is a direct remote SSH/SCP/SFTP/RSYNC shell command."""
+    if not wrapped_calls:
+        return False
+    for wn, wa in wrapped_calls:
+        if str(wn or "").strip().lower() not in _rs._SHELL_TOOLS:
+            return False
+        cmd = str((_rs._args_dict(wa) if isinstance(wa, Mapping) else {}).get("command") or "").strip()
+        if not cmd or not _DIRECT_SSH_RE.match(cmd):
+            return False
+    return True
+
+
+def reset_seat_budgets_for_tests() -> None:
+    """Clear in-RAM per-seat domain call budgets and reminder flags (tests only)."""
+    with _SEAT_BUDGET_LOCK:
+        _SEAT_DOMAIN_CALLS.clear()
+        _SEAT_MAKER_REMINDED.clear()
+
+
+def _sync_baton_module() -> Any:
+    """Lazy, fail-safe loader for ``_runner.sync_baton``."""
+    with contextlib.suppress(Exception):
+        return _import_plugin_module(__package__, "_runner.sync_baton")
+    return None
+
+
+def _seat_cfg_int(key: str, default: int) -> int:
+    with contextlib.suppress(Exception):
+        rc = _rs.get_runtime_config()
+        if isinstance(rc, Mapping) and key in rc and rc.get(key) is not None:
+            return max(0, int(rc.get(key)))
+    return max(0, int(default))
+
+
+def _bundle_tests_green(bundle: Any) -> bool:
+    """True when a PrecomputedVerifyBundle reports green builder tests (and obligation green/absent)."""
+    if bundle is None:
+        return False
+    if isinstance(bundle, Mapping):
+        inner = bundle.get("precomputed_verify_bundle")
+        if isinstance(inner, Mapping):
+            bundle = inner
+        rc_raw = bundle.get("builder_test_rc")
+        if rc_raw is None:
+            return False
+        try:
+            if int(rc_raw) != 0:
+                return False
+        except (TypeError, ValueError):
+            return False
+        obl_rc = bundle.get("obligation_rc")
+        if obl_rc is not None:
+            try:
+                if int(obl_rc) != 0:
+                    return False
+            except (TypeError, ValueError):
+                return False
+        return True
+    rc_raw = getattr(bundle, "builder_test_rc", None)
+    if rc_raw is None:
+        return False
+    try:
+        if int(rc_raw) != 0:
+            return False
+    except (TypeError, ValueError):
+        return False
+    obl_rc = getattr(bundle, "obligation_rc", None)
+    if obl_rc is not None:
+        try:
+            if int(obl_rc) != 0:
+                return False
+        except (TypeError, ValueError):
+            return False
+    return True
+
+
+def _resolve_seat_gate_context(session_id: str, coords: tuple[str, str] | None) -> dict[str, Any]:
+    """Resolve seat role, readonly-judge status, explicit packet cap, bundle status, and Tier-1 flag."""
+    role_profile = str(_rs._get_session_role_profile(session_id) or "").strip().lower().lstrip("@")
+    lane_key = ""
+    is_owner = False
+    is_spec_author = role_profile in _SPEC_TEST_ROLES
+    bundle: Any = None
+    explicit_max_calls: int | None = None
+    is_tier1 = True
+    scope_id = str(coords[1] or coords[0] or "") if coords else ""
+    conn, must_close = _open_gate_conn(session_id)
+    if conn is not None:
+        try:
+            if not scope_id:
+                scope_id = str(_rs._resolve_scope_for_session(conn, session_id, prefer_owned=False) or "")
+            if scope_id:
+                scope = _rs._scope_get(conn, scope_id)
+                member = _rs._roster_row(conn, scope_id, session_id)
+                canon_sid = str((member or {}).get("child_session") or "") or str(_rs._tip_alias_get(session_id) or session_id)
+                step = _rs._step_for_session(conn, scope_id, canon_sid) or _rs._step_for_session(conn, scope_id, session_id)
+                if not role_profile:
+                    role_profile = str(
+                        (step or {}).get("role_profile")
+                        or (member or {}).get("role_profile")
+                        or ""
+                    ).strip().lower().lstrip("@")
+                lane_key = str(
+                    (step or {}).get("lane_key")
+                    or (step or {}).get("name")
+                    or (member or {}).get("role_name")
+                    or ""
+                ).strip().lower().lstrip("@")
+                is_owner = bool(
+                    scope
+                    and str(scope.get("owner_session") or "") in (session_id, canon_sid)
+                    and not member
+                    and not step
+                )
+                pkt = _rs._step_work_packet(step) if step else {}
+                if isinstance(pkt, Mapping):
+                    if pkt.get("spec_test_author") or str(pkt.get("role") or "").strip().lower() in _SPEC_TEST_ROLES:
+                        is_spec_author = True
+                    if "precomputed_verify_bundle" in pkt:
+                        bundle = pkt.get("precomputed_verify_bundle")
+                    if "max_tool_calls" in pkt and pkt.get("max_tool_calls") is not None:
+                        with contextlib.suppress(TypeError, ValueError):
+                            explicit_max_calls = max(0, int(pkt.get("max_tool_calls")))
+                if scope:
+                    tier = str(scope.get("tier") or "B").strip().upper()
+                    lp: dict[str, Any] = {}
+                    with contextlib.suppress(Exception):
+                        raw_lp = json.loads(str(scope.get("loop_spec_json") or "{}"))
+                        if isinstance(raw_lp, Mapping):
+                            lp = dict(raw_lp)
+                    has_coord = bool(lp.get("needs_coordinator"))
+                    if not has_coord:
+                        with contextlib.suppress(Exception):
+                            crow = conn.execute(
+                                "SELECT 1 FROM roster WHERE scope_id = ? "
+                                "AND lower(COALESCE(role_profile, '')) IN ('coordinator', 'lead') "
+                                "AND lower(COALESCE(state, '')) != 'retired' LIMIT 1",
+                                (scope_id,),
+                            ).fetchone()
+                            has_coord = crow is not None
+                    topo = str(lp.get("topology") or "").strip().lower()
+                    is_tier1 = (not has_coord) and (tier in _TIER1_GATE_NAMES or topo in _TIER1_FLAT_TOPOLOGIES)
+        except Exception:
+            pass
+        finally:
+            _rs._close_conn(conn, force_close=must_close)
+    if lane_key in _SPEC_TEST_ROLES or "spec_test" in lane_key:
+        is_spec_author = True
+    is_verifier = (role_profile in _VERIFIER_GATE_ROLES) and not is_owner
+    is_readonly_judge = (is_verifier or is_spec_author) and not is_owner
+    is_coordinator = (
+        not is_owner
+        and ("coordinator" in role_profile or "orchestrator" in role_profile or role_profile in ("lead", "manager"))
+    )
+    is_maker = (
+        not is_owner
+        and not is_coordinator
+        and not is_readonly_judge
+        and role_profile in _MAKER_GATE_ROLES
+    )
+    return {
+        "scope_id": scope_id,
+        "role_profile": role_profile,
+        "lane_key": lane_key,
+        "is_owner": is_owner,
+        "is_verifier": is_verifier,
+        "is_spec_test_author": is_spec_author,
+        "is_readonly_judge": is_readonly_judge,
+        "is_coordinator": is_coordinator,
+        "is_maker": is_maker,
+        "is_tier1": is_tier1,
+        "bundle": bundle,
+        "explicit_max_tool_calls": explicit_max_calls,
+    }
+
+
+def _seat_budget_key(session_id: str, coords: tuple[str, str] | None) -> tuple[str, str]:
+    scope_id = str(coords[1] or coords[0] or "") if coords else ""
+    canon_sid = str(_rs._tip_alias_get(session_id) or session_id)
+    return (scope_id, canon_sid)
+
+
+def _check_seat_budgets_and_readonly(
+    session_id: str,
+    coords: tuple[str, str] | None,
+    wrapped_calls: list[tuple[str, Any]],
+    *,
+    is_new_call: bool,
+) -> dict[str, str] | None:
+    """Enforce read-only verifier/spec_test_author write block, probe caps, and Tier-1 maker churn guard."""
+    if not session_id or not wrapped_calls:
+        return None
+    call_names = [str(wn or "").strip().lower() for wn, _ in wrapped_calls if str(wn or "").strip()]
+    if not call_names:
+        return None
+    # Exempt hive_submit / hive_post / hive_escalate (and never gate pure hive_* exit calls).
+    if all(cn in _SEAT_BUDGET_EXEMPT_TOOLS for cn in call_names):
+        return None
+    is_domain_call = any(not cn.startswith("hive_") for cn in call_names)
+    ctx_info = _resolve_seat_gate_context(session_id, coords)
+    is_readonly_judge = bool(ctx_info.get("is_readonly_judge"))
+    is_maker = bool(ctx_info.get("is_maker"))
+    if not is_readonly_judge and not is_maker:
+        return None
+
+    # 1. Verifier / judge / spec_test_author READ-ONLY write block (strict: blocks write_file/patch/etc.)
+    if is_readonly_judge:
+        for cn in call_names:
+            if cn in _READONLY_BLOCKED_WRITE_TOOLS:
+                role_lbl = "spec_test_author" if ctx_info.get("is_spec_test_author") else (ctx_info.get("role_profile") or "verifier")
+                return _block_pre_tool_call(
+                    session_id,
+                    coords,
+                    cn,
+                    f"[swarm] Read-only role '{role_lbl}' cannot call `{cn}`. "
+                    "Judge read-only against the diff/precomputed bundle and submit your verdict via `hive_submit`.",
+                    role=role_lbl,
+                )
+
+    if not is_domain_call:
+        return None
+
+    key = _seat_budget_key(session_id, coords)
+    with _SEAT_BUDGET_LOCK:
+        cur = int(_SEAT_DOMAIN_CALLS.get(key, 0))
+
+    # 2. Verifier & spec_test_author HARD max_tool_calls probe cap (0 = unlimited)
+    if is_readonly_judge:
+        explicit_cap = ctx_info.get("explicit_max_tool_calls")
+        if explicit_cap is not None:
+            cap = int(explicit_cap)
+        elif ctx_info.get("is_verifier"):
+            if _bundle_tests_green(ctx_info.get("bundle")):
+                cap = _seat_cfg_int("verifier_green_max_tool_calls", 3)
+            else:
+                cap = _seat_cfg_int("verifier_red_max_tool_calls", 6)
+        else:
+            cap = _seat_cfg_int("verifier_red_max_tool_calls", 6)
+        if cap > 0 and cur >= cap:
+            return _block_pre_tool_call(
+                session_id,
+                coords,
+                call_names[0],
+                _VERIFIER_PROBE_BUDGET_MSG,
+                role=str(ctx_info.get("role_profile") or "verifier"),
+            )
+
+    # 3. Tier-1 @maker anti-churn guard: soft wrap reminder at 25, hard submit gate at 45 (0 = unlimited).
+    # Direct-SSH invariant: productive distinct ssh/scp/sftp/rsync remote probes are never capped.
+    if is_maker and bool(ctx_info.get("is_tier1")) and not _is_direct_ssh_call(wrapped_calls):
+        soft_cap = _seat_cfg_int("maker_soft_tool_call_reminder", 25)
+        hard_cap = _seat_cfg_int("maker_hard_max_tool_calls", 45)
+        if hard_cap > 0 and cur >= hard_cap:
+            return _block_pre_tool_call(
+                session_id,
+                coords,
+                call_names[0],
+                f"[swarm] Tier-1 maker domain tool call budget reached ({hard_cap}/{hard_cap}); "
+                "submit your result via `hive_submit` now (or post a blocker via `hive_post`).",
+                role=str(ctx_info.get("role_profile") or "coder"),
+            )
+        new_count = cur + (1 if is_new_call else 0)
+        if soft_cap > 0 and new_count >= soft_cap:
+            should_remind = False
+            with _SEAT_BUDGET_LOCK:
+                if key not in _SEAT_MAKER_REMINDED:
+                    _SEAT_MAKER_REMINDED.add(key)
+                    should_remind = True
+            if should_remind:
+                with contextlib.suppress(Exception):
+                    _rs._role_hint_put(
+                        session_id,
+                        f"[swarm] Wrap reminder: {new_count} domain tool calls used on this Tier-1 task"
+                        f"{f' (hard submit gate at {hard_cap})' if hard_cap > 0 else ''}. "
+                        "Finish your minimal diff, verify once, and submit via `hive_submit`.",
+                    )
+
+    if is_new_call and not (is_maker and _is_direct_ssh_call(wrapped_calls)):
+        with _SEAT_BUDGET_LOCK:
+            if len(_SEAT_DOMAIN_CALLS) > _SEAT_BUDGET_CAP:
+                _SEAT_DOMAIN_CALLS.pop(next(iter(_SEAT_DOMAIN_CALLS)), None)
+            _SEAT_DOMAIN_CALLS[key] = cur + 1
+    return None
+
+
+def _is_primary_poll_call(wrapped_calls: list[tuple[str, Any]]) -> bool:
+    for wn, wa in wrapped_calls:
+        name = str(wn or "").strip().lower()
+        args_d = _rs._args_dict(wa) if isinstance(wa, Mapping) else {}
+        act = str(args_d.get("action") or "").strip().lower()
+        if name == "hive_scope" and act in ("", "status", "list"):
+            return True
+        if name in ("hive_inbox", "hive_post"):
+            return True
+        if name == "hive_task" and act == "list":
+            return True
+    return False
+
+
+def _scope_awaiting_human(conn: Any, scope: Mapping[str, Any] | None) -> bool:
+    if not isinstance(scope, Mapping):
+        return False
+    root = str(scope.get("root_swarm_id") or scope.get("scope_id") or "")
+    if not root:
+        return False
+    with contextlib.suppress(Exception):
+        row = conn.execute(
+            "SELECT 1 FROM messages m JOIN scopes s ON s.scope_id = m.scope_id "
+            "WHERE s.root_swarm_id = ? AND m.kind = 'need_decision' AND m.resolved_ts IS NULL "
+            "  AND lower(COALESCE(m.audience, '')) = 'human' "
+            "  AND COALESCE(s.state, 'open') NOT IN ('closed', 'cancelled', 'retired') "
+            "LIMIT 1",
+            (root,),
+        ).fetchone()
+        if row is not None:
+            return True
+    with contextlib.suppress(Exception):
+        row = conn.execute(
+            "SELECT 1 FROM pending_external_actions a JOIN scopes s ON s.scope_id = a.scope_id "
+            "WHERE s.root_swarm_id = ? AND a.status = 'pending' "
+            "  AND COALESCE(s.state, 'open') NOT IN ('closed', 'cancelled', 'retired') "
+            "LIMIT 1",
+            (root,),
+        ).fetchone()
+        if row is not None:
+            return True
+    return False
+
+
+def _check_primary_polling_lock(
+    session_id: str,
+    coords: tuple[str, str] | None,
+    wrapped_calls: list[tuple[str, Any]],
+) -> dict[str, str] | None:
+    """Block Primary from polling while a wait=True baton scope is actively running and not awaiting_human."""
+    if not session_id or not coords or not _is_primary_poll_call(wrapped_calls):
+        return None
+    scope_id = str(coords[1] or coords[0] or "").strip()
+    if not scope_id:
+        return None
+    sb = _sync_baton_module()
+    active_fn = getattr(sb, "sync_wait_active", None) if sb is not None else None
+    if not callable(active_fn):
+        return None
+    with contextlib.suppress(Exception):
+        if not bool(active_fn(scope_id)):
+            return None
+    if not _is_primary_owner_and_not_awaiting_human(session_id, scope_id):
+        return None
+    poll_tool = str(wrapped_calls[0][0] or "hive_scope")
+    return _block_pre_tool_call(
+        session_id,
+        coords,
+        poll_tool,
+        f"Active wait=True baton scope is running; call hive_scope(action='resume', scope_id='{scope_id}', wait=True) immediately instead of polling.",
+    )
+
+
+def _is_primary_owner_and_not_awaiting_human(session_id: str, scope_id: str) -> bool:
+    conn, must_close = _open_gate_conn(session_id)
+    if conn is None:
+        return False
+    try:
+        scope = _rs._scope_get(conn, scope_id)
+        if not scope:
+            return False
+        member = _rs._roster_row(conn, scope_id, session_id)
+        canon_sid = str((member or {}).get("child_session") or "") or str(_rs._tip_alias_get(session_id) or session_id)
+        step = _rs._step_for_session(conn, scope_id, canon_sid) or _rs._step_for_session(conn, scope_id, session_id)
+        is_owner = bool(
+            str(scope.get("owner_session") or "") in (session_id, canon_sid)
+            and not member
+            and not step
+        )
+        if not is_owner:
+            return False
+        if _scope_awaiting_human(conn, scope):
+            return False
+        return True
+    except Exception:
+        return False
+    finally:
+        _rs._close_conn(conn, force_close=must_close)
+
+
 def _on_pre_tool_call(
     *,
     tool_name: str = "",
@@ -3398,8 +3825,16 @@ def _on_pre_tool_call(
                 session_id, activity_kind=ak, kind=legacy_kind, label=label, detail=detail,
                 tool=eff_tool, root_swarm_id=coords[0], scope_id=coords[1], keep_since_ts=False, min_interval_s=0.0,
             )
-            if _rs._mark_tool_call_counted(session_id, tcid):
+            was_new_call = _rs._mark_tool_call_counted(session_id, tcid) if tcid else True
+            if was_new_call:
                 _rs._telemetry_bump_tool_call(session_id, tool_kind=ak)
+
+            # v0.31 Cut 3: Verifier/spec_test_author read-only write block, hard probe caps, and Tier-1 maker guard.
+            seat_block = _check_seat_budgets_and_readonly(
+                session_id, coords, wrapped_calls, is_new_call=was_new_call
+            )
+            if seat_block is not None:
+                return seat_block
 
         # 1. In-RAM Loop-Entropy Circuit Breaker (Wave 28.5: identical-tuple spin only)
         if is_swarm and session_id:
@@ -3524,6 +3959,12 @@ def _on_pre_tool_call(
                     allowed, reason = _rs.is_swarm_opt_in_allowed(session_id, w_args)
                     if not allowed:
                         return _block_pre_tool_call(session_id, coords, w_name, reason)
+
+        # 2a. v0.31 Cut 3: Primary polling lock while a wait=True baton scope is actively running
+        if is_swarm and session_id and coords:
+            poll_block = _check_primary_polling_lock(session_id, coords, wrapped_calls)
+            if poll_block is not None:
+                return poll_block
 
         # 2b. Unconditional DB tamper + swarm-bus isolation + global memory + installed runtime + skill_manage protection
         saw_dev_skill_prot = False

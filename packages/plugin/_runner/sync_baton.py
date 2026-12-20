@@ -57,10 +57,15 @@ __all__ = [
 #: outside this plugin's owned files changes state without signalling. It is not a poll
 #: loop: the loop sleeps in ``Condition.wait`` and does not touch SQLite unless it wakes.
 _SAFETY_WAKE_S = 5.0
-# Wave 30.2: Hermes aborts an in-flight tool call at its host tool timeout (420 s observed in the
-# lab TUI). Wait in bounded slices so we never get killed mid-baton; the timeout payload tells
-# Primary to re-enter with hive_scope(action='resume', wait=True) instead of polling status.
-_SYNC_WAIT_SLICE_S = 300.0
+# Wave 30.2 / v0.31 Cut 3: Hermes aborts an in-flight tool call at its host tool timeout (420 s
+# observed in the lab TUI). Wait in bounded 360 s slices so we never get killed mid-baton; an
+# internal slice cap returns status='continue_wait' (not alarming 'timeout') telling Primary to
+# re-enter with hive_scope(action='resume', scope_id=..., wait=True) immediately.
+_SYNC_WAIT_SLICE_S = 360.0
+#: Default automatic retry cap for Tier-1 scopes (1 retry = 2 total attempts; 0 = unlimited).
+TIER1_MAX_RETRIES = 1
+_TIER1_NAMES = frozenset({"1", "T1", "TIER1", "A", "B"})
+_TIER1_FLAT_TOPOLOGIES = frozenset({"sequential", "pipeline", "builder-verifier", "single"})
 
 _PARK_REASONS = frozenset({"pause", "wrap", "park", "stop", "interrupt", "ctrl_c", "detach"})
 _TERMINAL_STEP = frozenset({"done", "skipped", "cancelled", "canceled", "archived"})
@@ -809,12 +814,81 @@ def _prepare_planned_verifier_bundle(
             pass
 
 
+def effective_tier1_max_retries(scope: dict[str, Any] | None, *, configured: int | None = None) -> int:
+    """Return the effective retry cap for a Tier-1 scope (default ``1``; ``0`` = unlimited)."""
+    if configured is not None:
+        with contextlib.suppress(TypeError, ValueError):
+            return max(0, int(configured))
+    lp = _json_loads((scope or {}).get("loop_spec_json"), {})
+    if isinstance(lp, dict) and "max_retries" in lp and lp.get("max_retries") is not None:
+        with contextlib.suppress(TypeError, ValueError):
+            return max(0, int(lp.get("max_retries")))
+    return TIER1_MAX_RETRIES
+
+
+def _is_tier1_scope(scope: dict[str, Any] | None, members: list[dict[str, Any]] | None = None) -> bool:
+    if not isinstance(scope, dict):
+        return False
+    for m in members or ():
+        prof = str(m.get("role_profile") or "").strip().lower()
+        mst = str(m.get("state") or "").strip().lower()
+        if prof in ("coordinator", "lead") and mst != "retired":
+            return False
+    lp = _json_loads(scope.get("loop_spec_json"), {})
+    if isinstance(lp, dict):
+        if lp.get("needs_coordinator"):
+            return False
+        topo = str(lp.get("topology") or "").strip().lower()
+        if topo in _TIER1_FLAT_TOPOLOGIES:
+            return True
+    tier = str(scope.get("tier") or "B").strip().upper()
+    return tier in _TIER1_NAMES
+
+
+def _concise_failing_evidence(conn: Any, scope_id: str, steps: list[dict[str, Any]]) -> str:
+    """Compact failing evidence summary for retry-capped Tier-1 stops."""
+    parts: list[str] = []
+    if conn is not None and scope_id:
+        with contextlib.suppress(Exception):
+            rows = conn.execute(
+                "SELECT step_id, attempt, type, meta_json, body FROM artifacts "
+                "WHERE scope_id = ? AND type IN ('evidence', 'verdict') "
+                "ORDER BY id DESC LIMIT 4",
+                (scope_id,),
+            ).fetchall()
+            for r in rows or []:
+                meta = _json_loads(r["meta_json"], {})
+                if not isinstance(meta, dict):
+                    meta = {}
+                rc = meta.get("returncode")
+                verdict = str(meta.get("verdict") or meta.get("outcome") or "").strip().lower()
+                is_fail = False
+                if rc is not None:
+                    with contextlib.suppress(TypeError, ValueError):
+                        is_fail = int(rc) != 0
+                if verdict in ("fail", "failed", "reject", "rejected", "blocked", "needs_fix"):
+                    is_fail = True
+                if is_fail:
+                    snippet = _clip(r["body"] or meta.get("reason") or meta.get("command") or "", 200)
+                    tag = f"step {int(r['step_id'] or 0)} att {int(r['attempt'] or 1)} {r['type']}"
+                    parts.append(f"{tag}: {snippet}" if snippet else tag)
+    if not parts:
+        for st in steps:
+            esc = _step_escalation(st)
+            q = _clip(esc.get("question") or esc.get("reason") or "", 200)
+            if q:
+                parts.append(f"{str(st.get('lane_key') or st.get('name') or 'step')}: {q}")
+    return "; ".join(parts[:3])
+
+
 def _drive_ready_pending(
     ctx: Any,
     conn: Any,
     scope: dict[str, Any],
     scope_id: str,
     steps: list[dict[str, Any]],
+    *,
+    members: list[dict[str, Any]] | None = None,
 ) -> list[int]:
     """Spawn pending steps whose dependencies are satisfied (defensive fallback driver)."""
     if str(scope.get("state") or "") != "open" or scope.get("closed_ts"):
@@ -823,10 +897,14 @@ def _drive_ready_pending(
     spawn_fn = getattr(outer, "spawn_step", None) if outer is not None else None
     if not callable(spawn_fn) or ctx is None:
         return []
+    tier1 = _is_tier1_scope(scope, members)
+    max_retries = effective_tier1_max_retries(scope) if tier1 else 0
     status_by_id = {int(s.get("step_id") or 0): _step_status(s) for s in steps}
     dispatched: list[int] = []
     for st in steps:
         if _step_status(st) != "pending":
+            continue
+        if tier1 and max_retries > 0 and int(st.get("attempt") or 1) > (max_retries + 1):
             continue
         if str(st.get("child_session") or "").strip():
             continue
@@ -869,7 +947,12 @@ def _maybe_coordinator_replan(
         return False
     if str(coord.get("state") or "").strip().lower() in _LIVE_MEMBER_STATES:
         return False
-    if int(state.get("replan_wakes") or 0) >= 2:
+    max_replan = 2
+    if _is_tier1_scope(scope, members):
+        t1_retries = effective_tier1_max_retries(scope)
+        if t1_retries > 0:
+            max_replan = t1_retries
+    if int(state.get("replan_wakes") or 0) >= max_replan:
         return False
     blocker_text = ""
     sig_parts: list[str] = []
@@ -1027,6 +1110,19 @@ def _paused_payload(
     }
 
 
+def _continue_wait_payload(scope_id: str, state: dict[str, Any], elapsed: float, *, slice_s: float) -> dict[str, Any]:
+    return {
+        "ok": True,
+        "status": "continue_wait",
+        "scope_id": scope_id,
+        "slice_s": float(slice_s),
+        "elapsed_s": round(max(0.0, elapsed), 3),
+        "resumption_idle_gap_s": 0.0,
+        "sync_wait": _sync_meta(state, elapsed),
+        "next": f"Call hive_scope(action='resume', scope_id='{scope_id}', wait=True) immediately",
+    }
+
+
 def _timeout_payload(scope_id: str, options: Any, state: dict[str, Any], elapsed: float) -> dict[str, Any]:
     return {
         "ok": True,
@@ -1037,8 +1133,8 @@ def _timeout_payload(scope_id: str, options: Any, state: dict[str, Any], elapsed
         "resumption_idle_gap_s": 0.0,
         "sync_wait": _sync_meta(state, elapsed),
         "next": (
-            "The swarm is still running (wait slice). Call hive_scope(action='resume', wait=True) "
-            "to keep waiting — do not poll status."
+            f"Caller timeout reached while scope is still running. Call hive_scope(action='resume', "
+            f"scope_id='{scope_id}', wait=True) to keep waiting — do not poll status."
         ),
     }
 
@@ -1072,7 +1168,7 @@ def _stalled_payload(
         for s in open_steps
     ]
     elapsed = max(0.0, time.monotonic() - float(state.get("started_mono") or time.monotonic()))
-    return {
+    out: dict[str, Any] = {
         "ok": False,
         "status": "error",
         "scope_id": scope_id,
@@ -1082,6 +1178,10 @@ def _stalled_payload(
         "sync_wait": _sync_meta(state, elapsed),
         "next": "Inspect with hive_scope(action='status'), resolve the blocker, then call hive_scope(action='launch', wait=True) or hive_scope(action='resume', wait=True).",
     }
+    failing_ev = _concise_failing_evidence(conn, scope_id, open_steps)
+    if failing_ev:
+        out["failing_evidence"] = failing_ev
+    return out
 
 
 # ── Pod B seam (lazy, fail-safe) ────────────────────────────────────────────
@@ -1184,11 +1284,26 @@ def _evaluate(
     members = _members_for(conn, scope_id)
 
     if allow_drive and state.get("last_drive_rev") != rev:
-        dispatched = _drive_ready_pending(ctx, conn, scope, scope_id, steps)
+        dispatched = _drive_ready_pending(ctx, conn, scope, scope_id, steps, members=members)
         state["last_drive_rev"] = rev
         if dispatched:
             state["drive_count"] = int(state.get("drive_count") or 0) + len(dispatched)
             return None
+
+    # Tier-1 retry cap guard: stop automatic retry loops cleanly with concise failing evidence.
+    if _is_tier1_scope(scope, members):
+        t1_max_retries = effective_tier1_max_retries(scope)
+        if t1_max_retries > 0:
+            retry_capped = [
+                s for s in steps
+                if _step_status(s) == "pending" and int(s.get("attempt") or 1) > (t1_max_retries + 1)
+            ]
+            if retry_capped and not _has_progress_path(conn, scope_id, steps, members):
+                payload = _stalled_payload(conn, scope_id, scope, retry_capped, state)
+                payload["error"] = f"Tier-1 retry cap reached (max_retries={t1_max_retries})"
+                payload["reason"] = "retry_cap_reached"
+                payload["max_retries"] = t1_max_retries
+                return payload
 
     needs = _needs_you_items(conn, scope)
     has_progress = _has_progress_path(conn, scope_id, steps, members)
@@ -1254,11 +1369,13 @@ def run_scope_until_settled_or_blocked(
     *,
     options: SyncLaunchOptions | None = None,
 ) -> dict:
-    """Drive *scope_id* in-tool until it closes, needs a human, pauses, times out or errors.
+    """Drive *scope_id* in-tool until it closes, needs a human, pauses, continues wait, times out or errors.
 
-    Contract keys: ``ok``, ``status`` in ``{closed, awaiting_human, paused, timeout, error}``,
+    Contract keys: ``ok``, ``status`` in ``{closed, awaiting_human, paused, continue_wait, timeout, error}``,
     ``scope_id``. ``closed`` adds ``completion_receipt``, ``changed_files``,
     ``check_summary``, ``diff_stat``; ``awaiting_human`` adds ``needs_you`` and ``next``.
+    Internal wait-slice caps return ``continue_wait``; ``timeout`` is reserved for explicit short
+    caller ``timeout_s < _SYNC_WAIT_SLICE_S``.
     """
     opts = options if options is not None else SyncLaunchOptions()
     sid = str(scope_id or "").strip()
@@ -1286,7 +1403,8 @@ def run_scope_until_settled_or_blocked(
         return _error_payload(sid, "sync wait requires a scope_id and bus connection", state)
     if timeout_s < 0.0:
         timeout_s = 0.0
-    wait_slice_s = min(timeout_s, _SYNC_WAIT_SLICE_S) if timeout_s > 0.0 else _SYNC_WAIT_SLICE_S
+    is_explicit_timeout = bool(timeout_s > 0.0 and timeout_s < _SYNC_WAIT_SLICE_S)
+    wait_slice_s = timeout_s if is_explicit_timeout else _SYNC_WAIT_SLICE_S
     deadline = started + wait_slice_s
     sig = _signal_for(sid)
     with _REG_LOCK:
@@ -1316,7 +1434,9 @@ def run_scope_until_settled_or_blocked(
                 remaining = deadline - now
                 if remaining <= 0.0:
                     elapsed = now - started
-                    return _timeout_payload(sid, opts, state, elapsed)
+                    if is_explicit_timeout:
+                        return _timeout_payload(sid, opts, state, elapsed)
+                    return _continue_wait_payload(sid, state, elapsed, slice_s=wait_slice_s)
                 wait_s = min(remaining, _SAFETY_WAKE_S)
             else:
                 wait_s = _SAFETY_WAKE_S

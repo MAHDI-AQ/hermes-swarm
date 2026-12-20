@@ -39,7 +39,7 @@ EXPECTED_PROP_COUNTS = {
     "hive_artifact": 18,
     "hive_task": 23,
     "hive_review": 20,
-    "hive_scope": 53,  # Wave 30.1: + wait, detach, timeout_s (synchronous launch contract; 0 = unlimited)
+    "hive_scope": 9,  # v31 Cut 2: LLM-facing core only; the handler still accepts every legacy kwarg (Loose-In)
     "hive_spawn": 19,
 }
 
@@ -126,8 +126,8 @@ def test_cold_chat_schema_budget_preserves_every_action_and_property():
     # hive_scope (needs_coordinator, topology, orchestration_mode, pin_sources,
     # pin_budget_chars, steps) plus the step-level persona/spec_sections/depends_on_indices/
     # evidence_cmd fields; token ceilings remain unchanged.
-    # Ceiling raised by 400 chars in Wave 30.1 for the synchronous launch contract on hive_scope
-    # (wait, detach, timeout_s — 0 = unlimited); token ceilings remain unchanged.
+    # v31 Cut 2: hive_scope is slimmed to its 9 LLM-facing core properties (the other legacy kwargs
+    # are still parsed by the handler, Loose-In). Property counts below are the new contract.
     assert all_chars <= 14_000, f"ALL_SCHEMAS diet regressed: {all_chars} chars"
     assert all_chars / 4.0 <= 4600, f"ALL_SCHEMAS exceeds 4,600 tok: {all_chars / 4.0:.1f}"
     assert leaf_chars / 4.0 <= 500, f"swarm-leaf exceeds 500 tok: {leaf_chars / 4.0:.1f}"
@@ -158,9 +158,10 @@ def test_cold_chat_schema_preconditions_still_hold():
     assert schemas.HIVE_POST["parameters"]["properties"]["kind"]["enum"] == [
         "info", "need_decision", "verdict", "steer",
     ]
-    assert schemas.HIVE_SCOPE["parameters"]["properties"]["status"]["enum"] == [
-        "approved", "rejected", "pending",
+    assert schemas.HIVE_SCOPE["parameters"]["properties"]["mode"]["enum"] == [
+        "bounded", "metric", "overnight",
     ]
+    assert schemas.HIVE_SCOPE["parameters"]["required"] == ["action"]
     spawn_worker_props = schemas.HIVE_SPAWN["parameters"]["properties"]["workers"]["items"]["properties"]
     assert spawn_worker_props["role"]["enum"] == schemas._ROLES_ENUM
 

@@ -88,7 +88,7 @@ def _setup_worker(
     project.mkdir(parents=True, exist_ok=True)
     info = brain.ensure_project_brain(project, primary_session="primary", domain="auth")
     assert info["ok"], info
-    bdir = project / ".swarm" / "brain"
+    bdir = Path(info["brain_dir"])
     north = bdir / "NORTH_STAR.md"
     north.write_text(
         "# North Star\n\n## Vision\nShip a trustworthy auth core\n\n"
@@ -444,7 +444,7 @@ def test_multi_session_handover_preserves_dead_ends_and_shift_start(env):
     project.mkdir(parents=True, exist_ok=True)
     info = brain.ensure_project_brain(project, primary_session="sess-A", domain="auth")
     assert info["ok"], info
-    bdir = project / ".swarm" / "brain"
+    bdir = Path(info["brain_dir"])
     (bdir / "NORTH_STAR.md").write_text(
         "# North Star\n\n## Vision\nShip a trustworthy auth core\n\n"
         "## Current Milestone Horizon\n- Token rotation v2\n",

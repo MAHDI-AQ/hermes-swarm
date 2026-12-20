@@ -80,84 +80,37 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
     acceptance_cmd = _s(c.get("acceptance_cmd"))
     requires_evidence = bool(c.get("requires_evidence_by_default"))
     non_code_scope = is_non_code or bool(c.get("folderless"))
-    ro_shell_line = (
-        "- Read-only assignment: do NOT write or modify files, redirect shell output, or launch background '&' commands.\n"
-        if not can_write
-        else ""
-    )
-    one_call = (
-        "hive_submit(outcome='done'|'fail'|'blocked', summary=..., artifacts=[...], "
-        "facts=[...], checklist_completed=[...], handoff=...)"
-    )
-    craft_line = (
-        "- Proportional craft: batch coherent edits in as few turns as possible (create complete modules in 1 write "
-        "rather than micro-patches); run pytest in consolidated passes; 25-45 tests focused on requirements, errors and "
-        "edges for small CLIs, not 100+."
-    )
+    lines = ["How to finish:"]
+    if not can_write:
+        lines.append("- Read-only assignment: do NOT write or modify files, redirect shell output, or launch background '&' commands.")
+    elif non_code_scope:
+        where = f" (use {scratch_dir} for working notes or draft assets)" if scratch_dir else ""
+        lines.append(f"- Deliver only the outputs named in your assignment{where}.")
+    else:
+        lines.append(f"- Stay inside your owned paths; scratch {scratch_dir} holds temporary {_temp_noun(c)}.")
     if non_code_scope:
-        lines = ["How to finish:"]
-        if can_write:
-            where = f" (use {scratch_dir} for working notes or draft assets)" if scratch_dir else ""
-            lines.append(f"- Deliver only the outputs named in your assignment{where}.")
-        else:
-            lines.append(ro_shell_line.rstrip("\n"))
-        if push_only:
-            lines.append(
-                "- Push-only lane: context and checks are already here; only hive_submit is needed. "
-                "do not poll the board or manage tasks. hive_post is strictly for a real blocker — "
-                "never routine hive_post(kind='info') narration; verified work auto-harvests on clean turn end."
-            )
-            lines.append(f"- One-call finish: {one_call}.")
-        else:
-            lines.append(
-                "- Record verified findings with hive_memory(action='put', key=..., value=...), "
-                "answer or ask questions with hive_post(to='@name', message=...), and finish in one call: "
-                f"{one_call}."
-            )
-            lines.append("- One-call finish: attach artifacts, record facts, tick checklist items and hand off in that same call.")
-        lines.append(craft_line)
-        lines.append("- Ending your turn pauses your session.")
-        return "\n".join(line for line in lines if line)
-
-    files_part = ", files=[...]"
-    ev_part = ", evidence=[...]" if (acceptance_cmd or requires_evidence) else ""
-    check_step = "run verification checks after your edits, " if (acceptance_cmd or requires_evidence) else ""
-    if push_only:
-        patch_tip = "- Prefer patch for targeted edits to existing files. " if can_write else ""
-        comm_tip = (
-            patch_tip
-            + "- Push-only lane: context and checks are already here; do not poll the board or manage "
-            "tasks. Only hive_submit is required; hive_post is strictly for a real blocker — never "
-            "routine hive_post(kind='info') narration. Verified work auto-harvests on turn end."
+        lines.append(
+            "- Craft: batch coherent work into as few turns as possible and cover every explicit requirement "
+            "and edge case without padding."
         )
     else:
-        comm_tip = (
-            "- Prefer patch for targeted edits to existing files; post blockers via hive_post if anything stalls."
-            if can_write
-            else "- Post blockers via hive_post if anything stalls."
-        )
-    lines = ["How to finish:"]
-    lines.append(
-        (
-            f"- Stay inside your owned paths; scratch {scratch_dir} holds temporary {_temp_noun(c)}. "
-            if can_write
-            else ro_shell_line.rstrip("\n")
-        )
-        + f"{check_step}submit via hive_submit(outcome='done'|'fail'|'blocked', summary=...{files_part}{ev_part})."
-    )
-    lines.append(
-        f"- One-call finish: {one_call}."
-    )
-    lines.append(comm_tip)
-    lines.append(craft_line)
-    if not push_only:
         lines.append(
-            "- Read shared commands/contracts with hive_memory(action='query'), message teammates with "
-            "hive_post(to='@name', message=...), or set decision=True if blocked."
+            "- Craft: write coherent files in batches (whole modules, not micro-patches); write proportional, "
+            "high-signal tests covering every explicit requirement and edge case without padding; run pytest "
+            "in consolidated passes."
+        )
+    ev_part = ", evidence=[...]" if (acceptance_cmd or requires_evidence) and not non_code_scope else ""
+    files_part = "" if non_code_scope else ", files=[...]"
+    lines.append(f"- Finish with one hive_submit(outcome='done'|'fail'|'blocked', summary=...{files_part}{ev_part}).")
+    if push_only:
+        lines.append("- Context and checks are already here: do not poll the board or manage tasks; hive_post only for a real blocker.")
+    else:
+        lines.append(
+            "- Query shared facts with hive_memory(action='query'), message teammates with hive_post(to='@name', ...), "
+            "and set decision=True if blocked."
         )
     lines.append("- Ending your turn pauses your session.")
-    return "\n".join(line for line in lines if line)
-
+    return "\n".join(lines)
 
 def compose(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
     """Render a Worker seat packet (header + sections + guidance)."""

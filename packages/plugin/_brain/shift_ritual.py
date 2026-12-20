@@ -441,7 +441,7 @@ def shift_start_packet(
             elif p.name.lower() == layout.SWARM_DIRNAME:
                 bd = p / layout.BRAIN_DIRNAME
             else:
-                bd = p / layout.SWARM_DIRNAME / layout.BRAIN_DIRNAME
+                bd = layout.resolve_brain_dir(p)
     if bd is None or not (bd / layout.LEDGER_FILENAME).is_file():
         return ""
     north_txt = layout.read_text(bd / layout.NORTH_STAR_FILENAME, "")

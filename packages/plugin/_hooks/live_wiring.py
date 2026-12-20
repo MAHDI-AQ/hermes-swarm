@@ -534,7 +534,7 @@ def wiki_close_update(
     if wiki is None:
         return {"ok": False, "skipped": "module_unavailable"}
     try:
-        swarm_dir = wiki.resolve_swarm_dir(project_root=project_root)
+        swarm_dir = wiki.resolve_swarm_dir(project_root=project_root, scope_id=scope_id)
         ensured = wiki.ensure_wiki(swarm_dir)
         stamp = time.strftime("%Y-%m-%d %H:%M", time.gmtime())
         outcome = "verified close" if verified else ("cancelled" if cancelled else "closed")
@@ -798,11 +798,21 @@ def run_close_time_hooks(conn: Any, scope_id: str, *, result: Any = None, cancel
         out["stewards"] = steward_post_close_dispatch(
             conn, scope, scope_id, project_root, verified=verified, cancelled=cancelled
         )
-        # Persist the close-hook report under the project's `.swarm/close_hooks/` (a plain
-        # report file, never a board artifact, so board/artifact lists are unchanged).
+        # Persist the close-hook report under the resolved swarm state dir (external
+        # `$HERMES_HOME/plugins/hermes-swarm/state/scopes/<scope_id>/close_hooks/` for clean
+        # repos; `<project_root>/.swarm/close_hooks/` only when `.swarm/` already exists).
         try:
             if project_root and os.path.isdir(project_root):
-                report_dir = Path(project_root) / ".swarm" / "close_hooks"
+                layout = _mod("_brain.layout")
+                if layout is not None and callable(getattr(layout, "resolve_swarm_dir", None)):
+                    swarm_dir = Path(layout.resolve_swarm_dir(project_root, scope_id=scope_id))
+                elif (Path(project_root) / ".swarm").exists():
+                    swarm_dir = Path(project_root) / ".swarm"
+                else:
+                    env_home = str(os.environ.get("HERMES_HOME") or "").strip()
+                    home = Path(env_home).expanduser() if env_home else Path.home() / ".hermes"
+                    swarm_dir = home / "plugins" / "hermes-swarm" / "state" / "scopes" / str(scope_id)
+                report_dir = swarm_dir / "close_hooks"
                 report_dir.mkdir(parents=True, exist_ok=True)
                 report_path = report_dir / f"{scope_id}.json"
                 safe = {k: v for k, v in out.items() if k not in ("thread", "repo_janitor")}

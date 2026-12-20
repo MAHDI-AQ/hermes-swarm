@@ -75,7 +75,7 @@ def ledger_path(target: str | os.PathLike[str]) -> Path:
         or (p / layout.DOMAINS_DIRNAME).is_dir()
     ):
         return p / layout.LEDGER_FILENAME
-    return p / layout.SWARM_DIRNAME / layout.BRAIN_DIRNAME / layout.LEDGER_FILENAME
+    return layout.resolve_brain_dir(p) / layout.LEDGER_FILENAME
 
 
 def _as_float(value: Any, default: float) -> float:

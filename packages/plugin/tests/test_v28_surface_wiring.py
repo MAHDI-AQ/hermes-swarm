@@ -29,6 +29,7 @@ bus = load("bus")
 commands = load("commands")
 tools = load("tools")
 init = load("__init__")
+layout = load("_brain.layout")
 
 
 class _Ctx:
@@ -219,7 +220,7 @@ def test_onboard_import_memory_and_learn_voice_surfaces(env):
     )
     imported = handler("import-memory notes.md", session_id="sess-mem-1")
     assert "Imported memory" in imported and "DECISIONS=1" in imported and "LESSONS=1" in imported
-    wiki_lessons = (project / ".swarm" / "wiki" / "LESSONS.md").read_text(encoding="utf-8")
+    wiki_lessons = (layout.resolve_swarm_dir(project) / "wiki" / "LESSONS.md").read_text(encoding="utf-8")
     assert "Always run targeted tests first" in wiki_lessons
     again = handler("import-memory notes.md", session_id="sess-mem-1")
     assert "nothing new" in again
