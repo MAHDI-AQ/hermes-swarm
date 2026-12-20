@@ -1833,9 +1833,15 @@ def verify_readme_commands(candidate_dir: str | Path, commands: Any = None, *, t
                 out["skipped"].append({"command": cmd, "line": line, "reason": "destructive or placeholder command"})
                 continue
             env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "CI": "1"}
+            exec_cmd = cmd
+            import shlex as _shlex
+            import shutil as _shutil
+            if _shutil.which("python") is None:
+                _py = _shlex.quote(sys.executable) if sys.executable else "python3"
+                exec_cmd = re.sub(r"(^|[;&|]\s*)python(?=\s|$)", lambda m: f"{m.group(1)}{_py}", exec_cmd)
             try:
                 proc = subprocess.run(
-                    cmd,
+                    exec_cmd,
                     shell=True,
                     cwd=str(root),
                     env=env,

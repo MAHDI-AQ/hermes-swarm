@@ -753,7 +753,7 @@ def test_windows_pid_liveness_never_calls_os_kill(monkeypatch, label, mod, fn_na
             out_ptr._obj.value = 259  # STILL_ACTIVE
             return 1
 
-    monkeypatch.setattr(ctypes, "WinDLL", lambda *a, **kw: _FakeKernel32Alive())
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *a, **kw: _FakeKernel32Alive(), raising=False)
     assert fn(probe_pid) is True
 
     # 2. Normal path: OpenProcess returns 0 with ERROR_ACCESS_DENIED (5) => alive, no os.kill.
@@ -770,18 +770,18 @@ def test_windows_pid_liveness_never_calls_os_kill(monkeypatch, label, mod, fn_na
         def __init__(self):
             self.OpenProcess = self._Fn(lambda access, inherit, pid: 0)
 
-    monkeypatch.setattr(ctypes, "WinDLL", lambda *a, **kw: _FakeKernel32NoHandle())
-    monkeypatch.setattr(ctypes, "get_last_error", lambda: 5)
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *a, **kw: _FakeKernel32NoHandle(), raising=False)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 5, raising=False)
     assert fn(probe_pid) is True
 
-    monkeypatch.setattr(ctypes, "get_last_error", lambda: 87)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 87, raising=False)
     assert fn(probe_pid) is False
 
     # 3. Exception path: ctypes.WinDLL raises => returns False, NEVER falls through to os.kill.
     def _boom_windll(*a, **kw):
         raise OSError("kernel32 unavailable")
 
-    monkeypatch.setattr(ctypes, "WinDLL", _boom_windll)
+    monkeypatch.setattr(ctypes, "WinDLL", _boom_windll, raising=False)
     assert fn(probe_pid) is False
 
     # 4. Exception path: OpenProcess itself raises => returns False, NEVER falls through to os.kill.

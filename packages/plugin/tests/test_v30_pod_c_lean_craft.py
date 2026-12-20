@@ -175,7 +175,7 @@ def test_single_wave_creates_zero_disk_brain_files_until_promotion(env):
     recitation.bind_scope("w-ram", sid)
     recitation.note_compaction("w-ram")
     assert layout.resolve_scope_storage_mode(sid, conn=conn) == "disk_durable"
-    brain_dir = layout.brain_dir(project, scope_id=sid)
+    brain_dir = layout.brain_dir(project)
     assert not (project / ".swarm").exists()
     assert (brain_dir / "NORTH_STAR.md").is_file()
     assert (brain_dir / "ledger.json").is_file()
@@ -210,7 +210,7 @@ def test_retry_promotes_single_wave_scope_to_disk(env):
     lease_dir = layout.lease_dir(None, sid, step_id, "coder")
     assert lease_dir is not None
     assert (lease_dir / "COMPASS.md").is_file()
-    assert (layout.brain_dir(project, scope_id=sid) / "HANDOVER.md").is_file()
+    assert (layout.brain_dir(project) / "HANDOVER.md").is_file()
     assert not (project / ".swarm").exists()
 
 
