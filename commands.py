@@ -436,10 +436,11 @@ def _primary_dispatch_content(
         # cleanly isolate the verbatim Goal above the dispatch footer with zero bloat.
         ws_line = f"workspace: {workspace_status}\n" if workspace_status else ""
         facts_block = f"\n\n<workspace_facts>\n{ws_line}auto-sized in Python at launch\n</workspace_facts>\n\n"
+    clean_goal = str(goal or "").strip()
+    goal_lead = f"{clean_goal}{facts_block}" if clean_goal else facts_block.lstrip()
     return (
+        f"{goal_lead}"
         "[System note: /swarm armed — Primary cognitive dispatch]\n"
-        f"Goal:\n{goal}"
-        f"{facts_block}"
         f"{pref_line}"
         "You are Primary. Launch immediately on Turn 1 with ONE call:\n"
         "- Interactive sessions (default, async): `hive_scope(action='launch', goal=<verbatim goal>)` — "
@@ -637,10 +638,6 @@ def _launch_swarm(
     except Exception as exc:  # noqa: BLE001
         _rs.logger.warning("hermes-swarm Primary dispatch delivery failed: %s", exc)
     if delivered:
-        if session and goal:
-            with contextlib.suppress(Exception):
-                from _hooks import opt_in as _hopt
-                _hopt._maybe_title_swarm_session(session, goal)
         workspace_line = ""
         if snapshot and (snapshot.get("file_count") or snapshot.get("dir_count")):
             git = snapshot.get("git") if isinstance(snapshot.get("git"), Mapping) else {}

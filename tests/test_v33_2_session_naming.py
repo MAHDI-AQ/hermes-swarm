@@ -153,8 +153,19 @@ def test_extract_swarm_goal_for_title_strips_dispatch_envelope():
         run_mode="pyramid",
         workspace_status="greenfield",
     )
-    assert msg.startswith("[System note: /swarm armed — Primary cognitive dispatch]")
+    # Goal MUST lead at byte 0 so Hermes's native `turn_context.py` + `agent._on_session_title`
+    # titles the session AND pushes a live `session.info` tab update to Hermes Desktop!
+    assert msg.startswith(raw_goal)
+    assert not msg.lstrip().startswith("[System note:")
+    assert "[System note: /swarm armed — Primary cognitive dispatch]" in msg
     assert hooks_opt_in._extract_swarm_goal_for_title(msg) == raw_goal  # noqa: SLF001
+
+    # Legacy `[System note: /swarm armed ...]\nGoal:\n...` format also extracts cleanly.
+    legacy = (
+        "[System note: /swarm armed — Primary cognitive dispatch]\n"
+        f"Goal:\n{raw_goal}\n\n<workspace_facts>\nauto-sized\n</workspace_facts>"
+    )
+    assert hooks_opt_in._extract_swarm_goal_for_title(legacy) == raw_goal  # noqa: SLF001
 
     # Non-swarm wakeup / ordinary chat must NEVER be extracted as a swarm goal.
     wakeup = "[System note: swarm scope=sw-abc123 msg_id=42]\n@primary please review"
@@ -184,10 +195,18 @@ def test_primary_swarm_session_titles_with_instant_and_async_upgrade_and_respect
     _install_fake_titler(monkeypatch, tmp_path, sessions, tg)
 
     goal = "Build interactive WebGL waveform visualizer"
-    msg = commands._primary_dispatch_content(goal, "", workspace_status="greenfield")  # noqa: SLF001
+    legacy_msg = (
+        "[System note: /swarm armed — Primary cognitive dispatch]\n"
+        f"Goal:\n{goal}\n\n<workspace_facts>\nauto-sized\n</workspace_facts>"
+    )
+    native_msg = commands._primary_dispatch_content(goal, "", workspace_status="greenfield")  # noqa: SLF001
 
-    # 1. Untitled /swarm Primary chat gets instant derived title + async LLM upgrade with clean goal.
-    hooks_opt_in._maybe_title_composer_paste_session("sess-primary-1", msg)  # noqa: SLF001
+    # 0. Clean goal-first dispatch does NOT race ahead of Hermes's native turn_context.py titler.
+    hooks_opt_in._maybe_title_composer_paste_session("sess-native-1", native_msg)  # noqa: SLF001
+    assert tg.instant_calls == []
+
+    # 1. Legacy `[System note: /swarm armed ...]` fallback gets instant derived title + async LLM upgrade.
+    hooks_opt_in._maybe_title_composer_paste_session("sess-primary-1", legacy_msg)  # noqa: SLF001
     deadline = time.monotonic() + 2.0
     while not tg.upgrade_calls and time.monotonic() < deadline:
         time.sleep(0.01)
@@ -212,9 +231,14 @@ def test_primary_swarm_session_titles_with_instant_and_async_upgrade_and_respect
     assert sessions.get_title_source("sess-sysnote") == "llm"
 
 
-def test_commands_launch_swarm_triggers_native_primary_titling(monkeypatch, tmp_path):
+def test_commands_launch_swarm_delivers_goal_first_without_racing_native_titler(monkeypatch, tmp_path):
+    """Primary cognitive dispatch puts clean goal at byte 0 and does NOT pre-write
+    titles with title_callback=None, so Hermes's native turn_context.py invokes
+    agent._on_session_title and pushes live session.info updates to Desktop tabs.
+    """
     _reset_titled_cache()
     titled: list[tuple[str, str]] = []
+    delivered: list[str] = []
     monkeypatch.setattr(
         hooks_opt_in,
         "_maybe_title_swarm_session",
@@ -223,9 +247,14 @@ def test_commands_launch_swarm_triggers_native_primary_titling(monkeypatch, tmp_
 
     class _FakeCtx:
         def inject_message(self, _key: str, _content: str, **_kw: Any) -> bool:
+            delivered.append(_content)
             return True
 
-    monkeypatch.setattr(commands._rs, "_deliver_to_session", lambda _c, _k, _m: {"ok": True})  # noqa: SLF001
+    def _capture_deliver(_c, _k, msg):
+        delivered.append(str(msg))
+        return {"ok": True}
+
+    monkeypatch.setattr(commands._rs, "_deliver_to_session", _capture_deliver)  # noqa: SLF001
     monkeypatch.setattr(commands, "_lightweight_workspace_status", lambda _r: ("greenfield", True))
     monkeypatch.setattr(commands, "_command_cwd", lambda _c: str(tmp_path))
     monkeypatch.setattr(commands._rs, "mark_swarm_opt_in", lambda *_a, **_kw: None)  # noqa: SLF001
@@ -237,7 +266,10 @@ def test_commands_launch_swarm_triggers_native_primary_titling(monkeypatch, tmp_
         owner_id="sess-cmd-1",
     )
     assert "swarm launch queued" in out
-    assert titled == [("sess-cmd-1", "Add dark mode theme tokens")]
+    assert delivered and delivered[0].startswith("Add dark mode theme tokens")
+    assert not delivered[0].lstrip().startswith("[System note:")
+    assert "[System note: /swarm armed" in delivered[0]
+    assert titled == []
 
 
 def test_subagent_naming_replaces_context_junk_preserves_stratum0_and_respects_user(monkeypatch, tmp_path):
@@ -275,9 +307,9 @@ def test_subagent_naming_replaces_context_junk_preserves_stratum0_and_respects_u
     assert sessions.set_auto_title("child-ctx", "Subagent: CONTEXT: #879", source="derived") is False
     assert sessions.get_title("child-ctx") == t_ctx
 
-    # 2. Untitled child gets clean role + objective title.
+    # 2. Untitled child gets clean role + objective title (stripping "You are @role ..." boilerplate).
     hooks_opt_in._maybe_title_subagent_session(  # noqa: SLF001
-        "child-empty", role_name="render", goal=stratum0_goal, objective="Build Canvas renderer"
+        "child-empty", role_name="render", goal=stratum0_goal, objective="You are @render (Canvas UI): Build Canvas renderer"
     )
     assert sessions.get_title("child-empty") == "Subagent: @render — Build Canvas renderer"
 

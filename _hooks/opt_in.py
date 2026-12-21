@@ -265,6 +265,15 @@ _SWARM_ARMED_DISPATCH_RE = re.compile(
     r"(?=\n+\s*<workspace_facts>|\n+\s*Pinned run preferences:|\n+\s*You are Primary\.|\Z)",
     re.IGNORECASE | re.DOTALL,
 )
+_SWARM_GOAL_FIRST_DISPATCH_RE = re.compile(
+    r"^\s*(.*?)\n+\s*(?:<workspace_facts>[\s\S]*?</workspace_facts>\s*\n+)?"
+    r"\[System note:\s*/swarm armed[^\]]*\]",
+    re.IGNORECASE | re.DOTALL,
+)
+_SUBAGENT_YOU_ARE_PREFIX_RE = re.compile(
+    r"^You\s+are\s+@?[A-Za-z0-9_.-]+(?:\s*\([^)]*\))?(?:\s*(?:,|—|:|-|for|on)\s*|\s+)",
+    re.IGNORECASE,
+)
 _SUBAGENT_JUNK_TITLE_RE = re.compile(
     r"^\s*(?:Subagent:\s*)?(?:CONTEXT\s*:|\[Stratum\s+0\b|\[sw-[A-Za-z0-9_-]+(?:#\d+)?\])",
     re.IGNORECASE,
@@ -286,6 +295,11 @@ def _extract_swarm_goal_for_title(value: Any) -> str:
     if m:
         extracted = str(m.group(1) or "").strip()
         if extracted:
+            return re.sub(r"^/swarm\s+", "", extracted, count=1, flags=re.IGNORECASE).strip()
+    m_first = _SWARM_GOAL_FIRST_DISPATCH_RE.match(raw)
+    if m_first:
+        extracted = str(m_first.group(1) or "").strip()
+        if extracted and not extracted.lstrip().startswith("[System note:"):
             return re.sub(r"^/swarm\s+", "", extracted, count=1, flags=re.IGNORECASE).strip()
     return _composer_paste_title_prompt(value)
 
@@ -368,6 +382,9 @@ def _format_clean_subagent_title(
         if clean_obj:
             clean_obj = _SWARM_TAG_PREFIX_RE.sub("", clean_obj).strip()
             clean_obj = re.sub(r"^\[[^\]]+\]\s*", "", clean_obj).strip()
+            stripped_role = _SUBAGENT_YOU_ARE_PREFIX_RE.sub("", clean_obj, count=1).strip()
+            if len(stripped_role) >= 6:
+                clean_obj = stripped_role
             derive_fn = getattr(title_gen, "derive_title", None) if title_gen is not None else None
             if callable(derive_fn):
                 try:
@@ -606,10 +623,22 @@ def _maybe_title_subagent_session(
 
 
 def _maybe_title_composer_paste_session(session_id: str, user_msg: Any) -> None:
-    """Backward-compatible entry point called from ``pre_llm_call``."""
-    clean_prompt = _extract_swarm_goal_for_title(user_msg)
-    if clean_prompt:
-        _maybe_title_swarm_session(session_id, clean_prompt)
+    """Fallback titler for composer-paste or legacy `[System note: /swarm armed]` openers.
+
+    Clean goal-first `/swarm` dispatches are titled natively by Hermes `turn_context.py`
+    so `agent._on_session_title` pushes live `session.info` tab updates to Desktop.
+    """
+    raw = _extract_message_text(user_msg, 262144).strip()
+    if not raw:
+        return
+    if raw.lstrip().startswith("[System note:"):
+        clean_prompt = _extract_swarm_goal_for_title(raw)
+        if clean_prompt:
+            _maybe_title_swarm_session(session_id, clean_prompt)
+        return
+    paste_prompt = _composer_paste_title_prompt(user_msg)
+    if paste_prompt:
+        _maybe_title_swarm_session(session_id, paste_prompt)
 
 
 def _parse_json_mapping(raw: Any) -> dict[str, Any] | None:

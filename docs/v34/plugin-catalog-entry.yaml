@@ -12,7 +12,7 @@ subdir: "."
 maintainer: MAHDI-AQ
 tier: community
 category: automation
-version: "0.34.1"
+version: "0.34.2"
 requires_hermes: ">=0.21.4"
 docs_url: https://github.com/MAHDI-AQ/hermes-swarm/tree/main/docs
 readme: true

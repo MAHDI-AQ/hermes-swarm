@@ -115,3 +115,22 @@ def test_native_hermes_titling_contract_and_stratum0_intact() -> None:
         objective="Pure physics loop",
         goal="CONTEXT: [Stratum 0 — fixed]\n[sw-abc#2] Pure physics loop",
     ).startswith("Subagent: @sim")
+
+
+def test_python_311_syntax_compatibility_across_repo() -> None:
+    """pyproject.toml declares requires-python >=3.11 (Hermes Desktop venv runs 3.11);
+    never allow Python 3.12+ syntax (e.g. backslashes in f-string expressions) to break live import.
+    """
+    import ast
+
+    errors: list[str] = []
+    for path in sorted(REPO_ROOT.rglob("*.py")):
+        if any(part in (".git", "__pycache__", "node_modules", ".pytest_cache") for part in path.parts):
+            continue
+        src = path.read_text(encoding="utf-8", errors="replace")
+        try:
+            ast.parse(src, filename=str(path), feature_version=(3, 11))
+        except SyntaxError as exc:
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            errors.append(f"{rel}:{exc.lineno}: {exc.msg}")
+    assert not errors, f"Python 3.11 syntax errors found: {errors}"

@@ -1199,10 +1199,12 @@ def analyze_evidence_command(cmd: str) -> dict[str, Any]:
     verb, args = substantive["verb"], substantive["args"]
     if verb in NON_EVIDENCE_SHELL_VERBS:
         return {"ok": False, "is_runner": False, "non_evidence": True, "runner": "", "reason": f"non_evidence_verb:{verb}", "segments": [x["verb"] for x in parsed if x["verb"]]}
-    if verb == "git" and args and args[0].strip("\"'").lower() in (
-        "status", "diff", "log", "show", "branch", "rev-parse", "config", "remote", "describe",
-    ):
-        return {"ok": False, "is_runner": False, "non_evidence": True, "runner": "", "reason": f"git_readonly:{args[0].strip('\"\'').lower()}", "segments": [x["verb"] for x in parsed if x["verb"]]}
+    if verb == "git" and args:
+        git_sub = args[0].strip("\"'").lower()
+        if git_sub in (
+            "status", "diff", "log", "show", "branch", "rev-parse", "config", "remote", "describe",
+        ):
+            return {"ok": False, "is_runner": False, "non_evidence": True, "runner": "", "reason": f"git_readonly:{git_sub}", "segments": [x["verb"] for x in parsed if x["verb"]]}
     if _is_version_flag_probe(verb, args):
         return {"ok": False, "is_runner": False, "non_evidence": True, "runner": "", "reason": "version_flag:-v", "segments": [x["verb"] for x in parsed if x["verb"]]}
     payload = _inline_payload(verb, args)
