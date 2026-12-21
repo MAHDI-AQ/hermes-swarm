@@ -529,7 +529,7 @@ const ToolExecutionCard = memo(function ToolExecutionCard({ entry, t, onLayoutSn
                             },
                             'sh'
                           ),
-                          jsx(InlineDiffBlock, { text: entry.diffText }, 'diff')
+                          jsx(InlineDiffBlock, { text: entry.diffText, t }, 'diff')
                         ]
                       },
                       'diff'

@@ -479,7 +479,7 @@ const STATE_API_VERSION = 3
 const MD_CACHE_MAX = 600
 const STREAM_MAX_CHARS = 64000
 const STREAM_BASE_CAP = 256
-const PLUGIN_VERSION_FALLBACK = '0.34.0'
+const PLUGIN_VERSION_FALLBACK = '0.34.1'
 const UI_KEY = 'ui.v3'
 const UI_CAP = 40
 const MIN_H = 300
@@ -14240,9 +14240,10 @@ const GovernanceAndDomainStrip = memo(function GovernanceAndDomainStrip({
   })
 })
 
-const BrainLeaseRow = memo(function BrainLeaseRow({ data }) {
+const BrainLeaseRow = memo(function BrainLeaseRow({ t, data }) {
   const b = data && data.brain && typeof data.brain === 'object' ? data.brain : null
   if (!b) return null
+  const tr = typeof t === 'function' ? t : k => k
   const projectDir = String(b.project_dir || b.project_brain_dir || '')
   const missionDir = String(b.mission_root || b.mission_dir || '')
   const leases = Array.isArray(b.leases) ? b.leases : []
@@ -14258,27 +14259,27 @@ const BrainLeaseRow = memo(function BrainLeaseRow({ data }) {
     className: 'hsw-brain-row hsw-mono',
     'data-hsw-brain': 'row',
     'data-hsw-brain-leases': String(displayLeases),
-    'aria-label': t('brain.ariaLabel'),
+    'aria-label': tr('brain.ariaLabel'),
     style: { display: 'flex', gap: '8px', padding: '4px 10px', alignItems: 'center', flexWrap: 'wrap' },
     children: [
-      jsx('span', { className: 'hsw-chip', children: t('brain.chip') }, 'lbl'),
+      jsx('span', { className: 'hsw-chip', children: tr('brain.chip') }, 'lbl'),
       projectDir
-        ? jsx('span', { className: 'hsw-dim hsw-ellipsis', title: projectDir, children: [t('brain.pathLabel'), jsx('bdi', { dir: 'ltr', children: shortPath(projectDir) }, 'p')] }, 'pd')
+        ? jsx('span', { className: 'hsw-dim hsw-ellipsis', title: projectDir, children: [tr('brain.pathLabel'), jsx('bdi', { dir: 'ltr', children: shortPath(projectDir) }, 'p')] }, 'pd')
         : null,
       displayLeases > 0
         ? jsx(
             'span',
             {
               className: 'hsw-chip is-on',
-              title: `${displayLeases} active lease(s) on disk`,
-              children: `leases ${displayLeases}`
+              title: tr('brain.leasesTip', displayLeases),
+              children: tr('brain.leases', displayLeases)
             },
             'ls'
           )
         : null,
-      ledgerTotal > 0 ? jsx('span', { className: 'hsw-dim', children: `ledger ${ledgerPassed}/${ledgerTotal}` }, 'ld') : null,
+      ledgerTotal > 0 ? jsx('span', { className: 'hsw-dim', children: tr('brain.ledger', ledgerPassed, ledgerTotal) }, 'ld') : null,
       missionDir
-        ? jsx('span', { className: 'hsw-dim hsw-ellipsis', title: missionDir, children: ['mission: ', jsx('bdi', { dir: 'ltr', children: shortPath(missionDir) }, 'm')] }, 'ms')
+        ? jsx('span', { className: 'hsw-dim hsw-ellipsis', title: missionDir, children: [tr('brain.missionLabel'), jsx('bdi', { dir: 'ltr', children: shortPath(missionDir) }, 'm')] }, 'ms')
         : null
     ]
   })
@@ -15443,7 +15444,7 @@ const Overview = memo(function Overview({
               {
                 className: 'hsw-details-body',
                 children: [
-                  jsx(BrainLeaseRow, { data }, 'brain'),
+                  jsx(BrainLeaseRow, { t, data }, 'brain'),
                   jsx(CapacityStrip, { t, capacity }, 'cap-strip'),
                   jsx(GovernanceAndDomainStrip, { t, ctx, viewer, scopeId, data, onMutate, hideApprovals: true }, 'gov-v19'),
                   jsx(SeatOverheadHud, { t, telemetry }, 'finops')
@@ -19820,7 +19821,7 @@ const ToolExecutionCard = memo(function ToolExecutionCard({ entry, t, onLayoutSn
                             },
                             'sh'
                           ),
-                          jsx(InlineDiffBlock, { text: entry.diffText }, 'diff')
+                          jsx(InlineDiffBlock, { text: entry.diffText, t }, 'diff')
                         ]
                       },
                       'diff'

@@ -255,6 +255,40 @@ for (const file of srcFiles) {
 }
 check('R7-15 every static t(...) call resolves in both EN and AR', missingCalls.length === 0, [...new Set(missingCalls)].join(', '))
 
+// R7-16: Static scope check — every top-level component/function calling t(...) must declare or receive `t`
+const unboundTCells = []
+for (const file of srcFiles) {
+  const raw = readFileSync(join(SRC, file), 'utf8')
+  const lines = raw.split(/\r?\n/)
+  const starts = []
+  for (let i = 0; i < lines.length; i++) {
+    const ln = lines[i]
+    const m =
+      ln.match(/^(?:export\s+)?(?:async\s+)?function\s+(\w+)\s*\(/) ||
+      ln.match(/^(?:export\s+)?const\s+(\w+)\s*=\s*(?:React\.)?(?:memo|forwardRef)\s*\(/) ||
+      ln.match(/^(?:export\s+)?const\s+(\w+)\s*=\s*(?:async\s+)?(?:\(|function\b|\w+\s*=>)/)
+    if (m) starts.push({ name: m[1], start: i })
+  }
+  for (let s = 0; s < starts.length; s++) {
+    const cur = starts[s]
+    const end = s + 1 < starts.length ? starts[s + 1].start : lines.length
+    const block = lines.slice(cur.start, end).join('\n')
+    const usesT = []
+    for (let i = cur.start; i < end; i++) {
+      const ln = lines[i].replace(/\/\/.*$/, '')
+      if (/(?<![.\w$])t\s*\(\s*['"`]/.test(ln)) usesT.push(i + 1)
+    }
+    if (!usesT.length) continue
+    const header = lines.slice(cur.start, Math.min(end, cur.start + 45)).join('\n')
+    const hasT =
+      /(?:^|[\s{,(])t(?:\s*=\s*[^,})]+)?(?:\s*[,})])/m.test(header) ||
+      /\b(?:const|let|var)\s+t\s*=/.test(block) ||
+      /\bconst\s*\{[^}]*\bt\b[^}]*\}\s*=/.test(block)
+    if (!hasT) unboundTCells.push(`${file}:${cur.start + 1}:${cur.name}`)
+  }
+}
+check('R7-16 every component/function calling t(...) declares or receives t in scope', unboundTCells.length === 0, unboundTCells.join(', '))
+
 const elapsedMs = Date.now() - t0
 console.log(
   failures === 0
