@@ -780,6 +780,9 @@ def test_v14_reopen_pushback_wake_survives_lost_wake_cas(v14_env, monkeypatch):
 
     # A wake that never went out must not burn its ticket: the same ticket can still retry,
     # and once delivered it dedupes like every other duplicate notification.
+    # Isolate ticket=987654 dedupe check from the 3 coalescing loop wakes immediately above.
+    with wake_steer._COORD_WAKE_LOCK:  # noqa: SLF001
+        wake_steer._RECENT_COORD_WAKES.clear()  # noqa: SLF001
     conn = bus.connect(db_file)
     try:
         first = wake_steer.notify_owner_or_wake(

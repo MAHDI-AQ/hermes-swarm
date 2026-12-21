@@ -700,7 +700,7 @@ def test_fric07_notify_owner_or_wake_wakes_the_coordinator_once_per_batch(swarm_
         conn, sid, sid, coord, "[swarm] lane-2 done", by_session=workers[1], audience="submit"
     )
     assert first.get("woke") is True and second.get("coalesced") is True, (first, second)
-    assert second.get("reason") == "coalesced_cross_sender_coordinator_wake"
+    assert second.get("reason") in ("coalesced_coordinator_wake", "coalesced_cross_sender_coordinator_wake")
     assert calls == [coord], "one coordinator wake for the whole batch"
 
 

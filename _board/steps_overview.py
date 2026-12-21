@@ -21,6 +21,55 @@ from .labels import (
 
 _TERMINAL_SCOPE_STATES = frozenset({"closed", "closing", "cancelled", "canceled"})
 _TERMINAL_STEP_STATES = frozenset({"done", "skipped", "cancelled", "canceled"})
+_TRANSIENT_INTERRUPT_REASONS = frozenset(
+    {
+        "interrupted_during_api_call",
+        "api_error",
+        "timeout",
+        "timed_out",
+        "rate_limit",
+        "connection_error",
+        "stream_drop",
+        "network_error",
+        "overloaded",
+    }
+)
+
+
+def _is_transient_interrupt_reason(reason: Any) -> bool:
+    """True when ``reason`` represents a transient API/runtime interrupt (never a human pause)."""
+    low = str(reason or "").strip().lower()
+    if not low:
+        return False
+    return low in _TRANSIENT_INTERRUPT_REASONS or low.startswith("interrupted_during_")
+
+
+def _is_auto_placeholder_step(step_row: Any) -> bool:
+    """True for untouched/superseded auto-placeholder steps (e.g. coder-1/coder-2/verifier-1)."""
+    if not isinstance(step_row, dict):
+        return False
+    if step_row.get("auto_placeholder") or step_row.get("superseded_by_step_id"):
+        return True
+    wp = step_row.get("work_packet")
+    if not isinstance(wp, dict) and step_row.get("work_packet_json"):
+        wp = _json_load(step_row.get("work_packet_json"), {})
+    if isinstance(wp, dict):
+        if wp.get("superseded_by_step_id") or wp.get("superseded_by"):
+            return True
+        if wp.get("auto_placeholder") and not str(step_row.get("child_session") or step_row.get("assignee") or "").strip():
+            return True
+    return False
+
+
+def _is_ignored_stopped_step(step_row: Any, scope_cancelled: bool = False) -> bool:
+    """Unified exclusion predicate shared by Tasks bar and PausedScopeCard."""
+    if not isinstance(step_row, dict):
+        return True
+    return bool(
+        _step_is_superseded(step_row)
+        or _is_auto_placeholder_step(step_row)
+        or _is_orch_skipped_step(step_row, scope_cancelled)
+    )
 
 
 def _extract_oracle_project_root(scope_row: Any) -> str:
@@ -116,21 +165,31 @@ def _build_budget_summary(
     )
 
     ts = token_summary if isinstance(token_summary, dict) else {}
-    in_tok = _safe_int(ts.get("input_tokens") or d_usage.get("input_tokens") or b_usage.get("input_tokens"))
-    out_tok = _safe_int(ts.get("output_tokens") or d_usage.get("output_tokens") or b_usage.get("output_tokens"))
-    cr_tok = _safe_int(
-        ts.get("cache_read_tokens") or d_usage.get("cache_read_tokens") or b_usage.get("cache_read_tokens")
-    )
-    cw_tok = _safe_int(
-        ts.get("cache_write_tokens") or d_usage.get("cache_write_tokens") or b_usage.get("cache_write_tokens")
-    )
-    rs_tok = _safe_int(
-        ts.get("reasoning_tokens") or d_usage.get("reasoning_tokens") or b_usage.get("reasoning_tokens")
-    )
-    b_uncached = _safe_int(d_usage.get("uncached_tokens") or b_usage.get("uncached_tokens"))
-    uncached = max(b_uncached, in_tok + out_tok)
-    b_total_tok = _safe_int(d_usage.get("tokens") or b_usage.get("tokens"))
-    total_tokens = max(b_total_tok, uncached + cr_tok + cw_tok)
+    ts_in = _safe_int(ts.get("input_tokens"))
+    ts_out = _safe_int(ts.get("output_tokens"))
+    ts_cr = _safe_int(ts.get("cache_read_tokens"))
+    ts_cw = _safe_int(ts.get("cache_write_tokens"))
+    ts_rs = _safe_int(ts.get("reasoning_tokens"))
+    has_ts_tokens = (ts_in + ts_out + ts_cr + ts_cw) > 0
+    if has_ts_tokens:
+        # Authoritative live/DB token_summary matches Desktop footer byte-for-byte (never blend stale budget_json).
+        in_tok = ts_in
+        out_tok = ts_out
+        cr_tok = ts_cr
+        cw_tok = ts_cw
+        rs_tok = ts_rs or _safe_int(d_usage.get("reasoning_tokens") or b_usage.get("reasoning_tokens"))
+        uncached = in_tok + out_tok
+        total_tokens = uncached + cr_tok + cw_tok
+    else:
+        in_tok = _safe_int(d_usage.get("input_tokens") or b_usage.get("input_tokens"))
+        out_tok = _safe_int(d_usage.get("output_tokens") or b_usage.get("output_tokens"))
+        cr_tok = _safe_int(d_usage.get("cache_read_tokens") or b_usage.get("cache_read_tokens"))
+        cw_tok = _safe_int(d_usage.get("cache_write_tokens") or b_usage.get("cache_write_tokens"))
+        rs_tok = _safe_int(d_usage.get("reasoning_tokens") or b_usage.get("reasoning_tokens"))
+        b_uncached = _safe_int(d_usage.get("uncached_tokens") or b_usage.get("uncached_tokens"))
+        uncached = max(b_uncached, in_tok + out_tok)
+        b_total_tok = _safe_int(d_usage.get("tokens") or b_usage.get("tokens"))
+        total_tokens = max(b_total_tok, uncached + cr_tok + cw_tok)
 
     eff_cost = (
         float(cost_usd)
@@ -665,13 +724,12 @@ def _step_counts_honest(
         1
         for x in step_rows
         if str(x.get("status") or "").lower() in ("skipped", "cancelled", "canceled")
-        and not _step_is_superseded(x)
-        and not _is_orch_skipped_step(x, scope_cancelled)
+        and not _is_ignored_stopped_step(x, scope_cancelled)
     )
     live_n = sum(
         1
         for x in step_rows
-        if not _step_is_superseded(x) and not _is_orch_skipped_step(x, scope_cancelled)
+        if not _is_ignored_stopped_step(x, scope_cancelled)
     )
     return done_n, cancelled_n, (live_n if live_n > 0 else len(step_rows))
 
@@ -782,10 +840,12 @@ def _compute_pause_summary(
             if sc_cache is not None and full_ck is not None:
                 sc_cache["pause_stop_slot"] = (full_ck, delegated)
 
+    step_by_id_ps: dict[int, dict[str, Any]] = {}
     step_reason_by_id: dict[int, str] = {}
     for st in steps:
         sid_s = int(st.get("step_id") or st.get("id") or 0)
         if sid_s > 0:
+            step_by_id_ps[sid_s] = st
             step_reason_by_id[sid_s] = str(st.get("stop_reason") or _extract_step_stop_reason(st) or "")
 
     stopped_steps: list[dict[str, Any]] = []
@@ -793,6 +853,11 @@ def _compute_pause_summary(
         for item in delegated["stopped_steps"][:12]:
             if isinstance(item, dict):
                 st_id_i = int(item.get("step_id") or 0)
+                st_ref = step_by_id_ps.get(st_id_i)
+                if st_ref is not None and _is_ignored_stopped_step(st_ref, cancelled):
+                    continue
+                if st_ref is None and _is_auto_placeholder_step(item):
+                    continue
                 st_stat = str(item.get("status") or "")
                 raw_r = str(item.get("reason") or "").strip()
                 if (not raw_r or raw_r.lower() == st_stat.lower()) and step_reason_by_id.get(st_id_i):
@@ -808,7 +873,7 @@ def _compute_pause_summary(
                 )
     else:
         for st in steps:
-            if st.get("superseded"):
+            if _is_ignored_stopped_step(st, cancelled):
                 continue
             rst = str(st.get("status") or "").lower()
             if rst in ("failed", "blocked", "skipped", "cancelled", "canceled", "paused"):
@@ -824,7 +889,21 @@ def _compute_pause_summary(
                 )
         stopped_steps = stopped_steps[:12]
 
-    if isinstance(delegated, dict) and delegated.get("kind") and delegated.get("reason"):
+    _raw_susp_reason = str(
+        scope_ls.get("user_stopped_reason")
+        or scope_ls.get("suspend_reason")
+        or active_row.get("suspend_reason")
+        or ps_wd.get("reason_code")
+        or ps_wd.get("reason")
+        or ""
+    ).strip()
+    _is_transient_pause = _is_transient_interrupt_reason(_raw_susp_reason) or _is_transient_interrupt_reason(
+        (delegated or {}).get("reason")
+    ) or _is_transient_interrupt_reason((delegated or {}).get("reason_code"))
+
+    if isinstance(delegated, dict) and delegated.get("kind") and delegated.get("reason") and not (
+        _is_transient_pause and bool(delegated.get("user_owned"))
+    ):
         kind = str(delegated.get("kind") or "")
         reason_code = str(delegated.get("reason_code") or kind)
         reason = str(delegated.get("reason") or "")
@@ -858,24 +937,32 @@ def _compute_pause_summary(
     elif is_suspended or ps_wd.get("state"):
         s_reason = str(
             scope_ls.get("suspend_reason")
+            or scope_ls.get("user_stopped_reason")
             or active_row.get("suspend_reason")
             or ps_wd.get("summary")
             or ps_wd.get("reason")
             or ""
         ).strip()
         s_by = str(scope_ls.get("suspended_by") or active_row.get("suspended_by") or ps_wd.get("actor") or "").strip()
-        user_owned = bool(ps_wd.get("user_owned") or scope_ls.get("user_stopped") or (s_by and s_by not in ("watchdog", "budget", "system")))
-        kind = "user_suspend" if user_owned else "watchdog_pause"
-        reason_code = str(ps_wd.get("reason_code") or ("user_suspended" if user_owned else "watchdog_paused"))
-        if s_reason:
-            reason = s_reason
-        elif stopped_steps:
-            first_st = stopped_steps[0]
-            r_snip = f": {first_st['reason']}" if first_st.get("reason") else ""
-            reason = f"{len(stopped_steps)} step(s) stopped ({first_st['name']} {first_st['status']}{r_snip})"
+        if _is_transient_pause:
+            user_owned = False
+            kind = "paused_provider"
+            reason_code = "transient_interrupt"
+            actor = "system"
+            reason = s_reason or _raw_susp_reason or "Transient API/runtime interrupt"
         else:
-            reason = str((waiting_reason or {}).get("label") or "Swarm is paused")
-        actor = s_by or ("watchdog" if not user_owned else "primary")
+            user_owned = bool(ps_wd.get("user_owned") or scope_ls.get("user_stopped") or (s_by and s_by not in ("watchdog", "budget", "system")))
+            kind = "user_suspend" if user_owned else "watchdog_pause"
+            reason_code = str(ps_wd.get("reason_code") or ("user_suspended" if user_owned else "watchdog_paused"))
+            if s_reason:
+                reason = s_reason
+            elif stopped_steps:
+                first_st = stopped_steps[0]
+                r_snip = f": {first_st['reason']}" if first_st.get("reason") else ""
+                reason = f"{len(stopped_steps)} step(s) stopped ({first_st['name']} {first_st['status']}{r_snip})"
+            else:
+                reason = str((waiting_reason or {}).get("label") or "Swarm is paused")
+            actor = s_by or ("watchdog" if not user_owned else "primary")
         since_ts = _safe_float(scope_ls.get("suspended_ts") or ps_wd.get("paused_ts") or last_progress_ts)
         triggered_by_rule = str(ps_wd.get("triggered_by_rule") or "")
         primary_notified = bool(ps_wd.get("primary_notified", user_owned))
@@ -1089,6 +1176,7 @@ def _build_steps_slice(
                 "child_scope_id": child_scope_id,
                 "sub_progress": sub_progress,
                 "sub_steps": sub_steps,
+                "auto_placeholder": _is_auto_placeholder_step(st),
             }
         )
 

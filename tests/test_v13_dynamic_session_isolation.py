@@ -1618,7 +1618,7 @@ def test_v13_2_generalized_surfaces_and_structural_spawn_board_dispatch(v13_env)
     # Subsequent real hive_post(to="@coder") stores wake_exempt=0 and DOES wake @coder cleanly (advancing last_wake_seq / dispatching)
     conn_w = bus.connect(db_w)
     try:
-        post_real = json.loads(tools.hive_post({"scope_id": sc_w, "to": "@coder", "message": "Check edge case"}, session_id=coord_sess))
+        post_real = json.loads(tools.hive_post({"scope_id": sc_w, "to": "@coder", "kind": "steer", "message": "Check edge case"}, session_id=coord_sess))
         assert post_real["ok"] is True and post_real["woke"] == ["@coder"]
         real_row = conn_w.execute("SELECT id, wake_exempt FROM messages WHERE scope_id=? AND body='Check edge case'", (sc_w,)).fetchone()
         assert real_row is not None and int(real_row["wake_exempt"]) == 0

@@ -916,6 +916,165 @@ def _strip_own_space_subpaths(
     return pat.sub(_rep, norm)
 
 
+_OWN_LEASE_FORBIDDEN_RE = re.compile(
+    r"(?:\.\.|swarm[-_]bus|session_lineage|playbooks\.db|audit\.log|swarm\.db|state\.db|"
+    r"swarm-blob://|credentials|auth\.json|(?:^|[/\s'\"`])\.env(?=$|[/\s'\"`.;&|)>])|sqlite3)",
+    re.IGNORECASE,
+)
+
+
+def _hh_prefix_variants(hh_vars: tuple[Path, ...]) -> list[str]:
+    prefixes: list[str] = [
+        "$hermes_home",
+        "${hermes_home}",
+        "$env:hermes_home",
+        "%hermes_home%",
+        "~/.hermes",
+        "$home/.hermes",
+        "${home}/.hermes",
+        "%userprofile%/.hermes",
+        "appdata/local/hermes",
+        "$localappdata/hermes",
+        "${localappdata}/hermes",
+        "%localappdata%/hermes",
+        "$env:localappdata/hermes",
+    ]
+    for hv in hh_vars:
+        win_p = str(hv).replace("\\", "/").lower().rstrip("/")
+        if win_p:
+            prefixes.append(win_p)
+            msys_p = _to_msys_drive_path(win_p)
+            if msys_p:
+                prefixes.append(msys_p)
+    return sorted({p for p in prefixes if p}, key=len, reverse=True)
+
+
+def _strip_hermes_venv_exec_subpaths(text: str, hh_vars: tuple[Path, ...]) -> str:
+    """Strip ONLY exact ``<HERMES_HOME>/hermes-agent/venv/(Scripts|bin)/(python*|pytest|playwright)(.exe)?`` tokens."""
+    norm = str(text or "").replace("\\", "/")
+    if not norm:
+        return ""
+    uniq_prefs = _hh_prefix_variants(hh_vars)
+    if not uniq_prefs:
+        return norm
+    pat = re.compile(
+        r"(?:" + "|".join(re.escape(p) for p in uniq_prefs)
+        + r")/hermes-agent/venv/(?:scripts|bin)/(?:python(?:\d+(?:\.\d+)*)?|pytest|playwright)(?:\.exe)?"
+        + r"(?=$|[\s'\"`;&|)>])",
+        re.IGNORECASE,
+    )
+    return pat.sub(" <hermes_venv_exec> ", norm)
+
+
+def _session_own_lease_dirs(
+    coords: tuple[str, str] | None,
+    own_scratch_dirs: list[Path] | tuple[Path, ...],
+    hh_vars: tuple[Path, ...],
+    *,
+    session_id: str = "",
+) -> list[Path]:
+    """Return canonical realpath variants strictly for THIS seat's own mission lease dir(s)."""
+    if not coords:
+        return []
+    out: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add(p: Path) -> None:
+        for rv in _realpath_variants(p):
+            if rv not in seen:
+                seen.add(rv)
+                out.append(rv)
+
+    for sd in own_scratch_dirs:
+        low_s = str(sd).replace("\\", "/").lower()
+        if "/missions/" in low_s and "/leases/" in low_s:
+            _add(sd)
+
+    allowed_scopes = {str(s).strip().lower() for s in (coords[1], coords[0]) if str(s or "").strip()}
+    if session_id and allowed_scopes:
+        try:
+            conn, mc = _rs._open_unpooled(session_id, scope_id=coords[1])
+            if conn is None and coords[0]:
+                conn, mc = _rs._open_unpooled(str(coords[0]), scope_id=coords[1])
+            if conn is not None:
+                try:
+                    member = _rs._roster_row(conn, coords[1], session_id)
+                    canon_sid = str((member or {}).get("child_session") or session_id)
+                    step = _rs._step_for_session(conn, coords[1], canon_sid)
+                    step_id = int((step or {}).get("step_id") or 0)
+                    wp_dirs = _rs._step_allowed_paths(step) or _rs._roster_allowed_paths(member)
+                    for pat in wp_dirs:
+                        norm_p = _from_msys_drive_path(str(pat or "").strip()).replace("\\", "/")
+                        if "/missions/" in norm_p.lower() and "/leases/" in norm_p.lower():
+                            _add(Path(norm_p.rstrip("/*")))
+                    if step_id > 0:
+                        prefix = f"{step_id}_"
+                        for hv in hh_vars:
+                            for sc_tok in allowed_scopes:
+                                leases_root = hv / "plugin-data" / "hermes-swarm" / "missions" / sc_tok / "leases"
+                                if leases_root.is_dir():
+                                    with os.scandir(leases_root) as it:
+                                        for ent in it:
+                                            if ent.is_dir(follow_symlinks=False) and ent.name.lower().startswith(prefix):
+                                                _add(Path(ent.path))
+                finally:
+                    _rs._close_conn(conn, force_close=mc)
+        except Exception:
+            pass
+    return out
+
+
+def _strip_own_lease_subpaths(
+    text: str,
+    own_lease_dirs: list[Path] | tuple[Path, ...],
+    hh_vars: tuple[Path, ...],
+    *,
+    allow_env_var: bool = False,
+) -> str:
+    """Strip verified read-only references to THIS seat's own lease dir (never DB/creds/traversal)."""
+    norm = str(text or "").replace("\\", "/")
+    if not norm:
+        return ""
+    prefixes: list[str] = []
+    if allow_env_var:
+        prefixes.extend(("$swarm_lease_dir", "${swarm_lease_dir}", "%swarm_lease_dir%", "$env:swarm_lease_dir"))
+    for d in own_lease_dirs:
+        win_d = str(d).replace("\\", "/").lower().rstrip("/")
+        if not win_d:
+            continue
+        prefixes.append(win_d)
+        msys_d = _to_msys_drive_path(win_d)
+        if msys_d:
+            prefixes.append(msys_d)
+        for hv in hh_vars:
+            with contextlib.suppress(Exception):
+                if d.is_relative_to(hv) and d != hv:
+                    rel = d.relative_to(hv).as_posix().lower().strip("/")
+                    if rel:
+                        for var_pref in (
+                            "$hermes_home", "${hermes_home}", "$env:hermes_home", "%hermes_home%",
+                            "~/.hermes", "$home/.hermes", "${home}/.hermes", "%userprofile%/.hermes",
+                            "appdata/local/hermes", "$localappdata/hermes", "${localappdata}/hermes",
+                            "%localappdata%/hermes", "$env:localappdata/hermes",
+                        ):
+                            prefixes.append(f"{var_pref}/{rel}")
+    uniq_prefs = sorted({p for p in prefixes if p}, key=len, reverse=True)
+    if not uniq_prefs:
+        return norm
+    pat = re.compile(
+        r"(?:" + "|".join(re.escape(p) for p in uniq_prefs) + r")(?:/[^\s'\"`;&|)>\]\},]*)?(?=$|[\s'\"`;&|)>\]\},])",
+        re.IGNORECASE,
+    )
+
+    def _rep(m: re.Match[str]) -> str:
+        frag = m.group(0)
+        if _OWN_LEASE_FORBIDDEN_RE.search(frag):
+            return frag
+        return " <own_lease> "
+
+    return pat.sub(_rep, norm)
+
+
 def _is_obfuscated_store_probe(
     src_text: str,
     raw_cands: list[str],
@@ -923,20 +1082,31 @@ def _is_obfuscated_store_probe(
     *,
     active_swarm: bool = False,
     own_space_dirs: list[Path] | tuple[Path, ...] = (),
+    own_lease_dirs: list[Path] | tuple[Path, ...] = (),
+    is_read_only_op: bool = False,
 ) -> bool:
-    """Detect obfuscated/direct probes targeting swarm-bus internals (never blocking cold $HERMES_HOME safe paths or own Topic Space)."""
+    """Detect obfuscated/direct probes targeting swarm-bus internals (never blocking cold $HERMES_HOME safe paths, venv Python exec, own Topic Space, or read-only own lease dir)."""
     raw_low_src = str(src_text or "").replace("\\", "/").lower()
     raw_low_cands = [str(rc).replace("\\", "/").lower() for rc in raw_cands]
     cold_safe = not active_swarm
     low_src = _strip_hermes_tools_subpaths(raw_low_src, hh_vars, include_cold_safe=cold_safe)
     stripped_cands = [_strip_hermes_tools_subpaths(rc, hh_vars, include_cold_safe=cold_safe) for rc in raw_low_cands]
+    low_src = _strip_hermes_venv_exec_subpaths(low_src, hh_vars)
+    stripped_cands = [_strip_hermes_venv_exec_subpaths(sc, hh_vars) for sc in stripped_cands]
     if own_space_dirs:
         low_src = _strip_own_space_subpaths(low_src, own_space_dirs, hh_vars)
         stripped_cands = [_strip_own_space_subpaths(sc, own_space_dirs, hh_vars) for sc in stripped_cands]
+    if active_swarm and (own_lease_dirs or is_read_only_op):
+        low_src = _strip_own_lease_subpaths(low_src, own_lease_dirs, hh_vars, allow_env_var=is_read_only_op)
+        stripped_cands = [
+            _strip_own_lease_subpaths(sc, own_lease_dirs, hh_vars, allow_env_var=is_read_only_op)
+            for sc in stripped_cands
+        ]
     low_all = low_src + "\n" + "\n".join(stripped_cands)
 
     saw_tools_only_cands = any(
-        ("<hermes_tools>" in sc or "<hermes_cold_safe>" in sc) for sc in (low_src, *stripped_cands)
+        ("<hermes_tools>" in sc or "<hermes_cold_safe>" in sc or "<hermes_venv_exec>" in sc or "<own_lease>" in sc)
+        for sc in (low_src, *stripped_cands)
     )
     has_non_tools_store_kw = any(
         tok in low_all
@@ -947,7 +1117,12 @@ def _is_obfuscated_store_probe(
             "playbooks.db",
             "audit.log",
             "swarm.db",
+            "state.db",
             "swarm-blob://",
+            "plugin-data",
+            "credentials",
+            "auth.json",
+            "sqlite3",
             "chr(",
             "fromhex",
             "b64decode",
@@ -955,8 +1130,12 @@ def _is_obfuscated_store_probe(
             "/..",
             "../",
         )
-    )
-    if saw_tools_only_cands and not has_non_tools_store_kw:
+    ) or bool(re.search(r"(?:^|[/\s'\"`])\.env(?=$|[/\s'\"`.;&|)>])", low_all))
+    still_touches_hh = any(
+        tok in low_all
+        for tok in ("hermes_home", ".hermes", "appdata/local/hermes", "localappdata/hermes")
+    ) or any(str(hv).replace("\\", "/").lower() in low_all for hv in hh_vars)
+    if saw_tools_only_cands and not has_non_tools_store_kw and not still_touches_hh:
         return False
 
     touches_swarm_store = any(
@@ -999,10 +1178,17 @@ def _is_obfuscated_store_probe(
         )
         return uses_enum or uses_obfuscation
 
-    # Active swarm sessions also cannot enumerate HERMES_HOME/plugin-data/cache outside their own scratch
+    # Active swarm sessions also cannot enumerate HERMES_HOME/plugin-data/cache outside their own scratch,
+    # nor read sensitive DB/credential/env files under HERMES_HOME, plugin-data, or SWARM_LEASE_DIR.
     touches_env_or_store = touches_swarm_store or any(
-        tok in low_all for tok in ("plugin-data", "cache/scratch")
+        tok in low_all for tok in ("plugin-data", "cache/scratch", "swarm_lease_dir")
     )
+    touches_sensitive_hh_or_lease = (touches_hh or touches_env_or_store) and (
+        any(tok in low_all for tok in ("state.db", "swarm.db", "credentials", "auth.json"))
+        or bool(re.search(r"(?:^|[/\s'\"`])\.env(?=$|[/\s'\"`.;&|)>])", low_all))
+    )
+    if touches_sensitive_hh_or_lease:
+        return True
     if not (touches_hh or touches_env_or_store):
         return False
     uses_enum_or_obf = any(
@@ -1218,6 +1404,12 @@ def _swarm_storage_access_block_reason(
     is_armed = _rs._is_user_armed(session_id) if session_id else False
     active_swarm = coords is not None
     own_space_dirs = _session_own_space_dirs(coords, session_id=session_id) if active_swarm else []
+    own_scratch_dirs = _session_scratch_dirs_for_coords(coords, session_id=session_id) if coords else []
+    own_lease_dirs = (
+        _session_own_lease_dirs(coords, own_scratch_dirs, hh_vars, session_id=session_id)
+        if active_swarm
+        else []
+    )
 
     obfuscated_probe = (is_shell or is_exec_code) and _is_obfuscated_store_probe(
         norm_cmd,
@@ -1225,6 +1417,8 @@ def _swarm_storage_access_block_reason(
         hh_vars,
         active_swarm=active_swarm,
         own_space_dirs=own_space_dirs,
+        own_lease_dirs=own_lease_dirs,
+        is_read_only_op=not is_actual_mut,
     )
     if not touched_guarded and not has_store_hint and not obfuscated_probe and not touched_protected_hh_mut:
         # Also block active swarm sessions from reading/writing legacy cache/scratch outside own scratch
@@ -1351,10 +1545,24 @@ def _swarm_storage_access_block_reason(
         )
 
     combined_check = norm_cmd + "\n" + folded_blob
+    _touches_hh_or_lease = bool(
+        combined_check
+        and (
+            any(tok in combined_check for tok in ("plugin-data", "swarm_lease_dir", "swarm-bus", "hermes_home", ".hermes"))
+            or any(str(hv).replace("\\", "/").lower() in combined_check for hv in hh_vars)
+        )
+    )
     if combined_check and (
         _SWARM_STORE_FILES_RE.search(combined_check)
         or "swarm-bus/audit.log" in combined_check
-        or ("swarm.db" in combined_check and ("sessions/" in combined_check or "swarm-bus" in combined_check))
+        or ("swarm.db" in combined_check and ("sessions/" in combined_check or "swarm-bus" in combined_check or "plugin-data" in combined_check))
+        or (
+            _touches_hh_or_lease
+            and (
+                any(tok in combined_check for tok in ("state.db", "credentials", "auth.json"))
+                or bool(re.search(r"(?:^|[/\s'\"`])\.env(?=$|[/\s'\"`.;&|)>])", combined_check))
+            )
+        )
     ):
         return (
             "[swarm] Direct access to swarm_bus.db, session_lineage.db, playbooks.db, or swarm session stores is "

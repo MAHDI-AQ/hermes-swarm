@@ -3711,6 +3711,55 @@ check('INV-S18: required dark-theme .hsw-* classes exist in 12-styles.js (zero u
     hasNewLimitKeys,
     `missing=${newLimitKeys.filter(k => !settingsSrc8.includes(`key: '${k}'`)).join(',')}`
   )
+
+  // v0.33.1 Lane 9-E: StatusBar % cache parity, MissionPhaseHud paused badge suppression & Bug Hunter gate
+  const placementSrc9 = readFileSync(join(HERE, '..', 'src', '13a-placement.js'), 'utf8')
+  check('9-E: SwarmStatusBarControl labels cachePct with statusBar.cachePct (never bare %)',
+    placementSrc9.includes("t('statusBar.cachePct', entry.cachePct)") && !placementSrc9.includes('parts.push(`${entry.cachePct}%`)'),
+    '13a-placement.js missing statusBar.cachePct'
+  )
+  const pausedBadgeState = makeState('all')
+  pausedBadgeState.overview = {
+    ...pausedBadgeState.overview,
+    summary_progress: { done: 3, done_only: 3, total: 5 },
+    swarm_badges: [
+      { id: 'bug_hunter', label: 'Bug Hunter', tone: 'good' },
+      { id: 'architect', label: 'Architect', tone: 'info' }
+    ]
+  }
+  pausedBadgeState.status = {
+    ...pausedBadgeState.status,
+    run_status: 'paused',
+    closed: false,
+    pause_summary: {
+      kind: 'paused_provider',
+      reason_code: 'transient_interrupt',
+      reason: 'Transient API drop',
+      actor: 'system',
+      since_ts: Math.floor(Date.now() / 1000) - 240,
+      age_s: 18,
+      idle_seconds: 18,
+      primary_unlocked: true,
+      stopped_steps: []
+    }
+  }
+  pausedBadgeState.loop_spec = { ...(pausedBadgeState.loop_spec || {}), suspended: true, suspend_reason: 'Transient API drop', suspended_by: 'system' }
+  queryHandler = ({ queryKey }) => {
+    if (queryKey[1] === 'telemetry') return { data: telemetryFixture, isError: false }
+    return { data: pausedBadgeState, isError: false }
+  }
+  const pbHtml = renderToStaticMarkup(h(surface, { ctx }))
+  check('9-E: MissionPhaseHud suppresses Bug Hunter & Architect badges when paused/suspended (EL-06)',
+    !pbHtml.includes('Bug Hunter') && !pbHtml.includes('Architect'),
+    `bugHunter=${pbHtml.includes('Bug Hunter')}, architect=${pbHtml.includes('Architect')}`
+  )
+  const absorbSrc9 = readFileSync(join(HERE, '..', 'src', '05b-telemetry-absorb.js'), 'utf8')
+  const revSrc9 = readFileSync(join(HERE, '..', 'src', '07f-reversibility.js'), 'utf8')
+  check('9-E: PausedScopeCard uses live useLiveAgeSeconds anchored on last_progress_ts/since_ts (no frozen 18s)',
+    absorbSrc9.includes('const useLiveAgeSeconds =') &&
+      revSrc9.includes('useLiveAgeSeconds(pauseAnchorSec > 0 ? pauseAnchorSec * 1000 : 0, pauseFallbackSec)'),
+    'missing shared useLiveAgeSeconds hook'
+  )
 }
 
 console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`)

@@ -155,9 +155,12 @@ def _prefetch_stale_unread_direct(
     try:
         rows = conn.execute(
             "SELECT m.id, m.to_session, m.ts, m.kind, m.sender_name, m.body, m.resolved_ts, m.steer_delivered_ts "
-            "FROM messages m LEFT JOIN cursors c ON c.scope_id=m.scope_id AND c.child_session=m.to_session "
-            "AND c.channel=COALESCE(m.channel,'main') WHERE m.scope_id=? AND m.to_session IS NOT NULL "
-            "AND m.to_session!='' AND m.ts<? AND m.id>COALESCE(c.last_read,0) "
+            "FROM messages m WHERE m.scope_id=? AND m.to_session IS NOT NULL AND m.to_session!='' AND m.ts<? "
+            "AND m.id > MAX("
+            "COALESCE((SELECT MAX(c.last_read) FROM cursors c WHERE c.scope_id=m.scope_id AND c.child_session=m.to_session "
+            "AND c.channel IN (COALESCE(NULLIF(m.channel,''),'main'),'*')), 0), "
+            "COALESCE((SELECT MAX(r.last_wake_seq) FROM roster r WHERE r.scope_id=m.scope_id "
+            "AND (r.child_session=m.to_session OR r.tip_session_id=m.to_session)), 0)) "
             "AND NOT (COALESCE(m.kind,'')='need_decision' AND m.resolved_ts IS NOT NULL) "
             "AND NOT (COALESCE(m.kind,'')='steer' AND m.steer_delivered_ts IS NOT NULL) ORDER BY m.id ASC",
             (scope_id, float(cutoff_ts)),

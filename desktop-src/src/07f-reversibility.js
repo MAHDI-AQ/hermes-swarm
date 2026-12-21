@@ -127,6 +127,16 @@ const PausedScopeCard = memo(function PausedScopeCard({ t, ctx, viewer, scopeId 
   const cancelled = isSwarmCancelled(data)
   const bs = revBudgetSummary(data)
   const budgetFrozen = Boolean(bs && (bs.frozen || String(bs.status || '').toLowerCase() === 'freeze_100'))
+  const activeScopePre = (data && data.active_scope) || {}
+  const stObjPre = (data && data.status && typeof data.status === 'object' && data.status) || {}
+  const pauseSummaryPre =
+    (stObjPre.pause_summary && typeof stObjPre.pause_summary === 'object' && stObjPre.pause_summary) ||
+    (activeScopePre.pause_summary && typeof activeScopePre.pause_summary === 'object' && activeScopePre.pause_summary) ||
+    (data && data.pause_summary && typeof data.pause_summary === 'object' && data.pause_summary) ||
+    null
+  const pauseAnchorSec = Number(pauseSummaryPre && (pauseSummaryPre.last_progress_ts || pauseSummaryPre.since_ts)) || 0
+  const pauseFallbackSec = Number(pauseSummaryPre && (pauseSummaryPre.idle_seconds ?? pauseSummaryPre.age_s)) || 0
+  const livePauseIdleSec = useLiveAgeSeconds(pauseAnchorSec > 0 ? pauseAnchorSec * 1000 : 0, pauseFallbackSec)
   const target = revScopeId(data, scopeId)
   const canAct = Boolean(ctx && typeof ctx.rest === 'function' && viewer && target)
   if ((!suspended && !budgetFrozen) || closed || cancelled) return null
@@ -152,7 +162,7 @@ const PausedScopeCard = memo(function PausedScopeCard({ t, ctx, viewer, scopeId 
       ''
   ).trim()
   const pauseReasonCode = String((pauseSummary && pauseSummary.reason_code) || '').trim()
-  const pauseIdleSec = Number(pauseSummary && (pauseSummary.idle_seconds ?? pauseSummary.age_s)) || 0
+  const pauseIdleSec = livePauseIdleSec
   const stoppedSteps = pauseSummary && Array.isArray(pauseSummary.stopped_steps) ? pauseSummary.stopped_steps.slice(0, 3) : []
   const suspendedBy = String((pauseSummary && pauseSummary.actor) || spec.suspended_by || (data && data.suspended_by) || '').trim().toLowerCase()
   const isBudgetPause = budgetFrozen || /budget|freeze_100|cap/i.test(suspendReason)

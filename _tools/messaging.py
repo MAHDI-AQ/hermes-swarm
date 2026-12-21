@@ -922,6 +922,39 @@ def hive_inbox(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
                             ack_kwargs["advance"] = True
                             ack_kwargs["limit"] = kept_raw
                             _t._bus.inbox_bounded(conn, scope_id, session_id or "owner", **ack_kwargs)
+                            # v0.33.1 (9-C): advance cursors symmetrically for every returned
+                            # message's channel AND '*' when unscoped so wake checks never see
+                            # already-read 'main' mail stuck behind a stale '*' cursor.
+                            _reader_raw = session_id or "owner"
+                            _reader_canon = _t._canonical_session(conn, scope_id, _reader_raw) or _reader_raw
+                            _max_by_ch: dict[str, int] = {}
+                            _max_all_id = 0
+                            for _pm in payload.get("messages") or []:
+                                if not isinstance(_pm, dict) or str(_pm.get("kind") or "").lower() == "steer":
+                                    continue
+                                _mid_p = int(_pm.get("id") or 0)
+                                if _mid_p <= 0:
+                                    continue
+                                _ch_p = str(_pm.get("channel") or "main").strip() or "main"
+                                _max_by_ch[_ch_p] = max(_max_by_ch.get(_ch_p, 0), _mid_p)
+                                if _mid_p > _max_all_id:
+                                    _max_all_id = _mid_p
+                            if channel in ("*", "main") and _max_all_id > 0:
+                                _max_by_ch["*"] = max(_max_by_ch.get("*", 0), _max_all_id)
+                            if _max_by_ch:
+                                _t._driver._db_write(
+                                    conn,
+                                    lambda: [
+                                        conn.execute(
+                                            "INSERT INTO cursors (scope_id, child_session, channel, last_read) "
+                                            "VALUES (?, ?, ?, ?) "
+                                            "ON CONFLICT (scope_id, child_session, channel) "
+                                            "DO UPDATE SET last_read = MAX(cursors.last_read, excluded.last_read)",
+                                            (scope_id, _reader_canon, _ck, _cv),
+                                        )
+                                        for _ck, _cv in _max_by_ch.items()
+                                    ],
+                                )
                         if steer_ids:
                             ph = ",".join("?" * len(steer_ids))
                             _t._driver._db_write(

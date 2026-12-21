@@ -2293,72 +2293,16 @@ def _scope_action_launch(
         with contextlib.suppress(Exception):
             team = dict(mod.auto_team_plan(str(choice.get("profile") or mod.DEFAULT_PROFILE)) or {})
     if auto_team and team and steps_before == 0 and not workflow_name and needs_coordinator:
-        lanes = [dict(lane) for lane in team.get("lanes") or []]
-        judges = [dict(judge) for judge in team.get("judges") or []]
-        subtasks: list[dict[str, Any]] = []
-        objective = _t._driver._clip(goal, 400)
-        for lane in lanes:
-            sub: dict[str, Any] = {
-                "name": lane["name"],
-                "role": lane.get("role") or "coder",
-                "kind": "lane",
-                "lane_key": lane["name"],
-                "objective": objective,
-            }
-            if paths:
-                sub["allowed_paths"] = list(paths)
-            subtasks.append(sub)
-        lane_idx = list(range(len(subtasks)))
-        for judge in judges:
-            subtasks.append(
-                {
-                    "name": judge["name"],
-                    "role": judge.get("role") or "verifier",
-                    "kind": "lane",
-                    "lane_key": judge["name"],
-                    "objective": f"Independently verify the landed lanes for: {objective}",
-                    "depends_on_indices": lane_idx,
-                }
-            )
-        plan_fn = getattr(_t._bus, "plan_steps", None)
-        if callable(plan_fn) and subtasks:
-            try:
-                res = plan_fn(
-                    conn,
-                    scope_id,
-                    subtasks,
-                    actor_session=str(session_id or ""),
-                    default_role="coder",
-                    kind="lane",
-                    wave_num=1,
-                )
-                _created_ph = list(res.get("created_step_ids") or [])
-                if _created_ph:
-                    with contextlib.suppress(Exception):
-                        for _ph_id in _created_ph:
-                            _ph_row = _t._driver._step_fetch(conn, scope_id, int(_ph_id))
-                            if isinstance(_ph_row, dict):
-                                _ph_pkt = _t._driver._json_loads(_ph_row.get("work_packet_json"), {})
-                                if not isinstance(_ph_pkt, dict):
-                                    _ph_pkt = {}
-                                _ph_pkt["auto_placeholder"] = True
-                                _ph_pkt["role_profile"] = str(_ph_row.get("role_profile") or "")
-                                _t._driver._db_write(
-                                    conn,
-                                    lambda _pid=int(_ph_id), _pj=json.dumps(_ph_pkt, ensure_ascii=False): conn.execute(
-                                        "UPDATE steps SET work_packet_json = ? WHERE scope_id = ? AND step_id = ?",
-                                        (_pj, scope_id, _pid),
-                                    ),
-                                )
-                plan = {
-                    "planned": bool(res.get("ok")),
-                    "created_step_ids": _created_ph,
-                    "auto_placeholders": True,
-                    "error": str(res.get("error") or "") if not res.get("ok") else "",
-                }
-            except Exception as exc:
-                _t.logger.warning("plan_steps failed for scope=%s (coordinator): %s", scope_id, exc)
-                plan = {"planned": False, "created_step_ids": [], "error": str(exc)}
+        # v0.33.1 (9-C): do NOT pre-create auto_placeholder coder-1/coder-2/verifier-1 steps
+        # when @coordinator owns DAG planning — prevents zombie skipped/stopped placeholder rows
+        # in PausedScopeCard and Tasks progress counts.
+        plan = {
+            "planned": False,
+            "created_step_ids": [],
+            "auto_placeholders": False,
+            "deferred_to_coordinator": True,
+            "error": "",
+        }
 
     # 4. Dispatch turn 1 in the same call. A re-launch of a scope with planned lanes but no
     #    live lane at all retries the turn instead of dead-ending on "already running".
@@ -3979,6 +3923,27 @@ def _telemetry_shared_module() -> Any:
     return None
 
 
+_TRANSIENT_INTERRUPT_REASONS: frozenset[str] = frozenset({
+    "interrupted_during_api_call",
+    "api_error",
+    "timeout",
+    "timed_out",
+    "rate_limit",
+    "connection_error",
+    "stream_drop",
+    "network_error",
+    "overloaded",
+})
+
+
+def _is_transient_interrupt_reason(reason: Any) -> bool:
+    """Canonical v0.33.1 classifier: transient API/stream interrupts are NOT user pauses."""
+    low = str(reason or "").strip().lower()
+    if not low:
+        return False
+    return low in _TRANSIENT_INTERRUPT_REASONS or low.startswith("interrupted_during_")
+
+
 def _compute_scope_pause_summary(conn: Any, scope_id: str, scope_row: Any = None) -> dict[str, Any]:
     """Canonical ``pause_summary`` via ``_bus.compute_scope_stop_summary`` (Contract 1) with clean fallback."""
     bus_fn = getattr(_t._bus, "compute_scope_stop_summary", None)
@@ -3994,19 +3959,54 @@ def _compute_scope_pause_summary(conn: Any, scope_id: str, scope_row: Any = None
     st = str(sc.get("state") or "open").strip().lower()
     suspended = bool(lp.get("suspended"))
     user_stopped = bool(lp.get("user_stopped"))
+    reason = str(lp.get("suspend_reason") or lp.get("user_stopped_reason") or "").strip()
+    transient = _is_transient_interrupt_reason(reason)
     now = time.time()
     since_ts = float(lp.get("suspended_ts") or sc.get("closed_ts") or 0.0)
-    kind = "cancelled" if st in ("cancelled", "canceled") else ("closed" if st == "closed" else ("paused_user" if (suspended and user_stopped) else ("paused_system" if suspended else "running")))
-    reason = str(lp.get("suspend_reason") or lp.get("user_stopped_reason") or "").strip()
+    if st in ("cancelled", "canceled"):
+        kind = "cancelled"
+        reason_code = reason or "cancelled"
+        actor = str(lp.get("closed_by") or lp.get("suspended_by") or "user")
+        user_owned = True
+    elif st == "closed":
+        kind = "closed"
+        reason_code = reason or "closed"
+        actor = str(lp.get("closed_by") or "")
+        user_owned = False
+    elif suspended and transient:
+        kind = "paused_provider"
+        reason_code = "transient_interrupt"
+        actor = "system"
+        user_owned = False
+    elif suspended and user_stopped:
+        kind = "paused_user"
+        reason_code = reason or "user_pause"
+        actor = str(lp.get("suspended_by") or "user")
+        user_owned = True
+    elif suspended:
+        kind = "paused_system"
+        reason_code = reason or "paused_system"
+        actor = str(lp.get("suspended_by") or "system")
+        user_owned = False
+    else:
+        kind = "running"
+        reason_code = "running"
+        actor = ""
+        user_owned = False
     stopped_steps: list[dict[str, Any]] = []
     if conn is not None and scope_id:
         with contextlib.suppress(Exception):
             for sr in conn.execute(
-                "SELECT step_id, name, role_profile, status FROM steps "
+                "SELECT step_id, name, role_profile, status, work_packet_json FROM steps "
                 "WHERE scope_id = ? AND status IN ('failed', 'blocked', 'paused', 'stopped', 'cancelled', 'canceled') "
                 "ORDER BY step_id ASC LIMIT 20",
                 (scope_id,),
             ).fetchall():
+                pkt_s = _t._driver._json_loads(sr["work_packet_json"], {})
+                if isinstance(pkt_s, dict) and (pkt_s.get("superseded_by_step_id") or pkt_s.get("superseded_by")):
+                    continue
+                if isinstance(pkt_s, dict) and pkt_s.get("auto_placeholder"):
+                    continue
                 stopped_steps.append({
                     "step_id": int(sr["step_id"]),
                     "name": str(sr["name"] or ""),
@@ -4016,15 +4016,15 @@ def _compute_scope_pause_summary(conn: Any, scope_id: str, scope_row: Any = None
                 })
     return {
         "kind": kind,
-        "reason_code": reason or kind,
+        "reason_code": reason_code,
         "reason": reason,
-        "actor": str(lp.get("suspended_by") or lp.get("closed_by") or ""),
+        "actor": actor,
         "since_ts": since_ts,
         "age_s": round(max(0.0, now - since_ts), 1) if since_ts > 0 else 0.0,
         "primary_unlocked": bool(lp.get("primary_unlocked") or suspended),
         "triggered_by_rule": "",
         "primary_notified": bool(lp.get("primary_notified")),
-        "user_owned": user_stopped,
+        "user_owned": user_owned,
         "stopped_steps": stopped_steps,
         "resume_hint": (
             "Call hive_scope(action='resume') or hive_scope(action='unfreeze', resume=True) to continue."

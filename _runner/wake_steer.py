@@ -886,6 +886,28 @@ def _wake_teammate_impl(
         }
 
     sub_id_ref = str(member.get("subagent_id") or "")
+    # WAKE8-02 (v0.33.1): Suppress post-terminal-step wakes across ALL direct wake_teammate()
+    # callers (not only replay/retry timers), including when step_id == 0 (latest-step fallback).
+    if not is_coordinator_role(str(member.get("role_profile") or "")) and _should_suppress_terminal_step_wake(
+        c, m_scope_id, canon_sid, int(step_id or 0), scope=scope, reason=reason, member=member, ticket=int(ticket or 0)
+    ):
+        _clear_pending_wake_payload(c, m_scope_id, canon_sid)
+        with contextlib.suppress(Exception):
+            _db_write(
+                c,
+                lambda: c.execute(
+                    "UPDATE roster SET pending_wake = 0 WHERE scope_id = ? AND child_session = ?",
+                    (m_scope_id, canon_sid),
+                ),
+            )
+        return {
+            "ok": True,
+            "woke": False,
+            "suppressed": True,
+            "reason": "terminal_step_no_directive",
+            "scope_id": m_scope_id,
+            "child_session": canon_sid,
+        }
     _bind_wake_brain_env(c, m_scope_id, canon_sid, member, step_id=int(step_id or 0), ctx=ctx)
     ticket_kind = ""
     if int(ticket or 0) > 0:
@@ -1586,18 +1608,47 @@ def _should_suppress_terminal_step_wake(
     *,
     scope: dict[str, Any] | None = None,
     reason: str = "",
+    member: dict[str, Any] | None = None,
+    ticket: int = 0,
 ) -> bool:
-    """WAKE8-02: Never wake a finished/skipped/cancelled builder solely for peer info chatter."""
-    if not step_id or conn is None:
+    """WAKE8-02: Never wake a finished/skipped/cancelled builder solely for peer info chatter.
+
+    Checks the member's latest assigned step when ``step_id <= 0``. Exempts coordinator/lead
+    roles and explicit reopen/reassign/steer wake reasons or newly-arrived directive messages.
+    """
+    if conn is None:
+        return False
+    m_obj = member if isinstance(member, dict) else (_bus.member_row(conn, scope_id, child_session) or {})
+    if is_coordinator_role(str(m_obj.get("role_profile") or "")):
         return False
     rsn = str(reason or "").strip().lower()
-    if rsn in ("reassigned", "retry", "reopen", "escalation_resolved", "direct_steer", "steer"):
+    if rsn in ("reassigned", "retry", "reopen", "escalation_resolved", "direct_steer", "steer", "quota_fallback", "ping"):
         return False
-    st_chk = _step_fetch(conn, scope_id, int(step_id))
+    st_chk = _step_fetch(conn, scope_id, int(step_id)) if int(step_id or 0) > 0 else None
+    if st_chk is None and int(step_id or 0) <= 0:
+        with contextlib.suppress(Exception):
+            alias_sids = tuple(dict.fromkeys(x for x in (child_session, str(m_obj.get("tip_session_id") or "")) if x))
+            if alias_sids:
+                ph_a = ",".join("?" for _ in alias_sids)
+                row_l = conn.execute(
+                    f"SELECT step_id, status FROM steps WHERE scope_id = ? AND child_session IN ({ph_a}) "
+                    "ORDER BY (status IN ('pending', 'active', 'waiting', 'blocked', 'failed')) DESC, step_id DESC LIMIT 1",
+                    (scope_id, *alias_sids),
+                ).fetchone()
+                if row_l is not None:
+                    st_chk = {"step_id": int(row_l["step_id"]), "status": str(row_l["status"] or "")}
     if st_chk is None or str(st_chk.get("status") or "").strip().lower() not in ("done", "skipped", "cancelled", "canceled", "archived"):
         return False
     sc_obj = scope if isinstance(scope, dict) else (_bus.scope_get(conn, scope_id) or {})
     owners = _wake_owner_sessions(sc_obj)
+    if int(ticket or 0) > 0:
+        with contextlib.suppress(Exception):
+            tk_row = conn.execute(
+                "SELECT id, kind, sender_session, to_session FROM messages WHERE id = ? LIMIT 1",
+                (int(ticket),),
+            ).fetchone()
+            if tk_row is not None and _is_priority_directive(dict(tk_row), owners=owners):
+                return False
     unread_chk = _bus.unread_mentions_for(conn, scope_id, child_session, include_broadcast=False) or []
     return not _has_actionable_unread(unread_chk, owners=owners)
 
@@ -2313,51 +2364,13 @@ def _notify_owner_or_wake_impl(
             # The ticket is reserved only once a wake really went out (see _note_owner_notice):
             # a ticket that neither woke, steered nor queued must stay retryable.
 
-    # Unified coordinator/owner wake coalescing across hive_submit + subagent_stop
-    if not bypass_dedup and resolved_target and by_session and ticket_int <= 0 and conn is not None:
-        sender_step_sig: tuple[int, str, int] = (0, "", 0)
-        with contextlib.suppress(Exception):
-            s_row = conn.execute(
-                "SELECT step_id, status, attempt FROM steps WHERE scope_id = ? AND child_session = ? "
-                "ORDER BY (status = 'active') DESC, step_id DESC LIMIT 1",
-                (scope_id, by_session),
-            ).fetchone()
-            if s_row is not None:
-                sender_step_sig = (int(s_row["step_id"] or 0), str(s_row["status"] or ""), int(s_row["attempt"] or 1))
-        if sender_step_sig != (0, "", 0):
-            c_key = (scope_id, resolved_target, by_session)
-            now_m = time.monotonic()
-            with _COORD_WAKE_LOCK:
-                if len(_RECENT_COORD_WAKES) > 512:
-                    for k_old in [
-                        k for k, v in _RECENT_COORD_WAKES.items()
-                        if now_m - float(v.get("ts") or 0.0) > COORD_WAKE_COALESCE_WINDOW_S * 4
-                    ]:
-                        _RECENT_COORD_WAKES.pop(k_old, None)
-                prev_cw = _RECENT_COORD_WAKES.get(c_key)
-                if (
-                    prev_cw is not None
-                    and (now_m - float(prev_cw.get("ts") or 0.0)) < COORD_WAKE_COALESCE_WINDOW_S
-                    and prev_cw.get("step_sig") == sender_step_sig
-                ):
-                    return {
-                        "ok": True,
-                        "woke": False,
-                        "coalesced": True,
-                        "reason": "coalesced_coordinator_wake",
-                        "scope_id": scope_id,
-                        "target": resolved_target,
-                        "board_seq": bseq,
-                    }
-                _RECENT_COORD_WAKES[c_key] = {"ts": now_m, "step_sig": sender_step_sig}
-
+    # Unified coordinator/owner wake coalescing per (scope_id, resolved_target) — prevents
+    # 10-20s wake storms when multiple senders or stale unread directives fire repeatedly.
     member = (
         _bus.roster_find_in_tree(conn, root_id, resolved_target)
         if root_id and resolved_target
         else _bus.roster_find_by_session(conn, scope_id, resolved_target)
     )
-    # Wave 28.19: resolve a role/handle to a warm teammate inside the prefix-cache TTL before
-    # falling back to injecting a notice (reuses the cached cross-agent prefix).
     if member is None and resolved_target and conn is not None:
         with contextlib.suppress(Exception):
             _warm = pick_warm_wake_target(
@@ -2365,23 +2378,77 @@ def _notify_owner_or_wake_impl(
             )
             if _warm is not None and isinstance(_warm.get("member"), dict) and _warm["member"]:
                 member = _warm["member"]
+
+    is_coord_target = bool(member is not None and is_coordinator_role(str(member.get("role_profile") or "")))
+    prev_dir_seq_before = 0
+    if not bypass_dedup and ticket_int <= 0 and resolved_target and conn is not None and (is_coord_target or str(audience or "").strip().lower() in ("coordinator", "lead")):
+        c_key = (scope_id, resolved_target)
+        now_m = time.monotonic()
+        owners_cw = _wake_owner_sessions(scope)
+        last_wseq = int((member or {}).get("last_wake_seq") or 0)
+        newest_dir_seq = 0
+        with contextlib.suppress(Exception):
+            if member is not None:
+                m_unread_cw = _bus.unread_mentions_for(conn, str(member["scope_id"]), str(member["child_session"]), include_broadcast=False) or []
+                for m_cw in m_unread_cw:
+                    mid_cw = int(m_cw.get("id") or 0)
+                    if mid_cw > last_wseq and _is_priority_directive(m_cw, owners=owners_cw):
+                        if mid_cw > newest_dir_seq:
+                            newest_dir_seq = mid_cw
+        is_urgent_steer = str(audience or "").strip().lower() in ("steer", "direct_steer", "urgent")
+        with _COORD_WAKE_LOCK:
+            if len(_RECENT_COORD_WAKES) > 512:
+                for k_old in [
+                    k for k, v in _RECENT_COORD_WAKES.items()
+                    if now_m - float(v.get("ts") or 0.0) > COORD_WAKE_COALESCE_WINDOW_S * 4
+                ]:
+                    _RECENT_COORD_WAKES.pop(k_old, None)
+            prev_cw = _RECENT_COORD_WAKES.get(c_key)
+            prev_dir_seq = int((prev_cw or {}).get("dir_seq") or 0)
+            prev_dir_seq_before = prev_dir_seq
+            has_newer_dir = newest_dir_seq > max(last_wseq, prev_dir_seq)
+            if (
+                prev_cw is not None
+                and not is_urgent_steer
+                and not has_newer_dir
+                and (now_m - float(prev_cw.get("ts") or 0.0)) < COORD_WAKE_COALESCE_WINDOW_S
+            ):
+                return {
+                    "ok": True,
+                    "woke": False,
+                    "coalesced": True,
+                    "reason": "coalesced_coordinator_wake",
+                    "scope_id": scope_id,
+                    "target": resolved_target,
+                    "board_seq": bseq,
+                }
+            _RECENT_COORD_WAKES[c_key] = {"ts": now_m, "dir_seq": max(prev_dir_seq, newest_dir_seq)}
+
     if member is not None:
-        # FRIC-07: batch completion wakes aimed at the same coordinator inside one quiet window.
-        # Only unticketed coordination wakes are batched (a ticket is a specific message), only
-        # when a real sender is known, and never when the target has an unread directive pending
-        # — that check is the CTX-05 watermark guarantee, not an optimisation.
+        # FRIC-07: batch repeated coordinator wakes inside one quiet window; only a genuinely
+        # newer unread directive (id > max(last_wake_seq, prior dir_seq)) may bypass coalescing.
         if (
             not bypass_dedup
             and ticket_int <= 0
-            and by_session
+            and str(audience or "").strip().lower() not in ("steer", "direct_steer", "urgent")
             and conn is not None
-            and is_coordinator_role(str(member.get("role_profile") or ""))
+            and is_coord_target
         ):
+            def _has_new_directive_cw() -> bool:
+                lw_c = int(member.get("last_wake_seq") or 0)
+                floor_d = max(lw_c, prev_dir_seq_before)
+                owners_c = _wake_owner_sessions(scope)
+                for mm in _bus.unread_mentions_for(conn, str(member["scope_id"]), str(member["child_session"]), include_broadcast=False) or []:
+                    mid_c = int(mm.get("id") or 0)
+                    if mid_c > floor_d and _is_priority_directive(mm, owners=owners_c):
+                        return True
+                return False
+
             coalesce, why = _cross_wake_should_coalesce(
                 scope_id,
                 resolved_target,
-                by_session,
-                priority_probe=lambda: _target_has_unread_directive(conn, member, scope),
+                by_session or "system",
+                priority_probe=_has_new_directive_cw,
             )
             if coalesce:
                 return {

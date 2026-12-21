@@ -4,8 +4,8 @@ Proves:
   1. Prompt / packet / schema / skill alignment with Python enforcement (zero contradictions):
      - ``_ROOT_PROMPT_PREFIX`` uses the single v31 Primary launch contract (no legacy v27 spawn advice).
      - ``_SWARM_LAUNCH_STEER`` does not tell Primary to poll ``hive_scope(status)`` / ``hive_post``.
-     - ``_primary_dispatch_content`` aligns ``--coordinator`` opt-in with ``coordinator_opt_in=True`` /
-       ``mode='coordinator'`` and ``_launch_swarm`` skips unused ``probe_workspace`` when prefs are empty.
+     - ``_primary_dispatch_content`` aligns ``--coordinator`` opt-in with ``coordinator_opt_in=True`` (no invalid
+       ``mode='coordinator'``) and ``_launch_swarm`` skips unused ``probe_workspace`` when prefs are empty.
      - ``judge.py`` removes impossible ``hive_post(to='coordinator', decision=True)`` advice and directs
        blocked judges to ``hive_submit(outcome='needs_info'|'blocked')``.
      - ``coordinator.py`` drops obsolete ``full P3 pocket`` wording and closes via ``hive_scope(action='close')``.
@@ -72,7 +72,7 @@ def test_primary_prompts_and_skills_match_v31_single_launch_contract():
     dispatch = commands._primary_dispatch_content("Build feature X", "")
     assert "hive_scope(action='launch', goal=<verbatim goal>, wait=True)" in dispatch
     assert "coordinator_opt_in=True" in dispatch
-    assert "mode='coordinator'" in dispatch
+    assert "mode='coordinator'" not in dispatch
 
     skill_txt = (PLUGIN_DIR / "skills" / "swarm" / "SKILL.md").read_text(encoding="utf-8")
     assert "hive_scope(action='launch'" in skill_txt

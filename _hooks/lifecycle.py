@@ -42,6 +42,27 @@ _USER_STOPPED_SCOPES: "OrderedDict[str, float]" = OrderedDict()
 _USER_STOP_EXIT_REASONS = frozenset(
     {"interrupted", "aborted", "cancelled", "canceled"}
 )
+_TRANSIENT_INTERRUPT_REASONS = frozenset(
+    {
+        "interrupted_during_api_call",
+        "api_error",
+        "timeout",
+        "timed_out",
+        "rate_limit",
+        "connection_error",
+        "stream_drop",
+        "network_error",
+        "overloaded",
+    }
+)
+
+
+def is_transient_interrupt_reason(reason: Any) -> bool:
+    """True for recoverable API/network/timeout interrupts that must never trigger USER_PAUSE."""
+    low = str(reason or "").strip().lower()
+    if not low:
+        return False
+    return low in _TRANSIENT_INTERRUPT_REASONS or low.startswith("interrupted_during_")
 
 
 def mark_scope_user_stopped(scope_id: str) -> None:
@@ -102,19 +123,22 @@ def _sync_baton_mod() -> Any:
     return None
 
 
-def halt_owner_scopes_on_user_stop(owner_session_id: str, reason: str = "user_stop") -> list[str]:
+def halt_owner_scopes_on_user_stop(owner_session_id: str, reason: str = "user_stop", *, actor: str = "user") -> list[str]:
     """Halt every open scope owned by *owner_session_id* cleanly without crash escalation.
 
-    1. Finds all open root/active scopes owned by *owner_session_id* (and their open descendants).
-    2. Marks each scope user-stopped in RAM + suspended + persists ``suspended=True, user_stopped=True``.
-    3. Marks every non-retired member ``intentional_cancel(..., "cancel")`` BEFORE cancelling runners
+    1. Guards child seats (present in ``roster`` and not a scope's direct ``owner_session``) so
+       a worker interrupt can NEVER expand ``lineage_resolve`` and kill its parent swarm.
+    2. Finds all open root/active scopes owned by *owner_session_id* (and their open descendants).
+    3. Marks each scope suspended (and ``user_stopped=True`` ONLY for non-transient user stops).
+    4. Marks every non-retired member ``intentional_cancel(..., "cancel")`` BEFORE cancelling runners
        so ``_on_subagent_stop`` sees ``cancel_kind="cancel"`` (never ``crashed=True`` / ``worker_crashed``).
-    4. Cancels active runners, cancels pending resumption retries, and parks any ``sync_baton`` waiter.
+    5. Cancels active runners, cancels pending resumption retries, and parks any ``sync_baton`` waiter.
     """
     owner_sid = str(owner_session_id or "").strip()
     if not owner_sid:
         return []
     why = str(reason or "user_stop").strip() or "user_stop"
+    is_transient = is_transient_interrupt_reason(why)
     canon_owner = _rs._tip_alias_get(owner_sid) or owner_sid
     owner_candidates = tuple(dict.fromkeys(x for x in (owner_sid, canon_owner) if x))
 
@@ -127,6 +151,33 @@ def halt_owner_scopes_on_user_stop(owner_session_id: str, reason: str = "user_st
 
     halted: list[str] = []
     try:
+        # 9-A child-seat isolation: NEVER let a child worker (in roster, not a direct scope owner)
+        # expand lineage_resolve into its parent's root_owner_session and kill the whole swarm!
+        # Rotated Primary sessions (CI5-03: A2 -> A1) are NOT in roster, so they still resolve cleanly.
+        ph0 = ",".join("?" * len(owner_candidates))
+        direct_owner_hit = conn.execute(
+            f"SELECT 1 FROM scopes WHERE owner_session IN ({ph0})"
+            f" AND COALESCE(state, 'open') NOT IN ('closed', 'cancelled', 'canceled', 'retired')"
+            f" AND closed_ts IS NULL LIMIT 1",
+            owner_candidates,
+        ).fetchone()
+        if not direct_owner_hit:
+            with contextlib.suppress(Exception):
+                child_hit = conn.execute(
+                    f"SELECT 1 FROM roster r JOIN scopes s ON s.scope_id = r.scope_id"
+                    f" WHERE (r.child_session IN ({ph0}) OR r.tip_session_id IN ({ph0}))"
+                    f" AND COALESCE(s.state, 'open') NOT IN ('closed', 'cancelled', 'canceled', 'retired')"
+                    f" AND s.closed_ts IS NULL LIMIT 1",
+                    (*owner_candidates, *owner_candidates),
+                ).fetchone()
+                if child_hit:
+                    logger.debug(
+                        "halt_owner_scopes_on_user_stop ignored for child seat=%s reason=%s",
+                        owner_sid,
+                        why,
+                    )
+                    return []
+
         # CI5-03: expand rotated Primary sessions via lineage_resolve so deleting A2 halts A1's scope.
         bus_m_lin = _rs._bus_mod()
         lin_res_fn = getattr(bus_m_lin, "lineage_resolve", None)
@@ -238,21 +289,36 @@ def halt_owner_scopes_on_user_stop(owner_session_id: str, reason: str = "user_st
         sig_board_fn = getattr(ld, "signal_board_event", None) if ld is not None else None
         now_ts = time.time()
 
+        eff_actor = "system" if is_transient else (str(actor or "user").strip() or "user")
         for sc_id, rt_id in matched:
-            mark_scope_user_stopped(sc_id)
+            if not is_transient:
+                mark_scope_user_stopped(sc_id)
             with contextlib.suppress(Exception):
                 from . import db_conn as _dbc_lc  # type: ignore[import-not-found]
                 _dbc_lc.clear_scope_budget_freeze_ram(sc_id)
             if callable(set_susp_fn):
                 with contextlib.suppress(Exception):
                     set_susp_fn(sc_id, True)
-            patch = {
-                "suspended": True,
-                "user_stopped": True,
-                "user_stopped_reason": why,
-                "user_stopped_ts": now_ts,
-                "primary_unlocked": True,
-            }
+            if is_transient:
+                patch = {
+                    "suspended": True,
+                    "user_stopped": False,
+                    "suspend_reason": why,
+                    "suspended_by": "system",
+                    "suspended_ts": now_ts,
+                    "primary_unlocked": True,
+                }
+            else:
+                patch = {
+                    "suspended": True,
+                    "user_stopped": True,
+                    "user_stopped_reason": why,
+                    "user_stopped_ts": now_ts,
+                    "suspend_reason": why,
+                    "suspended_by": eff_actor,
+                    "suspended_ts": now_ts,
+                    "primary_unlocked": True,
+                }
             try:
                 if callable(patch_fn):
                     patch_fn(conn, sc_id, patch)
@@ -1563,10 +1629,13 @@ def _on_session_end(
         canon = _rs._tip_alias_get(sid) or sid
         coords = _rs._session_coords_get(canon) or _rs._session_coords_get(sid)
         exit_low = str(turn_exit_reason or "").strip().lower()
-        is_user_stop = bool(interrupted) or exit_low in _USER_STOP_EXIT_REASONS
+        is_transient_int = is_transient_interrupt_reason(exit_low)
+        # INT-SKIP (line 40): transient interrupts (e.g. interrupted_during_api_call) must NEVER
+        # short-circuit via bool(interrupted) into halt_owner_scopes_on_user_stop / USER_PAUSE.
+        is_user_stop = (exit_low in _USER_STOP_EXIT_REASONS) or (bool(interrupted) and not is_transient_int)
         if is_user_stop:
             with contextlib.suppress(Exception):
-                halt_owner_scopes_on_user_stop(sid, reason=exit_low or "interrupted")
+                halt_owner_scopes_on_user_stop(sid, reason=exit_low or "interrupted", actor="user")
         is_abort_or_fail = (
             bool(interrupted) or bool(failed) or (completed is False)
             or exit_low in {"interrupted", "interrupted_during_api_call", "aborted", "cancelled", "canceled", "failed", "error"}
@@ -1578,10 +1647,11 @@ def _on_session_end(
             bound = cap.REGISTRY.agent_for(canon) or cap.REGISTRY.agent_for(sid)
             if bound:
                 with contextlib.suppress(Exception):
+                    # Keep transient API interrupts parked (recoverable) rather than retired.
                     cap.release_agent(
                         bound[0],
                         bound[1],
-                        mode="retire" if is_abort_or_fail else "park",
+                        mode="park" if is_transient_int else ("retire" if is_abort_or_fail else "park"),
                         session_id=canon,
                     )
         has_stream = canon in _event_hub.LIVE_MEMBER_STREAM or sid in _event_hub.LIVE_MEMBER_STREAM
@@ -1605,10 +1675,14 @@ def _on_session_end(
 def _on_agent_loop_stopped(*, session_key: str = "", session_id: str = "", reason: str = "", **_: Any) -> None:
     try:
         why = str(reason or "loop_stopped")
+        is_transient_int = is_transient_interrupt_reason(why)
         sids = _rs._sessions_for_key_or_id(session_key, session_id)
         for sid in sids:
-            with contextlib.suppress(Exception):
-                halt_owner_scopes_on_user_stop(sid, reason=why)
+            if not is_transient_int:
+                with contextlib.suppress(Exception):
+                    halt_owner_scopes_on_user_stop(sid, reason=why, actor="user")
+            else:
+                logger.debug("agent_loop_stopped transient interrupt kept recoverable: sid=%s reason=%s", sid, why)
             canon = _rs._tip_alias_get(sid) or sid
             coords = _rs._session_coords_get(canon) or _rs._session_coords_get(sid)
             _rs._clear_live_activity(canon, sid, reason=why)
@@ -1620,9 +1694,9 @@ def _on_agent_loop_stopped(*, session_key: str = "", session_id: str = "", reaso
                     clear_targets.append(sid)
                 _rs._clear_member_stream_immediate(*clear_targets, root_swarm_id=r_id, scope_id=sc_id, reason=why)
         skey = str(session_key or "").strip()
-        if skey and skey not in sids:
+        if skey and skey not in sids and not is_transient_int:
             with contextlib.suppress(Exception):
-                halt_owner_scopes_on_user_stop(skey, reason=why)
+                halt_owner_scopes_on_user_stop(skey, reason=why, actor="user")
     except Exception as exc:
         logger.debug("agent_loop_stopped live activity clear skipped: %s", exc)
 

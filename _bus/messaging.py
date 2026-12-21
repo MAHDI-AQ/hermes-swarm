@@ -1933,6 +1933,7 @@ def inbox_bounded(
         order_by = " ORDER BY m.id ASC LIMIT ?"
     rows = conn.execute(sql + order_by, (*params, lim + 1)).fetchall()
     has_more, msgs, steer_ids, max_non_steer = len(rows) > lim, [], [], 0
+    max_by_ch: dict[str, int] = {}
     truncated_ids: list[int] = []
     budget_chars = max(0, int(max_chars or 0))
     used_chars = 0
@@ -1995,12 +1996,39 @@ def inbox_bounded(
             steer_ids.append(msg_id_int)
         else:
             max_non_steer = max(max_non_steer, msg_id_int)
+            m_ch = str(d.get("channel") or DEFAULT_CHANNEL).strip() or DEFAULT_CHANNEL
+            if msg_id_int > max_by_ch.get(m_ch, 0):
+                max_by_ch[m_ch] = msg_id_int
     if advance and msgs:
         read_ids = [int(m.get("id") or 0) for m in msgs if int(m.get("id") or 0) > 0]
         def _ack() -> None:
             if max_non_steer:
-                conn.execute("INSERT INTO cursors(scope_id, child_session, channel, last_read) VALUES(?, ?, ?, ?) ON CONFLICT(scope_id, child_session, channel) DO UPDATE SET last_read=MAX(cursors.last_read, excluded.last_read)",
-                             (scope_id, canon, chan or _b.CURSOR_ALL, max_non_steer))
+                _upsert_cur = (
+                    "INSERT INTO cursors(scope_id, child_session, channel, last_read) VALUES(?, ?, ?, ?)"
+                    " ON CONFLICT(scope_id, child_session, channel) DO UPDATE SET last_read=MAX(cursors.last_read, excluded.last_read)"
+                )
+                if chan:
+                    conn.execute(_upsert_cur, (scope_id, canon, chan, max_non_steer))
+                    # Keep '*' in lockstep when no unread message exists on another channel <= max_non_steer
+                    # (eliminates stuck channel='*' cursors causing 13x duplicate unread wakes).
+                    other_unread = conn.execute(
+                        f"SELECT 1 FROM messages m WHERE m.scope_id=? AND COALESCE(m.channel, ?)!=?"
+                        f" AND m.kind!='steer' AND {vis_sql} AND m.id<=?"
+                        f" AND m.id > COALESCE((SELECT MAX(c.last_read) FROM cursors c WHERE c.scope_id=m.scope_id"
+                        f"   AND c.child_session=? AND (c.channel='*' OR c.channel=m.channel)), 0)"
+                        f" LIMIT 1",
+                        (scope_id, DEFAULT_CHANNEL, chan, *vis_params, max_non_steer, canon),
+                    ).fetchone()
+                    if other_unread is None:
+                        conn.execute(_upsert_cur, (scope_id, canon, _b.CURSOR_ALL, max_non_steer))
+                else:
+                    conn.execute(_upsert_cur, (scope_id, canon, _b.CURSOR_ALL, max_non_steer))
+                    # Mirror '*' advance onto concrete channels returned (and DEFAULT_CHANNEL) so
+                    # channel-joined readers (e.g. watchdog S4) never treat already-read mail as unread.
+                    for ch_k, ch_seq in max_by_ch.items():
+                        conn.execute(_upsert_cur, (scope_id, canon, ch_k, ch_seq))
+                    if DEFAULT_CHANNEL not in max_by_ch:
+                        conn.execute(_upsert_cur, (scope_id, canon, DEFAULT_CHANNEL, max_non_steer))
             if steer_ids:
                 conn.execute(f"UPDATE messages SET steer_delivered_ts=COALESCE(steer_delivered_ts, ?) WHERE scope_id=? AND id IN ({','.join('?' * len(steer_ids))})",
                              (_b._now(), scope_id, *steer_ids))

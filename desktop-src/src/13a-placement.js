@@ -1076,7 +1076,10 @@ export function SwarmStatusBarControl({ ctx, controller = null }) {
   const key = focusedStored || focusedSid
   const parts = [`${entry.active}/${entry.total}`]
   if (entry.epoch > 0) parts.push(`E${entry.epoch}`)
-  if (entry.cachePct > 0) parts.push(`${entry.cachePct}%`)
+  if (entry.cachePct > 0) {
+    const cLbl = t('statusBar.cachePct', entry.cachePct)
+    parts.push(cLbl && cLbl !== 'statusBar.cachePct' ? cLbl : `${entry.cachePct}% cache`)
+  }
 
   const onClick = () => {
     const eff = resolveEffectivePlacement(placement)

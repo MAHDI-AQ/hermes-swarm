@@ -190,17 +190,23 @@ function BadgeIcon({ id }) {
   return jsx('svg', { ...p, children: jsx('path', { d: 'M6 1.6l1.3 2.7 3 .4-2.2 2.1.5 3-2.6-1.4-2.6 1.4.5-3-2.2-2.1 3-.4L6 1.6z' }, 'st') })
 }
 
-const filterEarnedBadges = (badges, { doneTasks = 0, memberDone = 0, role = '', toolCalls = 0, isSwarm = false } = {}) => {
+const filterEarnedBadges = (badges, { doneTasks = 0, memberDone = 0, role = '', toolCalls = 0, isSwarm = false, paused = false } = {}) => {
   void toolCalls
+  if (paused) return []
   const list = Array.isArray(badges) ? badges.filter(b => b && (b.label || b.id)) : []
   if (!list.length) return []
   const completed = isSwarm ? Number(doneTasks) || 0 : Number(memberDone ?? doneTasks) || 0
   const roleLc = String(role || '').toLowerCase()
   const isArchitectRole = /coordinator|lead|primary|architect|planner|orchestrator/.test(roleLc)
   const isResearchRole = /research|analyst|scout|review|judge|verify|audit/.test(roleLc)
+  const isBugRole = /debug|fix|qa|verif|judge|test|audit|coder|dev/.test(roleLc)
   return list.filter(b => {
     const bid = String(b.id || '').toLowerCase()
     if (bid === 'zero_error') return completed >= 1
+    if (bid === 'bug_hunter') {
+      const hasRealProof = Boolean(b.proof && /\b[1-9]\d*\s+issue/i.test(String(b.proof)))
+      return isSwarm ? (completed >= 1 || hasRealProof) : (isBugRole && (completed >= 1 || hasRealProof))
+    }
     if (bid === 'architect') return isSwarm ? completed >= 2 : (completed >= 2 && isArchitectRole)
     if (bid === 'deep_researcher') return isSwarm ? completed >= 1 : (completed >= 1 && isResearchRole)
     return true
@@ -326,10 +332,30 @@ const MissionPhaseHud = memo(function MissionPhaseHud({ t, data, className = '' 
         summaryProg.done ??
         steps.filter(s => String(s.status || s.state || '').toLowerCase() === 'done').length
     ) || 0
+  const activeScope = (data && data.active_scope) || {}
+  const scopeSpec = (activeScope.loop_spec && typeof activeScope.loop_spec === 'object' && activeScope.loop_spec) || (data && data.loop_spec) || {}
+  const psObj =
+    (status.pause_summary && typeof status.pause_summary === 'object' && status.pause_summary) ||
+    (activeScope.pause_summary && typeof activeScope.pause_summary === 'object' && activeScope.pause_summary) ||
+    null
+  const bsObj =
+    (activeScope.budget_summary && typeof activeScope.budget_summary === 'object' && activeScope.budget_summary) ||
+    (status.budget_summary && typeof status.budget_summary === 'object' && status.budget_summary) ||
+    null
+  const isPausedHud = Boolean(
+    !status.closed &&
+      !isSwarmCancelled(data) &&
+      (scopeSpec.suspended ||
+        status.suspended ||
+        status.budget_frozen ||
+        String(status.run_status || '').toLowerCase() === 'paused' ||
+        (psObj && (psObj.paused === true || (psObj.kind && psObj.kind !== 'none' && psObj.kind !== 'running'))) ||
+        (bsObj && (bsObj.frozen || String(bsObj.status || '').toLowerCase() === 'freeze_100')))
+  )
   const rawBadges = Array.isArray(overview.swarm_badges) ? overview.swarm_badges : []
-  const swarmBadges = isSwarmCancelled(data)
+  const swarmBadges = isSwarmCancelled(data) || isPausedHud
     ? []
-    : filterEarnedBadges(rawBadges, { doneTasks, isSwarm: true })
+    : filterEarnedBadges(rawBadges, { doneTasks, isSwarm: true, paused: isPausedHud })
 
   const rawPhase = String(
     (mp && (mp.phase || mp.current)) ||

@@ -1,18 +1,18 @@
-# Draft Hermes Plugin Catalog entry for hermes-swarm (v0.33.0 unified Marketplace package).
+# Draft Hermes Plugin Catalog entry for hermes-swarm (v0.33.1 unified Marketplace package).
 #
 # Target path in NousResearch/hermes-agent: plugin-catalog/hermes-swarm.yaml
 # This file is a DRAFT kept in this repository so packaging stays reviewable before submission.
 # `version` is kept in lockstep with root `plugin.yaml` via `scripts/bump_version.py`.
-# Update `sha` to the tagged v0.33.0 release commit SHA before opening a catalog PR.
+# Update `sha` to the tagged v0.33.1 release commit SHA before opening a catalog PR.
 name: hermes-swarm
 title: Hermes Swarm
 repo: https://github.com/MAHDI-AQ/hermes-swarm
-sha: "ff478f078785918c1420d2d8ef1ad88e9e1a015f"  # pre-v0.33.0 HEAD; pin final v0.33.0 tag commit at release
+sha: "937ce073fab5eae58babfaa1b547d37bfe4dd28a"  # pre-v0.33.1 HEAD; pin final v0.33.1 tag commit at release
 subdir: "."
 maintainer: MAHDI-AQ
 tier: community
 category: automation
-version: "0.33.0"
+version: "0.33.1"
 requires_hermes: ">=0.21.4"
 docs_url: https://github.com/MAHDI-AQ/hermes-swarm/tree/main/docs
 readme: true

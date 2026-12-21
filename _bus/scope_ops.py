@@ -1423,6 +1423,28 @@ def scope_metrics(conn: sqlite3.Connection, scope_id: str, *, derive: bool = Tru
     return out
 
 
+_TRANSIENT_INTERRUPT_REASONS = frozenset({
+    "interrupted_during_api_call",
+    "api_error",
+    "timeout",
+    "timed_out",
+    "rate_limit",
+    "connection_error",
+    "stream_drop",
+    "network_error",
+    "overloaded",
+})
+_ORCH_ROLE_PROFILES = frozenset({"coordinator", "lead"})
+
+
+def is_transient_interrupt_reason(reason: Any) -> bool:
+    """Canonical classifier shared across bus, tools, hooks, and board (v0.33.1)."""
+    low = str(reason or "").strip().lower()
+    if not low:
+        return False
+    return low in _TRANSIENT_INTERRUPT_REASONS or low.startswith("interrupted_during_")
+
+
 def compute_scope_stop_summary(conn: sqlite3.Connection, scope_id: str, *, now: float | None = None) -> dict[str, Any]:
     """Canonical stop/pause summary shared by watchdog, hive_scope(status|inspect), /state & UI (EL-22).
 
@@ -1475,6 +1497,10 @@ def compute_scope_stop_summary(conn: sqlite3.Connection, scope_id: str, *, now: 
             pass
     idle_s = round(max(0.0, now_ts - last_ts), 1) if last_ts > 0 else 0.0
 
+    sc_state = str(scope.get("state") or "open").strip().lower()
+    closed_by = str(scope.get("closed_by") or "").strip().lower()
+    sc_cancelled = sc_state in ("cancelled", "canceled") or closed_by in _b.CANCELLED_CLOSED_BY
+
     # Collect non-superseded stopped/failed/blocked/frozen steps with human-readable reasons.
     stopped_steps: list[dict[str, Any]] = []
     try:
@@ -1483,9 +1509,16 @@ def compute_scope_stop_summary(conn: sqlite3.Connection, scope_id: str, *, now: 
         step_rows = []
     for st in step_rows:
         st_status = str(st.get("status") or "").strip().lower()
+        st_role = str(st.get("role_profile") or "").strip().lower()
         pkt = _b._parse_meta(st.get("work_packet_json"))
         esc = _b._parse_meta(st.get("escalation_json"))
-        if pkt.get("superseded_by"):
+        if pkt.get("superseded_by") or pkt.get("superseded_by_step_id"):
+            continue
+        if pkt.get("auto_placeholder") and (
+            st_status in ("skipped", "cancelled", "canceled") or not str(st.get("child_session") or "").strip()
+        ):
+            continue
+        if not sc_cancelled and st_role in _ORCH_ROLE_PROFILES and st_status in ("skipped", "cancelled", "canceled"):
             continue
         is_frozen_wait = st_status == "waiting" and bool(esc.get("frozen"))
         if st_status not in ("failed", "blocked", "paused") and not is_frozen_wait and not (st_status == "skipped" and pkt.get("cancelled")):
@@ -1516,8 +1549,6 @@ def compute_scope_stop_summary(conn: sqlite3.Connection, scope_id: str, *, now: 
             "reason": s_reason,
         })
 
-    sc_state = str(scope.get("state") or "open").strip().lower()
-    closed_by = str(scope.get("closed_by") or "").strip().lower()
     suspended = bool(spec.get("suspended"))
     user_stopped = bool(spec.get("user_stopped"))
     budget_frozen = str(bud.get("status") or "").strip().lower() == "freeze_100" or bool(bud.get("frozen"))
@@ -1570,17 +1601,22 @@ def compute_scope_stop_summary(conn: sqlite3.Connection, scope_id: str, *, now: 
         user_owned = bool(ps.get("user_owned"))
         resume_hint = f"hive_scope(action='inspect', scope_id='{sid}')"
     elif suspended or user_stopped:
-        susp_by = str(spec.get("suspended_by") or "")
+        susp_by = str(spec.get("suspended_by") or "").strip()
         susp_reason = str(spec.get("suspend_reason") or spec.get("user_stopped_reason") or "").strip()
-        if "workspace_missing" in susp_reason.lower():
+        if is_transient_interrupt_reason(susp_reason):
+            kind = "paused_provider"
+            reason_code = "transient_interrupt"
+            actor = "system"
+            user_owned = False
+        elif "workspace_missing" in susp_reason.lower():
             kind = "paused_workspace_missing"
             reason_code = "workspace_missing"
             actor = susp_by or "watchdog"
             user_owned = False
-        elif susp_by == "watchdog":
+        elif susp_by in ("watchdog", "system"):
             kind = "paused_stalled"
-            reason_code = "watchdog_pause"
-            actor = "watchdog"
+            reason_code = "watchdog_pause" if susp_by == "watchdog" else "system_pause"
+            actor = susp_by
             user_owned = False
         else:
             kind = "paused_user"

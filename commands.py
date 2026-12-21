@@ -448,7 +448,7 @@ def _primary_dispatch_content(
         "- Simple single-module fix/task: omit `steps` (lean `[maker -> verifier]`).\n"
         "- Multi-subsystem greenfield or complex build (e.g. engine + audio + UI + QA): pass explicit disjoint "
         "`steps=[{name, role, objective, paths, depends_on_indices}]` (Tier-2 parallel workers) OR "
-        "`needs_coordinator=True` (with optional `coordinator_opt_in=True` / `mode='coordinator'`) "
+        "`needs_coordinator=True` (with optional `coordinator_opt_in=True`) "
         "for coordinated multi-workstream builds.\n"
         "Do not read repo files before launching; on completion present the concise verified summary immediately "
         "without re-reading files or re-running tests. Do not ask the human to re-run /swarm."

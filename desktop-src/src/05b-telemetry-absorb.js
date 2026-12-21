@@ -351,31 +351,38 @@ const fmtDurationShort = (sec, isAr = false) => {
   return h > 0 ? `${d}d ${h}h` : `${d}d`
 }
 
-const FootUpdated = memo(function FootUpdated({ t, lastSyncMs, initialNow = 0 }) {
-  const [ago, setAgo] = useState(initialNow)
+const useLiveAgeSeconds = (anchorMs, fallbackSec = 0) => {
+  const safeAnchor = Number(anchorMs) > 0 ? Number(anchorMs) : 0
+  const safeFallback = Math.max(0, Math.floor(Number(fallbackSec) || 0))
+  const [ago, setAgo] = useState(() =>
+    safeAnchor > 0 && typeof window !== 'undefined'
+      ? Math.max(1, Math.floor((Date.now() - safeAnchor) / 1000))
+      : safeFallback
+  )
   useEffect(() => {
-    if (!lastSyncMs || typeof window === 'undefined') {
-      setAgo(initialNow)
+    if (!safeAnchor || typeof window === 'undefined') {
+      setAgo(safeFallback)
       return undefined
     }
     let timer = null
     let disposed = false
     const tick = () => {
       if (disposed) return
-      const cur = typeof document !== 'undefined' && document.hidden
-        ? Math.max(1, Math.floor((Date.now() - lastSyncMs) / 1000))
-        : Math.max(1, Math.floor((Date.now() - lastSyncMs) / 1000))
+      const cur = Math.max(1, Math.floor((Date.now() - safeAnchor) / 1000))
       if (!(typeof document !== 'undefined' && document.hidden)) setAgo(cur)
-      const nextMs = cur >= 60 ? 15000 : 1000
-      timer = setTimeout(tick, nextMs)
+      timer = setTimeout(tick, cur >= 60 ? 15000 : 1000)
     }
     tick()
     return () => {
       disposed = true
       if (timer) clearTimeout(timer)
     }
-  }, [lastSyncMs, initialNow])
+  }, [safeAnchor, safeFallback])
+  return ago
+}
 
+const FootUpdated = memo(function FootUpdated({ t, lastSyncMs, initialNow = 0 }) {
+  const ago = useLiveAgeSeconds(lastSyncMs, initialNow)
   if (ago <= 0) return null
   const isAr = typeof t === 'function' && String(t('panel.live') || '').includes('مباشر')
   const dur = fmtDurationShort(ago, isAr)

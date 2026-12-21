@@ -5645,6 +5645,44 @@ try {
       contrast: wsContrast
     })
   )
+  // v0.33.1 Lane 9-E: live idle age ticks from since_ts (never frozen at stale age_s: 18) & StatusBar % cache label
+  const staleAgeState = {
+    ...iter8State,
+    rev: 965,
+    live_rev: 965,
+    overview: {
+      ...iter8State.overview,
+      swarm_badges: [
+        { id: 'bug_hunter', label: 'Bug Hunter', tone: 'good' },
+        { id: 'architect', label: 'Architect', tone: 'info' }
+      ]
+    },
+    status: {
+      ...iter8State.status,
+      pause_summary: {
+        ...iter8State.status.pause_summary,
+        since_ts: Math.floor(Date.now() / 1000) - 240,
+        last_progress_ts: Math.floor(Date.now() / 1000) - 240,
+        age_s: 18,
+        idle_seconds: 18
+      }
+    }
+  }
+  await page.evaluate(st => { window.__HSW_TEST.setScenario(st) }, staleAgeState)
+  await page.waitForTimeout(120)
+  const lane9Dom = await page.evaluate(() => ({
+    panelText: document.querySelector('.hsw-panel')?.textContent || '',
+    pausedText: document.querySelector('[data-pause-summary="1"]')?.textContent || '',
+    sbText: document.querySelector('.hsw-sb-pill')?.textContent || ''
+  }))
+  assertCheck(
+    '9-E: PausedScopeCard live idle age uses since_ts (not frozen 18s) & pauses suppress Bug Hunter/Architect badges',
+    /idle\s+[45]m/.test(lane9Dom.pausedText) &&
+      !lane9Dom.pausedText.includes('idle 18s') &&
+      !lane9Dom.panelText.includes('Bug Hunter') &&
+      !lane9Dom.panelText.includes('Architect'),
+    JSON.stringify(lane9Dom)
+  )
 } finally {
   await closeBrowserSafely(browser, browserPid)
   server.close()

@@ -538,12 +538,12 @@ def test_scenario_j_claim_release_on_park_reacquire_and_crash_recovery(v71_env, 
     assert bus.claim_upsert(conn, sid, src_a, "c2")["ok"] is True
 
     # 2. While c2 holds src_a, waking c1 surfaces claim conflict note; after c2 parks, c1 re-acquires src_a cleanly!
-    wk_conflict = loop_driver.wake_teammate("sw_j", sid, "c1", "need src/a.py", conn=conn, by_session="coord_j")
+    wk_conflict = loop_driver.wake_teammate("sw_j", sid, "c1", "need src/a.py", conn=conn, by_session="coord_j", reason="reassigned")
     assert wk_conflict["ok"] is True
     bus.roster_park(conn, sid, "c1", next_state="waiting")
     init._on_subagent_stop(parent_session_id="coord_j", child_session_id="c2", child_role="c2", child_status="completed")
     assert bus.open_claims(conn, sid) == []
-    wk_clean = loop_driver.wake_teammate("sw_j", sid, "c1", "now free", conn=conn, by_session="coord_j")
+    wk_clean = loop_driver.wake_teammate("sw_j", sid, "c1", "now free", conn=conn, by_session="coord_j", reason="reassigned")
     assert wk_clean["ok"] is True
     assert any(cl["holder_session"] == "c1" for cl in bus.open_claims(conn, sid))
 

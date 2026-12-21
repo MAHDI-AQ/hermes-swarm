@@ -1563,7 +1563,11 @@ def _hive_spawn_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "",
         if downgraded_paths_warning:
             slim["downgraded_paths_warning"] = downgraded_paths_warning
         # LCK-05 / ORA-03: auto-supersede untouched auto_placeholder pending steps when a real step launches.
-        if step_id > 0 and not profile.is_coordinator if hasattr(profile, "is_coordinator") else (step_id > 0 and not _t._driver.is_coordinator_role(profile.name)):
+        if step_id > 0 and not (
+            bool(profile.is_coordinator)
+            if hasattr(profile, "is_coordinator")
+            else bool(_t._driver.is_coordinator_role(profile.name))
+        ):
             with contextlib.suppress(Exception):
                 _ph_rows = conn.execute(
                     "SELECT step_id, work_packet_json FROM steps "

@@ -507,6 +507,12 @@ def _apply_escalations_cadence_and_mascot(
         needs_you = any(int(e.get("level") or 0) >= 4 for e in human_escalations) or bool(pending_approvals_early)
 
     goal_title, goal_subtitle = _split_goal_headline(goal)
+    from .steps_overview import _is_auto_placeholder_step as _es_is_placeholder
+    _ignored_step_ids = {
+        str(s.get("step_id") or s.get("id") or "")
+        for s in steps
+        if isinstance(s, dict) and _es_is_placeholder(s)
+    }
     done_only_cnt = sum(
         1 for t in overview_tasks
         if (t.get("raw_status") == "done" or (not t.get("raw_status") and t["state"] == "done"))
@@ -515,10 +521,21 @@ def _apply_escalations_cadence_and_mascot(
         1 for t in overview_tasks
         if (t.get("raw_status") in ("skipped", "cancelled", "canceled") or t["state"] == "cancelled")
         and not t.get("superseded")
+        and str(t.get("id") or "") not in _ignored_step_ids
         and not _is_orch_skipped_step(t, scope_cancelled)
     )
-    skipped_cnt = sum(1 for t in overview_tasks if t.get("raw_status") == "skipped" or t.get("superseded"))
-    failed_cnt = sum(1 for t in overview_tasks if t.get("raw_status") in ("failed", "blocked") and not t.get("superseded"))
+    skipped_cnt = sum(
+        1 for t in overview_tasks
+        if t.get("raw_status") == "skipped"
+        or t.get("superseded")
+        or str(t.get("id") or "") in _ignored_step_ids
+    )
+    failed_cnt = sum(
+        1 for t in overview_tasks
+        if t.get("raw_status") in ("failed", "blocked")
+        and not t.get("superseded")
+        and str(t.get("id") or "") not in _ignored_step_ids
+    )
     active_total_cnt = max(0, len(overview_tasks) - skipped_cnt)
     summary_progress = {
         "done": done_only_cnt,
