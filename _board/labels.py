@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import mimetypes
 import os
 import re
 from typing import Any
@@ -144,6 +146,8 @@ _FRIENDLY_KIND_MAP: dict[str, str] = {
     "report": "Report",
     "note": "Notes",
     "log": "Log",
+    "proof_log": "Proof log",
+    "proof_report": "Proof report",
     "evidence": "Check",
     "url": "Link",
     "link": "Link",
@@ -543,12 +547,192 @@ def _clean_objective(raw: str, fallback: str = "") -> str:
     return _clean_preview(first_line, 90) or fallback
 
 
-_DELIVERABLE_ARTIFACT_TYPES = frozenset({
-    "verdict", "delta", "scope_digest", "context_pack",
-    "image", "screenshot", "visual_diff", "file", "diff", "log", "report", "url", "data", "note",
+_PROOF_ARTIFACT_TYPES = frozenset({
+    "image", "screenshot", "visual_diff", "proof_log", "proof_report",
 })
+_REAL_DELIVERABLE_ARTIFACT_TYPES = frozenset({
+    "file", "diff", "url", "data",
+})
+_INTERNAL_ARTIFACT_TYPES = frozenset({
+    "evidence", "context_pack", "scope_digest", "verdict", "delta", "note",
+})
+_DELIVERABLE_ARTIFACT_TYPES = _REAL_DELIVERABLE_ARTIFACT_TYPES | _PROOF_ARTIFACT_TYPES | frozenset({"report"})
 _IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
+_PROOF_IMAGE_EXTS = _IMAGE_EXTS | frozenset({".svg"})
+_PROOF_LOG_EXTS = frozenset({".txt", ".log", ".json", ".md", ".csv"})
 _DIFF_EXTS = frozenset({".diff", ".patch"})
+_INTERNAL_ARTIFACT_NAME_RE = re.compile(
+    r"^(?:brief:|evidence:|chore_sweep:|structured-output-\d+|submit$|completion[-_]receipt\.json$|receipt\.json$)",
+    re.IGNORECASE,
+)
+_PROOF_NAME_TOKEN_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:proof|verify|verification|verified|check|checks|test|tests|qa\d*|probe|audit|smoke|bench|benchmark|console|screenshot|render|capture|visual[-_]?diff)(?:[^a-z0-9]|$)",
+    re.IGNORECASE,
+)
+_SENSITIVE_INDEX_BASENAMES = frozenset({
+    ".env", "auth.json", "credentials.json", "secrets.json", "id_rsa", "id_ed25519", "id_dsa", "id_ecdsa",
+})
+_SENSITIVE_INDEX_EXTS = frozenset({
+    ".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite3",
+})
+_IGNORED_INDEX_DIRS = frozenset({".git", "node_modules", "__pycache__", ".venv", "venv", ".pytest_cache"})
+_EXTRA_MIME_TYPES: dict[str, str] = {
+    ".webp": "image/webp",
+    ".svg": "image/svg+xml",
+    ".mjs": "text/javascript",
+    ".cjs": "text/javascript",
+    ".js": "text/javascript",
+    ".ts": "text/typescript",
+    ".tsx": "text/tsx",
+    ".jsx": "text/jsx",
+    ".md": "text/markdown",
+    ".toml": "application/toml",
+    ".yaml": "application/yaml",
+    ".yml": "application/yaml",
+    ".json": "application/json",
+    ".log": "text/plain",
+}
+_STUB_ARTIFACT_MAX_BYTES = 120
+
+
+def _is_sensitive_index_path(raw_path: str) -> bool:
+    """Return True for secret, DB, VCS, or dependency paths that must never be auto-indexed."""
+    norm = str(raw_path or "").strip().replace("\\", "/")
+    if not norm:
+        return True
+    parts = [p for p in norm.split("/") if p and p != "."]
+    if not parts or ".." in parts:
+        return True
+    if any(p.lower() in _IGNORED_INDEX_DIRS for p in parts[:-1]):
+        return True
+    base = parts[-1].lower()
+    if base in _SENSITIVE_INDEX_BASENAMES or base.startswith(".env.") or base.startswith("credentials.") or base.startswith("secrets."):
+        return True
+    _, ext = os.path.splitext(base)
+    if ext in _SENSITIVE_INDEX_EXTS:
+        return True
+    return False
+
+
+def _guess_mime_type(path_or_name: str, fallback: str = "") -> str:
+    """Best-effort MIME type lookup for a filename/path with no external deps."""
+    fb = str(fallback or "").strip()
+    if fb:
+        return fb[:96]
+    raw = str(path_or_name or "").strip().split("?", 1)[0].split("#", 1)[0]
+    if not raw:
+        return ""
+    _, ext = os.path.splitext(raw.lower())
+    if ext in _EXTRA_MIME_TYPES:
+        return _EXTRA_MIME_TYPES[ext]
+    guessed, _enc = mimetypes.guess_type(raw)
+    return str(guessed or "")[:96]
+
+
+def guess_mime_and_sha256(path: str, *, max_bytes: int = 8 * 1024 * 1024) -> tuple[str, int, str]:
+    """Return ``(mime_type, byte_size, sha256_hex)`` using bounded chunked reads.
+
+    Files larger than ``max_bytes`` still report their MIME type and byte size,
+    with an empty ``sha256_hex`` to avoid blocking the Board API on giant blobs.
+    """
+    mime = _guess_mime_type(path)
+    try:
+        st = os.stat(path)
+    except OSError:
+        return mime, 0, ""
+    byte_size = int(st.st_size)
+    if byte_size > max_bytes:
+        return mime, byte_size, ""
+    digest = hashlib.sha256()
+    try:
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                digest.update(chunk)
+    except OSError:
+        return mime, byte_size, ""
+    return mime, byte_size, digest.hexdigest()
+
+
+def _is_proof_artifact(
+    *,
+    raw_type: str,
+    kind: str,
+    name: str,
+    path: str,
+    mime: str,
+    meta: Any,
+) -> bool:
+    """Domain-agnostic check for verification proof artifacts (visuals, diffs, proof logs/reports)."""
+    if raw_type in _PROOF_ARTIFACT_TYPES or kind in _PROOF_ARTIFACT_TYPES:
+        return True
+    m_l = str(mime or "").strip().lower()
+    if m_l.startswith("image/"):
+        return True
+    for cand in (path, name):
+        c = str(cand or "").strip().lower().split("?", 1)[0].split("#", 1)[0]
+        ext = os.path.splitext(c)[1] if c else ""
+        if ext in _PROOF_IMAGE_EXTS:
+            return True
+    meta_d = meta if isinstance(meta, dict) else {}
+    if str(meta_d.get("tier") or "").strip().lower() == "proof" or meta_d.get("is_proof") is True:
+        return True
+    if raw_type in ("log", "proof_log", "proof_report") or kind == "log":
+        base = os.path.basename(str(path or name or "").replace("\\", "/"))
+        if _PROOF_NAME_TOKEN_RE.search(base) or _PROOF_NAME_TOKEN_RE.search(str(name or "")):
+            return True
+        if any(meta_d.get(k) not in (None, "", []) for k in ("run_cmd", "cmd", "command", "exit_code", "returncode")):
+            return True
+    return False
+
+
+def classify_artifact_tier(
+    art_or_type: Any,
+    *,
+    name: str = "",
+    path: str = "",
+    mime: str = "",
+    kind: str = "",
+    body_len: int = 0,
+    meta: Any = None,
+) -> str:
+    """Classify an artifact strictly into ``'deliverable' | 'proof' | 'internal'``."""
+    if isinstance(art_or_type, dict):
+        rt = str(art_or_type.get("type") or "").strip().lower()
+        k = str(kind or art_or_type.get("kind") or "").strip().lower()
+        nm = str(name or art_or_type.get("name") or "").strip()
+        pt = str(path or art_or_type.get("path") or "").strip()
+        mm = str(mime or art_or_type.get("mime") or art_or_type.get("mime_type") or "").strip()
+        blen = int(body_len or art_or_type.get("body_len") or art_or_type.get("bytes") or art_or_type.get("byte_size") or 0)
+        mt = meta if meta is not None else art_or_type.get("meta")
+    else:
+        rt = str(art_or_type or "").strip().lower()
+        k = str(kind or "").strip().lower()
+        nm = str(name or "").strip()
+        pt = str(path or "").strip()
+        mm = str(mime or "").strip()
+        blen = int(body_len or 0)
+        mt = meta
+
+    nm_l = nm.lower()
+    base_l = os.path.basename(pt.replace("\\", "/")).lower() if pt else os.path.basename(nm_l.replace("\\", "/"))
+    # 1. Hard internal plumbing names / types never leak into Deliverables or Proof.
+    if _INTERNAL_ARTIFACT_NAME_RE.match(nm_l) or _INTERNAL_ARTIFACT_NAME_RE.match(base_l):
+        return "internal"
+    if rt in ("evidence", "context_pack", "scope_digest", "verdict", "delta"):
+        return "internal"
+    # Tiny stub markdown placeholders (e.g. 73B `artifact.md`) are internal noise.
+    if rt in ("report", "note") and base_l == "artifact.md" and 0 <= blen < _STUB_ARTIFACT_MAX_BYTES:
+        return "internal"
+    # 2. Proof artifacts (images/SVGs/screenshots/visual_diff/verified logs/reports).
+    if _is_proof_artifact(raw_type=rt, kind=k, name=nm, path=pt, mime=mm or _guess_mime_type(pt or nm), meta=mt):
+        return "proof"
+    # 3. Remaining internal-only types (notes, unverified plain logs).
+    if rt in ("note", "log"):
+        return "internal"
+    # 4. Real deliverables.
+    if rt in _REAL_DELIVERABLE_ARTIFACT_TYPES or rt == "report" or k in ("file", "diff", "url", "data", "report"):
+        return "deliverable"
+    return "internal"
 
 
 def _infer_attachment_kind(

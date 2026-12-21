@@ -1637,12 +1637,22 @@ def _baton_signature(pairs: list[list[int]]) -> str:
     return json.dumps(sorted(pairs), separators=(",", ":"))
 
 
-def _baton_verifier_pairs(conn: Any, scope_id: str) -> set[tuple[int, int]]:
-    """Every (builder_step_id, attempt) already covered by a live/recorded verifier."""
+def _baton_verifier_pairs(
+    conn: Any,
+    scope_id: str,
+    *,
+    builders: list[dict] | None = None,
+) -> set[tuple[int, int]]:
+    """Every (builder_step_id, attempt) already covered by a live/pending or PASSed verifier."""
     pairs: set[tuple[int, int]] = set()
+    builder_attempts: dict[int, int] = {}
+    for b in builders or ():
+        bsid = int(b.get("step_id") or 0)
+        if bsid > 0:
+            builder_attempts[bsid] = max(1, int(b.get("attempt") or 1))
     try:
         rows = conn.execute(
-            "SELECT step_id, role_profile, status, work_packet_json FROM steps WHERE scope_id = ?",
+            "SELECT step_id, role_profile, status, work_packet_json, depends_on_json FROM steps WHERE scope_id = ?",
             (scope_id,),
         ).fetchall()
     except Exception:
@@ -1651,24 +1661,37 @@ def _baton_verifier_pairs(conn: Any, scope_id: str) -> set[tuple[int, int]]:
         prof = resolve_role_profile(str(r["role_profile"] or ""))
         if not prof.can_judge:
             continue
-        if str(r["status"] or "").lower() in ("skipped", "cancelled", "canceled", "failed"):
+        r_status = str(r["status"] or "").lower()
+        if r_status in ("skipped", "cancelled", "canceled", "failed", "blocked"):
             continue
         pkt = _json_loads(r["work_packet_json"], {})
         if not isinstance(pkt, dict):
-            continue
+            pkt = {}
         raw_all = pkt.get("baton_verify_pairs")
         target = int(pkt.get("verify_of_step") or pkt.get("target_step_id") or 0)
         att = max(1, int(pkt.get("verify_of_attempt") or 1))
-        if str(r["status"] or "").lower() == "done":
+        dep_ids: list[int] = []
+        raw_deps = _json_loads(r["depends_on_json"], None)
+        if isinstance(raw_deps, dict):
+            raw_deps = raw_deps.get("all") or raw_deps.get("deps") or []
+        if isinstance(raw_deps, (list, tuple)):
+            for d in raw_deps:
+                with contextlib.suppress(TypeError, ValueError):
+                    di = int(d)
+                    if di > 0:
+                        dep_ids.append(di)
+        if r_status == "done":
             # A completed verifier round only covers its builder attempts when it PASSED.
             # A FAIL verdict led to a retry round and must not suppress the next verifier.
             passed = False
             try:
-                if target > 0:
+                chk_target = target if target > 0 else (dep_ids[0] if dep_ids else 0)
+                chk_att = att if target > 0 else builder_attempts.get(chk_target, 1)
+                if chk_target > 0:
                     vrow = conn.execute(
                         "SELECT meta_json FROM artifacts WHERE scope_id = ? AND step_id = ? AND attempt = ? "
                         "AND type = 'verdict' ORDER BY id DESC LIMIT 1",
-                        (scope_id, target, att),
+                        (scope_id, chk_target, chk_att),
                     ).fetchone()
                     if vrow is not None:
                         vmeta = _json_loads(vrow["meta_json"], {})
@@ -1684,6 +1707,10 @@ def _baton_verifier_pairs(conn: Any, scope_id: str) -> set[tuple[int, int]]:
                         pairs.add((int(pair[0]), int(pair[1])))
         if target > 0:
             pairs.add((target, att))
+        # Recognize explicit verifier steps wired only via depends_on_json.
+        for dep_id in dep_ids:
+            if not builder_attempts or dep_id in builder_attempts:
+                pairs.add((dep_id, builder_attempts.get(dep_id, 1)))
     return pairs
 
 
@@ -1749,6 +1776,20 @@ def _baton_run_chore(
     return summary
 
 
+def _next_round_verifier_lane(steps: list[dict]) -> str:
+    """Return a clean multi-builder round verifier name (``verify-round`` or ``verify-round-N``)."""
+    existing_names = {
+        str(s.get("lane_key") or s.get("name") or "").strip().lower()
+        for s in (steps or ())
+    }
+    if "verify-round" not in existing_names:
+        return "verify-round"
+    idx = 2
+    while f"verify-round-{idx}" in existing_names:
+        idx += 1
+    return f"verify-round-{idx}"
+
+
 def _baton_dispatch_verifier(
     ctx: Any,
     conn: Any,
@@ -1759,12 +1800,19 @@ def _baton_dispatch_verifier(
 ) -> dict[str, Any] | None:
     """Create + spawn the independent verifier for the current builder round."""
     pairs = _baton_builder_pairs(builders)
-    existing_pairs = _baton_verifier_pairs(conn, scope_id)
-    need = [(sid, att) for sid, att in pairs if (int(sid), int(att)) not in existing_pairs]
+    existing_pairs = _baton_verifier_pairs(conn, scope_id, builders=builders)
+    need = sorted(
+        ((int(sid), int(att)) for sid, att in pairs if (int(sid), int(att)) not in existing_pairs),
+        key=lambda p: (p[0], p[1]),
+    )
     if not need:
         return None
-    # Target the owning builder for the first uncovered attempt so FAIL retry_brief
-    # routes directly home; the packet also carries every pair in the round.
+    is_round_verifier = len(builders) > 1
+    builder_dep_ids = sorted(
+        {int(b.get("step_id") or 0) for b in builders if int(b.get("step_id") or 0) > 0}
+    )
+    # Target the owning builder deterministically by lowest uncovered step_id so FAIL retry_brief
+    # routes home cleanly; multi-builder rounds carry round_verifier=True and all depends_on IDs.
     target_sid, target_att = need[0]
     target = next((b for b in builders if int(b.get("step_id") or 0) == target_sid), builders[0])
     lane = str(target.get("lane_key") or target.get("name") or f"step-{target_sid}")
@@ -1785,7 +1833,12 @@ def _baton_dispatch_verifier(
             "AND state != 'retired' ORDER BY (state IN ('waiting','standby','idle','sleeping','active')) DESC, started_ts ASC LIMIT 1",
             (scope_id,),
         ).fetchone()
-    v_lane = str(existing_v["role_name"]) if existing_v is not None and existing_v["role_name"] else f"verify-{lane}"
+    if existing_v is not None and existing_v["role_name"]:
+        v_lane = str(existing_v["role_name"])
+    elif is_round_verifier:
+        v_lane = _next_round_verifier_lane(steps)
+    else:
+        v_lane = f"verify-{lane}"
     sig = _baton_signature(pairs)
     first_chore = _baton_run_chore(ctx, conn, scope, scope_id, steps)
     # Wave 29.4: hand the verifier the obligation-falsification matrix, the
@@ -1874,6 +1927,7 @@ def _baton_dispatch_verifier(
             "for this scope. Falsify every source-spec obligation with adversarial probes and submit PASS or FAIL with verdict_data."
         ),
         acceptance_cmd=acceptance,
+        depends_on=builder_dep_ids if is_round_verifier else (),
         lane_key=v_lane,
         extra_packet={
             "verify_of_step": int(target_sid),
@@ -1881,6 +1935,7 @@ def _baton_dispatch_verifier(
             "verify_of_attempt": int(target_att),
             "coder_session": coder_sid,
             "baton_engine": True,
+            "round_verifier": is_round_verifier,
             "baton_signature": sig,
             "baton_verify_pairs": pairs,
             "verify_all_builders": [int(b.get("step_id") or 0) for b in builders],

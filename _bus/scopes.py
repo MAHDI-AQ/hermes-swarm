@@ -232,6 +232,21 @@ def scope_watchdog_state_set(conn: sqlite3.Connection, scope_id: str, state: dic
     payload = json.dumps(state if isinstance(state, dict) else {}, ensure_ascii=False)
     _b._run_immediate(conn, lambda: conn.execute("UPDATE scopes SET watchdog_state_json=? WHERE scope_id=?", (payload, scope_id)))
 
+def _sync_watchdog_muted_json(conn: sqlite3.Connection, scope_id: str, muted: bool) -> None:
+    """Keep scopes.watchdog_state_json['muted'] aligned with scopes.watchdog_muted column."""
+    row = conn.execute("SELECT watchdog_state_json FROM scopes WHERE scope_id=?", (scope_id,)).fetchone()
+    if row is None:
+        return
+    state = _b._parse_meta(row["watchdog_state_json"])
+    if not isinstance(state, dict):
+        state = {}
+    state["muted"] = bool(muted)
+    conn.execute(
+        "UPDATE scopes SET watchdog_state_json=? WHERE scope_id=?",
+        (json.dumps(state, ensure_ascii=False), scope_id),
+    )
+
+
 def scope_set_watchdog_muted(conn: sqlite3.Connection, scope_id: str, muted: bool = True) -> None:
     """Persistently mute/unmute watchdog nudges for scope_id and resolve pending [Watchdog Pause] rows when muted."""
     if not scope_id:
@@ -239,6 +254,7 @@ def scope_set_watchdog_muted(conn: sqlite3.Connection, scope_id: str, muted: boo
     flag = 1 if muted else 0
     def _op() -> None:
         conn.execute("UPDATE scopes SET watchdog_muted=? WHERE scope_id=?", (flag, scope_id))
+        _sync_watchdog_muted_json(conn, scope_id, bool(muted))
         if muted:
             conn.execute(
                 "UPDATE messages SET resolved_ts=COALESCE(resolved_ts, ?), resolved_by=CASE WHEN resolved_by='' THEN 'watchdog_muted' ELSE resolved_by END"
@@ -969,7 +985,7 @@ def build_close_capsules(
             rows = list(
                 conn.execute(
                     "SELECT child_session, tip_session_id, role_name, role_profile, model, state,"
-                    " started_ts, last_seen_ts, subagent_id FROM roster WHERE scope_id=? ORDER BY started_ts ASC LIMIT ?",
+                    " started_ts, stopped_ts, last_seen_ts, subagent_id FROM roster WHERE scope_id=? ORDER BY started_ts ASC LIMIT ?",
                     (sid, CAPSULE_MEMBERS_MAX),
                 ).fetchall()
             )
@@ -1088,6 +1104,7 @@ def _build_one_capsule(
             "model": model,
             "state": str(r["state"] or ""),
             "started_ts": float(r["started_ts"] or 0.0),
+            "stopped_ts": float(r["stopped_ts"]) if r["stopped_ts"] else None,
             "input_tokens": input_tokens,
             "cached_tokens": cached_tokens,
             "cache_write_tokens": cache_write_tokens,
@@ -1233,7 +1250,9 @@ def write_close_capsule(conn: sqlite3.Connection, capsule: dict[str, Any], *, ca
                     json.dumps(m.get("deliverables") or [], ensure_ascii=False, default=str),
                     json.dumps(digest, ensure_ascii=False, default=str),
                     str(m.get("source") or ""),
-                    float(m.get("started_ts") or captured), None, captured,
+                    float(m.get("started_ts") or captured),
+                    float(m["stopped_ts"]) if m.get("stopped_ts") is not None else captured,
+                    captured,
                 ),
             )
             wrote += 1
@@ -1422,7 +1441,7 @@ def scope_close(
         try:
             capsules = build_close_capsules(
                 conn,
-                [scope],
+                [{**scope, "state": "closed"}],
                 verified_by_scope={scope_id: verified},
                 summary_by_scope={scope_id: final_summary},
                 closed_by=eff_closed_by,
@@ -1442,6 +1461,7 @@ def scope_close(
         for rr in rel_rows:
             _b._log_claim_history(conn, scope_id, str(rr["item"]), holder_session=str(rr["holder_session"] or ""), action="release", actor_session="scope_closed", lease_gen=int(rr["lease_gen"] or 1), ts=now, expires_ts=float(rr["expires_ts"] or 0.0))
         conn.execute("UPDATE scopes SET state='closed', closed_ts=?, closed_by=?, summary=?, watchdog_muted=1 WHERE scope_id=?", (now, eff_closed_by, final_summary, scope_id))
+        _sync_watchdog_muted_json(conn, scope_id, True)
         parent_scope_id, digest_id = scope.get("parent_scope_id"), 0
         if parent_scope_id:
             art = _b.artifact_add(conn, parent_scope_id, eff_closed_by or scope.get("owner_session") or "scope", f"scope_digest:{scope_id}",
@@ -1579,6 +1599,7 @@ def scope_cancel(conn: sqlite3.Connection, scope_id: str, *, reason: str = "canc
             (now, clean_reason, *target_scopes),
         )
         for tid in target_scopes:
+            _sync_watchdog_muted_json(conn, tid, True)
             scope_patch_loop_spec(
                 conn,
                 tid,

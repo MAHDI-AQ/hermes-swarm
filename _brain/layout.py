@@ -27,6 +27,7 @@ reader never observes a half-written file.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import contextlib
 import hashlib
 import json
@@ -539,9 +540,37 @@ def remove_tree(path: str | os.PathLike[str]) -> bool:
 
 
 # ── Tier 1: durable project & domain cortex ─────────────────────────────────
-def build_north_star(primary_session: str = "", domain: str = "") -> str:
+_NORTH_STAR_PLACEHOLDER = "(the executive project vision, written and kept current by Primary)"
+_GENERIC_TOP_DIRS = frozenset({
+    "", ".", "..", ".git", ".swarm", ".venv", "venv", "node_modules", "__pycache__",
+    "src", "lib", "app", "pkg", "cmd", "test", "tests", "docs", "doc", "scripts", "build", "dist",
+})
+_SUBFOLDER_GOAL_RE = re.compile(
+    r"(?:subfolder|subdirectory|subdir|folder|directory)\s+[`'\"“”]?([A-Za-z0-9][A-Za-z0-9._-]{0,63})(?:/|[`'\"“”])",
+    re.IGNORECASE,
+)
+
+
+def build_north_star(
+    primary_session: str = "",
+    domain: str = "",
+    *,
+    vision_anchor: str = "",
+    contracts: list[str] | tuple[str, ...] | None = None,
+) -> str:
     session = str(primary_session or "").strip() or "(unassigned)"
     domain_txt = str(domain or "").strip() or "(project)"
+    clean_vision = " ".join(str(vision_anchor or "").split()).strip()
+    if clean_vision:
+        vision_line = f"- {clean_vision[:500]}"
+    else:
+        vision_line = f"- {_NORTH_STAR_PLACEHOLDER}"
+    clean_contracts = [str(c).strip()[:240] for c in (contracts or ()) if str(c or "").strip()]
+    inv_block = (
+        "\n".join(f"- {c}" for c in clean_contracts[:16])
+        if clean_contracts
+        else "- (rules that must never be violated)"
+    )
     return (
         "# North Star\n"
         "\n"
@@ -550,17 +579,209 @@ def build_north_star(primary_session: str = "", domain: str = "") -> str:
         f"Domain: {domain_txt}\n"
         "\n"
         "## Vision\n"
-        "- (the executive project vision, written and kept current by Primary)\n"
+        f"{vision_line}\n"
         "\n"
         "## Current Milestone Horizon\n"
         "- (the milestone horizon in flight right now)\n"
         "\n"
         "## Architectural Invariants\n"
-        "- (rules that must never be violated)\n"
+        f"{inv_block}\n"
         "\n"
         "## Out-of-Scope Fence\n"
         "- (explicitly out of scope: escalate instead of drifting here)\n"
     )
+
+
+def resolve_deliverable_root(
+    project_root: str | os.PathLike[str] | None,
+    *,
+    goal: str = "",
+    paths: list[str] | tuple[str, ...] | None = None,
+    steps: list[Mapping[str, Any]] | tuple[Mapping[str, Any], ...] | None = None,
+) -> str:
+    """Resolve greenfield deliverable subfolder inside *project_root* when unambiguous (EL-19 safe).
+
+    Falls back to *project_root* unless all concrete step/claim paths share a single non-generic
+    subdirectory that exists inside *project_root* (or the goal explicitly names a subfolder that
+    exists directly inside *project_root*). Never escapes *project_root* via ``..`` or symlinks.
+    """
+    raw_root = str(project_root or "").strip()
+    if not raw_root:
+        return ""
+    try:
+        base = Path(raw_root).resolve()
+    except OSError:
+        return raw_root
+    if not base.is_dir():
+        return raw_root
+
+    def _safe_child(name: str) -> Path | None:
+        seg = str(name or "").strip().strip("/\\")
+        if not seg or seg.lower() in _GENERIC_TOP_DIRS or "/" in seg or "\\" in seg or ".." in seg:
+            return None
+        try:
+            cand = (base / seg).resolve()
+            if cand != base and cand.is_dir() and cand.is_relative_to(base):
+                return cand
+        except (OSError, ValueError):
+            return None
+        return None
+
+    # 1. Explicit single shared top-level directory across step/claim paths.
+    collected: list[str] = [str(p or "").strip() for p in (paths or ()) if str(p or "").strip()]
+    for st in steps or ():
+        if not isinstance(st, Mapping):
+            continue
+        raw_wp = st.get("work_packet_json") or st.get("work_packet")
+        wp: Mapping[str, Any] = {}
+        if isinstance(raw_wp, Mapping):
+            wp = raw_wp
+        elif isinstance(raw_wp, str) and raw_wp.strip():
+            with contextlib.suppress(Exception):
+                parsed = json.loads(raw_wp)
+                if isinstance(parsed, Mapping):
+                    wp = parsed
+        for key in ("allowed_paths", "paths", "review_paths"):
+            vals = wp.get(key)
+            if isinstance(vals, (list, tuple)):
+                collected.extend(str(v or "").strip() for v in vals if str(v or "").strip())
+    top_dirs: set[str] = set()
+    for p_raw in collected:
+        norm = p_raw.replace("\\", "/")
+        if norm.startswith("/") or re.match(r"^[A-Za-z]:/", norm):
+            try:
+                rel = Path(p_raw).resolve().relative_to(base)
+                parts = rel.parts
+            except (OSError, ValueError):
+                continue
+        else:
+            parts = tuple(seg for seg in norm.split("/") if seg and seg != ".")
+        if len(parts) >= 2 and parts[0].lower() not in (".swarm", "scratch"):
+            top_dirs.add(parts[0])
+    if len(top_dirs) == 1:
+        only = next(iter(top_dirs))
+        cand = _safe_child(only)
+        if cand is not None:
+            return str(cand)
+
+    # 2. Explicit subfolder token named in goal (e.g. "inside a new subfolder `my-app/`").
+    m = _SUBFOLDER_GOAL_RE.search(str(goal or ""))
+    if m:
+        cand = _safe_child(m.group(1))
+        if cand is not None:
+            return str(cand)
+
+    return str(base)
+
+
+def seed_north_star_if_placeholder(
+    brain_dir_or_root: str | os.PathLike[str],
+    *,
+    primary_session: str = "",
+    domain: str = "",
+    vision_anchor: str = "",
+    contracts: list[str] | tuple[str, ...] | None = None,
+) -> bool:
+    """Deterministically seed ``NORTH_STAR.md`` if missing or still holding placeholder text."""
+    clean_vision = " ".join(str(vision_anchor or "").split()).strip()
+    if not clean_vision:
+        return False
+    bd = resolve_brain_dir(brain_dir_or_root)
+    if bd is None:
+        return False
+    ns_path = bd / NORTH_STAR_FILENAME
+    try:
+        if ns_path.exists():
+            existing = ns_path.read_text(encoding="utf-8", errors="replace")
+            if _NORTH_STAR_PLACEHOLDER not in existing:
+                return False
+        ns_path.parent.mkdir(parents=True, exist_ok=True)
+        return bool(
+            atomic_write_text(
+                ns_path,
+                build_north_star(
+                    primary_session=primary_session,
+                    domain=domain,
+                    vision_anchor=clean_vision,
+                    contracts=contracts,
+                ),
+            )
+        )
+    except OSError:
+        return False
+
+
+def append_ledger_outcome(
+    brain_dir_or_root: str | os.PathLike[str],
+    entry: Mapping[str, Any],
+    *,
+    max_entries: int = 200,
+) -> dict[str, Any]:
+    """Idempotently append/update a scope outcome record in ``ledger.json`` (atomic, zero LLM)."""
+    scope_id = str(entry.get("scope_id") or "").strip()
+    if not scope_id:
+        return {"ok": False, "error": "missing_scope_id"}
+    bd = resolve_brain_dir(brain_dir_or_root)
+    if bd is None:
+        return {"ok": False, "error": "invalid_brain_dir"}
+    ledger_path = bd / LEDGER_FILENAME
+    try:
+        ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        rows: list[dict[str, Any]] = []
+        if ledger_path.exists():
+            with contextlib.suppress(Exception):
+                loaded = json.loads(ledger_path.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(loaded, list):
+                    rows = [dict(r) for r in loaded if isinstance(r, Mapping)]
+        rec = dict(entry)
+        rec["scope_id"] = scope_id
+        rows = [r for r in rows if str(r.get("scope_id") or "") != scope_id]
+        rows.append(rec)
+        cap = max(1, int(max_entries or 200))
+        if len(rows) > cap:
+            rows = rows[-cap:]
+        ok = atomic_write_text(ledger_path, json.dumps(rows, indent=2, sort_keys=True, default=str) + "\n")
+        return {"ok": bool(ok), "path": str(ledger_path), "count": len(rows)}
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def build_proof_capsule(
+    scope_id: str,
+    *,
+    deliverable_root: str = "",
+    verified: bool = False,
+    cancelled: bool = False,
+    summary: str = "",
+    deliverables_count: int = 0,
+    proof_artifacts: list[dict[str, Any]] | None = None,
+    checks_count: int = 0,
+    ts: float | None = None,
+) -> dict[str, Any]:
+    """Build a compact deterministic proof capsule summarizing a closed scope (zero LLM)."""
+    proof_list = [p for p in (proof_artifacts or []) if isinstance(p, Mapping)]
+    refs = [
+        {
+            "id": p.get("id"),
+            "name": str(p.get("name") or "")[:120],
+            "type": str(p.get("type") or "")[:32],
+            "mime_type": str(p.get("mime_type") or "")[:64],
+        }
+        for p in proof_list[:12]
+    ]
+    return {
+        "schema": "proof_capsule.v1",
+        "scope_id": str(scope_id or ""),
+        "deliverable_root": str(deliverable_root or ""),
+        "verified": bool(verified) and not bool(cancelled),
+        "cancelled": bool(cancelled),
+        "summary": " ".join(str(summary or "").split()).strip()[:300],
+        "deliverables_count": max(0, int(deliverables_count or 0)),
+        "proof_count": len(proof_list),
+        "checks_count": max(0, int(checks_count or 0)),
+        "proof_refs": refs,
+        "ts": float(ts if ts is not None else time.time()),
+    }
 
 
 def build_handover_header(primary_session: str = "") -> str:
@@ -604,10 +825,13 @@ def external_state_root(
 ) -> Path:
     """Canonical runtime state root under ``$HERMES_HOME/plugin-data/hermes-swarm/state``.
 
-    Never writes inside ``$HERMES_HOME/plugins/hermes-swarm/`` (which may be a
-    dev symlink/junction to the contributor's git checkout — see ``EL-13``).
+    Delegates to ``path_utils.hermes_swarm_state_root()`` (EL-13).
     """
     base_home = Path(hermes_home).expanduser() if hermes_home is not None else _hermes_home()
+    pu = _plugin_module("path_utils")
+    if pu is not None and callable(getattr(pu, "hermes_swarm_state_root", None)):
+        with contextlib.suppress(Exception):
+            return Path(pu.hermes_swarm_state_root(base_home))
     return base_home / "plugin-data" / "hermes-swarm" / "state"
 
 
@@ -884,17 +1108,32 @@ def ensure_project_brain(
 
 # ── Tier 2: missions & workstream desks ─────────────────────────────────────
 def data_root(bus_root: str | os.PathLike[str] | None = None) -> Path:
-    """Mission storage root.
+    """Mission storage root unified under ``plugin-data/hermes-swarm/state``.
 
-    The plan stores missions at ``plugin_data_dir("hermes-swarm") / "missions"``.
-    When *bus_root* is the standard ``.../plugin-data/swarm-bus`` root this resolves
-    to its sibling ``.../plugin-data/hermes-swarm``; any other explicit root keeps
+    When *bus_root* is the standard legacy ``.../plugin-data/swarm-bus`` root this
+    resolves to ``.../plugin-data/hermes-swarm/state``; any other explicit root keeps
     ``missions/`` under itself so throwaway test roots stay self-contained.
     """
     root = Path(bus_root).expanduser() if bus_root is not None else default_bus_root()
     if root.name.lower() == "swarm-bus":
-        return root.parent / "hermes-swarm"
+        return root.parent / "hermes-swarm" / "state"
     return root
+
+
+def legacy_mission_root(
+    bus_root: str | os.PathLike[str] | None = None,
+    scope_id: Any = None,
+) -> Path | None:
+    """Return pre-v0.35.0 ``plugin-data/hermes-swarm/missions/<scope_id>`` if present."""
+    if scope_id is None and bus_root is not None:
+        bus_root, scope_id = None, bus_root
+    if is_invalid_scope_id(scope_id):
+        return None
+    root = Path(bus_root).expanduser() if bus_root is not None else default_bus_root()
+    if root.name.lower() != "swarm-bus":
+        return None
+    cand = root.parent / "hermes-swarm" / MISSIONS_DIRNAME / scope_segment(scope_id)
+    return cand if cand.exists() else None
 
 
 def missions_root(bus_root: str | os.PathLike[str] | None = None, *, create: bool = False) -> Path:
@@ -919,6 +1158,10 @@ def mission_root(
     seg = scope_segment(scope_id)
     mroot = missions_root(bus_root, create=create)
     root = mroot / seg
+    if not create and not root.exists():
+        legacy = legacy_mission_root(bus_root, scope_id)
+        if legacy is not None:
+            return legacy
     try:
         mroot_res = Path(realpath_str(mroot))
         root_res = Path(realpath_str(root))

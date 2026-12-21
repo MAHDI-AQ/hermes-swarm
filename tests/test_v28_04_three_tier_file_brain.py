@@ -83,9 +83,9 @@ def test_tier_layout_ensure_brain_and_ownership_keys(env):
     assert layout.owner_for(bdir / "ledger.json") == "ledger"
     assert layout.owner_for(bdir / "domains" / "inference-cache" / "BRIEF.md") == "domain:inference-cache"
 
-    # Tier 2: missions root matches plugin-data/hermes-swarm/missions/<scope_id>.
+    # Tier 2: missions root matches plugin-data/hermes-swarm/state/missions/<scope_id> (EL-26 unified state root).
     mission = brain.mission_root(bus, scope)
-    assert mission == env["home"] / "plugin-data" / "hermes-swarm" / "missions" / scope
+    assert mission == env["home"] / "plugin-data" / "hermes-swarm" / "state" / "missions" / scope
     m = brain.ensure_mission(bus, scope, workstreams=["auth", "cache", "docs"])
     assert m["ok"], m
     coord = mission / "coordinator"

@@ -110,7 +110,9 @@ def _record_spawn_dispatch_msg(
         concise_obj = _concise_dispatch_objective(objective, limit=160)
         dispatch_body = f"Assigned @{lane_name} ({role_profile}) — {concise_obj}"
         wake_kw = {"wake_target": False} if _t._BUS_CAPS.has(_t._bus.post_msg, "wake_target") else {}
-        _t._bus.post_msg(
+        if _t._BUS_CAPS.has(_t._bus.post_msg, "wake_exempt"):
+            wake_kw["wake_exempt"] = 1
+        msg_ref = _t._bus.post_msg(
             conn,
             scope_id,
             sender_session or "owner",
@@ -121,6 +123,14 @@ def _record_spawn_dispatch_msg(
             parse_mentions=False,
             **wake_kw,
         )
+        # Belt-and-suspenders: advance the spawned seat's wake/cursor floor past its own
+        # assignment echo so it can never trigger unread_tail_drain or replay on turn end.
+        disp_id = int(getattr(msg_ref, "id", 0) or (msg_ref.get("id") if isinstance(msg_ref, dict) else 0) or 0)
+        if disp_id > 0 and target_sess:
+            adv_fn = getattr(_t._bus, "roster_advance_wake_seq", None)
+            if callable(adv_fn):
+                with contextlib.suppress(Exception):
+                    adv_fn(conn, scope_id, target_sess, disp_id)
         _t._driver.signal_board_event()
     except Exception:
         pass
@@ -164,10 +174,16 @@ def _pocket_specialist_allowance(conn: Any, scope_id: str, scope_row: dict) -> d
         if not isinstance(spec, dict):
             return None
         name = str(mod.normalise_profile(spec.get("profile")) or "")
-        if name != _POCKET_PROFILE:
+        is_primary_direct_pocket = (
+            str(spec.get("profile_source") or "").strip().lower() == "primary_direct"
+            and str(spec.get("launch_mode") or "").strip().lower() == "primary_direct"
+            and not bool(spec.get("needs_coordinator"))
+        )
+        if name != _POCKET_PROFILE and not is_primary_direct_pocket:
             return None
         seats = int((mod.profile_spec(name) or {}).get("seats") or 0)
-        allowance = max(1, seats - 1)  # the pocket's specialist seats (primary excluded)
+        explicit_cap = int(spec.get("pocket_max_specialists") or 0)
+        allowance = max(1, seats - 1, explicit_cap)  # the pocket's specialist seats (primary excluded)
     except Exception:
         return None
     live = 0
@@ -175,7 +191,7 @@ def _pocket_specialist_allowance(conn: Any, scope_id: str, scope_row: dict) -> d
         for row in _t._bus.roster_list(conn, scope_id) or []:
             role = str((row or {}).get("role_profile") or "").strip().lower()
             state = str((row or {}).get("state") or "").strip().lower()
-            if not role or state == "retired" or _t._driver.is_coordinator_role(role):
+            if not role or state in ("retired", "dormant", "done") or _t._driver.is_coordinator_role(role):
                 continue
             live += 1
     except Exception:
@@ -187,8 +203,88 @@ def _pocket_specialist_allowance(conn: Any, scope_id: str, scope_row: dict) -> d
         "allowed": live < allowance,
     }
     if out["allowed"]:
-        out["note"] = "a flat P3 pocket has no @coordinator seat; Primary dispatches its specialists"
+        out["note"] = f"a flat {name} pocket has no @coordinator seat; Primary dispatches its specialists"
     return out
+
+
+_JUDGE_WRITE_VERB_RE = re.compile(
+    r"^\s*(?:please\s+|task\s*:\s*)?(create|write|implement|scaffold|generate|build)\b([^\n.;:!?]{0,200})",
+    re.IGNORECASE,
+)
+_JUDGE_WRITE_TARGET_RE = re.compile(
+    r"(?:[\w./-]+\.(?:py|js|mjs|cjs|ts|tsx|jsx|html|css|json|yaml|yml|toml|rs|go|java|rb|sh|ps1)\b|"
+    r"\b(?:files?|scripts?|modules?|tooling|docs|readme|package\.json|source\s+files?|deliverables?)\b)",
+    re.IGNORECASE,
+)
+_JUDGE_SCRATCH_ONLY_RE = re.compile(
+    r"\b(?:scratch_dir|qa_output|/tmp/|probe|report|verdict|summary|evidence|findings)\b",
+    re.IGNORECASE,
+)
+
+
+def _judge_objective_requests_source_writes(objective: str) -> str:
+    """Return a refusal reason if a read-only judge brief opens with deliverable-creation verbs."""
+    text = str(objective or "").strip()
+    if not text:
+        return ""
+    m = _JUDGE_WRITE_VERB_RE.match(text)
+    if not m:
+        return ""
+    verb = m.group(1).lower()
+    tail = m.group(2) or ""
+    if not _JUDGE_WRITE_TARGET_RE.search(tail):
+        return ""
+    # Allow explicit scratch-only probes/reports (e.g. "Write a report in SCRATCH_DIR").
+    if _JUDGE_SCRATCH_ONLY_RE.search(tail) and not re.search(
+        r"\b(?:scripts/|js/|src/|lib/|tests/|package\.json|readme|tooling)\b",
+        tail,
+        re.IGNORECASE,
+    ):
+        return ""
+    return (
+        f"judge objective starts with file-creation verb {verb!r} targeting deliverable(s) "
+        f"({tail.strip()[:80]!r}); read-only judges cannot write project files."
+    )
+
+
+def _find_active_auto_verifier_for_round(
+    conn: Any,
+    scope_id: str,
+    depends_on: list[int],
+    review_paths: list[str],
+) -> dict[str, Any] | None:
+    """Return an active/pending baton_engine auto-verifier step covering the same round."""
+    try:
+        rows = conn.execute(
+            "SELECT step_id, name, role_profile, status, depends_on_json, child_session, work_packet_json "
+            "FROM steps WHERE scope_id = ? AND status IN ('active', 'pending') ORDER BY step_id ASC",
+            (scope_id,),
+        ).fetchall()
+    except Exception:
+        return None
+    req_deps = {int(d) for d in (depends_on or []) if int(d) > 0}
+    req_rp = {str(p or "").strip().lower() for p in (review_paths or []) if str(p or "").strip()}
+    for row in rows or ():
+        r = dict(row) if hasattr(row, "keys") else {}
+        role_low = str(r.get("role_profile") or "").strip().lower()
+        if not role_low:
+            continue
+        try:
+            if not _t._driver.resolve_role_profile(role_low).can_judge:
+                continue
+        except Exception:
+            continue
+        pkt = _t._driver._json_loads(r.get("work_packet_json"), {})
+        if not isinstance(pkt, dict) or not (pkt.get("baton_engine") or pkt.get("auto_verifier") or pkt.get("round_verifier")):
+            continue
+        ex_deps_raw = _t._driver._json_loads(r.get("depends_on_json"), [])
+        ex_deps = {int(x) for x in ex_deps_raw if isinstance(x, (int, str)) and str(x).isdigit() and int(x) > 0} if isinstance(ex_deps_raw, list) else set()
+        ex_rp = {str(p or "").strip().lower() for p in (pkt.get("review_paths") or []) if str(p or "").strip()}
+        deps_match = (not req_deps and not ex_deps) or (bool(req_deps) and (req_deps <= ex_deps or not ex_deps)) or bool(pkt.get("round_verifier"))
+        rp_match = (not req_rp) or (not ex_rp) or bool(req_rp & ex_rp)
+        if deps_match and rp_match:
+            return r
+    return None
 
 
 _CAPACITY_SENTINEL = object()
@@ -658,12 +754,25 @@ def _hive_spawn_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "",
         read_only = True
         downgraded_paths_warning = ""
         if allowed_paths:
-            downgraded_paths_warning = (
-                f"judge role {profile.name!r} is read-only; paths={allowed_paths!r} were "
-                "downgraded to read-only review scope (use review_paths= for judges; "
-                "write verification reports inside SCRATCH_DIR / QA_OUTPUT)."
+            return _t._fail(
+                f"role {profile.name!r} is a read-only judge; paths={allowed_paths!r} cannot be assigned "
+                "as writable paths (zero silent downgrade per EL-02).",
+                error_code="judge_write_paths_forbidden",
+                next=(
+                    "Pass review_paths=[...] for read-only judge review scope, or spawn a writable "
+                    "coder/tooling lane to create or modify project files."
+                ),
             )
-            _t.logger.warning("%s", downgraded_paths_warning)
+        _judge_obj_err = _judge_objective_requests_source_writes(objective)
+        if _judge_obj_err:
+            return _t._fail(
+                _judge_obj_err,
+                error_code="judge_write_objective_forbidden",
+                next=(
+                    "Spawn a writable coder/tooling lane to create or modify deliverables, "
+                    "and keep this judge step strictly read-only (verify/review/audit/test)."
+                ),
+            )
     else:
         downgraded_paths_warning = ""
     workstream = _t._text(args.get("workstream"), "workstream", limit=128).strip()
@@ -854,8 +963,9 @@ def _hive_spawn_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "",
                 f"via hive_post(to='@{cname}', message=...) instead of spawning specialists directly."
             )
         if not pocket_allowance.get("allowed"):
+            _pk_name = str(pocket_allowance.get("profile") or _POCKET_PROFILE)
             return _t._fail(
-                f"This {_POCKET_PROFILE} pocket already runs its {pocket_allowance['allowance']} "
+                f"This {_pk_name} pocket already runs its {pocket_allowance['allowance']} "
                 "specialist seats; add work with hive_post(to='@name', message=...) instead of a new lane.",
                 error_code="pocket_full",
                 pocket_allowance=pocket_allowance,
@@ -1013,6 +1123,35 @@ def _hive_spawn_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "",
             )
             if adopt_cand is not None:
                 step_id = int(adopt_cand["step_id"])
+                created_here = False
+                adopted_step = True
+        if created_here and profile.can_judge:
+            auto_ver = _find_active_auto_verifier_for_round(conn, scope_id, depends_on, review_paths)
+            if auto_ver is not None:
+                av_id = int(auto_ver["step_id"])
+                av_st = str(auto_ver.get("status") or "").strip().lower()
+                av_name = str(auto_ver.get("name") or lane_name)
+                av_role = str(auto_ver.get("role_profile") or profile.name)
+                av_cs = str(auto_ver.get("child_session") or "").strip()
+                if av_st == "active" or av_cs:
+                    return json.dumps(
+                        {
+                            "ok": True,
+                            "deduped": True,
+                            "reused_active_verifier": True,
+                            "scope_id": scope_id,
+                            "step_id": av_id,
+                            "name": av_name,
+                            "role": av_role,
+                            "status": "already_active",
+                            "launched": True,
+                            "next": (
+                                f"Active auto-verifier @{av_name} (step #{av_id}) is already verifying this round; "
+                                "wait for its verdict instead of spawning a duplicate judge."
+                            ),
+                        }
+                    )
+                step_id = av_id
                 created_here = False
                 adopted_step = True
     depth_limit = int(getattr(_t._bus, "DEPTH_LIMIT", 0) or 0)
@@ -1310,6 +1449,9 @@ def _hive_spawn_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "",
         spawn_overrides["worktree_path"] = wt_info["worktree_path"]
     if not created_here and (objective or adopted_step):
         retry_pkt: dict[str, Any] = {}
+        # Clear stale judge/requeue metadata on re-launch so prior attempt state never leaks.
+        for _stale_key in ("review_paths", "precomputed_verify_bundle", "judge_paths_warning"):
+            retry_pkt[_stale_key] = None
         if objective:
             retry_pkt["objective"] = objective
         if spawn_allowed_paths:
@@ -1341,6 +1483,34 @@ def _hive_spawn_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "",
         if image_paths:
             retry_pkt["image_attachments"] = image_paths
             retry_pkt["image_hints"] = image_hints
+        # Refresh depends_on for re-launched/requeued judges when newer builders finished.
+        if profile.can_judge and not depends_on and step_id > 0:
+            try:
+                _b_rows = conn.execute(
+                    "SELECT step_id, role_profile FROM steps WHERE scope_id = ? AND status = 'done' AND step_id != ? ORDER BY step_id ASC",
+                    (scope_id, int(step_id)),
+                ).fetchall()
+                _done_builders: list[int] = []
+                for _br in _b_rows or ():
+                    _br_role = str((_br["role_profile"] if hasattr(_br, "keys") else _br[1]) or "").strip().lower()
+                    if not _br_role or _t._driver.is_coordinator_role(_br_role):
+                        continue
+                    try:
+                        if _t._driver.resolve_role_profile(_br_role).can_judge:
+                            continue
+                    except Exception:
+                        pass
+                    _done_builders.append(int(_br["step_id"] if hasattr(_br, "keys") else _br[0]))
+                if _done_builders:
+                    _t._driver._db_write(
+                        conn,
+                        lambda: conn.execute(
+                            "UPDATE steps SET depends_on_json = ? WHERE scope_id = ? AND step_id = ?",
+                            (json.dumps(_done_builders), scope_id, int(step_id)),
+                        ),
+                    )
+            except Exception as _dep_exc:
+                _t.logger.warning("requeue judge depends_on refresh failed (%s#%s): %s", scope_id, step_id, _dep_exc)
         if retry_pkt:
             with contextlib.suppress(Exception):
                 _t._driver._update_step_packet(conn, scope_id, int(step_id), retry_pkt)

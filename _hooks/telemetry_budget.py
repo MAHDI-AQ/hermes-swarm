@@ -495,24 +495,53 @@ def record_scope_metric(conn: Any, scope_id: str, key: str, *, inc: float = 1.0,
 
 
 def _scope_turn_total(conn: Any, scope_id: str) -> int:
-    """How many teammate turns this scope has actually run (one per roster wake)."""
-    try:
-        row = conn.execute(
-            "SELECT COALESCE(SUM(wake_count), 0) FROM roster WHERE scope_id = ?",
-            (str(scope_id or "").strip(),),
-        ).fetchone()
-        return max(0, int((row or [0])[0] or 0))
-    except Exception:
+    """Return actual LLM call/turn count for ``scope_id`` (never relying solely on ``wake_count``)."""
+    sid = str(scope_id or "").strip()
+    if not sid:
         return 0
+    live_calls = 0
+    try:
+        with _rs.LIVE_TELEMETRY_LOCK:
+            for (sc_k, _, _), ent in _rs.LIVE_TELEMETRY.items():
+                if not isinstance(ent, Mapping):
+                    continue
+                if sc_k == sid or str(ent.get("scope_id") or "") == sid or str(ent.get("root_swarm_id") or "") == sid:
+                    live_calls += max(0, int(ent.get("api_calls") or ent.get("calls") or 0))
+    except Exception:
+        live_calls = 0
+    snap_calls = 0
+    if conn is not None:
+        try:
+            snap_tbl = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='member_snapshots' LIMIT 1"
+            ).fetchone()
+            if snap_tbl is not None:
+                row = conn.execute(
+                    "SELECT COALESCE(SUM(calls), 0) FROM member_snapshots WHERE scope_id = ?",
+                    (sid,),
+                ).fetchone()
+                snap_calls = max(0, int((row or [0])[0] or 0))
+        except Exception:
+            snap_calls = 0
+    wake_total = 0
+    if conn is not None:
+        try:
+            row = conn.execute(
+                "SELECT COALESCE(SUM(wake_count), 0) FROM roster WHERE scope_id = ?",
+                (sid,),
+            ).fetchone()
+            wake_total = max(0, int((row or [0])[0] or 0))
+        except Exception:
+            wake_total = 0
+    return max(live_calls, snap_calls, wake_total)
 
 
 def record_wasted_turn_ratio(conn: Any, scope_id: str) -> dict[str, Any]:
-    """OBS-09: refresh ``wasted_turn_ratio`` = ``(gate_blocks + submit_rejections) / turns``.
+    """OBS-09: refresh ``wasted_turn_ratio`` = ``(gate_blocks + submit_rejections) / llm_calls``.
 
-    ``turns`` is the scope's own wake count, floored by the block counts themselves: a block or
-    a rejected submit is proof that at least that many turns ran, so the ratio stays a ratio
-    (``<= 1``) even before the roster numbers settle. Both counters are the recorded ones
-    (``record_scope_metric``), never re-derived from event payloads.
+    Divides recorded friction counters by the scope's actual LLM call count (live telemetry
+    ``api_calls`` / ``member_snapshots.calls``, falling back to ``roster.wake_count`` only when
+    neither call count is present yet), floored by ``wasted`` so the ratio stays ``<= 1.0``.
     """
     sid = str(scope_id or "").strip()
     if conn is None or not sid:

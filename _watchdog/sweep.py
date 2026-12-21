@@ -515,10 +515,17 @@ def _run_scope(
             deferred_to_specific = True
 
     # S4: Dangling pending_wake=1 or stale unread direct to_session message (O(1) scope prefetch).
-    unread_by_sid = _nudges._prefetch_stale_unread_direct(conn, scope_id, float(now_ts - unread_mention_stale_s))
+    # v0.35 L2: never run S4 nudges against closing/closed/cancelled scopes.
+    scope_is_open_s4 = str(scope.get("state") or "open").strip().lower() == "open" and not scope.get("closed_ts")
+    unread_by_sid = (
+        _nudges._prefetch_stale_unread_direct(conn, scope_id, float(now_ts - unread_mention_stale_s))
+        if scope_is_open_s4
+        else {}
+    )
+    _term_step_states_s4 = frozenset({"done", "skipped", "cancelled", "canceled", "archived"})
 
     woken_by_s4: set[str] = {str(a.get("target_session") or "") for a in actions}
-    for m in roster_rows:
+    for m in (roster_rows if scope_is_open_s4 else ()):
         m_state = str(m.get("state") or "").lower()
         if m_state not in ("waiting", "idle", "sleeping", "error"):
             continue
@@ -550,6 +557,15 @@ def _run_scope(
                     and not (str(um.get("kind") or "") == "need_decision" and um.get("resolved_ts") is not None)
                     and not (str(um.get("kind") or "") == "steer" and um.get("steer_delivered_ts") is not None)
                 ]
+            # v0.35 L2: never nudge a member whose assigned steps are all terminal for info/wake_exempt echoes.
+            if direct_unread:
+                member_steps = [st for st in steps if str(st.get("child_session") or "") in ids_set]
+                if member_steps and all(str(st.get("status") or "").strip().lower() in _term_step_states_s4 for st in member_steps):
+                    direct_unread = [
+                        um for um in direct_unread
+                        if not um.get("wake_exempt")
+                        and str(um.get("kind") or "").strip().lower() != "info"
+                    ]
         if not pw_ready and not direct_unread:
             continue
         if pw_ready and replayed_roots is not None and root_id in replayed_roots:
@@ -582,6 +598,13 @@ def _run_scope(
         if act is not None:
             actions.append(act)
             woken_by_s4.add(cs)
+            # v0.35 L2: advance roster.last_wake_seq atomically on S4 direct_unread delivery so
+            # the same stale message cannot re-fire 30s later.
+            if not pw_ready and tick > 0:
+                adv_fn = getattr(b, "roster_advance_wake_seq", None)
+                if callable(adv_fn):
+                    with contextlib.suppress(Exception):
+                        adv_fn(conn, scope_id, cs, tick)
             if pw_ready and replayed_roots is not None:
                 replayed_roots.add(root_id)
         elif blocked:

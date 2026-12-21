@@ -1,5 +1,5 @@
 name: hermes-swarm
-version: "0.34.2"
+version: "0.35.0"
 # Manifest v2 (Wave 28.1A). ``manifest_version`` versions this file's format; ``api_version`` is
 # the runtime plugin-API generation the code targets. Both are additive: a v1 host ignores them.
 manifest_version: 2
@@ -358,9 +358,9 @@ config_schema:
   rsi_mode:
     type: string
     label: "RSI Steward Mode"
-    description: "Recursive Self-Improvement mode for the Steward Guild (off: zero overhead no-op, shadow: log proposals without mutating files/prompts, active: full 3-run canary-guarded loop)."
-    choices: ["off", shadow, active]
-    default: "off"
+    description: "Recursive Self-Improvement mode for the Steward Guild (off: zero overhead no-op, shadow: default — observe outcomes and record proposals/lessons without mutating live files or prompts, active: full 3-run canary-guarded loop)."
+    choices: ["off", "shadow", "active"]
+    default: "shadow"
   rsi_max_budget_share:
     type: number
     label: "RSI Max Budget Share"

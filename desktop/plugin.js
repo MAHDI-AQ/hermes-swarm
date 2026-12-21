@@ -479,7 +479,7 @@ const STATE_API_VERSION = 3
 const MD_CACHE_MAX = 600
 const STREAM_MAX_CHARS = 64000
 const STREAM_BASE_CAP = 256
-const PLUGIN_VERSION_FALLBACK = '0.34.2'
+const PLUGIN_VERSION_FALLBACK = '0.35.0'
 const UI_KEY = 'ui.v3'
 const UI_CAP = 40
 const MIN_H = 300
@@ -8000,7 +8000,7 @@ const MascotStudioModal = memo(function MascotStudioModal({ t, data, telemetry, 
       ? telemetry.members.find(e => e && e.session === memberObj.session)
       : null
   const mTel = (telEntry && telEntry.telemetry) || memberObj.telemetry || item.tel || {}
-  const callsCount = Number(mTel.tool_calls || mTel.calls) || 0
+  const callsCount = mTel.tool_calls !== undefined && mTel.tool_calls !== null ? Number(mTel.tool_calls) || 0 : Number(mTel.calls) || 0
   const tokCount = Number(mTel.tokens || mTel.proc) || 0
   const lastSeq = Number(memberObj.last_seq || item.last_seq) || 0
   const modelName = shortModel(memberObj.model || item.model)
@@ -10375,7 +10375,8 @@ function Band({ t, data, telemetry, expanded, onToggle, offline }) {
   const awaiting = closed ? 0 : Number((data.awaiting || {}).total) || 0
   const totals = (telemetry || {}).totals || {}
   const headSeq = Number(data.board_head_seq ?? data.head_seq) || 0
-  const callsVal = Number(totals.tool_calls || totals.calls) || 0
+  const callsVal = totals.tool_calls !== undefined && totals.tool_calls !== null ? Number(totals.tool_calls) || 0 : Number(totals.calls) || 0
+  const apiCallsVal = Number(totals.calls ?? totals.api_calls) || 0
   const tokVal = Number(totals.proc) || 0
   const cachePct = Math.round((Number(totals.cacheHitRate) || 0) * 100)
   const unreadOrigin = useZeroOrigin(unread)
@@ -10481,7 +10482,7 @@ function Band({ t, data, telemetry, expanded, onToggle, offline }) {
                         animate: !expanded,
                         placement: 'above',
                         metricKey: `band:${bandKey}:calls`,
-                        title: t('panel.callsTitle'),
+                        title: apiCallsVal > 0 && apiCallsVal !== callsVal ? `${t('panel.callsTitle')} · ${num(apiCallsVal)} API` : t('panel.callsTitle'),
                         className: 'hsw-mono hsw-band-m hsw-band-m-calls'
                       },
                       'bcalls'
@@ -11308,7 +11309,8 @@ const Foot = memo(function Foot({ t, data, telemetry, now = 0, lastSyncMs = 0 })
   const activeAgents = Number(counts.active) || 0
   const totalAgents = Number(counts.members) || 0
   const headSeq = Number(data.board_head_seq ?? data.head_seq) || 0
-  const callsVal = Number(totals.tool_calls || totals.calls) || 0
+  const callsVal = totals.tool_calls !== undefined && totals.tool_calls !== null ? Number(totals.tool_calls) || 0 : Number(totals.calls) || 0
+  const apiCallsVal = Number(totals.calls ?? totals.api_calls) || 0
   const tokVal = Number(totals.proc) || 0
   const costVal = Number(totals.cost_usd ?? totals.cost) || 0
   const hasCost = Boolean(money(costVal))
@@ -11373,7 +11375,7 @@ const Foot = memo(function Foot({ t, data, telemetry, now = 0, lastSyncMs = 0 })
           deltaFormat: d => num(Math.round(d)),
           placement: 'above',
           metricKey: scopeMetricKey(data, 'foot-calls'),
-          title: t('panel.callsTitle'),
+          title: apiCallsVal > 0 && apiCallsVal !== callsVal ? `${t('panel.callsTitle')} · ${num(apiCallsVal)} API` : t('panel.callsTitle'),
           className: !callsVal ? 'is-zero' : ''
         },
         'calls'
@@ -12792,6 +12794,75 @@ const isNoteFileEntry = item => {
   return false
 }
 
+const INTERNAL_PLUMBING_NAME_RE = /^(submit|structured-output-\d+|chore_sweep:|completion-receipt\.json|brief:|evidence:)/i
+const INTERNAL_PLUMBING_TYPES = new Set(['context_pack', 'scope_digest'])
+const PROOF_ARTIFACT_TYPES = new Set(['image', 'screenshot', 'visual_diff', 'proof_log', 'proof_report', 'media'])
+
+const classifyFileTier = item => {
+  if (!item || typeof item !== 'object') return 'internal'
+  const explicit = String(item.tier || '').toLowerCase().trim()
+  if (explicit === 'deliverable' || explicit === 'proof' || explicit === 'internal') return explicit
+  const tp = String(item.type || item.kind || '').toLowerCase().trim()
+  const nm = String(item.name || item.path || '').trim()
+  const sz = Number(item.bytes ?? item.byte_size ?? 0) || 0
+  if (isRasterImageAttachment(item) || PROOF_ARTIFACT_TYPES.has(tp)) return 'proof'
+  if (INTERNAL_PLUMBING_TYPES.has(tp) || INTERNAL_PLUMBING_NAME_RE.test(nm)) return 'internal'
+  if (isDiffAttachment(item, String(item.text || item.body || ''))) return 'deliverable'
+  if (tp === 'evidence') return nm && /\.(log|txt|md|json|html|csv)$/i.test(nm) ? 'proof' : 'internal'
+  if (tp === 'delta') return 'internal'
+  if (/^artifact\.md$/i.test(nm) && sz < 256) return 'internal'
+  if (tp === 'verdict') return 'internal'
+  return 'deliverable'
+}
+
+const unwrapFactKV = item => {
+  if (!item || typeof item !== 'object') return { key: '', value: '' }
+  let k = String(item.title || item.key || item.name || '').trim()
+  let v =
+    item.summary ??
+    item.statement ??
+    (item.value !== undefined && item.value !== null
+      ? typeof item.value === 'object'
+        ? JSON.stringify(item.value)
+        : String(item.value)
+      : null) ??
+    item.body ??
+    item.cmd ??
+    ''
+  v = String(v || '').trim()
+  // Unwrap legacy malformed dict-in-key strings (e.g. `{"key": "slug", "value": "head` + tail `..."}`).
+  if (k.startsWith('{') && /["']key["']\s*:/.test(k)) {
+    try {
+      const parsed = JSON.parse(k)
+      if (parsed && typeof parsed === 'object') {
+        k = String(parsed.key || parsed.name || '').trim()
+        const pv = String(parsed.value ?? parsed.body ?? '').trim()
+        v = pv && v && v !== pv ? `${pv} ${v}` : pv || v
+      }
+    } catch {
+      const km = k.match(/["']key["']\s*:\s*["']([^"']{1,80})["']/)
+      const vm = k.match(/["']value["']\s*:\s*["']([\s\S]*)$/)
+      if (km) k = km[1].trim()
+      if (vm) {
+        const tailClean = v.replace(/^["'`]+|["'`}]+$/g, '').trim()
+        const headClean = vm[1].replace(/\\"/g, '"').trim()
+        v = tailClean ? `${headClean} ${tailClean}` : headClean
+      }
+    }
+  }
+  // Unwrap colon-packed prose keys longer than 64 chars so the badge stays a compact slug.
+  if (k.length > 64 && k.includes(':')) {
+    const idx = k.indexOf(':')
+    const slug = k.slice(0, idx).trim()
+    const rest = k.slice(idx + 1).trim()
+    if (slug && slug.length <= 48 && !/\s{2,}/.test(slug)) {
+      k = slug
+      v = rest && v ? `${rest}; ${v}` : rest || v
+    }
+  }
+  return { key: cleanUiText(k), value: cleanUiText(v.replace(/^["']|["']$/g, '').replace(/\\"/g, '"')) }
+}
+
 function normalizeFilesData(data) {
   const d = data || {}
   const serverFiles = d.files && typeof d.files === 'object' ? d.files : null
@@ -12825,6 +12896,9 @@ function normalizeFilesData(data) {
       }
     }
   }
+  if (serverFiles && Array.isArray(serverFiles.proof_gallery)) rawPool.push(...serverFiles.proof_gallery)
+  if (serverFiles && Array.isArray(serverFiles.deliverables)) rawPool.push(...serverFiles.deliverables)
+  if (serverFiles && Array.isArray(serverFiles.internal_logs)) rawPool.push(...serverFiles.internal_logs)
 
   const byKey = new Map()
   for (const item of rawPool) {
@@ -12849,15 +12923,29 @@ function normalizeFilesData(data) {
   const all = [...byKey.values()].map(item => ({
     ...item,
     artifact_id: item.artifact_id || item.id,
-    kind: item.kind || item.type || (isRasterImageAttachment(item) ? 'image' : 'file')
+    kind: item.kind || item.type || (isRasterImageAttachment(item) ? 'image' : 'file'),
+    tier: classifyFileTier(item)
   }))
+  const proofGallery =
+    (serverFiles && Array.isArray(serverFiles.proof_gallery) && serverFiles.proof_gallery.length
+      ? serverFiles.proof_gallery.map(it => ({ ...it, artifact_id: it.artifact_id || it.id, tier: 'proof' }))
+      : null) || all.filter(it => it.tier === 'proof')
+  const deliverables =
+    (serverFiles && Array.isArray(serverFiles.deliverables) && serverFiles.deliverables.length
+      ? serverFiles.deliverables.map(it => ({ ...it, artifact_id: it.artifact_id || it.id, tier: 'deliverable' }))
+      : null) || all.filter(it => it.tier === 'deliverable')
+  const internalLogs =
+    (serverFiles && Array.isArray(serverFiles.internal_logs) && serverFiles.internal_logs.length
+      ? serverFiles.internal_logs.map(it => ({ ...it, artifact_id: it.artifact_id || it.id, tier: 'internal' }))
+      : null) || all.filter(it => it.tier === 'internal')
+  const verdicts = all.filter(it => String(it.type || it.kind || '').toLowerCase() === 'verdict')
   const images = (serverFiles && Array.isArray(serverFiles.images) ? serverFiles.images : null) || all.filter(isRasterImageAttachment)
   const checks = (serverFiles && Array.isArray(serverFiles.checks) ? serverFiles.checks : null) || all.filter(it => !isRasterImageAttachment(it) && isCheckFileEntry(it))
   const notes = (serverFiles && Array.isArray(serverFiles.notes) ? serverFiles.notes : null) || all.filter(it => !isRasterImageAttachment(it) && !isCheckFileEntry(it) && isNoteFileEntry(it))
   const rawDiffs = (serverFiles && Array.isArray(serverFiles.diffs) ? serverFiles.diffs : null) || all.filter(it => !isRasterImageAttachment(it) && !isCheckFileEntry(it) && !isNoteFileEntry(it))
   const diffs = serverFiles && Array.isArray(serverFiles.notes) ? rawDiffs : rawDiffs.filter(it => !isNoteFileEntry(it))
   const locks = (serverFiles && Array.isArray(serverFiles.locks) ? serverFiles.locks : null) || (claimsSummary.active || d.claims || [])
-  return { all, images, diffs, notes, checks, locks }
+  return { all, images, diffs, notes, checks, locks, proofGallery, deliverables, internalLogs, verdicts }
 }
 
 function normalizeBlackboardData(data) {
@@ -13046,6 +13134,7 @@ const BlackboardPanel = memo(function BlackboardPanel({
   const totalCount = bb.open.length + bb.resolved.length + bb.facts.length + bb.checks.length
   const [section, setSection] = useState(() => (bb.open.length ? 'open' : bb.facts.length ? 'facts' : bb.checks.length ? 'checks' : 'resolved'))
   const [showAll, setShowAll] = useState(false)
+  const [expandedRows, setExpandedRows] = useState({})
 
   useEffect(() => {
     const counts = { open: bb.open.length, resolved: bb.resolved.length, facts: bb.facts.length, checks: bb.checks.length }
@@ -13188,23 +13277,34 @@ const BlackboardPanel = memo(function BlackboardPanel({
                   const replyOpen = seq && escReplySeq === seq
                   const who = cleanHandle(item.sender_label || item.author_label || item.owner_label || item.producer_label || item.author || '')
                   const isCheckRow = section === 'checks'
+                  const isFactRow = section === 'facts'
                   const checkDisp = isCheckRow ? humanizeCheckDisplay(item, t) : null
-                  const headTitle = isCheckRow ? checkDisp.title : cleanUiText(item.title || item.key || item.name || '')
+                  const factKV = isFactRow ? unwrapFactKV(item) : null
+                  const headTitle = isCheckRow
+                    ? checkDisp.title
+                    : isFactRow
+                      ? factKV.key
+                      : cleanUiText(item.title || item.key || item.name || '')
                   const rawVal = isCheckRow
                     ? checkDisp.detail
-                    : item.summary ??
-                      item.statement ??
-                      (item.value !== undefined && item.value !== null
-                        ? typeof item.value === 'object'
-                          ? JSON.stringify(item.value)
-                          : String(item.value)
-                        : null) ??
-                      item.body ??
-                      item.cmd ??
-                      ''
+                    : isFactRow
+                      ? factKV.value
+                      : item.summary ??
+                        item.statement ??
+                        (item.value !== undefined && item.value !== null
+                          ? typeof item.value === 'object'
+                            ? JSON.stringify(item.value)
+                            : String(item.value)
+                          : null) ??
+                        item.body ??
+                        item.cmd ??
+                        ''
                   const detailTxt = cleanUiText(rawVal)
                   const showTitle = Boolean(headTitle && headTitle !== detailTxt)
                   const body = detailTxt || (showTitle ? '' : headTitle)
+                  const rowKey = String(item.seq || item.id || headTitle || idx)
+                  const isLongVal = Boolean(body && body.length > 180)
+                  const isExpandedVal = Boolean(expandedRows[rowKey])
                   const stLower = String(item.status || item.state || '').toLowerCase()
                   const isVerified = Boolean(item.verified || stLower === 'verified' || stLower === 'passed' || stLower === 'converged')
                   const isFailed = !isVerified && (stLower === 'failed' || stLower === 'error')
@@ -13260,8 +13360,33 @@ const BlackboardPanel = memo(function BlackboardPanel({
                                     'who'
                                   )
                                 : null,
-                              showTitle ? jsx('strong', { className: cn('hsw-bb-title', isCheckRow && 'hsw-mono'), children: headTitle }, 'ttl') : null,
-                              body ? jsx('span', { className: 'hsw-bb-text', children: body }, 'txt') : null
+                              showTitle
+                                ? isFactRow
+                                  ? jsx('code', { className: 'hsw-bb-key', children: jsx('bdi', { dir: 'ltr', children: headTitle }) }, 'ttl')
+                                  : jsx('strong', { className: cn('hsw-bb-title', isCheckRow && 'hsw-mono'), children: headTitle }, 'ttl')
+                                : null,
+                              body
+                                ? jsx(
+                                    'span',
+                                    {
+                                      className: cn(isFactRow ? 'hsw-bb-val' : 'hsw-bb-text', isLongVal && !isExpandedVal && 'is-clamped'),
+                                      children: body
+                                    },
+                                    'txt'
+                                  )
+                                : null,
+                              isLongVal
+                                ? jsx(
+                                    'button',
+                                    {
+                                      type: 'button',
+                                      className: 'hsw-bb-more-btn',
+                                      onClick: () => setExpandedRows(prev => ({ ...prev, [rowKey]: !isExpandedVal })),
+                                      children: isExpandedVal ? t('blackboard.showLess') : t('blackboard.showMore')
+                                    },
+                                    'more'
+                                  )
+                                : null
                             ]
                           },
                           'top'
@@ -13603,9 +13728,145 @@ const FirstClassWorkstreamsPanel = memo(function FirstClassWorkstreamsPanel({
     ]
   })
 })
-return { WorkstreamDetail, wsChipTone, WorkstreamCard, TeamCard, isWatchdogEscalation, isNoteFileEntry, normalizeFilesData, normalizeBlackboardData, exportSwarmBundle, BlackboardPanel, FirstClassWorkstreamsPanel }
+
+const ShippedSummaryCard = memo(function ShippedSummaryCard({
+  t,
+  ctx = null,
+  viewer = '',
+  scopeId = '',
+  data,
+  onOpenFiles = null
+}) {
+  const [copied, setCopied] = useState(false)
+  const files = useMemo(() => normalizeFilesData(data), [data])
+  const closed = Boolean(data && data.status && data.status.closed)
+  const cancelled = isSwarmCancelled(data)
+  if (!closed || cancelled) return null
+  const capsule =
+    (data && data.proof_capsule && typeof data.proof_capsule === 'object' ? data.proof_capsule : null) ||
+    (data && data.completion_receipt && typeof data.completion_receipt === 'object' ? data.completion_receipt : null) ||
+    (data && data.overview && data.overview.completion_receipt && typeof data.overview.completion_receipt === 'object'
+      ? data.overview.completion_receipt
+      : null) ||
+    (data && data.overview && data.overview.shipped && typeof data.overview.shipped === 'object'
+      ? data.overview.shipped
+      : null) ||
+    {}
+  const summary = cleanUiText(
+    capsule.summary || (data && data.status && data.status.summary) || (data && data.overview && data.overview.summary) || ''
+  )
+  const verified = Boolean(capsule.verified ?? (data && data.status && data.status.verified))
+  const runCmd = String(capsule.run_cmd || (capsule.launch && capsule.launch.cmd) || '').trim()
+  const budget =
+    (data &&
+      ((data.active_scope && data.active_scope.budget_summary) ||
+        (data.status && data.status.budget_summary) ||
+        data.budget_summary)) ||
+    {}
+  const usage = budget && budget.usage && typeof budget.usage === 'object' ? budget.usage : {}
+  const teleTotals = (data && data.telemetry && data.telemetry.totals) || {}
+  const teleSum = (data && data.telemetry_summary) || {}
+  const totalTok =
+    Number(
+      teleTotals.proc ??
+        capsule.total_tokens ??
+        usage.tokens ??
+        usage.spent_tokens ??
+        (typeof budget.usage === 'number' ? budget.usage : null) ??
+        teleSum.total_tokens ??
+        teleSum.tokens ??
+        0
+    ) || 0
+  const proofThumbs = files.proofGallery.filter(isRasterImageAttachment).slice(0, 6)
+  const delivCount = Number(capsule.deliverables_count ?? files.deliverables.length) || 0
+  const proofCount = Number(capsule.proof_count ?? files.proofGallery.length) || 0
+
+  if (!summary && !runCmd && !delivCount && !proofCount && !verified) return null
+
+  const handleCopy = () => {
+    if (!runCmd) return
+    try {
+      if (typeof SdkNs !== 'undefined' && SdkNs && typeof SdkNs.writeClipboardText === 'function') {
+        Promise.resolve(SdkNs.writeClipboardText(runCmd)).catch(() => {})
+      } else if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        navigator.clipboard.writeText(runCmd).catch(() => {})
+      }
+      setCopied(true)
+      setTimeout(() => setCopied(false), 1500)
+    } catch {
+      /* clipboard unavailable */
+    }
+  }
+
+  return jsxs('section', {
+    className: cn('hsw-shipped-card', verified && 'is-verified'),
+    'data-hsw-shipped': '1',
+    'data-hsw-verified': verified ? '1' : '0',
+    'aria-label': t('overview.shippedTitle'),
+    children: [
+      jsxs('div', {
+        className: 'hsw-shipped-head',
+        children: [
+          jsx('span', { className: 'hsw-shipped-title', children: `${verified ? '✓' : '■'} ${t('overview.shippedTitle')}` }, 'ttl'),
+          verified
+            ? jsx('span', { className: 'hsw-chip hsw-pill-ok', children: t('overview.shippedVerified') }, 'ver')
+            : null,
+          jsxs('div', {
+            className: 'hsw-shipped-meta hsw-mono',
+            children: [
+              delivCount > 0 ? jsx('span', { children: t('overview.shippedDeliverables', delivCount) }, 'dc') : null,
+              proofCount > 0 ? jsx('span', { children: t('overview.shippedProofs', proofCount) }, 'pc') : null,
+              totalTok > 0 ? jsx('span', { children: t('overview.shippedCost', num(totalTok)) }, 'tok') : null
+            ]
+          }, 'meta')
+        ]
+      }, 'hd'),
+      summary ? jsx('div', { className: 'hsw-shipped-summary', children: summary }, 'sum') : null,
+      proofThumbs.length > 0
+        ? jsx('div', {
+            className: 'hsw-shipped-proofs',
+            children: proofThumbs.map((img, idx) =>
+              jsx(AttachmentThumb, { t, ctx, viewer, scopeId: img.scope_id || (scopeId === 'all' ? '' : scopeId || ''), att: img }, `sp-${img.sha256 || img.id || idx}`)
+            )
+          }, 'proofs')
+        : null,
+      runCmd
+        ? jsxs('div', {
+            className: 'hsw-shipped-run',
+            children: [
+              jsx('span', { className: 'hsw-section-label-inline', children: t('overview.shippedHowToRun') }, 'lbl'),
+              jsxs('div', {
+                className: 'hsw-shipped-cmd hsw-mono',
+                children: [
+                  jsx('code', { children: jsx('bdi', { dir: 'ltr', children: runCmd }) }, 'c'),
+                  jsx('button', {
+                    type: 'button',
+                    className: 'hsw-shipped-copy',
+                    onClick: handleCopy,
+                    children: copied ? t('overview.shippedCopied') : t('overview.shippedCopyCmd')
+                  }, 'cp')
+                ]
+              }, 'row')
+            ]
+          }, 'run')
+        : null,
+      typeof onOpenFiles === 'function' && (delivCount > 0 || proofCount > 0)
+        ? jsx('div', {
+            className: 'hsw-shipped-foot',
+            children: jsx('button', {
+              type: 'button',
+              className: 'hsw-link',
+              onClick: onOpenFiles,
+              children: t('overview.shippedOpenFiles')
+            }, 'open')
+          }, 'ft')
+        : null
+    ]
+  })
+})
+return { WorkstreamDetail, wsChipTone, WorkstreamCard, TeamCard, isWatchdogEscalation, isCheckFileEntry, isNoteFileEntry, normalizeFilesData, normalizeBlackboardData, exportSwarmBundle, BlackboardPanel, FirstClassWorkstreamsPanel, ShippedSummaryCard }
 })()
-const { WorkstreamDetail, wsChipTone, WorkstreamCard, TeamCard, isWatchdogEscalation, isNoteFileEntry, normalizeFilesData, normalizeBlackboardData, exportSwarmBundle, BlackboardPanel, FirstClassWorkstreamsPanel } = __HSW_MODULE_14
+const { WorkstreamDetail, wsChipTone, WorkstreamCard, TeamCard, isWatchdogEscalation, isCheckFileEntry, isNoteFileEntry, normalizeFilesData, normalizeBlackboardData, exportSwarmBundle, BlackboardPanel, FirstClassWorkstreamsPanel, ShippedSummaryCard } = __HSW_MODULE_14
 
 // ── module 07c-overview-panels.js ──────────────────────────────────────────────────────
 const __HSW_MODULE_15 = (() => {
@@ -14351,13 +14612,32 @@ const Overview = memo(function Overview({
   }, [telemetry])
 
   const teamPreview = useMemo(() => {
-    if (Array.isArray(overview.team_preview) && overview.team_preview.length) return overview.team_preview
-    const members = data.members || []
-    if (!members.length) return []
-    const preferred = members.filter(m =>
-      ['coordinator', 'lead', 'primary', 'architect'].includes(normalizeAvatarRole(m.avatar_role, m.role_profile, m.name))
-    )
-    return (preferred.length ? preferred : members).slice(0, 3)
+    const previewList = Array.isArray(overview.team_preview) ? overview.team_preview : []
+    const fullMembers = Array.isArray(data.members) ? data.members : []
+    if (!previewList.length) return fullMembers
+    if (!fullMembers.length) return previewList
+    // Preserve backend priority order from team_preview, enrich with full member fields,
+    // and append any remaining members from data.members so zero workers are silently dropped (EL-07).
+    const fullByKey = new Map()
+    for (const m of fullMembers) {
+      const k = String((m && (m.session || m.name)) || '')
+      if (k) fullByKey.set(k, m)
+    }
+    const seen = new Set()
+    const merged = []
+    for (const p of previewList) {
+      const k = String((p && (p.session || p.name)) || '')
+      if (k) seen.add(k)
+      const base = k ? fullByKey.get(k) : null
+      merged.push(base ? { ...base, ...p } : p)
+    }
+    for (const m of fullMembers) {
+      const k = String((m && (m.session || m.name)) || '')
+      if (k && seen.has(k)) continue
+      if (k) seen.add(k)
+      merged.push(m)
+    }
+    return merged
   }, [overview.team_preview, data.members])
 
   const { uiPrefs } = useContext(PaneContext)
@@ -14573,6 +14853,9 @@ const Overview = memo(function Overview({
     className: 'hsw-rows hsw-overview',
     children: [
       jsx(PausedScopeCard, { t, ctx, viewer, scopeId, data, onMutate }, 'paused-scope'),
+      isClosed && !scopeCancelled && typeof ShippedSummaryCard === 'function'
+        ? jsx(ShippedSummaryCard, { t, ctx, viewer, scopeId, data, onOpenFiles }, 'shipped-summary')
+        : null,
       (() => {
         const bs =
           (data.active_scope && data.active_scope.budget_summary && typeof data.active_scope.budget_summary === 'object' && data.active_scope.budget_summary) ||
@@ -20660,7 +20943,7 @@ function LaneDetail({
   const taskHistory = Array.isArray(member.task_history) ? member.task_history : []
   const tasksTotal = Number(member.tasks_total ?? taskHistory.length) || 0
   const tasksDone = Number(member.tasks_done ?? taskHistory.filter(x => x.status === 'done').length) || 0
-  const laneCalls = Number(tel.tool_calls || tel.calls) || 0
+  const laneCalls = tel.tool_calls !== undefined && tel.tool_calls !== null ? Number(tel.tool_calls) || 0 : Number(tel.calls) || 0
   const memberBadges =
     typeof filterEarnedBadges === 'function'
       ? filterEarnedBadges(rawBadges, {
@@ -21666,12 +21949,14 @@ const MemberMatrixCell = memo(function MemberMatrixCell({ t, m, tel, active, onS
   const stateTone = isCancelled ? 'cancelled' : toneOf(m)
   const avatarRole = normalizeAvatarRole(m.avatar_role, m.role_profile || m.kind, name)
   const mTel = tel || m.telemetry || {}
-  const callsCount = Number(mTel.tool_calls || mTel.calls) || 0
+  const callsCount = mTel.tool_calls !== undefined && mTel.tool_calls !== null ? Number(mTel.tool_calls) || 0 : Number(mTel.calls) || 0
+  const apiCallsCount = Number(mTel.calls ?? mTel.api_calls) || 0
   const tokCount = Number(mTel.tokens || mTel.proc) || 0
   const statusTxt = isCancelled ? t('state.cancelled') : stateWord(t, m)
   const tipParts = [`@${name}`, m.role_profile || avatarRole, statusTxt]
   if (actInfo.activityDetail) tipParts.push(actInfo.activityDetail)
   if (callsCount > 0) tipParts.push(t('panel.callsCompact', num(callsCount)))
+  if (apiCallsCount > 0 && apiCallsCount !== callsCount) tipParts.push(`${num(apiCallsCount)} API`)
   if (tokCount > 0) tipParts.push(t('panel.tokensCompact', num(tokCount)))
 
   return jsxs('div', {
@@ -21791,7 +22076,7 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, comp
   const tasksTotal = Number(m.tasks_total) || 0
   const tasksDone = Number(m.tasks_done) || 0
   const mTel = tel || m.telemetry || {}
-  const callsCount = Number(mTel.tool_calls || mTel.calls) || 0
+  const callsCount = mTel.tool_calls !== undefined && mTel.tool_calls !== null ? Number(mTel.tool_calls) || 0 : Number(mTel.calls) || 0
   const tokCount = Number(mTel.tokens || mTel.proc) || 0
   const unreadCnt = Number(m.unread) || 0
   const waitClean = cleanHandle(m.waiting_on_label)
@@ -23363,7 +23648,7 @@ const GraphHoverInspector = memo(function GraphHoverInspector({ node, liveMeta, 
   const parked = dotKind === 'parked'
   const liveAct = working && liveMeta && liveMeta.live_activity && liveMeta.live_activity.label ? liveMeta.live_activity : null
   const tel = (liveMeta && liveMeta.telemetry) || {}
-  const tools = Number(tel.tool_calls || tel.calls) || 0
+  const tools = tel.tool_calls !== undefined && tel.tool_calls !== null ? Number(tel.tool_calls) || 0 : Number(tel.calls) || 0
   const statusTxt = node.waiting_on
     ? t('overview.waitingOn', cleanHandle(node.waiting_on))
     : stateWord(t, { state: node.replayState, display_state: node.replayState })
@@ -23544,9 +23829,20 @@ const HiveCanvas = memo(function HiveCanvas({
 
   const activeEvent = replay.activeEvent
   const activeTargets = useMemo(() => new Set(eventTargets(activeEvent)), [activeEvent])
-  const pulseCenter =
-    activeEvent && (activeEvent.from_id === graph.center.id || activeTargets.has(graph.center.id))
   const centerTone = clusterTone(replay.centerState)
+  const rawCenterSt = String(replay.centerState || (graph.center && graph.center.state) || '').toLowerCase()
+  const scopeClosed =
+    centerTone === 'done' ||
+    centerTone === 'cancelled' ||
+    rawCenterSt === 'closed' ||
+    rawCenterSt === 'retired' ||
+    rawCenterSt === 'done' ||
+    rawCenterSt === 'cancelled' ||
+    rawCenterSt === 'canceled' ||
+    Boolean(graph.status && graph.status.closed)
+  const allowActivePost = Boolean(activeEvent) && (!isLive || !scopeClosed)
+  const pulseCenter =
+    allowActivePost && (activeEvent.from_id === graph.center.id || activeTargets.has(graph.center.id))
 
   const focusGeo = useMemo(() => {
     if (!selectedClusterId) return null
@@ -23631,7 +23927,7 @@ const HiveCanvas = memo(function HiveCanvas({
               const tone = rawTone === 'done' ? 'done' : rawTone === 'cancelled' ? 'cancelled' : hasEsc ? 'wait' : hasWorking ? 'active' : rawTone
               const cNodeIds = new Set(c.member_ids || [])
               const isSentPulse =
-                activeEvent &&
+                allowActivePost &&
                 (cNodeIds.has(activeEvent.from_id) || [...activeTargets].some(tid => cNodeIds.has(tid)))
               const isSelected = selectedClusterId === c.id
               const isDimmed = Boolean(selectedClusterId && !isSelected)
@@ -23677,7 +23973,7 @@ const HiveCanvas = memo(function HiveCanvas({
                         className: 'hsw-hive-cell-members',
                         children: [
                           ...visibleNodes.map(n => {
-                            const isHot = activeEvent && (activeEvent.from_id === n.id || activeTargets.has(n.id))
+                            const isHot = allowActivePost && (activeEvent.from_id === n.id || activeTargets.has(n.id))
                             const dotKind = nodeDotKind(n.replayState, n.replayRetired, n.waiting_on)
                             const wakeCount = Number(n.wake_count) || 0
                             const clickable = Boolean(n.session)
@@ -23800,7 +24096,7 @@ const HiveCanvas = memo(function HiveCanvas({
               if (!geo) return null
               const cNodeIds = new Set(c.member_ids || [])
               const isSentPulse =
-                activeEvent &&
+                allowActivePost &&
                 (cNodeIds.has(activeEvent.from_id) || [...activeTargets].some(tid => cNodeIds.has(tid)))
               const cNodes = (c.member_ids || []).map(id => nodeById.get(id)).filter(Boolean)
               const cState = replay.clusterMap.get(c.id)?.state
@@ -23837,7 +24133,7 @@ const HiveCanvas = memo(function HiveCanvas({
               const tone = rawTone === 'done' ? 'done' : rawTone === 'cancelled' ? 'cancelled' : hasEsc ? 'wait' : hasWorking ? 'active' : rawTone
               const cNodeIds = new Set(c.member_ids || [])
               const isSentPulse =
-                activeEvent &&
+                allowActivePost &&
                 (cNodeIds.has(activeEvent.from_id) || [...activeTargets].some(tid => cNodeIds.has(tid)))
               const isSelected = selectedClusterId === c.id
               const isDimmed = Boolean(selectedClusterId && !isSelected)
@@ -23914,7 +24210,7 @@ const HiveCanvas = memo(function HiveCanvas({
                                 children: [
                                   ...visibleNodes.map(n => {
                                     const isHot =
-                                      activeEvent && (activeEvent.from_id === n.id || activeTargets.has(n.id))
+                                      allowActivePost && (activeEvent.from_id === n.id || activeTargets.has(n.id))
                                     const dotKind = nodeDotKind(n.replayState, n.replayRetired, n.waiting_on)
                                     const wakeCount = Number(n.wake_count) || 0
                                     const clickable = Boolean(n.session)
@@ -27012,6 +27308,7 @@ const FILES_IMAGES_PAGE = 8
 const FILES_LIST_PAGE = 15
 
 const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, onSelectMember, onOpenBoardSeq, onSelectScope }) {
+  const [viewTier, setViewTier] = useState('deliverables')
   const [filter, setFilter] = useState('all')
   const [query, setQuery] = useState('')
   const [openKey, setOpenKey] = useState('')
@@ -27022,23 +27319,34 @@ const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, on
   useEffect(() => {
     setImagesCap(FILES_IMAGES_PAGE)
     setListCap(FILES_LIST_PAGE)
-  }, [scopeId, filter, query])
+  }, [scopeId, viewTier, filter, query])
 
   const files = useMemo(() => normalizeFilesData(data), [data])
   const members = data.members || []
   const isAllView = (data.scopes_tree || []).length > 1
   const q = query.trim().toLowerCase()
 
+  const tierPool = useMemo(
+    () => (viewTier === 'internal' ? files.internalLogs : [...files.proofGallery, ...files.deliverables]),
+    [viewTier, files.internalLogs, files.proofGallery, files.deliverables]
+  )
+  const tierImages = useMemo(() => tierPool.filter(isRasterImageAttachment), [tierPool])
+  const tierNonImg = useMemo(() => tierPool.filter(it => !isRasterImageAttachment(it)), [tierPool])
+  const tierChecks = useMemo(() => tierNonImg.filter(isCheckFileEntry), [tierNonImg])
+  const tierNotes = useMemo(() => tierNonImg.filter(it => !isCheckFileEntry(it) && isNoteFileEntry(it)), [tierNonImg])
+  const tierDiffs = useMemo(() => tierNonImg.filter(it => !isCheckFileEntry(it) && !isNoteFileEntry(it)), [tierNonImg])
+  const delivTotal = files.proofGallery.length + files.deliverables.length
+
   useEffect(() => {
     const counts = {
-      all: files.all.length + files.locks.length,
-      images: files.images.length,
-      diffs: files.diffs.length,
-      notes: files.notes.length,
-      checks: files.checks.length
+      all: tierPool.length + (viewTier === 'deliverables' ? files.locks.length : 0),
+      images: tierImages.length,
+      diffs: tierDiffs.length,
+      notes: tierNotes.length,
+      checks: tierChecks.length
     }
     if (filter !== 'all' && (counts[filter] || 0) === 0) setFilter('all')
-  }, [filter, files.all.length, files.locks.length, files.images.length, files.diffs.length, files.notes.length, files.checks.length])
+  }, [viewTier, filter, tierPool.length, files.locks.length, tierImages.length, tierDiffs.length, tierNotes.length, tierChecks.length])
 
   const resolveProducerSession = item => {
     if (!item) return ''
@@ -27057,22 +27365,22 @@ const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, on
 
   const filteredImages = useMemo(() => {
     if (filter !== 'all' && filter !== 'images') return []
-    return files.images.filter(matchesQuery)
-  }, [files.images, filter, q])
+    return tierImages.filter(matchesQuery)
+  }, [tierImages, filter, q])
 
   const filteredList = useMemo(() => {
     const src =
       filter === 'images'
         ? []
         : filter === 'diffs'
-          ? files.diffs
+          ? tierDiffs
           : filter === 'notes'
-            ? files.notes
+            ? tierNotes
             : filter === 'checks'
-              ? files.checks
-              : [...files.diffs, ...files.notes, ...files.checks]
+              ? tierChecks
+              : [...tierDiffs, ...tierNotes, ...tierChecks]
     return src.filter(matchesQuery)
-  }, [files.diffs, files.notes, files.checks, filter, q])
+  }, [tierDiffs, tierNotes, tierChecks, filter, q])
 
   if (!files.all.length && !files.locks.length) {
     return jsx(PanelEmpty, {
@@ -27083,14 +27391,17 @@ const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, on
   }
 
   const filterOptions = [
-    { id: 'all', label: t('files.filterAll'), count: files.all.length },
-    { id: 'images', label: t('files.filterImages'), count: files.images.length },
-    { id: 'diffs', label: t('files.filterDiffs'), count: files.diffs.length },
-    { id: 'notes', label: t('files.filterNotes'), count: files.notes.length },
-    { id: 'checks', label: t('files.filterChecks'), count: files.checks.length }
+    { id: 'all', label: t('files.filterAll'), count: tierPool.length },
+    { id: 'images', label: t('files.filterImages'), count: tierImages.length },
+    { id: 'diffs', label: t('files.filterDiffs'), count: tierDiffs.length },
+    { id: 'notes', label: t('files.filterNotes'), count: tierNotes.length },
+    { id: 'checks', label: t('files.filterChecks'), count: tierChecks.length }
   ]
 
-  const shownAny = filteredImages.length > 0 || filteredList.length > 0 || (filter === 'all' && files.locks.length > 0 && !q)
+  const shownAny =
+    filteredImages.length > 0 ||
+    filteredList.length > 0 ||
+    (viewTier === 'deliverables' && filter === 'all' && ((files.locks.length > 0 && !q) || (files.verdicts.length > 0 && !q)))
   const visibleLocks = locksExpanded || files.locks.length <= FILES_LOCKS_CAP ? files.locks : files.locks.slice(0, FILES_LOCKS_CAP)
   const hiddenLocks = files.locks.length - visibleLocks.length
   const visibleImages = filteredImages.length > imagesCap ? filteredImages.slice(0, imagesCap) : filteredImages
@@ -27101,6 +27412,57 @@ const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, on
   return jsxs('div', {
     className: 'hsw-files',
     children: [
+      jsxs(
+        'div',
+        {
+          className: 'hsw-files-tier-bar',
+          role: 'tablist',
+          'aria-label': t('files.title'),
+          children: [
+            jsxs(
+              'button',
+              {
+                type: 'button',
+                role: 'tab',
+                'data-files-tier': 'deliverables',
+                'aria-selected': viewTier === 'deliverables',
+                className: cn('hsw-files-tier-btn', viewTier === 'deliverables' && 'is-on'),
+                onClick: () => {
+                  setViewTier('deliverables')
+                  setFilter('all')
+                },
+                children: [
+                  jsx('span', { children: t('files.viewDeliverables') }, 'l'),
+                  jsx('span', { className: 'hsw-mono hsw-dim', children: String(delivTotal) }, 'c')
+                ]
+              },
+              'tier-deliv'
+            ),
+            files.internalLogs.length > 0
+              ? jsxs(
+                  'button',
+                  {
+                    type: 'button',
+                    role: 'tab',
+                    'data-files-tier': 'internal',
+                    'aria-selected': viewTier === 'internal',
+                    className: cn('hsw-files-tier-btn', viewTier === 'internal' && 'is-on'),
+                    onClick: () => {
+                      setViewTier('internal')
+                      setFilter('all')
+                    },
+                    children: [
+                      jsx('span', { children: t('files.viewInternal') }, 'l'),
+                      jsx('span', { className: 'hsw-mono hsw-dim', children: String(files.internalLogs.length) }, 'c')
+                    ]
+                  },
+                  'tier-int'
+                )
+              : null
+          ]
+        },
+        'tier-bar'
+      ),
       jsxs(
         'div',
         {
@@ -27159,7 +27521,10 @@ const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, on
         {
           className: 'hsw-files-scroll',
           children: [
-            files.locks.length > 0 && filter === 'all' && !q
+            viewTier === 'internal'
+              ? jsx('div', { className: 'hsw-files-internal-hint', children: t('files.internalLogsHint') }, 'int-hint')
+              : null,
+            viewTier === 'deliverables' && files.locks.length > 0 && filter === 'all' && !q
               ? jsxs(
                   'div',
                   {
@@ -27226,13 +27591,48 @@ const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, on
                   'locks'
                 )
               : null,
+            viewTier === 'deliverables' && files.verdicts.length > 0 && filter === 'all' && !q
+              ? jsxs(
+                  'section',
+                  {
+                    className: 'hsw-section hsw-files-verdicts',
+                    children: [
+                      jsx('div', { className: 'hsw-section-label', children: t('files.verdictsTitle') }, 'vlbl'),
+                      ...files.verdicts.slice(0, 8).map((vd, idx) => {
+                        const isSelf = Boolean((vd.meta && vd.meta.self_verdict) || vd.self_verdict)
+                        const exactV = String((vd.meta && vd.meta.verdict) || vd.verdict || vd.outcome || '').trim().toUpperCase()
+                        const isPass = !isSelf && exactV === 'PASS'
+                        const isFail = exactV === 'FAIL'
+                        const vProd = cleanHandle(vd.producer_label || '')
+                        return jsxs(
+                          'div',
+                          {
+                            className: 'hsw-files-verdict-row',
+                            children: [
+                              jsx('span', { className: cn('hsw-chip hsw-mono', isPass && 'hsw-pill-ok', isFail && 'is-kind-fail'), children: isPass ? 'PASS' : isFail ? 'FAIL' : vd.friendly_kind || t('files.typeCheck') }, 'st'),
+                              vProd ? jsx('span', { className: 'hsw-mono hsw-muted', children: jsx('bdi', { dir: 'ltr', children: `@${vProd}` }) }, 'pr') : null,
+                              vd.step_id ? jsx('span', { className: 'hsw-mono hsw-dim', children: jsx('bdi', { dir: 'ltr', children: `#${vd.step_id}` }) }, 'sid') : null,
+                              vd.body ? jsx('span', { className: 'hsw-dim hsw-ellipsis', children: cleanUiText(String(vd.body)).slice(0, 140) }, 'bd') : null
+                            ]
+                          },
+                          `vd-${vd.id || idx}`
+                        )
+                      }),
+                      files.verdicts.length > 8
+                        ? jsx('div', { className: 'hsw-dim hsw-mono', children: `+${files.verdicts.length - 8}` }, 'v-more')
+                        : null
+                    ]
+                  },
+                  'verdicts-sec'
+                )
+              : null,
             filteredImages.length > 0
               ? jsxs(
                   'section',
                   {
                     className: 'hsw-section',
                     children: [
-                      jsx('div', { className: 'hsw-section-label', children: t('files.filterImages') }, 'lbl'),
+                      jsx('div', { className: 'hsw-section-label', children: viewTier === 'deliverables' ? t('files.proofGallery') : t('files.filterImages') }, 'lbl'),
                       jsx(
                         'div',
                         {
@@ -27311,6 +27711,9 @@ const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, on
                     className: 'hsw-files-list',
                     'data-files-list-window': String(visibleList.length),
                     children: [
+                      viewTier === 'deliverables' && filter === 'all'
+                        ? jsx('div', { className: 'hsw-section-label', children: t('files.deliverablesTitle') }, 'dlbl')
+                        : null,
                       ...visibleList.map((item, idx) => {
                       const key = String(item.sha256 || item.artifact_id || item.id || `${item.name || 'f'}-${idx}`)
                       const artScope = item.scope_id || (scopeId === 'all' ? '' : scopeId || '')
@@ -27522,8 +27925,8 @@ const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, on
             !shownAny
               ? jsx(PanelEmpty, {
                   icon: 'search',
-                  title: t('files.noMatch'),
-                  description: t('files.emptyHint')
+                  title: q || filter !== 'all' ? t('files.noMatch') : t('files.emptyDeliverables'),
+                  description: q || filter !== 'all' ? t('files.emptyHint') : t('files.emptyDeliverablesHint')
                 }, 'nomatch')
               : null
           ]
@@ -30670,6 +31073,30 @@ const CSS = `
 .hsw-companion-cta:hover{background:color-mix(in srgb,var(--ui-accent) 28%,transparent)}
 .hsw-tab-lead-icon{display:inline-flex;align-items:center;justify-content:center;flex:none}
 .hsw-approval-detail,.hsw-band-dot,.hsw-band-m-tok,.hsw-brain-row,.hsw-chat-overlay-anchor,.hsw-copy-btn,.hsw-details-title,.hsw-diag-wrap,.hsw-explorer,.hsw-foot-cache,.hsw-room-composer-row,.hsw-room-input,.hsw-root--standby,.hsw-sidecar-root,.hsw-spark-svg,.hsw-studio-head,.hsw-thinking-caret,.hsw-thinking-text,.hsw-thinking-time{min-width:0}
+.hsw-files-tier-bar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:6px 10px 0;min-width:0}
+.hsw-files-tier-btn{appearance:none;display:inline-flex;align-items:center;gap:5px;min-height:26px;padding:0 10px;border:1px solid var(--ui-stroke-tertiary);border-radius:999px;background:color-mix(in srgb,var(--ui-bg-tertiary) 86%,var(--hsw-chip-bg-mix));color:var(--ui-text-secondary);font:inherit;font-size:.69rem;font-weight:600;cursor:pointer;white-space:nowrap}
+.hsw-files-tier-btn:hover{background:var(--ui-row-hover-background);color:var(--ui-text-primary);border-color:var(--ui-stroke-secondary)}
+.hsw-files-tier-btn.is-on{background:color-mix(in srgb,var(--ui-accent) 18%,var(--hsw-chip-bg-mix));color:var(--ui-text-primary);border-color:color-mix(in srgb,var(--ui-accent) 52%,var(--ui-stroke-secondary))}
+.hsw-files-internal-hint{font-size:.68rem;color:var(--ui-text-tertiary);padding:4px 2px;overflow-wrap:anywhere}
+.hsw-files-verdicts{display:flex;flex-direction:column;gap:5px;min-width:0}
+.hsw-files-verdict-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:5px 8px;border:1px solid var(--ui-stroke-tertiary);border-radius:7px;background:var(--hsw-sink-1);font-size:.7rem;min-width:0}
+.hsw-shipped-card{display:flex;flex-direction:column;gap:8px;padding:10px 12px;border:1px solid var(--ui-stroke-secondary);border-radius:10px;background:var(--ui-bg-secondary);min-width:0}
+.hsw-shipped-card.is-verified{border-color:color-mix(in srgb,var(--hsw-good-fg) 36%,var(--ui-stroke-secondary));background:color-mix(in srgb,var(--hsw-good-fg) 7%,var(--ui-bg-secondary))}
+.hsw-shipped-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
+.hsw-shipped-title{font-size:.78rem;font-weight:700;color:var(--ui-text-primary)}
+.hsw-shipped-meta{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:.66rem;color:var(--ui-text-secondary);margin-inline-start:auto}
+.hsw-shipped-summary{font-size:.74rem;line-height:1.45;color:var(--ui-text-primary);overflow-wrap:anywhere}
+.hsw-shipped-proofs{display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:8px;min-width:0}
+.hsw-shipped-run{display:flex;flex-direction:column;gap:4px;padding:7px 9px;border:1px solid var(--ui-stroke-tertiary);border-radius:8px;background:var(--hsw-sink-1);min-width:0}
+.hsw-shipped-cmd{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0;font-size:.7rem;color:var(--ui-text-primary);overflow-wrap:anywhere}
+.hsw-shipped-copy{appearance:none;flex:none;min-height:24px;padding:0 8px;border:1px solid var(--ui-stroke-secondary);border-radius:6px;background:color-mix(in srgb,var(--ui-bg-tertiary) 92%,var(--hsw-chip-bg-mix));color:var(--ui-text-primary);font:inherit;font-size:.64rem;font-weight:600;cursor:pointer}
+.hsw-shipped-copy:hover{background:var(--ui-row-hover-background)}
+.hsw-shipped-foot{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap}
+.hsw-bb-key{display:inline-flex;align-items:center;max-width:100%;padding:1px 6px;border:1px solid var(--ui-stroke-tertiary);border-radius:5px;background:var(--hsw-sink-2);color:var(--ui-text-primary);font-family:var(--dt-font-mono,ui-monospace,SFMono-Regular,Menlo,monospace);font-size:.66rem;font-weight:600;overflow-wrap:anywhere}
+.hsw-bb-val{font-size:.72rem;line-height:1.4;color:var(--ui-text-secondary);min-width:0;overflow-wrap:anywhere;flex:1 1 160px}
+.hsw-bb-val.is-clamped{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.hsw-bb-more-btn{appearance:none;border:0;background:transparent;color:var(--ui-accent);font:inherit;font-size:.64rem;font-weight:600;padding:0 2px;cursor:pointer;flex:none}
+.hsw-bb-more-btn:hover{text-decoration:underline}
 
 `
 
@@ -30900,6 +31327,17 @@ const EN = {
     filterWorkstreamsLabel: 'Filter workstreams',
     showMorePlus: n => `Show more (+${n})`,
     showAllAgents: n => `Show all ${n} agents`,
+    teamShowAll: n => `Show all ${n}`,
+    teamShowLess: 'Show less',
+    shippedTitle: 'Shipped Summary',
+    shippedVerified: 'Verified',
+    shippedHowToRun: 'How to run',
+    shippedCopyCmd: 'Copy command',
+    shippedCopied: 'Copied',
+    shippedDeliverables: n => (n === 1 ? '1 file' : `${n} files`),
+    shippedProofs: n => (n === 1 ? '1 proof' : `${n} proofs`),
+    shippedOpenFiles: 'View all deliverables →',
+    shippedCost: tok => `${tok} tok`,
     viewAllMembers: n => `View all ${n} in Members →`,
     teamRunning: n => `${n} running`,
     teamQueued: n => `${n} queued`,
@@ -31232,7 +31670,16 @@ const EN = {
     commentAria: 'Review comment',
     addComment: 'Add comment',
     sendingChanges: 'Sending…',
-    retryRequestChanges: 'Retry Request Changes'
+    retryRequestChanges: 'Retry Request Changes',
+    viewDeliverables: 'Deliverables & Proof',
+    viewInternal: 'Internal Logs',
+    proofGallery: 'Proof & Media',
+    deliverablesTitle: 'Created & Changed Files',
+    internalLogsHint: 'Auto-captured submits, sweeps, raw evidence, and receipts.',
+    verdictsTitle: 'Verification Verdicts',
+    showInternal: n => (n === 1 ? 'Internal log (1)' : `Internal logs (${n})`),
+    emptyDeliverables: 'No final deliverables registered yet',
+    emptyDeliverablesHint: 'Real project files and proof artifacts appear here. Open Internal Logs for agent plumbing records.'
   },
   brain: {
     ariaLabel: 'Project brain and leases',
@@ -31391,7 +31838,9 @@ const EN = {
     checkFailed: 'Failed',
     empty: 'No items in this view yet.',
     viewAll: 'Open in Board →',
-    filterChip: 'Open decisions'
+    filterChip: 'Open decisions',
+    showMore: 'Show more',
+    showLess: 'Show less'
   },
   timeline: {
     criticalPath: 'Critical path',
@@ -31940,6 +32389,17 @@ const AR = {
     filterWorkstreamsLabel: 'تصفية مسارات العمل',
     showMorePlus: n => `عرض المزيد (+${n})`,
     showAllAgents: n => `عرض كل الوكلاء (${n})`,
+    teamShowAll: n => `عرض الكل (${n})`,
+    teamShowLess: 'عرض أقل',
+    shippedTitle: 'ملخص التسليم',
+    shippedVerified: 'موثّق',
+    shippedHowToRun: 'طريقة التشغيل',
+    shippedCopyCmd: 'نسخ الأمر',
+    shippedCopied: 'تم النسخ',
+    shippedDeliverables: n => (n === 1 ? 'ملف واحد' : `${n} ملفات`),
+    shippedProofs: n => (n === 1 ? 'دليل واحد' : `${n} أدلة`),
+    shippedOpenFiles: 'عرض كل المخرجات ←',
+    shippedCost: tok => `${tok} رمز`,
     viewAllMembers: n => `عرض الكل (${n}) في الأعضاء ←`,
     teamRunning: n => `${n} يعمل`,
     teamQueued: n => `${n} منتظر`,
@@ -32272,7 +32732,16 @@ const AR = {
     commentAria: 'تعليق مراجعة',
     addComment: 'إضافة تعليق',
     sendingChanges: 'جارٍ الإرسال…',
-    retryRequestChanges: 'إعادة طلب التعديلات'
+    retryRequestChanges: 'إعادة طلب التعديلات',
+    viewDeliverables: 'المخرجات والأدلة',
+    viewInternal: 'السجلات الداخلية',
+    proofGallery: 'الأدلة والوسائط',
+    deliverablesTitle: 'الملفات المنشأة والمعدّلة',
+    internalLogsHint: 'عمليات التسليم والكنس والأدلة الخام والإيصالات الداخلية.',
+    verdictsTitle: 'أحكام التحقق',
+    showInternal: n => (n === 1 ? 'سجل داخلي (1)' : `السجلات الداخلية (${n})`),
+    emptyDeliverables: 'لا توجد مخرجات نهائية مسجّلة بعد',
+    emptyDeliverablesHint: 'تظهر هنا الملفات الفعلية وأدلة التحقق. افتح السجلات الداخلية للسجلات التقنية.'
   },
   brain: {
     ariaLabel: 'ذاكرة المشروع والأقفال',
@@ -32431,7 +32900,9 @@ const AR = {
     checkFailed: 'فشل',
     empty: 'لا توجد عناصر في هذا العرض بعد.',
     viewAll: 'فتح في اللوحة ←',
-    filterChip: 'قرارات مفتوحة'
+    filterChip: 'قرارات مفتوحة',
+    showMore: 'عرض المزيد',
+    showLess: 'عرض أقل'
   },
   timeline: {
     criticalPath: 'المسار الحرج',
@@ -35224,5 +35695,5 @@ return { __HSW_DEFAULT_EXPORT__ }
 const { __HSW_DEFAULT_EXPORT__ } = __HSW_MODULE_33
 
 // ── exports ──────────────────────────────────────────────────────────────
-export { rootNotificationKey, deriveNotifySnapshot, deriveRootSwarmTransitions, observeRootSwarmState, flushRootSwarmNotifications, resetRootSwarmNotifications, isRtlLocale, resolveTextDir, compareStatePatchOrder, mergeStatePatch, mergeTranscriptData, PX_SIZE, MASCOT_VIEWBOX, MASCOT_STATES, IDLE_VARIANTS, CORE_INK, WORKSTATION_SURFACE, SKIN_TONES, FACE_STYLES, HAIR_RAMPS, CODER_PERSONAS, MASCOT_ROLES, normalizeAvatarRole, getMemberPersona, getPersonaMeta, getAvatarPalette, resolveIdleVariant, resolveAvatarAnimState, createPixelGrid, createPixelGrid64, setPx, fillRect, drawSprite, compileGridToPaths, buildCharacterLayers, buildWorkstationLayers, createReactPixelMascot, createReactMascotGlyph, attachPixelMascotWaapi, collectMascotWaapiAnims, attachMascotWaapi, getMascotMicroDataUri, RoleAvatar, splitUnifiedDiff, windowDiffHunks, resolveInteractionMode, LaneDetail, GraphTab, COCKPIT_SHORTCUT_KEYS, TAB_NUMBER_KEYS, LAZY_TAB_BOOT_BUDGET_BYTES, LAZY_TAB_KEYS, LAZY_TAB_HYDRATION, isEditableTarget, resolveCockpitShortcut, isImeComposing, trapDialogTabKey, cycleCockpitTab, resolveTablistNavigation, parentScopeOf, markTabHydrated, isTabHydrated, hydratedTabCount, hydratedTabKeys, subscribeTabHydration, resetTabHydration, isBinaryArtifact, artifactRenameInfo, SwarmSectionFallback, SwarmSectionBoundary, SwarmSection, lookupSwarmCopy, hasChatOverlayArea, resolveEffectivePlacement, SwarmCompanionPill, SwarmComposerSurface, SwarmSidecarSurface, SwarmChatOverlaySurface, SwarmStatusBarControl, createPlacementController, SWARM_QUICK_SETTING_KEYS, SWARM_QUICK_SETTING_FALLBACK, DELEGATION_CONFIG_COMMAND, normalizeDelegationRoutes, normalizeSwarmSettingField, resolveSwarmSettingsFields, coerceSwarmSettingValue, SWARM_CONTROL_LIMIT_FALLBACK, currentSwarmSettingsRevision, subscribeSwarmSettingsChanged, applySwarmSettingsChanged, SwarmSettingsPage }
+export { rootNotificationKey, deriveNotifySnapshot, deriveRootSwarmTransitions, observeRootSwarmState, flushRootSwarmNotifications, resetRootSwarmNotifications, isRtlLocale, resolveTextDir, compareStatePatchOrder, mergeStatePatch, mergeTranscriptData, PX_SIZE, MASCOT_VIEWBOX, MASCOT_STATES, IDLE_VARIANTS, CORE_INK, WORKSTATION_SURFACE, SKIN_TONES, FACE_STYLES, HAIR_RAMPS, CODER_PERSONAS, MASCOT_ROLES, normalizeAvatarRole, getMemberPersona, getPersonaMeta, getAvatarPalette, resolveIdleVariant, resolveAvatarAnimState, createPixelGrid, createPixelGrid64, setPx, fillRect, drawSprite, compileGridToPaths, buildCharacterLayers, buildWorkstationLayers, createReactPixelMascot, createReactMascotGlyph, attachPixelMascotWaapi, collectMascotWaapiAnims, attachMascotWaapi, getMascotMicroDataUri, RoleAvatar, splitUnifiedDiff, windowDiffHunks, ShippedSummaryCard, resolveInteractionMode, LaneDetail, GraphTab, COCKPIT_SHORTCUT_KEYS, TAB_NUMBER_KEYS, LAZY_TAB_BOOT_BUDGET_BYTES, LAZY_TAB_KEYS, LAZY_TAB_HYDRATION, isEditableTarget, resolveCockpitShortcut, isImeComposing, trapDialogTabKey, cycleCockpitTab, resolveTablistNavigation, parentScopeOf, markTabHydrated, isTabHydrated, hydratedTabCount, hydratedTabKeys, subscribeTabHydration, resetTabHydration, isBinaryArtifact, artifactRenameInfo, SwarmSectionFallback, SwarmSectionBoundary, SwarmSection, lookupSwarmCopy, hasChatOverlayArea, resolveEffectivePlacement, SwarmCompanionPill, SwarmComposerSurface, SwarmSidecarSurface, SwarmChatOverlaySurface, SwarmStatusBarControl, createPlacementController, SWARM_QUICK_SETTING_KEYS, SWARM_QUICK_SETTING_FALLBACK, DELEGATION_CONFIG_COMMAND, normalizeDelegationRoutes, normalizeSwarmSettingField, resolveSwarmSettingsFields, coerceSwarmSettingValue, SWARM_CONTROL_LIMIT_FALLBACK, currentSwarmSettingsRevision, subscribeSwarmSettingsChanged, applySwarmSettingsChanged, SwarmSettingsPage }
 export default __HSW_DEFAULT_EXPORT__

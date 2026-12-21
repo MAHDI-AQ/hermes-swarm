@@ -1011,10 +1011,11 @@ def _record_and_check_breaker(
             f"hive_scope(action='set_limits', scope_id='{scope_id}', max_wakes_per_member=0)",
         )
     owner = str(scope.get("owner_session") or "")
+    by_session = str(by_session or "").strip() or "system"
     # LOOP-02: Only explicit bypass_breaker=True erases prior pair bounces. Primary/owner/UI bypass
-    # the pair-bounce check directly, while empty/"coordinator"/"lead"/"system" remain guarded
+    # the pair-bounce check directly, while empty->"system"/"coordinator"/"lead" remain guarded
     # against wake replay storms.
-    if by_session and by_session in (owner, "primary", "owner", "ui"):
+    if by_session in (owner, "primary", "owner", "ui"):
         return True, ""
     pair_cap = _max_pair_bounces_cap(ctx)
     if pair_cap == 0:
@@ -1854,10 +1855,19 @@ def _submit_persistent_child_turn(
                     if rc is not None:
                         sc_row = _bus.scope_get(rc, scope_id) or {}
                         owner_sid = str(sc_row.get("owner_session") or "")
+                        seat_row_end = _bus.member_row(rc, scope_id, seat_session_for_resume) or {}
+                        seat_state_end = str(seat_row_end.get("state") or "").strip().lower()
+                        already_notified = False
+                        with contextlib.suppress(Exception):
+                            already_notified = bool(_ws.was_seat_stop_notified(scope_id, seat_session_for_resume))
+                        # v0.35 L2: skip redundant turn_end wakes on closed/closing scopes, retired/dormant
+                        # seats, or turns where the stop hook already sent seat_stop.
                         if (
                             str(sc_row.get("state") or "") == "open"
                             and not sc_row.get("closed_ts")
                             and seat_session_for_resume != owner_sid
+                            and seat_state_end not in ("retired", "dormant")
+                            and not already_notified
                         ):
                             _ws.resume_coordinator_after_seat(
                                 rc,

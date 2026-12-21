@@ -65,8 +65,19 @@ def hermes_home() -> Path:
     return Path.home() / ".hermes"
 
 
+def hermes_swarm_state_root(home: Path | None = None) -> Path:
+    """Canonical runtime state root: ``<hermes_home>/plugin-data/hermes-swarm/state`` (EL-13)."""
+    base = Path(home).expanduser() if home is not None else hermes_home()
+    return base / "plugin-data" / "hermes-swarm" / "state"
+
+
+def hermes_swarm_tmp_root(home: Path | None = None) -> Path:
+    """Canonical temp/scratch root under ``hermes_swarm_state_root()/tmp``."""
+    return hermes_swarm_state_root(home) / "tmp"
+
+
 def swarm_bus_root(home: Path | None = None) -> Path:
-    """Return ``<hermes_home>/plugin-data/swarm-bus``."""
+    """Return legacy bus root ``<hermes_home>/plugin-data/swarm-bus`` (read-fallback preserved)."""
     base = Path(home).expanduser() if home is not None else hermes_home()
     return base / "plugin-data" / "swarm-bus"
 
@@ -658,15 +669,15 @@ def safe_tempdir(prefix: str = "hermes-swarm-") -> Path:
         return False
 
     candidates: list[Path] = list(safe_temp_roots())
-    candidates.append(hermes_home() / "plugin-data" / "hermes-swarm" / "tmp")
+    candidates.append(hermes_swarm_tmp_root())
     for cand in candidates:
         try:
             if not _is_forbidden(cand) and cand.is_dir():
                 return cand
         except OSError:
             continue
-    # Last-resort: create a subdir under HERMES_HOME/plugin-data/hermes-swarm/tmp (or prefix fallback).
-    fallback = hermes_home() / "plugin-data" / "hermes-swarm" / "tmp"
+    # Last-resort: create a subdir under HERMES_HOME/plugin-data/hermes-swarm/state/tmp (or prefix fallback).
+    fallback = hermes_swarm_tmp_root()
     if not _is_forbidden(fallback):
         fallback.mkdir(parents=True, exist_ok=True)
         return fallback

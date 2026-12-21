@@ -43,6 +43,81 @@ _NON_EVIDENCE_SHELL_FALLBACK_VERBS = frozenset(
 
 
 _POST_TOOL_TLS = threading.local()
+_POST_TOOL_LIVE_LOCK = threading.Lock()
+_POST_TOOL_DELTA_LAST_MONO: dict[tuple[str, str, str], float] = {}
+_POST_TOOL_DELTA_MIN_INTERVAL_S = 1.5
+_POST_TOOL_DELTA_MAP_CAP = 1024
+
+
+def _record_live_tool_call_after_tool(
+    session_id: str,
+    coords: tuple[str, str] | None,
+    resolved_tool: str,
+    tcid: str,
+    *,
+    saw_pre_tool: bool,
+) -> None:
+    """Keep live ``tool_calls`` ticking and push throttled (~1.5s) ``telemetry.delta`` events.
+
+    Deduplicates against ``_hooks/pre_tool.py`` via ``_rs._mark_tool_call_counted`` so a call
+    that already traversed ``pre_tool`` is never double-counted, while post-only / wrapped /
+    unmarked calls still increment ``LIVE_TELEMETRY[...]["tool_calls"]`` immediately.
+    """
+    if not session_id or not coords or not resolved_tool:
+        return
+    root_id, scope_id = str(coords[0] or ""), str(coords[1] or "")
+    if not (root_id or scope_id):
+        return
+    canon_sid = _rs._tip_alias_get(session_id) or session_id
+    should_bump = False
+    if tcid:
+        mark_fn = getattr(_rs, "_mark_tool_call_counted", None)
+        if callable(mark_fn):
+            try:
+                should_bump = bool(mark_fn(session_id, tcid))
+            except Exception:
+                should_bump = not saw_pre_tool
+        else:
+            should_bump = not saw_pre_tool
+    elif not saw_pre_tool:
+        should_bump = True
+
+    if should_bump:
+        with _rs.LIVE_TELEMETRY_LOCK:
+            hit_entry = None
+            for (_, _, sid_k), ent in _rs.LIVE_TELEMETRY.items():
+                if sid_k in (session_id, canon_sid):
+                    hit_entry = ent
+                    break
+            if hit_entry is None:
+                entry_fn = getattr(_rs, "_telemetry_entry", None)
+                if callable(entry_fn):
+                    hit_entry = entry_fn(root_id, scope_id, 0, canon_sid)
+            if isinstance(hit_entry, dict):
+                hit_entry["tool_calls"] = int(hit_entry.get("tool_calls") or 0) + 1
+                hit_entry["last_updated_ts"] = time.time()
+
+    now_mono = time.monotonic()
+    tkey = (root_id, scope_id, canon_sid)
+    emit_delta = False
+    with _POST_TOOL_LIVE_LOCK:
+        prev_mono = _POST_TOOL_DELTA_LAST_MONO.get(tkey)
+        if prev_mono is None or (now_mono - prev_mono) >= _POST_TOOL_DELTA_MIN_INTERVAL_S:
+            _POST_TOOL_DELTA_LAST_MONO[tkey] = now_mono
+            emit_delta = True
+            if len(_POST_TOOL_DELTA_LAST_MONO) > _POST_TOOL_DELTA_MAP_CAP:
+                cutoff = now_mono - 300.0
+                for stale_k in [k for k, v in _POST_TOOL_DELTA_LAST_MONO.items() if v < cutoff]:
+                    _POST_TOOL_DELTA_LAST_MONO.pop(stale_k, None)
+                if len(_POST_TOOL_DELTA_LAST_MONO) > _POST_TOOL_DELTA_MAP_CAP:
+                    oldest_k = min(_POST_TOOL_DELTA_LAST_MONO.items(), key=lambda kv: kv[1])[0]
+                    _POST_TOOL_DELTA_LAST_MONO.pop(oldest_k, None)
+    if emit_delta:
+        bump_rev_fn = getattr(_rs, "_bump_live_rev", None)
+        pub_fn = getattr(_rs, "_publish_telemetry_delta", None)
+        rev = int(bump_rev_fn()) if callable(bump_rev_fn) else 0
+        if callable(pub_fn):
+            pub_fn(root_id, scope_id, 0, canon_sid, rev)
 
 
 @contextlib.contextmanager
@@ -1025,6 +1100,16 @@ def _on_post_tool_call_inner(
                 logger.debug("hermes-swarm focus observation skipped: %s", exc)
             with _rs._SPAN_TIMING_LOCK:
                 t0 = _rs._TOOL_START_TS.pop((session_id, tcid), None)
+            try:
+                _record_live_tool_call_after_tool(
+                    session_id,
+                    coords,
+                    resolved_tool,
+                    tcid,
+                    saw_pre_tool=(t0 is not None),
+                )
+            except Exception as exc:
+                logger.debug("hermes-swarm live tool_calls bump skipped: %s", exc)
             if t0 is not None or failed:
                 files_delta = 0
                 loc_delta = 0

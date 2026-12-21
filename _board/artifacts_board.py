@@ -16,16 +16,23 @@ from .room_auth import (
 from .labels import (
     _DELIVERABLE_ARTIFACT_TYPES,
     _HASH_SUFFIX_RE,
+    _PROOF_IMAGE_EXTS,
+    _PROOF_LOG_EXTS,
+    _PROOF_NAME_TOKEN_RE,
     _classify_artifact_presentation,
     _clean_artifact_name,
     _clean_claim_display_path,
     _clean_preview,
     _friendly_kind_label,
+    _guess_mime_type,
     _infer_attachment_kind,
     _is_internal_scratch_claim,
+    _is_sensitive_index_path,
     _normalized_artifact_stem,
     _slim_attachment_descriptor,
     _truncate_word_boundary,
+    classify_artifact_tier,
+    guess_mime_and_sha256,
 )
 from .steps_overview import (
     _SHELL_CD_PREFIX_RE,
@@ -57,6 +64,7 @@ def _build_overview_claims_summary(
                 "type": d.get("type") or "",
                 "kind": d.get("kind") or "file",
                 "category": d.get("category") or "diff",
+                "tier": d.get("tier") or classify_artifact_tier(d),
                 "friendly_kind": d.get("friendly_kind") or "",
                 "producer_label": d.get("producer_label") or "",
                 "sha256": d.get("sha256") or "",
@@ -208,6 +216,8 @@ def _build_artifacts_slice(
         ver_val = int(ad.get("version") or meta_dict.get("version") or 1)
         raw_art_name = str(ad.get("name") or "")
         art_name = _clean_artifact_name(raw_art_name, path_val, art_id)
+        if not mime_val:
+            mime_val = _guess_mime_type(path_val or art_name)
         norm_stem = _normalized_artifact_stem(art_name, path_val)
         att_kind = _infer_attachment_kind(mime=mime_val, raw_kind=stype, name=art_name, uri=uri_val, path=path_val)
         body_prefix = str(ad.get("body_prefix") or "")
@@ -266,6 +276,15 @@ def _build_artifacts_slice(
 
         lock_h = lookup_lock_holder(path_val, uri_val, art_name)
         ann_cnt = int(ann_counts_by_art.get(art_id, 0))
+        art_tier = classify_artifact_tier(
+            stype,
+            name=art_name,
+            path=path_val,
+            mime=mime_val,
+            kind=eff_att_kind,
+            body_len=body_len,
+            meta=meta_dict,
+        )
         entry = {
             "id": art_id,
             "artifact_id": art_id,
@@ -278,6 +297,7 @@ def _build_artifacts_slice(
             "type": stype,
             "kind": eff_att_kind,
             "category": art_category,
+            "tier": art_tier,
             "friendly_kind": art_friendly_kind,
             "mime": mime_val,
             "bytes": byte_sz,
@@ -418,7 +438,7 @@ def _build_artifacts_slice(
 
         if msg_id_val > 0 and dedup_desc is not None and stype != "evidence":
             artifacts_by_message_id.setdefault(msg_id_val, []).append(dedup_desc)
-        if stype in _DELIVERABLE_ARTIFACT_TYPES and stype != "evidence":
+        if art_tier in ("deliverable", "proof") and stype != "evidence":
             canon_prod_d = tip_to_canonical.get(prod_sess, prod_sess)
             if canon_prod_d:
                 deliverables_by_producer[canon_prod_d] = deliverables_by_producer.get(canon_prod_d, 0) + 1
@@ -921,6 +941,255 @@ def _build_claims_and_history_slice(
     return claims, claim_history
 
 
+def _resolve_confined_file(base_dir: str, candidate: str) -> tuple[str, str]:
+    """Resolve ``candidate`` strictly inside ``base_dir`` (symlink-safe, secret-safe).
+
+    Returns ``(real_file_path, rel_posix_path)`` or ``("", "")`` when rejected.
+    """
+    base_raw = str(base_dir or "").strip()
+    cand_raw = str(candidate or "").strip()
+    if not base_raw or not cand_raw or not os.path.isdir(base_raw):
+        return "", ""
+    try:
+        real_base = os.path.realpath(base_raw)
+        joined = cand_raw if os.path.isabs(cand_raw) else os.path.join(real_base, cand_raw)
+        real_cand = os.path.realpath(joined)
+        if os.path.commonpath([real_base, real_cand]) != real_base:
+            return "", ""
+        rel_posix = os.path.relpath(real_cand, real_base).replace("\\", "/")
+    except (OSError, ValueError):
+        return "", ""
+    if not rel_posix or rel_posix == "." or _is_sensitive_index_path(rel_posix):
+        return "", ""
+    if not os.path.isfile(real_cand):
+        return "", ""
+    return real_cand, rel_posix
+
+
+def _discover_scratch_dirs(
+    explicit_dirs: tuple[str, ...] | list[str],
+    claims: list[dict[str, Any]],
+    claim_history: list[dict[str, Any]],
+) -> list[str]:
+    """Collect unique existing scratch directories from explicit args and scratch claims."""
+    seen: set[str] = set()
+    out: list[str] = []
+
+    def _add(raw_dir: str) -> None:
+        d = str(raw_dir or "").strip()
+        if not d or not os.path.isdir(d):
+            return
+        real_d = os.path.realpath(d)
+        key = real_d.lower() if os.name == "nt" else real_d
+        if key not in seen:
+            seen.add(key)
+            out.append(real_d)
+
+    for d in explicit_dirs or ():
+        _add(str(d))
+    for rec in list(claims or ()) + list(claim_history or ()):
+        raw_item = str(rec.get("item") or "").strip()
+        if not raw_item or not _is_internal_scratch_claim(raw_item):
+            continue
+        if os.path.isdir(raw_item):
+            _add(raw_item)
+        elif os.path.isfile(raw_item):
+            _add(os.path.dirname(raw_item))
+    return out
+
+
+def _index_workspace_deliverables(
+    *,
+    project_root: str,
+    workspace_files: list[str] | None,
+    claims: list[dict[str, Any]],
+    claim_history: list[dict[str, Any]],
+    seen_file_sha_stem: set[tuple[str, str]],
+    seen_file_ref: set[tuple[str, str, str]],
+    seen_real_paths: set[str],
+    lookup_lock_holder: Any,
+    max_items: int,
+) -> list[dict[str, Any]]:
+    """Auto-index real deliverable files referenced by claims or ``workspace_files``."""
+    if not project_root or not os.path.isdir(project_root) or max_items <= 0:
+        return []
+    candidates: list[tuple[str, dict[str, Any]]] = []
+    for rec in list(claims or ()) + list(claim_history or ()):
+        raw_item = str(rec.get("item") or "").strip()
+        if not raw_item or _is_internal_scratch_claim(raw_item):
+            continue
+        disp = str(rec.get("display_item") or _clean_claim_display_path(raw_item)).strip()
+        for cand in (raw_item, disp):
+            if cand:
+                candidates.append((cand, rec))
+    for wf in workspace_files or ():
+        wf_s = str(wf or "").strip()
+        if wf_s:
+            candidates.append((wf_s, {}))
+    indexed: list[dict[str, Any]] = []
+    for cand, rec in candidates:
+        if len(indexed) >= max_items:
+            break
+        real_path, rel_posix = _resolve_confined_file(project_root, cand)
+        if not real_path:
+            continue
+        rp_key = real_path.lower() if os.name == "nt" else real_path
+        if rp_key in seen_real_paths:
+            continue
+        name_k = os.path.basename(rel_posix)
+        ref_k = (rel_posix.lower(), "", name_k.lower())
+        abs_ref_k = (real_path.lower(), "", name_k.lower())
+        if ref_k in seen_file_ref or abs_ref_k in seen_file_ref:
+            seen_real_paths.add(rp_key)
+            continue
+        mime_k, byte_sz, sha_k = guess_mime_and_sha256(real_path)
+        if byte_sz <= 0:
+            continue
+        stem_k = _normalized_artifact_stem(name_k, rel_posix)
+        if sha_k and stem_k and (sha_k.lower(), stem_k) in seen_file_sha_stem:
+            seen_real_paths.add(rp_key)
+            continue
+        seen_real_paths.add(rp_key)
+        seen_file_ref.add(ref_k)
+        seen_file_ref.add(abs_ref_k)
+        if sha_k and stem_k:
+            seen_file_sha_stem.add((sha_k.lower(), stem_k))
+        _, ext_l = os.path.splitext(name_k.lower())
+        is_img = ext_l in _PROOF_IMAGE_EXTS or mime_k.lower().startswith("image/")
+        a_type = "image" if is_img else "file"
+        tier = "proof" if is_img else "deliverable"
+        try:
+            created_ts = os.path.getmtime(real_path)
+        except OSError:
+            created_ts = rec.get("ts")
+        holder_lbl = str(rec.get("holder_label") or rec.get("actor_label") or "")
+        indexed.append(
+            {
+                "id": f"ws-{(sha_k[:12] if sha_k else str(len(indexed) + 1))}",
+                "name": name_k,
+                "friendly_kind": _friendly_kind_label(a_type, a_type),
+                "kind": a_type,
+                "category": "image" if is_img else "diff",
+                "tier": tier,
+                "type": a_type,
+                "mime": mime_k,
+                "sha256": sha_k,
+                "bytes": byte_sz,
+                "path": rel_posix,
+                "uri": "",
+                "step_id": 0,
+                "producer_label": holder_lbl,
+                "lock_holder": lookup_lock_holder(rel_posix, "", name_k),
+                "annotations_count": 0,
+                "created_ts": created_ts,
+                "scope_id": str(rec.get("scope_id") or ""),
+                "scope_label": str(rec.get("scope_label") or ""),
+                "version": 1,
+                "body": "",
+                "body_len": byte_sz,
+                "truncated": False,
+                "meta": {"source": "workspace_index", "rel_path": rel_posix},
+            }
+        )
+    return indexed
+
+
+def _index_scratch_proofs(
+    *,
+    scratch_dirs: list[str],
+    seen_file_sha_stem: set[tuple[str, str]],
+    seen_file_ref: set[tuple[str, str, str]],
+    seen_real_paths: set[str],
+    max_items: int,
+    max_depth: int = 3,
+) -> list[dict[str, Any]]:
+    """Auto-harvest verified proof artifacts (images/SVGs/proof logs) from scratch dirs."""
+    if not scratch_dirs or max_items <= 0:
+        return []
+    harvested: list[dict[str, Any]] = []
+    for sdir in scratch_dirs:
+        if len(harvested) >= max_items:
+            break
+        real_root = os.path.realpath(sdir)
+        for cur_root, dirnames, filenames in os.walk(real_root):
+            if len(harvested) >= max_items:
+                break
+            rel_dir = os.path.relpath(cur_root, real_root)
+            depth = 0 if rel_dir == "." else len(rel_dir.split(os.sep))
+            dirnames[:] = sorted(
+                d for d in dirnames
+                if d.lower() not in (".git", "node_modules", "__pycache__", ".venv", "venv")
+                and depth < max_depth
+            )
+            for fname in sorted(filenames):
+                if len(harvested) >= max_items:
+                    break
+                _, ext_l = os.path.splitext(fname.lower())
+                is_img = ext_l in _PROOF_IMAGE_EXTS
+                is_proof_log = ext_l in _PROOF_LOG_EXTS and bool(_PROOF_NAME_TOKEN_RE.search(fname))
+                if not (is_img or is_proof_log):
+                    continue
+                cand_full = os.path.join(cur_root, fname)
+                real_path, rel_posix = _resolve_confined_file(real_root, cand_full)
+                if not real_path:
+                    continue
+                rp_key = real_path.lower() if os.name == "nt" else real_path
+                if rp_key in seen_real_paths:
+                    continue
+                ref_k = (real_path.lower(), "", fname.lower())
+                rel_ref_k = (rel_posix.lower(), "", fname.lower())
+                if ref_k in seen_file_ref or rel_ref_k in seen_file_ref:
+                    seen_real_paths.add(rp_key)
+                    continue
+                mime_k, byte_sz, sha_k = guess_mime_and_sha256(real_path)
+                if byte_sz <= 0:
+                    continue
+                stem_k = _normalized_artifact_stem(fname, rel_posix)
+                if sha_k and stem_k and (sha_k.lower(), stem_k) in seen_file_sha_stem:
+                    seen_real_paths.add(rp_key)
+                    continue
+                seen_real_paths.add(rp_key)
+                seen_file_ref.add(ref_k)
+                seen_file_ref.add(rel_ref_k)
+                if sha_k and stem_k:
+                    seen_file_sha_stem.add((sha_k.lower(), stem_k))
+                a_type = "screenshot" if is_img else "proof_log"
+                a_kind = "image" if is_img else "proof_log"
+                try:
+                    created_ts = os.path.getmtime(real_path)
+                except OSError:
+                    created_ts = None
+                harvested.append(
+                    {
+                        "id": f"proof-{(sha_k[:12] if sha_k else str(len(harvested) + 1))}",
+                        "name": fname,
+                        "friendly_kind": _friendly_kind_label(a_kind, a_type),
+                        "kind": a_kind,
+                        "category": "image" if is_img else "check",
+                        "tier": "proof",
+                        "type": a_type,
+                        "mime": mime_k,
+                        "sha256": sha_k,
+                        "bytes": byte_sz,
+                        "path": real_path,
+                        "uri": "",
+                        "step_id": 0,
+                        "producer_label": "",
+                        "lock_holder": "",
+                        "annotations_count": 0,
+                        "created_ts": created_ts,
+                        "scope_id": "",
+                        "scope_label": "",
+                        "version": 1,
+                        "body": "",
+                        "body_len": byte_sz,
+                        "truncated": False,
+                        "meta": {"source": "scratch_proof_index", "rel_path": rel_posix},
+                    }
+                )
+    return harvested
+
+
 def _build_unified_files_slice(
     *,
     claims: list[dict[str, Any]],
@@ -931,10 +1200,16 @@ def _build_unified_files_slice(
     timeline_messages: list[dict[str, Any]],
     lookup_lock_holder: Any,
     ann_counts_by_art: dict[int, int],
+    project_root: str = "",
+    scratch_dirs: tuple[str, ...] | list[str] = (),
+    workspace_files: list[str] | None = None,
+    max_indexed_deliverables: int = 200,
+    max_indexed_proofs: int = 100,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any]]:
     """Build deliverables, overview claims_summary, and unified deduplicated ADE Files & Locks slice."""
     deliverables = [
-        a for a in artifacts if a.get("type") in _DELIVERABLE_ARTIFACT_TYPES
+        a for a in artifacts
+        if (a.get("tier") or classify_artifact_tier(a)) in ("deliverable", "proof")
     ]
     claims_summary = _build_overview_claims_summary(claims, deliverables, total_raw_evidence)
     claims_summary["history"] = claim_history[:25]
@@ -964,6 +1239,7 @@ def _build_unified_files_slice(
     file_items: list[dict[str, Any]] = []
     seen_file_sha_stem: set[tuple[str, str]] = set()
     seen_file_ref: set[tuple[str, str, str]] = set()
+    seen_real_paths: set[str] = set()
     for a in artifacts:
         a_type_l = str(a.get("type") or "").strip().lower()
         name_k = str(a.get("name") or "")
@@ -973,14 +1249,27 @@ def _build_unified_files_slice(
         sha_k = str(a.get("sha256") or "").strip().lower()
         path_k = str(a.get("path") or "")
         uri_k = str(a.get("uri") or "")
+        mime_k = str(a.get("mime") or "") or _guess_mime_type(path_k or name_k)
         stem_k = _normalized_artifact_stem(name_k, path_k)
         if sha_k and stem_k:
             seen_file_sha_stem.add((sha_k, stem_k))
         seen_file_ref.add((path_k.lower(), uri_k.lower(), name_k.lower()))
+        if path_k and os.path.isabs(path_k):
+            rp_k = os.path.realpath(path_k)
+            seen_real_paths.add(rp_k.lower() if os.name == "nt" else rp_k)
         fi_body = str(a.get("body") or "")
         fi_trunc = bool(a.get("truncated"))
         if int(a["id"]) in files_prose_map:
             fi_body, fi_trunc = files_prose_map[int(a["id"])]
+        a_tier = str(a.get("tier") or "") or classify_artifact_tier(
+            a_type_l,
+            name=name_k,
+            path=path_k,
+            mime=mime_k,
+            kind=str(a.get("kind") or ""),
+            body_len=int(a.get("body_len") or a.get("bytes") or 0),
+            meta=a.get("meta"),
+        )
         file_items.append(
             {
                 "id": a["id"],
@@ -988,8 +1277,9 @@ def _build_unified_files_slice(
                 "friendly_kind": a.get("friendly_kind") or _friendly_kind_label(str(a.get("kind") or ""), str(a.get("type") or "")),
                 "kind": str(a.get("kind") or "file"),
                 "category": str(a.get("category") or "diff"),
+                "tier": a_tier,
                 "type": str(a.get("type") or "file"),
-                "mime": str(a.get("mime") or ""),
+                "mime": mime_k,
                 "sha256": str(a.get("sha256") or ""),
                 "bytes": int(a.get("bytes") or 0),
                 "path": path_k,
@@ -1016,8 +1306,9 @@ def _build_unified_files_slice(
             path_k = str(att.get("path") or "").strip()
             uri_k = str(att.get("uri") or "").strip()
             name_k = _clean_artifact_name(str(att.get("name") or ""), path_k)
+            mime_k = str(att.get("mime") or "").strip() or _guess_mime_type(path_k or name_k)
             a_kind = _infer_attachment_kind(
-                mime=str(att.get("mime") or ""),
+                mime=mime_k,
                 raw_kind=str(att.get("kind") or ""),
                 name=name_k,
                 uri=uri_k,
@@ -1034,8 +1325,20 @@ def _build_unified_files_slice(
             if sha_k and stem_k:
                 seen_file_sha_stem.add((sha_k, stem_k))
             seen_file_ref.add(ref_k)
+            if path_k and os.path.isabs(path_k):
+                rp_k = os.path.realpath(path_k)
+                seen_real_paths.add(rp_k.lower() if os.name == "nt" else rp_k)
             art_ref_id = int(att.get("artifact_id") or 0)
             att_cat = "image" if a_kind == "image" else ("check" if a_kind == "verdict" else ("note" if a_kind in ("note", "report", "scope_digest") else "diff"))
+            att_tier = classify_artifact_tier(
+                a_kind,
+                name=name_k,
+                path=path_k,
+                mime=mime_k,
+                kind=a_kind,
+                body_len=int(att.get("bytes") or 0),
+                meta=att,
+            )
             file_items.append(
                 {
                     "id": art_ref_id if art_ref_id > 0 else f"msg-{m_att['db_id']}-{att_idx}",
@@ -1043,8 +1346,9 @@ def _build_unified_files_slice(
                     "friendly_kind": _friendly_kind_label(a_kind, ""),
                     "kind": a_kind,
                     "category": att_cat,
+                    "tier": att_tier,
                     "type": a_kind,
-                    "mime": str(att.get("mime") or ""),
+                    "mime": mime_k,
                     "sha256": str(att.get("sha256") or ""),
                     "bytes": int(att.get("bytes") or 0),
                     "path": path_k,
@@ -1063,6 +1367,35 @@ def _build_unified_files_slice(
                     "meta": {},
                 }
             )
+    if project_root:
+        file_items.extend(
+            _index_workspace_deliverables(
+                project_root=project_root,
+                workspace_files=workspace_files,
+                claims=claims,
+                claim_history=claim_history,
+                seen_file_sha_stem=seen_file_sha_stem,
+                seen_file_ref=seen_file_ref,
+                seen_real_paths=seen_real_paths,
+                lookup_lock_holder=lookup_lock_holder,
+                max_items=max_indexed_deliverables,
+            )
+        )
+    resolved_scratch_dirs = _discover_scratch_dirs(scratch_dirs, claims, claim_history)
+    if resolved_scratch_dirs:
+        file_items.extend(
+            _index_scratch_proofs(
+                scratch_dirs=resolved_scratch_dirs,
+                seen_file_sha_stem=seen_file_sha_stem,
+                seen_file_ref=seen_file_ref,
+                seen_real_paths=seen_real_paths,
+                max_items=max_indexed_proofs,
+            )
+        )
+
+    proof_gallery = [fi for fi in file_items if fi.get("tier") == "proof"]
+    deliverable_items = [fi for fi in file_items if fi.get("tier") == "deliverable"]
+    internal_logs = [fi for fi in file_items if fi.get("tier") == "internal"]
     files_counts = {
         "all": len(file_items),
         "images": sum(1 for fi in file_items if fi["kind"] == "image"),
@@ -1074,9 +1407,15 @@ def _build_unified_files_slice(
             and fi["kind"] in ("diff", "delta", "file", "log", "scope_digest", "context_pack")
         ),
         "checks": sum(1 for fi in file_items if fi["type"] == "evidence" or fi["kind"] in ("verdict", "evidence")),
+        "deliverables": len(deliverable_items),
+        "proof": len(proof_gallery),
+        "internal": len(internal_logs),
     }
     files_payload = {
         "items": file_items,
+        "proof_gallery": proof_gallery,
+        "deliverables": deliverable_items,
+        "internal_logs": internal_logs,
         "locks": file_locks,
         "counts": files_counts,
     }

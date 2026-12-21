@@ -2248,25 +2248,10 @@ def _scope_action_launch(
         "origins": list(contract.get("origins") or []),
         "steps": len(contract.get("steps") or []),
     }
-    try:
-        patch_fn = getattr(_t._bus, "scope_patch_loop_spec", None)
-        if callable(patch_fn):
-            patch_fn(conn, scope_id, lp_patch)
-        else:
-            lp_contract = dict(existing_lp) if isinstance(existing_lp, dict) else {}
-            lp_contract.update(lp_patch)
-            _t._driver._db_write(
-                conn,
-                lambda: conn.execute(
-                    "UPDATE scopes SET loop_spec_json=? WHERE scope_id=?",
-                    (json.dumps(lp_contract, ensure_ascii=False), scope_id),
-                ),
-            )
-    except Exception as exc:
-        _t.logger.warning("launch contract loop_spec patch failed for scope=%s: %s", scope_id, exc)
-
     # 2. Size the team. For a Primary Lean Direct Graph (needs_coordinator=False) do NOT run
-    #    Python estimate_profile guessing: Primary sized the DAG explicitly; use a lean default.
+    #    Python estimate_profile guessing; size the pocket honestly from the admitted disjoint
+    #    builders so multi-file DAGs are never silently clamped to P3 (3 seats / 2 specialists).
+    pocket_max_specialists = 0
     if not needs_coordinator:
         explicit_prof = _t._text(args.get("profile"), "profile", limit=32).strip() or str(contract.get("profile_pref") or "").strip()
         if explicit_prof and explicit_prof.lower() != "auto":
@@ -2274,7 +2259,40 @@ def _scope_action_launch(
             prof_source = "explicit"
             prof_requested = explicit_prof
         else:
-            prof_name = "P3"
+            _judge_roles = {"verifier", "judge", "auditor", "critic", "breaker", "reviewer"}
+            _mgr_roles = {"coordinator", "lead", "orchestrator", "manager", "planner"}
+            _c_steps = contract.get("steps") or []
+            _builder_steps = sum(
+                1
+                for s in _c_steps
+                if isinstance(s, dict)
+                and str(s.get("role") or s.get("role_profile") or "coder").strip().lower() not in (_judge_roles | _mgr_roles)
+            )
+            _d_roots = ((contract.get("admission") or {}).get("disjoint_roots") or ()) if isinstance(contract.get("admission"), dict) else ()
+            _max_builders = max(_builder_steps, len(_d_roots))
+            if _max_builders <= 2:
+                prof_name = "P3"
+                pocket_max_specialists = 2
+            else:
+                # Choose smallest preset whose seat count holds Primary + all disjoint builders (+1 headroom when exact).
+                _target_seats = _max_builders + 1
+                _chosen = ""
+                _pm = _profiles_mod()
+                if _pm is not None:
+                    with contextlib.suppress(Exception):
+                        _cands = []
+                        for _pn in getattr(_pm, "PROFILE_NAMES", ()):
+                            _ps = _pm.profile_spec(_pn) or {}
+                            _sc = int(_ps.get("seats") or 0)
+                            if _sc >= _target_seats:
+                                _cands.append((_sc, str(_pn)))
+                        if _cands:
+                            _cands.sort(key=lambda item: item[0])
+                            _chosen = _cands[0][1]
+                if not _chosen:
+                    _chosen = "P5" if _target_seats <= 5 else ("P7" if _target_seats <= 7 else "P9")
+                prof_name = _chosen
+                pocket_max_specialists = _max_builders
             prof_source = "auto" if explicit_prof.lower() == "auto" else "primary_direct"
             prof_requested = explicit_prof or "primary_direct"
         choice = {
@@ -2285,6 +2303,16 @@ def _scope_action_launch(
         }
     else:
         choice = _launch_profile_choice(args, ctx, goal=goal, paths=paths, project_root=project_root)
+    if pocket_max_specialists > 0:
+        lp_patch["pocket_max_specialists"] = pocket_max_specialists
+    try:
+        patch_fn = getattr(_t._bus, "scope_patch_loop_spec", None)
+        if callable(patch_fn):
+            patch_fn(conn, scope_id, lp_patch)
+        else:
+            _t.logger.warning("scope_patch_loop_spec unavailable for scope=%s", scope_id)
+    except Exception as exc:
+        _t.logger.warning("launch contract loop_spec patch failed for scope=%s: %s", scope_id, exc)
     profile_record = _record_scope_profile(
         conn,
         scope_id,

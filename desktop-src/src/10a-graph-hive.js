@@ -351,7 +351,7 @@ const GraphHoverInspector = memo(function GraphHoverInspector({ node, liveMeta, 
   const parked = dotKind === 'parked'
   const liveAct = working && liveMeta && liveMeta.live_activity && liveMeta.live_activity.label ? liveMeta.live_activity : null
   const tel = (liveMeta && liveMeta.telemetry) || {}
-  const tools = Number(tel.tool_calls || tel.calls) || 0
+  const tools = tel.tool_calls !== undefined && tel.tool_calls !== null ? Number(tel.tool_calls) || 0 : Number(tel.calls) || 0
   const statusTxt = node.waiting_on
     ? t('overview.waitingOn', cleanHandle(node.waiting_on))
     : stateWord(t, { state: node.replayState, display_state: node.replayState })
@@ -532,9 +532,20 @@ const HiveCanvas = memo(function HiveCanvas({
 
   const activeEvent = replay.activeEvent
   const activeTargets = useMemo(() => new Set(eventTargets(activeEvent)), [activeEvent])
-  const pulseCenter =
-    activeEvent && (activeEvent.from_id === graph.center.id || activeTargets.has(graph.center.id))
   const centerTone = clusterTone(replay.centerState)
+  const rawCenterSt = String(replay.centerState || (graph.center && graph.center.state) || '').toLowerCase()
+  const scopeClosed =
+    centerTone === 'done' ||
+    centerTone === 'cancelled' ||
+    rawCenterSt === 'closed' ||
+    rawCenterSt === 'retired' ||
+    rawCenterSt === 'done' ||
+    rawCenterSt === 'cancelled' ||
+    rawCenterSt === 'canceled' ||
+    Boolean(graph.status && graph.status.closed)
+  const allowActivePost = Boolean(activeEvent) && (!isLive || !scopeClosed)
+  const pulseCenter =
+    allowActivePost && (activeEvent.from_id === graph.center.id || activeTargets.has(graph.center.id))
 
   const focusGeo = useMemo(() => {
     if (!selectedClusterId) return null
@@ -619,7 +630,7 @@ const HiveCanvas = memo(function HiveCanvas({
               const tone = rawTone === 'done' ? 'done' : rawTone === 'cancelled' ? 'cancelled' : hasEsc ? 'wait' : hasWorking ? 'active' : rawTone
               const cNodeIds = new Set(c.member_ids || [])
               const isSentPulse =
-                activeEvent &&
+                allowActivePost &&
                 (cNodeIds.has(activeEvent.from_id) || [...activeTargets].some(tid => cNodeIds.has(tid)))
               const isSelected = selectedClusterId === c.id
               const isDimmed = Boolean(selectedClusterId && !isSelected)
@@ -665,7 +676,7 @@ const HiveCanvas = memo(function HiveCanvas({
                         className: 'hsw-hive-cell-members',
                         children: [
                           ...visibleNodes.map(n => {
-                            const isHot = activeEvent && (activeEvent.from_id === n.id || activeTargets.has(n.id))
+                            const isHot = allowActivePost && (activeEvent.from_id === n.id || activeTargets.has(n.id))
                             const dotKind = nodeDotKind(n.replayState, n.replayRetired, n.waiting_on)
                             const wakeCount = Number(n.wake_count) || 0
                             const clickable = Boolean(n.session)
@@ -788,7 +799,7 @@ const HiveCanvas = memo(function HiveCanvas({
               if (!geo) return null
               const cNodeIds = new Set(c.member_ids || [])
               const isSentPulse =
-                activeEvent &&
+                allowActivePost &&
                 (cNodeIds.has(activeEvent.from_id) || [...activeTargets].some(tid => cNodeIds.has(tid)))
               const cNodes = (c.member_ids || []).map(id => nodeById.get(id)).filter(Boolean)
               const cState = replay.clusterMap.get(c.id)?.state
@@ -825,7 +836,7 @@ const HiveCanvas = memo(function HiveCanvas({
               const tone = rawTone === 'done' ? 'done' : rawTone === 'cancelled' ? 'cancelled' : hasEsc ? 'wait' : hasWorking ? 'active' : rawTone
               const cNodeIds = new Set(c.member_ids || [])
               const isSentPulse =
-                activeEvent &&
+                allowActivePost &&
                 (cNodeIds.has(activeEvent.from_id) || [...activeTargets].some(tid => cNodeIds.has(tid)))
               const isSelected = selectedClusterId === c.id
               const isDimmed = Boolean(selectedClusterId && !isSelected)
@@ -902,7 +913,7 @@ const HiveCanvas = memo(function HiveCanvas({
                                 children: [
                                   ...visibleNodes.map(n => {
                                     const isHot =
-                                      activeEvent && (activeEvent.from_id === n.id || activeTargets.has(n.id))
+                                      allowActivePost && (activeEvent.from_id === n.id || activeTargets.has(n.id))
                                     const dotKind = nodeDotKind(n.replayState, n.replayRetired, n.waiting_on)
                                     const wakeCount = Number(n.wake_count) || 0
                                     const clickable = Boolean(n.session)

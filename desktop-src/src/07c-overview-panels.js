@@ -740,13 +740,32 @@ const Overview = memo(function Overview({
   }, [telemetry])
 
   const teamPreview = useMemo(() => {
-    if (Array.isArray(overview.team_preview) && overview.team_preview.length) return overview.team_preview
-    const members = data.members || []
-    if (!members.length) return []
-    const preferred = members.filter(m =>
-      ['coordinator', 'lead', 'primary', 'architect'].includes(normalizeAvatarRole(m.avatar_role, m.role_profile, m.name))
-    )
-    return (preferred.length ? preferred : members).slice(0, 3)
+    const previewList = Array.isArray(overview.team_preview) ? overview.team_preview : []
+    const fullMembers = Array.isArray(data.members) ? data.members : []
+    if (!previewList.length) return fullMembers
+    if (!fullMembers.length) return previewList
+    // Preserve backend priority order from team_preview, enrich with full member fields,
+    // and append any remaining members from data.members so zero workers are silently dropped (EL-07).
+    const fullByKey = new Map()
+    for (const m of fullMembers) {
+      const k = String((m && (m.session || m.name)) || '')
+      if (k) fullByKey.set(k, m)
+    }
+    const seen = new Set()
+    const merged = []
+    for (const p of previewList) {
+      const k = String((p && (p.session || p.name)) || '')
+      if (k) seen.add(k)
+      const base = k ? fullByKey.get(k) : null
+      merged.push(base ? { ...base, ...p } : p)
+    }
+    for (const m of fullMembers) {
+      const k = String((m && (m.session || m.name)) || '')
+      if (k && seen.has(k)) continue
+      if (k) seen.add(k)
+      merged.push(m)
+    }
+    return merged
   }, [overview.team_preview, data.members])
 
   const { uiPrefs } = useContext(PaneContext)
@@ -962,6 +981,9 @@ const Overview = memo(function Overview({
     className: 'hsw-rows hsw-overview',
     children: [
       jsx(PausedScopeCard, { t, ctx, viewer, scopeId, data, onMutate }, 'paused-scope'),
+      isClosed && !scopeCancelled && typeof ShippedSummaryCard === 'function'
+        ? jsx(ShippedSummaryCard, { t, ctx, viewer, scopeId, data, onOpenFiles }, 'shipped-summary')
+        : null,
       (() => {
         const bs =
           (data.active_scope && data.active_scope.budget_summary && typeof data.active_scope.budget_summary === 'object' && data.active_scope.budget_summary) ||

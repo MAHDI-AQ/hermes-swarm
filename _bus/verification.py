@@ -400,12 +400,53 @@ def run_step_evidence(conn: sqlite3.Connection, scope_id: str, step: dict[str, A
                 "command": "", "returncode": -1, "stderr_tail": "", "tree_sha": str(tree_sha or "")}
 
 
+_TRANSIENT_EVIDENCE_SEGMENTS = frozenset({"tmp", "temp", "scratch", "__pycache__", ".pytest_cache"})
+_TRANSIENT_BASENAME_PREFIXES = ("probe-", "probe_", "tmp-", "tmp_")
+
+
+def _is_transient_evidence_path(raw: str) -> bool:
+    """True when an invalidation tag/path points strictly at transient temp/scratch probe files."""
+    s = str(raw or "").strip()
+    if not s:
+        return False
+    if s.lower().startswith("file:"):
+        s = s[5:].strip()
+    if not s:
+        return False
+    norm = s.replace("\\", "/")
+    # Never treat a real 40-hex git tree SHA as transient.
+    if len(norm) == 40 and all(ch in "0123456789abcdefABCDEF" for ch in norm):
+        return False
+    parts = [p.lower() for p in norm.split("/") if p and p != "."]
+    if not parts:
+        return False
+    base = parts[-1]
+    if base.startswith(_TRANSIENT_BASENAME_PREFIXES):
+        return True
+    if any(seg in _TRANSIENT_EVIDENCE_SEGMENTS for seg in parts[:-1]):
+        return True
+    if len(parts) == 1 and base in _TRANSIENT_EVIDENCE_SEGMENTS:
+        return True
+    return False
+
+
 def evidence_invalidate(conn: sqlite3.Connection, scope_id: str, step_id: int, attempt: int,
-                        new_tree_sha: str = "", *, force: bool = False, session_id: str = "", producer_session: str = "") -> int:
-    """Invalidate prior attempt evidence when files are mutated after a test run; step_id==0 requires producer match."""
+                        new_tree_sha: str = "", *, force: bool = False, session_id: str = "",
+                        producer_session: str = "", invalidating_file: str = "",
+                        invalidated_by: str = "") -> int:
+    """Invalidate prior attempt evidence when files are mutated after a test run; step_id==0 requires producer match.
+
+    Transient temp/scratch probe files (``probe-*``, ``/tmp/``, ``scratch/``) never invalidate
+    valid project-tree evidence.
+    """
     sid_int = int(step_id or 0)
     prod = (producer_session or session_id or "").strip()
     if sid_int == 0 and not prod:
+        return 0
+    inv_hint = str(invalidating_file or invalidated_by or "").strip()
+    if inv_hint and _is_transient_evidence_path(inv_hint):
+        return 0
+    if new_tree_sha and _is_transient_evidence_path(new_tree_sha):
         return 0
     def _op() -> int:
         sql = "SELECT id, git_tree_sha, meta_json FROM artifacts WHERE scope_id=? AND step_id=? AND attempt=? AND type='evidence'"
@@ -1427,6 +1468,8 @@ def gate_eval(conn: sqlite3.Connection, scope_id: str, step_id: int, *, require_
     # Opt-in fail-closed rule (close gate): a step that produced a delta wrote files, so it always needs
     # exit=0 evidence even when it declares no acceptance command and no evidence rows were recorded yet.
     delta_needs_evidence = bool(delta_present and require_delta_evidence and not is_ro_no_cmd and not judge_has_verdict)
+    observed_commands: list[dict[str, Any]] = []
+    rejected_reasons: list[str] = []
     if (not judge_has_verdict) and (need_raw or runner_required or delta_needs_evidence or (ev_rows and not is_ro_no_cmd)):
         evidence_ok = False
         latest_by_cmd: dict[tuple[str, str], sqlite3.Row] = {}
@@ -1436,15 +1479,30 @@ def gate_eval(conn: sqlite3.Connection, scope_id: str, step_id: int, *, require_
                 latest_by_cmd[key] = r
         for r in latest_by_cmd.values():
             meta = _b._parse_meta(r["meta_json"])
-            if meta.get("valid") is False or int(meta.get("returncode", -1)) != 0:
-                continue
-            if need_raw and not _cmd_satisfies(need_raw, meta.get("command") or ""):
-                continue
-            if expected_sha and (r["git_tree_sha"] or "").strip() != expected_sha:
-                continue
-            if runner_required and not meta.get("auto_run") and not is_verification_evidence_cmd(
-                str(meta.get("command") or "")
-            ):
+            cmd_s = str(meta.get("command") or "").strip()
+            rc_i = int(meta.get("returncode", -1))
+            row_sha = str(r["git_tree_sha"] or "").strip()
+            is_stale = bool(meta.get("stale")) or meta.get("valid") is False
+            rej_why = ""
+            if is_stale:
+                rej_why = "stale_after_edit"
+            elif rc_i != 0:
+                rej_why = f"rc={rc_i}"
+            elif need_raw and not _cmd_satisfies(need_raw, cmd_s):
+                rej_why = "command_mismatch"
+            elif expected_sha and row_sha != expected_sha:
+                rej_why = f"tree_mismatch({row_sha[:8] or 'none'}!={expected_sha[:8]})"
+            elif runner_required and not meta.get("auto_run") and not is_verification_evidence_cmd(cmd_s):
+                rej_why = "not_recognized_runner"
+            if rej_why:
+                if len(observed_commands) < 6:
+                    observed_commands.append({
+                        "command": cmd_s[:180],
+                        "rc": rc_i,
+                        "stale": is_stale,
+                        "reason": rej_why,
+                    })
+                    rejected_reasons.append(f"{cmd_s[:80] or '(unnamed)'} ({rej_why})")
                 continue
             evidence_ok = True
             break
@@ -1454,15 +1512,29 @@ def gate_eval(conn: sqlite3.Connection, scope_id: str, step_id: int, *, require_
                 ev_reason += (
                     " — no recognized test/build/typecheck/lint runner or passing oracle artifact covers this tree"
                 )
+            if rejected_reasons:
+                ev_reason += f" (observed: {'; '.join(rejected_reasons[:3])})"
     verdict_ok = _has_valid_verdict(conn, scope_id, step, attempt) if int(step["requires_verdict"] or 0) else True
     verdict_reason = "" if verdict_ok else f"missing PASS verdict for attempt {attempt}"
     reasons = [x for x in (ev_reason, verdict_reason) if x]
-    return {"ok": evidence_ok and verdict_ok, "step_id": int(step_id), "attempt": attempt, "status": step["status"],
-            "evidence_ok": evidence_ok, "verdict_ok": verdict_ok, "expected_tree_sha": expected_sha,
-            "delta_present": delta_present, "evidence_required": bool(need_raw or runner_required or delta_needs_evidence or (ev_rows and not is_ro_no_cmd)),
-            "evidence_declared": bool(need_raw or runner_required or (ev_rows and not is_ro_no_cmd)),
-            "runner_evidence_required": runner_required,
-            "reason": "; ".join(reasons) if reasons else "verified"}
+    out_gate: dict[str, Any] = {
+        "ok": evidence_ok and verdict_ok,
+        "step_id": int(step_id),
+        "attempt": attempt,
+        "status": step["status"],
+        "evidence_ok": evidence_ok,
+        "verdict_ok": verdict_ok,
+        "expected_tree_sha": expected_sha,
+        "delta_present": delta_present,
+        "evidence_required": bool(need_raw or runner_required or delta_needs_evidence or (ev_rows and not is_ro_no_cmd)),
+        "evidence_declared": bool(need_raw or runner_required or (ev_rows and not is_ro_no_cmd)),
+        "runner_evidence_required": runner_required,
+        "reason": "; ".join(reasons) if reasons else "verified",
+    }
+    if not evidence_ok and observed_commands:
+        out_gate["observed_commands"] = observed_commands
+        out_gate["rejected_reasons"] = rejected_reasons
+    return out_gate
 
 
 def _scope_alias_set(conn: sqlite3.Connection, scope_ids: list[str], session_id: str) -> set[str]:
@@ -2698,6 +2770,31 @@ def obligation_audit(candidate_dir: str, source_text: Any = "", **kwargs: Any) -
         return {"ok": False, "verdict": "FAIL", "findings": [], "error": f"{type(exc).__name__}: {exc}"}
 
 
+_NEGATIVE_FALSIFIER_SENTINEL_RE = re.compile(
+    r"^(?:"
+    r"(?:none|n/?a|nil|null|nothing)(?:\s*(?:$|[—–\-:;.,(]))|"
+    r"no\s+(?:unresolved\s+)?(?:falsif\w*|blocker\w*|defect\w*|violation\w*)(?:\b|$)|"
+    r"all\s+(?:probed\s+|source[- ]spec\s+)?(?:obligations?|checks?|probes?|tests?)\s+(?:held|passed|satisfied)(?:\b|$)|"
+    r"0\s+(?:unresolved\s+)?falsif\w*(?:\b|$)"
+    r")",
+    re.IGNORECASE,
+)
+_REAL_FAILURE_HINT_RE = re.compile(
+    r"\b(?:of\s+the\b.*\bfail|none\s+(?:passed|worked|succeeded)|broken|crashed|missing|timed?\s*out|assertionerror)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_negative_falsifier_sentinel(text: str) -> bool:
+    """True when singular ``verdict_data.falsifier`` prose explicitly means 'no falsifier'."""
+    s = str(text or "").strip()
+    if not s:
+        return True
+    if _REAL_FAILURE_HINT_RE.search(s):
+        return False
+    return bool(_NEGATIVE_FALSIFIER_SENTINEL_RE.match(s))
+
+
 def obligation_falsification_gate(verdict_data: Any) -> dict[str, Any]:
     """Extract obligation falsifiers from a judge's ``verdict_data`` and decide if it can PASS."""
     out: dict[str, Any] = {"ok": True, "findings": [], "falsifiers": [], "unresolved_falsifiers": [], "resolved_falsifiers": [], "reason": ""}
@@ -2743,16 +2840,29 @@ def obligation_falsification_gate(verdict_data: Any) -> dict[str, Any]:
             kept_findings.append(item)
             if ft:
                 falsifiers.append(ft)
-    explicit_fals = verdict_data.get("obligation_falsifiers") or verdict_data.get("falsifiers") or verdict_data.get("falsifier")
-    if isinstance(explicit_fals, (list, tuple)):
-        for item in explicit_fals:
+    # Explicit arrays (obligation_falsifiers / falsifiers) are ALWAYS real blockers unless resolved;
+    # singular prose `falsifier` ignores empty / negative-sentinel phrasing ("none", "n/a", "all held", "none — ...").
+    explicit_list = verdict_data.get("obligation_falsifiers") or verdict_data.get("falsifiers")
+    if isinstance(explicit_list, (list, tuple)):
+        for item in explicit_list:
             text = str(item).strip()
             if text and text.lower() not in resolved_set and text not in falsifiers:
                 falsifiers.append(text)
-    elif isinstance(explicit_fals, str) and explicit_fals.strip():
-        text = explicit_fals.strip()
+    elif isinstance(explicit_list, str) and explicit_list.strip():
+        text = explicit_list.strip()
         if text.lower() not in resolved_set and text not in falsifiers:
             falsifiers.append(text)
+    if not explicit_list:
+        singular_fals = verdict_data.get("falsifier")
+        if isinstance(singular_fals, (list, tuple)):
+            for item in singular_fals:
+                text = str(item).strip()
+                if text and not _is_negative_falsifier_sentinel(text) and text.lower() not in resolved_set and text not in falsifiers:
+                    falsifiers.append(text)
+        elif isinstance(singular_fals, str) and singular_fals.strip():
+            text = singular_fals.strip()
+            if not _is_negative_falsifier_sentinel(text) and text.lower() not in resolved_set and text not in falsifiers:
+                falsifiers.append(text)
     failed_checks = verdict_data.get("failed_checks")
     if isinstance(failed_checks, (list, tuple)):
         for item in failed_checks:

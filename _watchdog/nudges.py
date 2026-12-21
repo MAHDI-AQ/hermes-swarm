@@ -156,6 +156,7 @@ def _prefetch_stale_unread_direct(
         rows = conn.execute(
             "SELECT m.id, m.to_session, m.ts, m.kind, m.sender_name, m.body, m.resolved_ts, m.steer_delivered_ts "
             "FROM messages m WHERE m.scope_id=? AND m.to_session IS NOT NULL AND m.to_session!='' AND m.ts<? "
+            "AND COALESCE(m.wake_exempt, 0)=0 "
             "AND m.id > MAX("
             "COALESCE((SELECT MAX(c.last_read) FROM cursors c WHERE c.scope_id=m.scope_id AND c.child_session=m.to_session "
             "AND c.channel IN (COALESCE(NULLIF(m.channel,''),'main'),'*')), 0), "

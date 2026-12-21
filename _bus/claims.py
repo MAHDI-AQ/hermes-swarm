@@ -287,6 +287,27 @@ def _publish_claim_release(scope_id: str, item: str, holder_session: str = "", r
         pass
 
 
+def _canonical_history_item(conn: sqlite3.Connection, scope_id: str, item: str) -> str:
+    """EL-18: canonicalize claim_history item identically across acquire/renew/release/transfer."""
+    raw = str(item or "").strip()
+    if not raw:
+        return ""
+    proj_root = ""
+    if conn is not None and scope_id:
+        try:
+            row = conn.execute("SELECT loop_spec_json FROM scopes WHERE scope_id=?", (scope_id,)).fetchone()
+            if row and row["loop_spec_json"]:
+                spec = _b._parse_meta(row["loop_spec_json"])
+                if isinstance(spec, dict):
+                    proj_root = str(spec.get("project_root") or "").strip()
+        except Exception:
+            proj_root = ""
+    norm = claim_normalize_path(raw, proj_root) if proj_root else claim_normalize_path(raw)
+    if not norm:
+        return raw
+    return _claim_fold(norm, proj_root)
+
+
 def _log_claim_history(
     conn: sqlite3.Connection,
     scope_id: str,
@@ -303,6 +324,7 @@ def _log_claim_history(
 ) -> None:
     if not (scope_id and item and action):
         return
+    canon_item = _canonical_history_item(conn, scope_id, str(item))
     resolved_name = holder_name
     if not resolved_name and holder_session:
         m = _b.member_row(conn, scope_id, holder_session)
@@ -314,7 +336,7 @@ def _log_claim_history(
             " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 scope_id,
-                str(item),
+                canon_item,
                 str(holder_session or ""),
                 str(resolved_name or ""),
                 str(action),
@@ -331,7 +353,7 @@ def _log_claim_history(
     # Publishing here (in-memory, non-blocking) covers every release path -- explicit
     # release, bulk release, roster park and the TTL sweep -- from a single choke point.
     if str(action) in ("release", "expire"):
-        _publish_claim_release(scope_id, str(item), str(holder_session or ""), str(action))
+        _publish_claim_release(scope_id, canon_item, str(holder_session or ""), str(action))
 
 def claim_history_list(
     conn: sqlite3.Connection,
@@ -1036,7 +1058,7 @@ def claim_upsert(conn: sqlite3.Connection, scope_id: str, item: str, holder_sess
         if scope_chk is None or str(scope_chk.get("state") or "").strip().lower() != "open" or scope_chk.get("closed_ts"):
             return {
                 "ok": False,
-                "item": norm_item,
+                "item": disp_item or item,
                 "error_code": "scope_not_open",
                 "error": f"scope {scope_id!r} is closed or cancelled; cannot acquire claim",
             }
@@ -1121,7 +1143,7 @@ def claim_renew(conn: sqlite3.Connection, scope_id: str, item: str, holder_sessi
         if scope_chk is None or str(scope_chk.get("state") or "").strip().lower() != "open" or scope_chk.get("closed_ts"):
             return {
                 "ok": False,
-                "item": norm_item,
+                "item": disp_item or item,
                 "error_code": "scope_not_open",
                 "error": f"scope {scope_id!r} is closed or cancelled; cannot acquire claim",
             }

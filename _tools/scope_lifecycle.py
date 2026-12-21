@@ -1218,20 +1218,25 @@ def _scope_action_close(tctx: _ToolCtx, scope_id: str, *, session_id: str = "", 
         "summary": summary or str((res or {}).get("digest") or "")[:600],
     }
     if isinstance(receipt_info, dict) and receipt_info.get("ok"):
-        out_res["receipt_artifact_id"] = int(receipt_info.get("receipt_artifact_id") or 0)
+        receipt_art_id = int(receipt_info.get("receipt_artifact_id") or 0)
+        out_res["receipt_artifact_id"] = receipt_art_id
         out_res["git_base_sha"] = str(receipt_info.get("base_sha") or "")
         out_res["git_landed_sha"] = str(receipt_info.get("landed_sha") or "")
-        if isinstance(receipt_info.get("receipt"), dict):
-            out_res["completion_receipt"] = receipt_info["receipt"]
-        if receipt_info.get("playbook"):
-            out_res["playbook"] = receipt_info["playbook"]
-        # UX-09: one human close summary the CLI can render (paths, checks, cost, undo/export).
-        with contextlib.suppress(Exception):
-            receipt_doc = receipt_info.get("receipt")
-            if isinstance(receipt_doc, dict):
+        receipt_doc = receipt_info.get("receipt")
+        if isinstance(receipt_doc, dict):
+            compact_rec = _compact_close_receipt(receipt_doc, receipt_artifact_id=receipt_art_id)
+            out_res["completion_receipt"] = compact_rec
+            out_res["deliverables_count"] = int(compact_rec.get("deliverables_count") or 0)
+            out_res["proof_artifacts"] = list(compact_rec.get("proof_artifacts") or [])
+            if compact_rec.get("run_cmd"):
+                out_res["run_cmd"] = compact_rec["run_cmd"]
+            # UX-09: one human close summary the CLI can render (paths, checks, cost, undo/export).
+            with contextlib.suppress(Exception):
                 out_res["close_summary"] = summarize_completion(
                     receipt_doc, verified=is_verified, forced=eff_force
                 )
+        if receipt_info.get("playbook"):
+            out_res["playbook"] = receipt_info["playbook"]
     # Reporting integrity: a forced/partial close must name what it skipped, so an agent never
     # reads a bare {ok:true, verified:false} and guesses why. ``closed_by`` stays internal (the
     # v12 zero-slop contract forbids echoing it); the ``forced`` flag carries that signal.
@@ -1277,7 +1282,34 @@ def _scope_action_close(tctx: _ToolCtx, scope_id: str, *, session_id: str = "", 
         out_res["rollup"] = rollup_res
     if stored_atts:
         out_res["attachments"] = stored_atts
-    return json.dumps(out_res)
+    encoded = json.dumps(out_res)
+    if len(encoded) > 4096:
+        # EL-08: keep hive_scope(action='close') echo <= 4 KB; full arrays live in receipt artifact.
+        out_res.pop("close_summary", None)
+        if isinstance(out_res.get("completion_receipt"), dict):
+            cr = dict(out_res["completion_receipt"])
+            cr["proof_artifacts"] = list(cr.get("proof_artifacts") or [])[:4]
+            if isinstance(cr.get("git"), dict):
+                cr["git"] = {k: cr["git"][k] for k in ("base_sha", "landed_sha", "files_count") if k in cr["git"]}
+            if isinstance(cr.get("checks"), dict):
+                cr["checks"] = {k: cr["checks"][k] for k in ("total", "passed", "failed") if k in cr["checks"]}
+            if isinstance(cr.get("verdicts"), dict):
+                cr["verdicts"] = {k: cr["verdicts"][k] for k in ("total", "passed") if k in cr["verdicts"]}
+            cr["summary"] = str(cr.get("summary") or "")[:240]
+            out_res["completion_receipt"] = cr
+        if isinstance(out_res.get("proof_artifacts"), list):
+            out_res["proof_artifacts"] = out_res["proof_artifacts"][:4]
+        out_res["summary"] = str(out_res.get("summary") or "")[:360]
+        encoded = json.dumps(out_res)
+    if len(encoded) > 4096 and "attachments" in out_res:
+        out_res["attachments"] = list(out_res["attachments"] or [])[:2]
+        encoded = json.dumps(out_res)
+    if len(encoded) > 4096 and "proof_artifacts" in out_res:
+        out_res["proof_artifacts"] = []
+        if isinstance(out_res.get("completion_receipt"), dict):
+            out_res["completion_receipt"]["proof_artifacts"] = []
+        encoded = json.dumps(out_res)
+    return encoded
 
 def _scope_action_reopen(tctx: _ToolCtx, scope_id: str, *, session_id: str = "", **kwargs: Any) -> str:
     args, conn, db_file, ctx = tctx.args, tctx.conn, tctx.db_file, tctx.ctx
@@ -1893,27 +1925,163 @@ def _verdict_rows(conn: Any, root_id: str) -> list[dict[str, Any]]:
 
 
 def _scope_cost(conn: Any, root_id: str) -> dict[str, Any]:
-    """Best-effort cost/token totals; a missing audit_chain degrades to zeros."""
+    """Unified scope cost/token/call totals from canonical telemetry SSOT (never audit_chain gate blocks)."""
     out = {"cost_usd": 0.0, "tokens": 0, "calls": 0}
+    # 1. Preferred: runtime_kv['scope_metrics'].forensics.totals (includes Primary + all seats).
+    with contextlib.suppress(Exception):
+        kv_fn = getattr(_t._bus, "runtime_kv_get", None)
+        sm = kv_fn(conn, root_id, "scope_metrics", default={}) if callable(kv_fn) else {}
+        if not isinstance(sm, dict) or not sm:
+            row = conn.execute(
+                "SELECT value_json FROM runtime_kv WHERE scope_id=? AND key='scope_metrics'",
+                (root_id,),
+            ).fetchone()
+            try:
+                sm = json.loads(row["value_json"]) if row and row["value_json"] else {}
+            except (TypeError, ValueError):
+                sm = {}
+        fx = sm.get("forensics") if isinstance(sm, dict) else None
+        tot = fx.get("totals") if isinstance(fx, dict) else None
+        if isinstance(tot, dict):
+            t_in = int(tot.get("tokens_in") or 0)
+            t_out = int(tot.get("tokens_out") or 0)
+            t_cr = int(tot.get("cache_read") or 0)
+            t_cw = int(tot.get("cache_write") or 0)
+            t_sum = int(tot.get("total_tokens") or (t_in + t_out + t_cr + t_cw))
+            c_usd = float(tot.get("reported_cost_usd") or tot.get("cost_usd") or 0.0)
+            n_calls = int(tot.get("domain_tool_calls") or 0) + int(tot.get("protocol_tool_calls") or 0)
+            if not n_calls:
+                n_calls = int(tot.get("calls") or tot.get("api_calls") or 0)
+            if t_sum > 0 or c_usd > 0.0 or n_calls > 0:
+                return {"cost_usd": round(c_usd, 6), "tokens": t_sum, "calls": n_calls}
+    # 2. Secondary: scopes.budget_json.usage
+    with contextlib.suppress(Exception):
+        row = conn.execute("SELECT budget_json FROM scopes WHERE scope_id=?", (root_id,)).fetchone()
+        try:
+            bj = json.loads(row["budget_json"]) if row and row["budget_json"] else {}
+        except (TypeError, ValueError):
+            bj = {}
+        usage = bj.get("usage") if isinstance(bj, dict) else None
+        if isinstance(usage, dict):
+            t_sum = int(usage.get("tokens") or 0)
+            c_usd = float(usage.get("cost_usd") or 0.0)
+            n_calls = int(usage.get("tool_calls") or usage.get("calls") or 0)
+            if t_sum > 0 or c_usd > 0.0 or n_calls > 0:
+                return {"cost_usd": round(c_usd, 6), "tokens": t_sum, "calls": n_calls}
+    # 3. Tertiary: member_snapshots rollup (written at close)
     with contextlib.suppress(Exception):
         row = conn.execute(
-            "SELECT COALESCE(SUM(cost_usd), 0.0), COUNT(*)"
-            " FROM audit_chain WHERE scope_id IN (SELECT scope_id FROM scopes WHERE root_swarm_id=?)",
+            "SELECT COALESCE(SUM(cost_usd), 0.0),"
+            " COALESCE(SUM(input_tokens + cached_tokens + cache_write_tokens + output_tokens), 0),"
+            " COALESCE(SUM(COALESCE(NULLIF(tool_calls, 0), calls)), 0)"
+            " FROM member_snapshots WHERE root_swarm_id=?",
             (root_id,),
         ).fetchone()
         if row is not None:
-            out["cost_usd"] = round(float(row[0] or 0.0), 6)
-            out["calls"] = int(row[1] or 0)
-    with contextlib.suppress(Exception):
-        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(audit_chain)").fetchall()}
-        if {"tokens_in", "tokens_out"} <= cols:
-            row = conn.execute(
-                "SELECT COALESCE(SUM(tokens_in),0)+COALESCE(SUM(tokens_out),0) FROM audit_chain"
-                " WHERE scope_id IN (SELECT scope_id FROM scopes WHERE root_swarm_id=?)",
-                (root_id,),
-            ).fetchone()
-            out["tokens"] = int((row[0] if row else 0) or 0)
+            c_usd = float(row[0] or 0.0)
+            t_sum = int(row[1] or 0)
+            n_calls = int(row[2] or 0)
+            if t_sum > 0 or c_usd > 0.0 or n_calls > 0:
+                return {"cost_usd": round(c_usd, 6), "tokens": t_sum, "calls": n_calls}
     return out
+
+
+def _proof_artifact_rows(conn: Any, root_id: str) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    with contextlib.suppress(Exception):
+        for r in conn.execute(
+            "SELECT a.id, a.name, a.type, a.mime_type, a.byte_size, a.uri, a.meta_json FROM artifacts a"
+            " JOIN scopes s ON a.scope_id=s.scope_id WHERE s.root_swarm_id=?"
+            " AND a.type IN ('image','screenshot','visual_diff','proof_log','proof_report','video')"
+            " ORDER BY a.id DESC LIMIT 12",
+            (root_id,),
+        ).fetchall():
+            meta = _t._bus._parse_meta(r["meta_json"]) if hasattr(_t._bus, "_parse_meta") else {}
+            if not isinstance(meta, dict):
+                meta = {}
+            rows.append(
+                {
+                    "artifact_id": int(r["id"]),
+                    "name": _redact_secrets(r["name"] or "", 120),
+                    "type": str(r["type"] or ""),
+                    "mime_type": str(r["mime_type"] or meta.get("mime") or ""),
+                    "bytes": int(r["byte_size"] or 0),
+                    "uri": _redact_secrets(r["uri"] or meta.get("uri") or "", 200),
+                }
+            )
+    return rows
+
+
+def _extract_run_cmd(conn: Any, root_id: str) -> str:
+    """Best-effort compact runnable command from active facts (secret-redacted)."""
+    with contextlib.suppress(Exception):
+        for r in conn.execute(
+            "SELECT key, value_json, kind FROM facts"
+            " WHERE scope_id IN (SELECT scope_id FROM scopes WHERE root_swarm_id=?)"
+            " AND status IN ('active','verified')"
+            " ORDER BY (kind='cmd') DESC, id DESC LIMIT 20",
+            (root_id,),
+        ).fetchall():
+            k = str(r["key"] or "").lower()
+            kd = str(r["kind"] or "").lower()
+            if kd == "cmd" or any(tok in k for tok in ("run_cmd", "run-cmd", "serve_cmd", "serve-cmd", "start_cmd")):
+                try:
+                    val = json.loads(r["value_json"]) if isinstance(r["value_json"], str) else r["value_json"]
+                except (TypeError, ValueError):
+                    val = r["value_json"]
+                cmd_txt = str(val.get("cmd") or val.get("command") or val) if isinstance(val, dict) else str(val or "")
+                cmd_txt = " ".join(cmd_txt.split())
+                if cmd_txt:
+                    return _redact_secrets(cmd_txt, 220)
+    return ""
+
+
+def _compact_close_receipt(receipt: dict[str, Any], *, receipt_artifact_id: int = 0) -> dict[str, Any]:
+    """Build a compact <= 4 KB close echo slice while full receipt stays in artifacts."""
+    git = receipt.get("git") if isinstance(receipt.get("git"), dict) else {}
+    files = [f for f in (git.get("files") or []) if isinstance(f, dict)]
+    checks_raw = [c for c in (receipt.get("checks") or []) if isinstance(c, dict)]
+    checks_passed = sum(1 for c in checks_raw if c.get("exit_code") == 0)
+    checks_failed = sum(1 for c in checks_raw if isinstance(c.get("exit_code"), int) and c.get("exit_code") != 0)
+    verdicts_raw = [v for v in (receipt.get("verdicts") or []) if isinstance(v, dict)]
+    verdicts_passed = sum(1 for v in verdicts_raw if str(v.get("verdict") or "").upper() in ("PASS", "APPROVED", "OK"))
+    deliverables = [d for d in (receipt.get("deliverables") or []) if isinstance(d, dict)]
+    proofs = [p for p in (receipt.get("proof_artifacts") or []) if isinstance(p, dict)]
+    az = receipt.get("attention_zones") if isinstance(receipt.get("attention_zones"), dict) else {}
+    return {
+        "scope_id": str(receipt.get("scope_id") or ""),
+        "verified": bool(receipt.get("verified")),
+        "receipt_artifact_id": int(receipt_artifact_id or 0),
+        "summary": _redact_secrets(receipt.get("summary") or "", 400),
+        "deliverables_count": len(deliverables),
+        "proof_artifacts": [
+            {
+                "artifact_id": int(p.get("artifact_id") or 0),
+                "name": str(p.get("name") or "")[:80],
+                "type": str(p.get("type") or ""),
+            }
+            for p in proofs[:6]
+        ],
+        "checks": {
+            "total": len(checks_raw),
+            "passed": checks_passed,
+            "failed": checks_failed,
+        },
+        "verdicts": {
+            "total": len(verdicts_raw),
+            "passed": verdicts_passed,
+        },
+        "run_cmd": str(receipt.get("run_cmd") or "")[:220],
+        "cost": dict(receipt.get("cost") or {"cost_usd": 0.0, "tokens": 0, "calls": 0}),
+        "elapsed_s": float(receipt.get("elapsed_s") or 0.0),
+        "git": {
+            "base_sha": str(git.get("base_sha") or "")[:12],
+            "landed_sha": str(git.get("landed_sha") or "")[:12],
+            "files_count": len(files),
+            "files": [str(f.get("path") or "")[:100] for f in files[:8]],
+        },
+        "attention_zones": {"counts": dict(az.get("counts") or {})} if az else {},
+    }
 
 
 def _elapsed_s(scope: dict[str, Any]) -> float:
@@ -2022,6 +2190,8 @@ def build_completion_receipt(conn: Any, scope_id: str, *, project_root: str = ""
         "checks": _verification_rows(conn, root_id),
         "verdicts": _verdict_rows(conn, root_id),
         "deliverables": _deliverable_rows(conn, root_id),
+        "proof_artifacts": _proof_artifact_rows(conn, root_id),
+        "run_cmd": _extract_run_cmd(conn, root_id),
         "protected_minority_dissent": dissent_box,
         "parked_followups": parked_followups,
         "gold_plating": gold_plating,

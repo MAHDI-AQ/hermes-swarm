@@ -446,9 +446,12 @@ def _stale_notice_block_reason(conn: Any, session_id: str, user_message: Any) ->
         sc = _rs._scope_get(conn, eff_scope)
         is_closed = bool(sc is not None and (str(sc.get("state") or "open") == "closed" or sc.get("closed_ts")))
         if is_closed and not is_final:
-            return "Stale swarm notice ignored (scope closed or already resolved)."
+            # Hermes pre_llm_call contract: {"action": "block", "message": ...} ends the turn
+            # with zero LLM inference (no silent-drop action exists); upstream wake gating in
+            # L2 prevents stale post-close wakes from being enqueued in the first place.
+            return "Swarm closed — final summary delivered above."
         if is_closed and is_final and msg_id <= 0:
-            return "Stale swarm notice ignored (scope closed or already resolved)."
+            return "Swarm closed — final summary delivered above."
 
         canon_hint = _rs._tip_alias_get(session_id) or session_id
         owner_last_read = 0
@@ -488,7 +491,7 @@ def _stale_notice_block_reason(conn: Any, session_id: str, user_message: Any) ->
                         return "Stale swarm notice ignored (scope closed or already resolved)."
             if is_closed and is_final:
                 if (db_msg_id > 0 and owner_last_read >= db_msg_id) or _has_final_notice_delivered(session_id, eff_scope, db_msg_id):
-                    return "Stale swarm notice ignored (scope closed or already resolved)."
+                    return "Swarm closed — final summary delivered above."
 
         if step_id > 0 and is_step_ready_notice:
             sr_row = conn.execute("SELECT status FROM steps WHERE scope_id=? AND step_id=? LIMIT 1", (eff_scope, step_id)).fetchone()

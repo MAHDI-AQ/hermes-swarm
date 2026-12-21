@@ -87,6 +87,20 @@ HIVE_SUBMIT = {
             "evidence": _arr(),
             "attachments": _ATTACHMENTS_PROP,
             "claims": {"type": "array"},
+            "facts": {
+                "type": "array",
+                "description": "Typed Blackboard facts [{key, value, kind?, namespace?}] (slug key, <=64 chars).",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "key": _s(),
+                        "value": {},
+                        "kind": _s(),
+                        "namespace": _s(),
+                    },
+                    "required": ["key", "value"],
+                },
+            },
             **_STRUCTURED_VERDICT_PROPS,
         },
         "required": [],
@@ -484,7 +498,10 @@ MICRO_SUBMIT = _micro(
         "files": _arr(),
         "evidence": _arr(),
         "artifacts": _arr(),
-        "facts": _arr(),
+        "facts": {
+            "type": "array",
+            "description": "[{key, value, kind?, namespace?}] (slug key, <=64 chars).",
+        },
         "checklist_completed": _arr(),
         "handoff": _o(),
         "attachments": _arr(),

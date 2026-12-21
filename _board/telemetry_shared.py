@@ -594,7 +594,8 @@ def collect_room_telemetry(
                 "reasoning": int(merged["reasoning"]),
             }
 
-    # 4. Direct per-scope totals + scope costs
+    # 4. Direct per-scope totals + scope costs (one canonical session bucket per scope — never
+    # double-merge aggregate live_scopes on top of sessions already folded into by_canonical).
     by_scope: dict[str, dict[str, Any]] = {sid: _empty_tele_totals() for sid in sids_list}
     for sid, sess_set in sessions_by_scope.items():
         dst = by_scope.setdefault(sid, _empty_tele_totals())
@@ -604,7 +605,7 @@ def collect_room_telemetry(
                 _add_tele_totals(dst, ct)
     for sid in list(by_scope):
         lsc = live_scopes.get(sid)
-        if isinstance(lsc, dict):
+        if isinstance(lsc, dict) and not sessions_by_scope.get(sid):
             _merge_live_entry_into(by_scope[sid], lsc)
         _rst = _radix_scope_stats(sid)
         if _rst and int(_rst.get("agents") or 0) > 0:

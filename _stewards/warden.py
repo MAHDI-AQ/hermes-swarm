@@ -17,8 +17,9 @@ become a canary mutation. ``@warden`` enforces:
 * **No weakening of verification** — proposals that would weaken
   ``verdict_record``, Tier-3 approval, or ``ASI06`` taint checks are denied.
 * **``rsi_max_budget_share``** — default ``0.03`` (3% of the run budget);
-  ``0`` means RSI is off. ``rsi_mode`` is one of ``off`` (default, opt-in),
-  ``propose_only``, or ``canary_auto``.
+  ``0`` means RSI is off. ``rsi_mode`` is one of ``off``,
+  ``propose_only`` / ``shadow`` (default — observe outcomes & record proposals
+  without mutating live files/prompts), or ``canary_auto`` / ``active``.
 
 All public entry points are fail-safe: they return a dict and never raise.
 """
@@ -34,7 +35,7 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_RSI_MAX_BUDGET_SHARE = 0.03
-DEFAULT_RSI_MODE = "off"
+DEFAULT_RSI_MODE = "propose_only"
 RSI_MODES: tuple[str, ...] = ("canary_auto", "propose_only", "off")
 RSI_TIERS: tuple[str, ...] = ("off", "shadow", "active")
 RSI_MODE_ALIASES: dict[str, str] = {
@@ -736,12 +737,14 @@ def review(
         reasons.append("invalid_target_path")
     kind = str(proposal.get("kind") or "edit").strip().lower()
 
-    # ASI06: taint check on the raw proposal.
+    # ASI06: taint & protected-target enforcement (unconditional regardless of rsi_mode).
     tainted = is_tainted(proposal)
     if tainted:
         reasons.append("asi06_untrusted_taint")
         if is_protected_target(target_path):
             reasons.append("asi06_protected_target_tainted")
+    elif target_path and is_protected_target(target_path):
+        reasons.append("protected_target_forbidden")
 
     reasons.extend(weakening_reasons(proposal))
 

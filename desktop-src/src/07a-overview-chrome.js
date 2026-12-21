@@ -256,7 +256,8 @@ function Band({ t, data, telemetry, expanded, onToggle, offline }) {
   const awaiting = closed ? 0 : Number((data.awaiting || {}).total) || 0
   const totals = (telemetry || {}).totals || {}
   const headSeq = Number(data.board_head_seq ?? data.head_seq) || 0
-  const callsVal = Number(totals.tool_calls || totals.calls) || 0
+  const callsVal = totals.tool_calls !== undefined && totals.tool_calls !== null ? Number(totals.tool_calls) || 0 : Number(totals.calls) || 0
+  const apiCallsVal = Number(totals.calls ?? totals.api_calls) || 0
   const tokVal = Number(totals.proc) || 0
   const cachePct = Math.round((Number(totals.cacheHitRate) || 0) * 100)
   const unreadOrigin = useZeroOrigin(unread)
@@ -362,7 +363,7 @@ function Band({ t, data, telemetry, expanded, onToggle, offline }) {
                         animate: !expanded,
                         placement: 'above',
                         metricKey: `band:${bandKey}:calls`,
-                        title: t('panel.callsTitle'),
+                        title: apiCallsVal > 0 && apiCallsVal !== callsVal ? `${t('panel.callsTitle')} · ${num(apiCallsVal)} API` : t('panel.callsTitle'),
                         className: 'hsw-mono hsw-band-m hsw-band-m-calls'
                       },
                       'bcalls'
@@ -1189,7 +1190,8 @@ const Foot = memo(function Foot({ t, data, telemetry, now = 0, lastSyncMs = 0 })
   const activeAgents = Number(counts.active) || 0
   const totalAgents = Number(counts.members) || 0
   const headSeq = Number(data.board_head_seq ?? data.head_seq) || 0
-  const callsVal = Number(totals.tool_calls || totals.calls) || 0
+  const callsVal = totals.tool_calls !== undefined && totals.tool_calls !== null ? Number(totals.tool_calls) || 0 : Number(totals.calls) || 0
+  const apiCallsVal = Number(totals.calls ?? totals.api_calls) || 0
   const tokVal = Number(totals.proc) || 0
   const costVal = Number(totals.cost_usd ?? totals.cost) || 0
   const hasCost = Boolean(money(costVal))
@@ -1254,7 +1256,7 @@ const Foot = memo(function Foot({ t, data, telemetry, now = 0, lastSyncMs = 0 })
           deltaFormat: d => num(Math.round(d)),
           placement: 'above',
           metricKey: scopeMetricKey(data, 'foot-calls'),
-          title: t('panel.callsTitle'),
+          title: apiCallsVal > 0 && apiCallsVal !== callsVal ? `${t('panel.callsTitle')} · ${num(apiCallsVal)} API` : t('panel.callsTitle'),
           className: !callsVal ? 'is-zero' : ''
         },
         'calls'

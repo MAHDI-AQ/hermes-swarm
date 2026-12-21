@@ -2715,8 +2715,10 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
         lines.append("Workspace files:\n" + ", ".join(tree_entries))
     if not (seat == "worker" and jargon_free_scope):
         lines.append(
-            "Tool hygiene: patch existing files unless read in full; "
-            "kill background processes via process_manage."
+            "Hygiene: patch; process_manage kills bg; temp=$SCRATCH_DIR (never /tmp); "
+            "Win ESM: pathToFileURL(p).href; "
+            'facts=[{"key":"...","value":"...","kind":"..."}]; split >600-900 LOC.\n'
+            "Proof: visual/web=shots+console; CLI=transcript+exit; API=req/resp; library/data=test/bench."
         )
     # Wave 28.19: Stratum 2 agent-specific tail names the COMPASS anchor when a lease exists.
     if brain_mode == "ram_ephemeral" and not _lease_dir_pkt:
@@ -2736,13 +2738,15 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
         if isinstance(_ram_dead, list) and _ram_dead:
             lines.append("Ruled-Out Dead Ends (RAM): " + " | ".join(str(d)[:90] for d in _ram_dead[:4] if str(d).strip()))
     elif _lease_dir_pkt:
-        lines.append(f"COMPASS: {_lease_dir_pkt.rstrip('/')}/COMPASS.md · CHECKLIST.json (brief is above; skip re-reading unless resuming).")
+        lines.append(f"COMPASS: {_lease_dir_pkt.rstrip('/')}/COMPASS.md (skip unless resuming).")
     elif project_root_pkt:
-        lines.append("COMPASS: $SWARM_LEASE_DIR/COMPASS.md (brief is above; skip re-reading unless resuming).")
+        lines.append("COMPASS: $SWARM_LEASE_DIR/COMPASS.md (skip unless resuming).")
     lines.append(guidance)
     if is_coordinator_role(profile.name) and not bool(scope.get("parent_scope_id")):
         lines.append(
             "Coordinator scaling & lifecycle rules:\n"
+            "- Wave-0 contract-first parallelism: pin one tiny shared interface contract (types/exports/paths) before launching builders so disjoint lanes run concurrently, never serially.\n"
+            "- Decompose modules projected >600-900 LOC into cohesive files across parallel seats.\n"
             "- Follow the QA taxonomy below (it is the single gate ladder); pre-wire edges_json for QA->Fix cycles, and advance epochs via campaign_next_epoch.\n"
             "- On Wave 1, record host runtime paths (Python/Node/Playwright) via hive_memory(action='set', key='env_runtime', ...) so QA never wastes turns creating venvs.\n"
             "- For complex topologies, non-SWE domains, or 10+ agent @lead pods, load on demand via skill_view('hermes-swarm:swarm', file_path='references/topologies.md' | 'references/domain-playbooks.md' | 'references/qa-and-verification.md').\n"
@@ -2762,6 +2766,7 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
         lines.append(
             "Verification & inspection discipline:\n"
             "- Test fresh user-constructed edge cases and cross-module parity directly; do not trust preset fixtures alone.\n"
+            "- Omit verdict_data.falsifier on PASS — never put 'none' or summary prose inside falsifier.\n"
             + _vis_line
         )
     if is_coordinator_role(profile.name) or profile.can_judge:

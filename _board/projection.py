@@ -570,8 +570,16 @@ def _build_brain_slice(
                     local_app = str(os.environ.get("LOCALAPPDATA") or "").strip()
                     if local_app:
                         home = os.path.join(local_app, "hermes")
-                if home:
-                    mission = os.path.join(home, "plugin-data", "hermes-swarm", "missions", concrete_scope_id)
+                try:
+                    import path_utils as _pu  # noqa: PLC0415
+
+                    _state_root = _pu.hermes_swarm_state_root(Path(home) if home else None)
+                    _cand_new = _state_root / "missions" / concrete_scope_id
+                    _cand_legacy = _state_root.parent / "missions" / concrete_scope_id
+                    mission = str(_cand_legacy if (not _cand_new.exists() and _cand_legacy.exists()) else _cand_new)
+                except Exception:
+                    if home:
+                        mission = os.path.join(home, "plugin-data", "hermes-swarm", "state", "missions", concrete_scope_id)
             out["mission_root"] = mission
             out["mission_dir"] = mission
             if mission:

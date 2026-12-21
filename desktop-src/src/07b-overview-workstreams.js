@@ -1113,6 +1113,75 @@ const isNoteFileEntry = item => {
   return false
 }
 
+const INTERNAL_PLUMBING_NAME_RE = /^(submit|structured-output-\d+|chore_sweep:|completion-receipt\.json|brief:|evidence:)/i
+const INTERNAL_PLUMBING_TYPES = new Set(['context_pack', 'scope_digest'])
+const PROOF_ARTIFACT_TYPES = new Set(['image', 'screenshot', 'visual_diff', 'proof_log', 'proof_report', 'media'])
+
+const classifyFileTier = item => {
+  if (!item || typeof item !== 'object') return 'internal'
+  const explicit = String(item.tier || '').toLowerCase().trim()
+  if (explicit === 'deliverable' || explicit === 'proof' || explicit === 'internal') return explicit
+  const tp = String(item.type || item.kind || '').toLowerCase().trim()
+  const nm = String(item.name || item.path || '').trim()
+  const sz = Number(item.bytes ?? item.byte_size ?? 0) || 0
+  if (isRasterImageAttachment(item) || PROOF_ARTIFACT_TYPES.has(tp)) return 'proof'
+  if (INTERNAL_PLUMBING_TYPES.has(tp) || INTERNAL_PLUMBING_NAME_RE.test(nm)) return 'internal'
+  if (isDiffAttachment(item, String(item.text || item.body || ''))) return 'deliverable'
+  if (tp === 'evidence') return nm && /\.(log|txt|md|json|html|csv)$/i.test(nm) ? 'proof' : 'internal'
+  if (tp === 'delta') return 'internal'
+  if (/^artifact\.md$/i.test(nm) && sz < 256) return 'internal'
+  if (tp === 'verdict') return 'internal'
+  return 'deliverable'
+}
+
+const unwrapFactKV = item => {
+  if (!item || typeof item !== 'object') return { key: '', value: '' }
+  let k = String(item.title || item.key || item.name || '').trim()
+  let v =
+    item.summary ??
+    item.statement ??
+    (item.value !== undefined && item.value !== null
+      ? typeof item.value === 'object'
+        ? JSON.stringify(item.value)
+        : String(item.value)
+      : null) ??
+    item.body ??
+    item.cmd ??
+    ''
+  v = String(v || '').trim()
+  // Unwrap legacy malformed dict-in-key strings (e.g. `{"key": "slug", "value": "head` + tail `..."}`).
+  if (k.startsWith('{') && /["']key["']\s*:/.test(k)) {
+    try {
+      const parsed = JSON.parse(k)
+      if (parsed && typeof parsed === 'object') {
+        k = String(parsed.key || parsed.name || '').trim()
+        const pv = String(parsed.value ?? parsed.body ?? '').trim()
+        v = pv && v && v !== pv ? `${pv} ${v}` : pv || v
+      }
+    } catch {
+      const km = k.match(/["']key["']\s*:\s*["']([^"']{1,80})["']/)
+      const vm = k.match(/["']value["']\s*:\s*["']([\s\S]*)$/)
+      if (km) k = km[1].trim()
+      if (vm) {
+        const tailClean = v.replace(/^["'`]+|["'`}]+$/g, '').trim()
+        const headClean = vm[1].replace(/\\"/g, '"').trim()
+        v = tailClean ? `${headClean} ${tailClean}` : headClean
+      }
+    }
+  }
+  // Unwrap colon-packed prose keys longer than 64 chars so the badge stays a compact slug.
+  if (k.length > 64 && k.includes(':')) {
+    const idx = k.indexOf(':')
+    const slug = k.slice(0, idx).trim()
+    const rest = k.slice(idx + 1).trim()
+    if (slug && slug.length <= 48 && !/\s{2,}/.test(slug)) {
+      k = slug
+      v = rest && v ? `${rest}; ${v}` : rest || v
+    }
+  }
+  return { key: cleanUiText(k), value: cleanUiText(v.replace(/^["']|["']$/g, '').replace(/\\"/g, '"')) }
+}
+
 function normalizeFilesData(data) {
   const d = data || {}
   const serverFiles = d.files && typeof d.files === 'object' ? d.files : null
@@ -1146,6 +1215,9 @@ function normalizeFilesData(data) {
       }
     }
   }
+  if (serverFiles && Array.isArray(serverFiles.proof_gallery)) rawPool.push(...serverFiles.proof_gallery)
+  if (serverFiles && Array.isArray(serverFiles.deliverables)) rawPool.push(...serverFiles.deliverables)
+  if (serverFiles && Array.isArray(serverFiles.internal_logs)) rawPool.push(...serverFiles.internal_logs)
 
   const byKey = new Map()
   for (const item of rawPool) {
@@ -1170,15 +1242,29 @@ function normalizeFilesData(data) {
   const all = [...byKey.values()].map(item => ({
     ...item,
     artifact_id: item.artifact_id || item.id,
-    kind: item.kind || item.type || (isRasterImageAttachment(item) ? 'image' : 'file')
+    kind: item.kind || item.type || (isRasterImageAttachment(item) ? 'image' : 'file'),
+    tier: classifyFileTier(item)
   }))
+  const proofGallery =
+    (serverFiles && Array.isArray(serverFiles.proof_gallery) && serverFiles.proof_gallery.length
+      ? serverFiles.proof_gallery.map(it => ({ ...it, artifact_id: it.artifact_id || it.id, tier: 'proof' }))
+      : null) || all.filter(it => it.tier === 'proof')
+  const deliverables =
+    (serverFiles && Array.isArray(serverFiles.deliverables) && serverFiles.deliverables.length
+      ? serverFiles.deliverables.map(it => ({ ...it, artifact_id: it.artifact_id || it.id, tier: 'deliverable' }))
+      : null) || all.filter(it => it.tier === 'deliverable')
+  const internalLogs =
+    (serverFiles && Array.isArray(serverFiles.internal_logs) && serverFiles.internal_logs.length
+      ? serverFiles.internal_logs.map(it => ({ ...it, artifact_id: it.artifact_id || it.id, tier: 'internal' }))
+      : null) || all.filter(it => it.tier === 'internal')
+  const verdicts = all.filter(it => String(it.type || it.kind || '').toLowerCase() === 'verdict')
   const images = (serverFiles && Array.isArray(serverFiles.images) ? serverFiles.images : null) || all.filter(isRasterImageAttachment)
   const checks = (serverFiles && Array.isArray(serverFiles.checks) ? serverFiles.checks : null) || all.filter(it => !isRasterImageAttachment(it) && isCheckFileEntry(it))
   const notes = (serverFiles && Array.isArray(serverFiles.notes) ? serverFiles.notes : null) || all.filter(it => !isRasterImageAttachment(it) && !isCheckFileEntry(it) && isNoteFileEntry(it))
   const rawDiffs = (serverFiles && Array.isArray(serverFiles.diffs) ? serverFiles.diffs : null) || all.filter(it => !isRasterImageAttachment(it) && !isCheckFileEntry(it) && !isNoteFileEntry(it))
   const diffs = serverFiles && Array.isArray(serverFiles.notes) ? rawDiffs : rawDiffs.filter(it => !isNoteFileEntry(it))
   const locks = (serverFiles && Array.isArray(serverFiles.locks) ? serverFiles.locks : null) || (claimsSummary.active || d.claims || [])
-  return { all, images, diffs, notes, checks, locks }
+  return { all, images, diffs, notes, checks, locks, proofGallery, deliverables, internalLogs, verdicts }
 }
 
 function normalizeBlackboardData(data) {
@@ -1367,6 +1453,7 @@ const BlackboardPanel = memo(function BlackboardPanel({
   const totalCount = bb.open.length + bb.resolved.length + bb.facts.length + bb.checks.length
   const [section, setSection] = useState(() => (bb.open.length ? 'open' : bb.facts.length ? 'facts' : bb.checks.length ? 'checks' : 'resolved'))
   const [showAll, setShowAll] = useState(false)
+  const [expandedRows, setExpandedRows] = useState({})
 
   useEffect(() => {
     const counts = { open: bb.open.length, resolved: bb.resolved.length, facts: bb.facts.length, checks: bb.checks.length }
@@ -1509,23 +1596,34 @@ const BlackboardPanel = memo(function BlackboardPanel({
                   const replyOpen = seq && escReplySeq === seq
                   const who = cleanHandle(item.sender_label || item.author_label || item.owner_label || item.producer_label || item.author || '')
                   const isCheckRow = section === 'checks'
+                  const isFactRow = section === 'facts'
                   const checkDisp = isCheckRow ? humanizeCheckDisplay(item, t) : null
-                  const headTitle = isCheckRow ? checkDisp.title : cleanUiText(item.title || item.key || item.name || '')
+                  const factKV = isFactRow ? unwrapFactKV(item) : null
+                  const headTitle = isCheckRow
+                    ? checkDisp.title
+                    : isFactRow
+                      ? factKV.key
+                      : cleanUiText(item.title || item.key || item.name || '')
                   const rawVal = isCheckRow
                     ? checkDisp.detail
-                    : item.summary ??
-                      item.statement ??
-                      (item.value !== undefined && item.value !== null
-                        ? typeof item.value === 'object'
-                          ? JSON.stringify(item.value)
-                          : String(item.value)
-                        : null) ??
-                      item.body ??
-                      item.cmd ??
-                      ''
+                    : isFactRow
+                      ? factKV.value
+                      : item.summary ??
+                        item.statement ??
+                        (item.value !== undefined && item.value !== null
+                          ? typeof item.value === 'object'
+                            ? JSON.stringify(item.value)
+                            : String(item.value)
+                          : null) ??
+                        item.body ??
+                        item.cmd ??
+                        ''
                   const detailTxt = cleanUiText(rawVal)
                   const showTitle = Boolean(headTitle && headTitle !== detailTxt)
                   const body = detailTxt || (showTitle ? '' : headTitle)
+                  const rowKey = String(item.seq || item.id || headTitle || idx)
+                  const isLongVal = Boolean(body && body.length > 180)
+                  const isExpandedVal = Boolean(expandedRows[rowKey])
                   const stLower = String(item.status || item.state || '').toLowerCase()
                   const isVerified = Boolean(item.verified || stLower === 'verified' || stLower === 'passed' || stLower === 'converged')
                   const isFailed = !isVerified && (stLower === 'failed' || stLower === 'error')
@@ -1581,8 +1679,33 @@ const BlackboardPanel = memo(function BlackboardPanel({
                                     'who'
                                   )
                                 : null,
-                              showTitle ? jsx('strong', { className: cn('hsw-bb-title', isCheckRow && 'hsw-mono'), children: headTitle }, 'ttl') : null,
-                              body ? jsx('span', { className: 'hsw-bb-text', children: body }, 'txt') : null
+                              showTitle
+                                ? isFactRow
+                                  ? jsx('code', { className: 'hsw-bb-key', children: jsx('bdi', { dir: 'ltr', children: headTitle }) }, 'ttl')
+                                  : jsx('strong', { className: cn('hsw-bb-title', isCheckRow && 'hsw-mono'), children: headTitle }, 'ttl')
+                                : null,
+                              body
+                                ? jsx(
+                                    'span',
+                                    {
+                                      className: cn(isFactRow ? 'hsw-bb-val' : 'hsw-bb-text', isLongVal && !isExpandedVal && 'is-clamped'),
+                                      children: body
+                                    },
+                                    'txt'
+                                  )
+                                : null,
+                              isLongVal
+                                ? jsx(
+                                    'button',
+                                    {
+                                      type: 'button',
+                                      className: 'hsw-bb-more-btn',
+                                      onClick: () => setExpandedRows(prev => ({ ...prev, [rowKey]: !isExpandedVal })),
+                                      children: isExpandedVal ? t('blackboard.showLess') : t('blackboard.showMore')
+                                    },
+                                    'more'
+                                  )
+                                : null
                             ]
                           },
                           'top'
@@ -1920,6 +2043,142 @@ const FirstClassWorkstreamsPanel = memo(function FirstClassWorkstreamsPanel({
               jsx('div', { className: 'hsw-dim hsw-mono', children: landedRecords.map(r => String(r.title || r.slug || '')).join(' · ') }, 'list')
             ]
           }, 'fc-landed')
+        : null
+    ]
+  })
+})
+
+export const ShippedSummaryCard = memo(function ShippedSummaryCard({
+  t,
+  ctx = null,
+  viewer = '',
+  scopeId = '',
+  data,
+  onOpenFiles = null
+}) {
+  const [copied, setCopied] = useState(false)
+  const files = useMemo(() => normalizeFilesData(data), [data])
+  const closed = Boolean(data && data.status && data.status.closed)
+  const cancelled = isSwarmCancelled(data)
+  if (!closed || cancelled) return null
+  const capsule =
+    (data && data.proof_capsule && typeof data.proof_capsule === 'object' ? data.proof_capsule : null) ||
+    (data && data.completion_receipt && typeof data.completion_receipt === 'object' ? data.completion_receipt : null) ||
+    (data && data.overview && data.overview.completion_receipt && typeof data.overview.completion_receipt === 'object'
+      ? data.overview.completion_receipt
+      : null) ||
+    (data && data.overview && data.overview.shipped && typeof data.overview.shipped === 'object'
+      ? data.overview.shipped
+      : null) ||
+    {}
+  const summary = cleanUiText(
+    capsule.summary || (data && data.status && data.status.summary) || (data && data.overview && data.overview.summary) || ''
+  )
+  const verified = Boolean(capsule.verified ?? (data && data.status && data.status.verified))
+  const runCmd = String(capsule.run_cmd || (capsule.launch && capsule.launch.cmd) || '').trim()
+  const budget =
+    (data &&
+      ((data.active_scope && data.active_scope.budget_summary) ||
+        (data.status && data.status.budget_summary) ||
+        data.budget_summary)) ||
+    {}
+  const usage = budget && budget.usage && typeof budget.usage === 'object' ? budget.usage : {}
+  const teleTotals = (data && data.telemetry && data.telemetry.totals) || {}
+  const teleSum = (data && data.telemetry_summary) || {}
+  const totalTok =
+    Number(
+      teleTotals.proc ??
+        capsule.total_tokens ??
+        usage.tokens ??
+        usage.spent_tokens ??
+        (typeof budget.usage === 'number' ? budget.usage : null) ??
+        teleSum.total_tokens ??
+        teleSum.tokens ??
+        0
+    ) || 0
+  const proofThumbs = files.proofGallery.filter(isRasterImageAttachment).slice(0, 6)
+  const delivCount = Number(capsule.deliverables_count ?? files.deliverables.length) || 0
+  const proofCount = Number(capsule.proof_count ?? files.proofGallery.length) || 0
+
+  if (!summary && !runCmd && !delivCount && !proofCount && !verified) return null
+
+  const handleCopy = () => {
+    if (!runCmd) return
+    try {
+      if (typeof SdkNs !== 'undefined' && SdkNs && typeof SdkNs.writeClipboardText === 'function') {
+        Promise.resolve(SdkNs.writeClipboardText(runCmd)).catch(() => {})
+      } else if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        navigator.clipboard.writeText(runCmd).catch(() => {})
+      }
+      setCopied(true)
+      setTimeout(() => setCopied(false), 1500)
+    } catch {
+      /* clipboard unavailable */
+    }
+  }
+
+  return jsxs('section', {
+    className: cn('hsw-shipped-card', verified && 'is-verified'),
+    'data-hsw-shipped': '1',
+    'data-hsw-verified': verified ? '1' : '0',
+    'aria-label': t('overview.shippedTitle'),
+    children: [
+      jsxs('div', {
+        className: 'hsw-shipped-head',
+        children: [
+          jsx('span', { className: 'hsw-shipped-title', children: `${verified ? '✓' : '■'} ${t('overview.shippedTitle')}` }, 'ttl'),
+          verified
+            ? jsx('span', { className: 'hsw-chip hsw-pill-ok', children: t('overview.shippedVerified') }, 'ver')
+            : null,
+          jsxs('div', {
+            className: 'hsw-shipped-meta hsw-mono',
+            children: [
+              delivCount > 0 ? jsx('span', { children: t('overview.shippedDeliverables', delivCount) }, 'dc') : null,
+              proofCount > 0 ? jsx('span', { children: t('overview.shippedProofs', proofCount) }, 'pc') : null,
+              totalTok > 0 ? jsx('span', { children: t('overview.shippedCost', num(totalTok)) }, 'tok') : null
+            ]
+          }, 'meta')
+        ]
+      }, 'hd'),
+      summary ? jsx('div', { className: 'hsw-shipped-summary', children: summary }, 'sum') : null,
+      proofThumbs.length > 0
+        ? jsx('div', {
+            className: 'hsw-shipped-proofs',
+            children: proofThumbs.map((img, idx) =>
+              jsx(AttachmentThumb, { t, ctx, viewer, scopeId: img.scope_id || (scopeId === 'all' ? '' : scopeId || ''), att: img }, `sp-${img.sha256 || img.id || idx}`)
+            )
+          }, 'proofs')
+        : null,
+      runCmd
+        ? jsxs('div', {
+            className: 'hsw-shipped-run',
+            children: [
+              jsx('span', { className: 'hsw-section-label-inline', children: t('overview.shippedHowToRun') }, 'lbl'),
+              jsxs('div', {
+                className: 'hsw-shipped-cmd hsw-mono',
+                children: [
+                  jsx('code', { children: jsx('bdi', { dir: 'ltr', children: runCmd }) }, 'c'),
+                  jsx('button', {
+                    type: 'button',
+                    className: 'hsw-shipped-copy',
+                    onClick: handleCopy,
+                    children: copied ? t('overview.shippedCopied') : t('overview.shippedCopyCmd')
+                  }, 'cp')
+                ]
+              }, 'row')
+            ]
+          }, 'run')
+        : null,
+      typeof onOpenFiles === 'function' && (delivCount > 0 || proofCount > 0)
+        ? jsx('div', {
+            className: 'hsw-shipped-foot',
+            children: jsx('button', {
+              type: 'button',
+              className: 'hsw-link',
+              onClick: onOpenFiles,
+              children: t('overview.shippedOpenFiles')
+            }, 'open')
+          }, 'ft')
         : null
     ]
   })

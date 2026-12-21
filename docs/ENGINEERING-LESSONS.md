@@ -60,6 +60,10 @@ Rules for maintaining this file:
 | **EL-20** | Mutation-Verified Test Integrity | P1 | Zero tautologies, zero swallowed `AssertionError`, real-DOM & CSS-template gates |
 | **EL-21** | `0 = unlimited` Honesty Law, Sovereign Primary Control Plane & Non-Lockout Separation | P0 | Config-unlimited, freeze non-lockout, `args_sha256`/alert & preflight/tempdir tests |
 | **EL-22** | Zero Silent Death, Per-Step Generation Ownership & First-Principles Token/Telemetry Parity | P0 | Stop-summary/wake, `owner_epoch`/no-replay, symmetric evidence, honest-clamp & token-parity tests |
+| **EL-23** | File-Level Parallelism, Module Decomposition & Honest Pocket Sizing | P1 | `disjoint_write_roots`, active-only pocket allowance, judge write-verb & Wave-0 tests |
+| **EL-24** | Proof-by-Default Deliverable Showcase, Post-Close Clobber Guard & Closed-Graph Hygiene | P0 | Proof promotion, `Deliverables & Proof` UI, post-close wake drop & `!scopeClosed` pulse tests |
+| **EL-25** | Structured Inline Validation, Fact Trust Origin & Single-SSOT Live Telemetry | P0 | `facts` JSON/trust-origin, live `tool_calls` tick, no double-count, receipt SSOT & `team_preview` tests |
+| **EL-26** | Shadow RSI Cadence, Greenfield Subfolder Brain Anchoring & Storage Unification | P1 | Shadow close-time lessons, subfolder Brain anchor, `proof_capsule` & `state_root()` tests |
 
 ---
 
@@ -442,6 +446,69 @@ Rules for maintaining this file:
   - Bus/watchdog tests covering `compute_scope_stop_summary()`, system-pause Primary wake with backoff, S2 firing when `primary_parked_async=True`, single-escalation non-muting, fail-closed `gate_eval()`, PowerShell `$LASTEXITCODE` propagation, and `mkdir && node --test` evidence acceptance.
   - Runner/tools tests verifying per-step `owner_epoch` across re-wakes (zero `stale_owner` on same owner), zero post-`done` `info`-chatter wakes, `_PAIR_BOUNCES` enforcement, no duplicate verifier clones on deterministic blockers, `Workspace root:` emitted for judges, `hive_inbox` honoring caller `max_chars` with `clamped_from`, and cross-step `_seat_budget_key` isolation.
   - Telemetry parity tests asserting `cache_read_tokens`, `cache_write_tokens`, `reasoning_tokens`, `total_tokens`, and `cost_status="priced"` match across `inspect`, `budget`, `status`, `/state`, and `/telemetry`.
+
+---
+
+### EL-23 — File-Level Parallelism, Module Decomposition & Honest Pocket Sizing
+
+- **Symptom:** A 7-step build executed almost purely serially (`1.11×` speedup, `87.3%` single-active) while consuming `> 98 min`: `topology_gate.py` collapsed sibling files under a shared folder into 2 directory roots, `scope.py` hardcoded `P3` even on 5-step plans, `spawn.py` counted `dormant`/`done` rows against `pocket_full`, and a single `3,509`-line (`124 KB`) multi-responsibility module accounted for `29 min / 57 calls / 16 errors` of sequential churn. In parallel, `spawn.py` silently downgraded `paths=` on a `can_judge` seat tasked with creating files.
+- **Systemic Root Cause:** Parallelism heuristics reasoned at directory granularity instead of disjoint file granularity, pocket sizing ignored seat liveness and plan width, and work packets targeted monolithic single-file outputs without module-split guidance or Wave-0 interface contracts.
+- **Generalized Engineering Rule:**
+  1. Compute `disjoint_write_roots` at file/glob granularity — never collapse sibling files in the same directory into one root.
+  2. Size `primary_direct` pockets dynamically from disjoint builders (`>= 2`), and count only *active* (not `dormant`/`done`/`retired`) seats toward `pocket_full` allowance.
+  3. Start multi-builder scopes with a small Wave-0 interface contract so downstream builders fan out in parallel, and decompose cohesive subsystems (`> ~600–900 LOC`) into explicit modules rather than one monolithic file.
+  4. Hard-fail `can_judge` seats passed writable `paths=` (`judge_write_paths_forbidden`) and reject/warn write/create verbs targeting non-scratch deliverables (`EL-02`), adopting active round verifiers instead of cloning duplicates.
+- **Verification / CI Gate:**
+  - Tests asserting sibling files under one directory yield distinct `disjoint_write_roots`, a 5-builder plan is not clamped to `P3`, `dormant`/`done` seats do not trigger `pocket_full`, and `can_judge` + `paths=` fails cleanly with `judge_write_paths_forbidden`.
+
+---
+
+### EL-24 — Proof-by-Default Deliverable Showcase, Post-Close Clobber Guard & Closed-Graph Hygiene
+
+- **Symptom:** After a passing build (`27/27` unit, `9/9` E2E), the `Files` tab showed 18 items (17 internal `submit`/`structured-output`/`chore_sweep` plumbing blobs, 1 code file, `0` images) while `12+` rendered screenshots sat unpromoted in private scratch, `completion-receipt.json` had an empty `proof_capsule`, and a post-close synthetic wake (`turn_end`) clobbered Primary's final report with *"Stale swarm notice ignored"*. On the closed Graph tab, pods kept blue `Active post` borders because `.is-sent` lacked an `isLive && !scopeClosed` guard.
+- **Systemic Root Cause:** Internal telemetry/submit blobs shared the same artifact surface as user deliverables, proof capture depended on users explicitly asking for screenshots, synthetic `turn_end` wakes raced `seat_stop` and `scope_close`, and graph pulse borders checked only message recency instead of scope liveness.
+- **Generalized Engineering Rule:**
+  1. Separate **Deliverables & Proof** from **Internal Logs** in both API and UI (`_DELIVERABLE_ARTIFACT_TYPES` vs. `_INTERNAL_ARTIFACT_TYPES`), auto-promoting workspace deliverables and scratch proof artifacts matched to target kind (`visual_ui` → screenshots/console summary; `api_cli` → transcripts/exit codes; `library_data` → test/bench summaries; `docs_design` → rendered previews) with `mime_type`/`sha256`.
+  2. Surface a persistent **Shipped Summary** card from the completion receipt (`How to run`, proof gallery/links, checks, cost/time) without requiring users to ask for proof in their prompt.
+  3. Coalesce `seat_stop` over `turn_end` per `(scope_id, seat_sid)`, mark system spawn announcements `wake_exempt=1`, never enqueue non-final wakes on `closing`/`closed` scopes, and drop stale post-close wakes silently so Primary's final report stays last.
+  4. Gate graph `.is-sent` / `.is-pulse` borders strictly on `isLive && !scopeClosed`.
+- **Verification / CI Gate:**
+  - Board/UI tests verifying `Deliverables & Proof` excludes internal plumbing blobs, proof artifacts auto-promote by MIME/target kind, closed graphs never render `.is-sent`, and post-close `turn_end` wakes neither enqueue nor overwrite Primary's final message.
+  - Wake tests verifying `wake_exempt=1` spawn notices never trigger stale-unread replays and `seat_stop` supersedes `turn_end` within the coalesce window.
+
+---
+
+### EL-25 — Structured Inline Validation, Fact Trust Origin & Single-SSOT Live Telemetry
+
+- **Symptom:** Five distinct honesty/integrity defects hit one live run:
+  1. `_record_inline_facts` split text on `=` without parsing `{...}` JSON or validating key slugs, corrupting `5/6` Blackboard facts (and swallowing `fact_put` errors) while defaulting every worker-authored fact to **`trust_origin="human_direct"`** (`EL-19` violation!).
+  2. `_hooks/post_tool.py` never incremented `LIVE_TELEMETRY.tool_calls`, while every Desktop counter wrote `tool_calls || calls` — permanently masking live incrementing API calls once `tool_calls >= 1` flushed on turn 1.
+  3. Token totals split 4 ways: Header `~29.8M`, Footer `~33.3M` (double-adding Primary on top of `live_scopes`), `budget_json` `~30.1M`, and `completion-receipt.json` `tokens: 0, calls: 6` (querying `audit_chain` instead of telemetry!).
+  4. `wasted_turn_ratio` divided gate/submit rejections by `roster.wake_count` (`1.0` on a passing run!), `team_preview` silently sliced `[:5]` (dropping 3 finished workers with no `"Show more"`), and `member_snapshots.stopped_ts` stayed `null` while `close_capsule_json.state` remained `"closing"` and `watchdog_state_json.muted` stayed `false` on a closed scope.
+  5. `verification.py` treated negative-sentinel `falsifier` prose (e.g., `"none — every obligation held"`) on a `PASS` verdict as an unresolved blocker, and `evidence_not_verification` hid `observed_commands` `(stale/rc/reason)`.
+- **Systemic Root Cause:** Inline parsers lacked schema checks and trusted default origins, UI and receipts read separate ad-hoc counters instead of one canonical telemetry SSOT, close transitions wrote snapshots before updating scope state, and verdict validators treated free-text negation as a truthy failure flag.
+- **Generalized Engineering Rule:**
+  1. Parse structured `{...}` JSON before `k=v` fallback with strict key-slug validation (never silently suppress `fact_put` errors), and **explicitly stamp non-human `trust_origin`** (`verified_local_tool` / `agent_reported`) on all worker-authored facts — never default to `"human_direct"`.
+  2. Increment `LIVE_TELEMETRY.tool_calls` in `post_tool.py` (deduped via `_TOOL_CALL_COUNTED`) with throttled delta pushes, and display `tools` vs. `api calls` distinctly — never mask one behind `tool_calls || calls`.
+  3. Derive Header, Footer, `budget_summary`, and `completion-receipt.json` (`cost`/`tokens`/`calls`) from **one deduplicated canonical telemetry SSOT** (summing each canonical session once; never query `audit_chain` for scope cost), and divide `wasted_turn_ratio` by actual LLM call count (never `roster.wake_count`).
+  4. Never silently slice `team_preview` (`[:5]`) without UI pagination (`EL-07`); keep `member_snapshots.stopped_ts`, `close_capsule_json.state`, and `watchdog_state_json.muted` synced with the terminal scope row; exclude transient temp/scratch files from project-tree evidence invalidation.
+  5. Ignore empty/negative-sentinel `verdict_data.falsifier` prose on `PASS` (while strictly enforcing explicit `obligation_falsifiers`/`failed_checks`), and include `observed_commands` `(stale/rc/reason)` in `evidence_not_verification` errors.
+- **Verification / CI Gate:**
+  - Tests covering: JSON-dict & invalid-key fact parsing, non-`"human_direct"` worker `trust_origin`, live `post_tool` `tool_calls` increments, zero Primary double-counting in `/telemetry`, receipt `cost` parity with Header/Footer, `wasted_turn_ratio` denominator, full `team_preview` pagination, synced close-state fields, negative-sentinel `PASS` acceptance, and `observed_commands` error diagnostics.
+
+---
+
+### EL-26 — Shadow RSI Cadence, Greenfield Subfolder Brain Anchoring & Storage Unification
+
+- **Symptom:** A full `1h 39m` live run produced `BRAIN_OR_RSI_EVENTS = 0`, `rsi_mutations = 0`, and `epochs = 0` — stewards ran only on a floored 1-hour host idle timer rather than on scope close, leaving Brain/RSI completely idle. Greenfield subfolder scopes anchored `brain/`/`wiki/`/`close_hooks` to the parent monorepo instead of the deliverable subfolder, and non-legacy runtime dirs splintered across `tmp/`, `missions/`, and `spaces/`.
+- **Systemic Root Cause:** RSI learning required explicit opt-in or long idle timers that never aligned with real task boundaries, Brain anchoring used ambient workspace root instead of the deliverable subfolder, and path helpers lacked one canonical `state_root()` resolver.
+- **Generalized Engineering Rule:**
+  1. Default `rsi_mode` to `"shadow"` so outcome/friction lesson extraction runs on scope close while keeping live prompt mutations strictly opt-in.
+  2. Deterministically seed `NORTH_STAR.md` / `ledger.json` / `proof_capsule` at launch and close (zero extra LLM calls required), and expose Brain/RSI ROI counters on receipts so idle modules are immediately visible.
+  3. Anchor greenfield `brain/`, `wiki/`, and `close_hooks` to the resolved deliverable subfolder rather than the parent monorepo.
+  4. Centralize non-legacy `plugin-data/hermes-swarm/state/` subdirectories via one `hermes_swarm_state_root()` helper while keeping read-only fallback for legacy `swarm-bus/` storage.
+- **Verification / CI Gate:**
+  - Tests asserting `"shadow"` RSI records close-time outcomes without mutating live prompts, greenfield subfolder scopes anchor Brain artifacts to the subfolder, `NORTH_STAR.md`/`ledger.json`/`proof_capsule` seed cleanly, and `hermes_swarm_state_root()` unifies non-legacy paths without breaking legacy reads.
 
 ---
 

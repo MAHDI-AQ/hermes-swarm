@@ -69,7 +69,7 @@ def _load_script_module(name: str, path: Path):
     return mod
 
 
-# ── 1. Warden default RSI mode is "off" (opt-in still works) ──────────────────
+# ── 1. Warden default RSI mode is "shadow" / "propose_only" (EL-26) ──────────
 
 
 def test_warden_default_rsi_mode_is_off_and_opt_in_works(tmp_path, monkeypatch):
@@ -77,26 +77,29 @@ def test_warden_default_rsi_mode_is_off_and_opt_in_works(tmp_path, monkeypatch):
     monkeypatch.delenv("HERMES_SWARM_RSI_MAX_BUDGET_SHARE", raising=False)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
 
-    assert warden.DEFAULT_RSI_MODE == "off"
-    assert warden.resolve_rsi_mode() == "off"
-    assert warden.resolve_rsi_mode("invalid-mode") == "off"
-    assert warden.rsi_enabled() is False
+    assert warden.DEFAULT_RSI_MODE == "propose_only"
+    assert warden.resolve_rsi_mode() == "propose_only"
+    assert warden.resolve_rsi_tier() == "shadow"
+    assert warden.resolve_rsi_mode("invalid-mode") == "propose_only"
+    assert warden.rsi_enabled() is True
+    assert warden.rsi_enabled(mode="off") is False
 
-    # Opt-in modes still resolve via explicit argument, config, and env var.
+    # Explicit opt-out ("off") and opt-in ("canary_auto") resolve via arg, config, and env var.
+    assert warden.resolve_rsi_mode("off") == "off"
     assert warden.resolve_rsi_mode("propose_only") == "propose_only"
     assert warden.resolve_rsi_mode("canary_auto") == "canary_auto"
     assert warden.resolve_rsi_mode(config={"rsi_mode": "canary_auto"}) == "canary_auto"
-    assert warden.resolve_rsi_mode(env={"HERMES_SWARM_RSI_MODE": "propose_only"}) == "propose_only"
+    assert warden.resolve_rsi_mode(env={"HERMES_SWARM_RSI_MODE": "off"}) == "off"
     assert warden.rsi_enabled(mode="canary_auto") is True
     assert warden.rsi_enabled(mode="propose_only") is True
 
-    # Dispatcher stays idle by default even when a trigger event is present.
+    # Dispatcher runs shadow observation by default (EL-26), and stays idle when mode="off".
     project = tmp_path / "proj"
     project.mkdir()
     conn = bus.connect(str(tmp_path / "bus.db"), pooled=False)
     try:
         event = {
-            "scope_id": "sc_rsi_off",
+            "scope_id": "sc_rsi_shadow",
             "wasted_turns": 3,
             "steps": [
                 {"step_id": 1, "status": "done", "facts_out": ["fact:a"]},
@@ -104,16 +107,14 @@ def test_warden_default_rsi_mode_is_off_and_opt_in_works(tmp_path, monkeypatch):
             ],
             "failed_step_id": 2,
         }
+        off_res = dispatcher.dispatch(None, event, project_root=str(project), conn=conn, mode="off")
+        assert off_res["ok"] is True
+        assert off_res["woke"] == []
+        assert off_res["skipped_reason"] == "rsi_mode_off"
+
         default_res = dispatcher.dispatch(None, event, project_root=str(project), conn=conn)
         assert default_res["ok"] is True
-        assert default_res["woke"] == []
-        assert default_res["skipped_reason"] == "rsi_mode_off"
-
-        opted_in = dispatcher.dispatch(
-            None, event, project_root=str(project), conn=conn, mode="propose_only"
-        )
-        assert opted_in["ok"] is True
-        assert opted_in["woke"] == ["kaizen"]
+        assert default_res["woke"] == ["kaizen"]
     finally:
         conn.close()
 

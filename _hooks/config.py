@@ -509,8 +509,8 @@ def _apply_config(ctx: Any) -> None:
     eff_repo_lock = _coerce_bool(_cfg_get("cross_profile_repo_lock", True), True)
     raw_placement = str(_cfg_get("ui_placement", "sidecar") or "sidecar").strip().lower()
     eff_ui_placement = raw_placement if raw_placement in _policies.CONFIG_CHOICES.get("ui_placement", ("sidecar", "composer", "chat")) else "sidecar"
-    raw_rsi_mode = str(_cfg_get("rsi_mode", "off") or "off").strip().lower()
-    eff_rsi_mode = raw_rsi_mode if raw_rsi_mode in _policies.CONFIG_CHOICES.get("rsi_mode", ("off", "shadow", "active")) else "off"
+    raw_rsi_mode = str(_cfg_get("rsi_mode", "shadow") or "shadow").strip().lower()
+    eff_rsi_mode = raw_rsi_mode if raw_rsi_mode in _policies.CONFIG_CHOICES.get("rsi_mode", ("off", "shadow", "active")) else "shadow"
     try:
         eff_rsi_share = max(0.0, min(1.0, float(_cfg_get("rsi_max_budget_share", 0.03))))
     except (TypeError, ValueError):

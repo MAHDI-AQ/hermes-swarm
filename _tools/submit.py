@@ -919,6 +919,9 @@ def _apply_checklist_completions(
     return {"completed": done_names, "path": str(path)}
 
 
+_INLINE_FACT_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,63}$")
+
+
 def _record_inline_facts(
     conn: Any,
     scope_id: str,
@@ -927,6 +930,7 @@ def _record_inline_facts(
     producer: str,
     caller_name: str = "",
     ctx: Any = None,
+    dropped_out: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Record inline ``facts=[...]`` through the same bus API as ``hive_memory(action='put')``."""
     if raw is None:
@@ -942,14 +946,38 @@ def _record_inline_facts(
     out: list[dict[str, Any]] = []
     for entry in entries:
         key, val, kind, namespace, evidence_ref, confidence = "", None, "convention", "workspace", "", None
-        if isinstance(entry, str):
-            s = entry.strip()
-            if "=" not in s:
+        parsed_entry: Any = entry
+        if isinstance(parsed_entry, str):
+            s = parsed_entry.strip()
+            if not s:
                 continue
-            k, v = s.split("=", 1)
-            key, val = k.strip(), v.strip()
-        elif isinstance(entry, dict):
-            d = dict(entry)
+            if s.startswith("{"):
+                try:
+                    maybe_obj = json.loads(s)
+                    if isinstance(maybe_obj, dict):
+                        parsed_entry = maybe_obj
+                    else:
+                        if dropped_out is not None:
+                            dropped_out.append({"entry": s[:120], "reason": "invalid_json_fact_object"})
+                        continue
+                except (ValueError, TypeError):
+                    if dropped_out is not None:
+                        dropped_out.append({"entry": s[:120], "reason": "malformed_json_fact"})
+                    continue
+            else:
+                if "=" not in s:
+                    if dropped_out is not None:
+                        dropped_out.append({"entry": s[:120], "reason": "missing_key_value"})
+                    continue
+                k, v = s.split("=", 1)
+                k_clean = k.strip()
+                if not _INLINE_FACT_KEY_RE.match(k_clean):
+                    if dropped_out is not None:
+                        dropped_out.append({"entry": s[:120], "key": k_clean[:64], "reason": "invalid_fact_key"})
+                    continue
+                key, val = k_clean, v.strip()
+        if isinstance(parsed_entry, dict):
+            d = dict(parsed_entry)
             if "key" in d:
                 key = str(d.get("key") or "").strip()
                 val = d.get("value")
@@ -961,6 +989,12 @@ def _record_inline_facts(
                 k, v = next(iter(d.items()))
                 key, val = str(k).strip(), v
         if not key or val is None:
+            if dropped_out is not None:
+                dropped_out.append({"entry": str(entry)[:120], "reason": "empty_key_or_value"})
+            continue
+        if not _INLINE_FACT_KEY_RE.match(key):
+            if dropped_out is not None:
+                dropped_out.append({"entry": str(entry)[:120], "key": key[:64], "reason": "invalid_fact_key"})
             continue
         if isinstance(val, str) and val.strip().startswith(("{", "[")):
             with contextlib.suppress(Exception):
@@ -975,31 +1009,52 @@ def _record_inline_facts(
         fn = getattr(_t._bus, "fact_put", None)
         if not callable(fn):
             break
-        with contextlib.suppress(Exception):
-            res = fn(
-                conn,
-                scope_id,
-                key,
-                val,
-                kind=kind,
-                namespace=namespace,
-                confidence=conf,
-                author_session=producer,
-                author_name=str(caller_name or producer or "worker"),
-                evidence_ref=evidence_ref,
+        try:
+            put_kw: dict[str, Any] = {
+                "kind": kind,
+                "namespace": namespace,
+                "confidence": conf,
+                "author_session": producer,
+                "author_name": str(caller_name or producer or "worker"),
+                "evidence_ref": evidence_ref,
+            }
+            bus_caps = getattr(_t, "_BUS_CAPS", None)
+            supports_trust = bool(bus_caps.has(fn, "trust_origin")) if bus_caps is not None else False
+            if not supports_trust and bus_caps is None:
+                import inspect as _inspect
+
+                with contextlib.suppress(TypeError, ValueError):
+                    _params = _inspect.signature(fn).parameters
+                    supports_trust = "trust_origin" in _params or any(
+                        p.kind == _inspect.Parameter.VAR_KEYWORD for p in _params.values()
+                    )
+            if supports_trust:
+                # P0 EL-19: worker inline facts must never masquerade as direct human instructions.
+                put_kw["trust_origin"] = "verified_local_tool"
+            res = fn(conn, scope_id, key, val, **put_kw)
+        except Exception as exc:
+            _t.logger.warning("inline fact_put failed (scope=%s key=%s): %s", scope_id, key, exc)
+            if dropped_out is not None:
+                dropped_out.append({"key": key[:64], "reason": str(exc)[:160]})
+            continue
+        if isinstance(res, dict) and res.get("ok") is False:
+            err_txt = str(res.get("error") or "fact_put_rejected")[:160]
+            _t.logger.warning("inline fact_put rejected (scope=%s key=%s): %s", scope_id, key, err_txt)
+            if dropped_out is not None:
+                dropped_out.append({"key": key[:64], "reason": err_txt})
+            continue
+        if isinstance(res, dict) and res.get("id") is not None:
+            out.append(
+                {
+                    "fact_id": int(res.get("id") or 0),
+                    "key": str(res.get("key") or key),
+                    "kind": str(res.get("kind") or kind),
+                }
             )
-            if isinstance(res, dict) and res.get("id") is not None:
-                out.append(
-                    {
-                        "fact_id": int(res.get("id") or 0),
-                        "key": str(res.get("key") or key),
-                        "kind": str(res.get("kind") or kind),
-                    }
-                )
-                wake_fn = getattr(_t._driver, "wake_fact_subscribers", None)
-                if callable(wake_fn):
-                    with contextlib.suppress(Exception):
-                        wake_fn(ctx, conn, scope_id, res.get("key") or key, res.get("value"))
+            wake_fn = getattr(_t._driver, "wake_fact_subscribers", None)
+            if callable(wake_fn):
+                with contextlib.suppress(Exception):
+                    wake_fn(ctx, conn, scope_id, res.get("key") or key, res.get("value"))
     return out
 
 
@@ -3278,6 +3333,7 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
 
     # Wave 28.18 — inline facts=[...] recorded in the same compound submit call.
     facts_recorded: list[dict[str, Any]] = []
+    dropped_facts: list[dict[str, Any]] = []
     if status_norm in ("done", "failed", "blocked") and args.get("facts") is not None:
         facts_recorded = _record_inline_facts(
             conn,
@@ -3286,6 +3342,7 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
             producer=producer,
             caller_name=_t._caller_name(conn, scope_id, session_id),
             ctx=ctx,
+            dropped_out=dropped_facts,
         )
 
     lease_fold: dict[str, Any] = {}
@@ -3484,6 +3541,7 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
         **({"needs_info": needs_info_reply} if needs_info_reply else {}),
         **({"inline_artifacts": inline_artifacts[:8]} if inline_artifacts else {}),
         **({"facts_recorded": facts_recorded[:8]} if facts_recorded else {}),
+        **({"dropped_facts": dropped_facts[:8]} if dropped_facts else {}),
         **({"checklist_completed": _compact_ck_done, "checklist_completed_count": len(inline_checklist.get("completed") or [])} if inline_checklist else {}),
         **({"checklist_skipped": inline_checklist.get("skipped")} if inline_checklist.get("skipped") else {}),
         **({"handoff": inline_handoff} if inline_handoff else {}),

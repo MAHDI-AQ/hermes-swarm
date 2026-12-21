@@ -1434,6 +1434,9 @@ def _on_subagent_stop(
                         reason="seat_stop",
                         ctx=_rs.get_plugin_ctx(),
                     )
+                    mark_fn = getattr(ld, "mark_seat_stop_notified", None)
+                    if callable(mark_fn):
+                        mark_fn(scope_id, canon_sid)
                 except Exception as exc:
                     logger.debug("coordinator resume after seat stop skipped: %s", exc)
 

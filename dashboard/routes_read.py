@@ -501,13 +501,31 @@ def _telemetry_for_conn(
         return tot
 
     _rollup(target_root)
-    swarm_totals = dict(recursive_by_scope[target_root])
-
     primary = by_raw.get(eff_viewer) if eff_viewer else None
     if primary is None and eff_viewer:
         primary = capsule_entries.get(eff_viewer)
-    if primary and target_root == root_id and not any(m["session"] == eff_viewer for m in members):
-        _add_totals(swarm_totals, primary)
+
+    # Single canonical SSOT for swarm_totals: sum each unique canonical session in the target
+    # subtree exactly once (matches Header budget_summary.usage; never double-adds Primary).
+    if target_root == root_id:
+        swarm_totals = _empty_totals()
+        seen_canon: set[str] = set()
+        for m in members:
+            cs = str(m.get("session") or "")
+            tip_s = str(m.get("tip_session_id") or "")
+            if not cs or cs in seen_canon:
+                continue
+            tel = m.get("telemetry")
+            if isinstance(tel, dict):
+                seen_canon.add(cs)
+                if tip_s:
+                    seen_canon.add(tip_s)
+                _add_totals(swarm_totals, tel)
+        if isinstance(primary, dict) and eff_viewer and eff_viewer not in seen_canon:
+            seen_canon.add(eff_viewer)
+            _add_totals(swarm_totals, primary)
+    else:
+        swarm_totals = dict(recursive_by_scope[target_root])
 
     forensics: dict[str, Any] = {}
     fx_fn = getattr(board, "collect_room_forensics", None)

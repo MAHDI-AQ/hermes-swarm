@@ -207,6 +207,17 @@ const EN = {
     filterWorkstreamsLabel: 'Filter workstreams',
     showMorePlus: n => `Show more (+${n})`,
     showAllAgents: n => `Show all ${n} agents`,
+    teamShowAll: n => `Show all ${n}`,
+    teamShowLess: 'Show less',
+    shippedTitle: 'Shipped Summary',
+    shippedVerified: 'Verified',
+    shippedHowToRun: 'How to run',
+    shippedCopyCmd: 'Copy command',
+    shippedCopied: 'Copied',
+    shippedDeliverables: n => (n === 1 ? '1 file' : `${n} files`),
+    shippedProofs: n => (n === 1 ? '1 proof' : `${n} proofs`),
+    shippedOpenFiles: 'View all deliverables →',
+    shippedCost: tok => `${tok} tok`,
     viewAllMembers: n => `View all ${n} in Members →`,
     teamRunning: n => `${n} running`,
     teamQueued: n => `${n} queued`,
@@ -539,7 +550,16 @@ const EN = {
     commentAria: 'Review comment',
     addComment: 'Add comment',
     sendingChanges: 'Sending…',
-    retryRequestChanges: 'Retry Request Changes'
+    retryRequestChanges: 'Retry Request Changes',
+    viewDeliverables: 'Deliverables & Proof',
+    viewInternal: 'Internal Logs',
+    proofGallery: 'Proof & Media',
+    deliverablesTitle: 'Created & Changed Files',
+    internalLogsHint: 'Auto-captured submits, sweeps, raw evidence, and receipts.',
+    verdictsTitle: 'Verification Verdicts',
+    showInternal: n => (n === 1 ? 'Internal log (1)' : `Internal logs (${n})`),
+    emptyDeliverables: 'No final deliverables registered yet',
+    emptyDeliverablesHint: 'Real project files and proof artifacts appear here. Open Internal Logs for agent plumbing records.'
   },
   brain: {
     ariaLabel: 'Project brain and leases',
@@ -698,7 +718,9 @@ const EN = {
     checkFailed: 'Failed',
     empty: 'No items in this view yet.',
     viewAll: 'Open in Board →',
-    filterChip: 'Open decisions'
+    filterChip: 'Open decisions',
+    showMore: 'Show more',
+    showLess: 'Show less'
   },
   timeline: {
     criticalPath: 'Critical path',
@@ -1247,6 +1269,17 @@ const AR = {
     filterWorkstreamsLabel: 'تصفية مسارات العمل',
     showMorePlus: n => `عرض المزيد (+${n})`,
     showAllAgents: n => `عرض كل الوكلاء (${n})`,
+    teamShowAll: n => `عرض الكل (${n})`,
+    teamShowLess: 'عرض أقل',
+    shippedTitle: 'ملخص التسليم',
+    shippedVerified: 'موثّق',
+    shippedHowToRun: 'طريقة التشغيل',
+    shippedCopyCmd: 'نسخ الأمر',
+    shippedCopied: 'تم النسخ',
+    shippedDeliverables: n => (n === 1 ? 'ملف واحد' : `${n} ملفات`),
+    shippedProofs: n => (n === 1 ? 'دليل واحد' : `${n} أدلة`),
+    shippedOpenFiles: 'عرض كل المخرجات ←',
+    shippedCost: tok => `${tok} رمز`,
     viewAllMembers: n => `عرض الكل (${n}) في الأعضاء ←`,
     teamRunning: n => `${n} يعمل`,
     teamQueued: n => `${n} منتظر`,
@@ -1579,7 +1612,16 @@ const AR = {
     commentAria: 'تعليق مراجعة',
     addComment: 'إضافة تعليق',
     sendingChanges: 'جارٍ الإرسال…',
-    retryRequestChanges: 'إعادة طلب التعديلات'
+    retryRequestChanges: 'إعادة طلب التعديلات',
+    viewDeliverables: 'المخرجات والأدلة',
+    viewInternal: 'السجلات الداخلية',
+    proofGallery: 'الأدلة والوسائط',
+    deliverablesTitle: 'الملفات المنشأة والمعدّلة',
+    internalLogsHint: 'عمليات التسليم والكنس والأدلة الخام والإيصالات الداخلية.',
+    verdictsTitle: 'أحكام التحقق',
+    showInternal: n => (n === 1 ? 'سجل داخلي (1)' : `السجلات الداخلية (${n})`),
+    emptyDeliverables: 'لا توجد مخرجات نهائية مسجّلة بعد',
+    emptyDeliverablesHint: 'تظهر هنا الملفات الفعلية وأدلة التحقق. افتح السجلات الداخلية للسجلات التقنية.'
   },
   brain: {
     ariaLabel: 'ذاكرة المشروع والأقفال',
@@ -1738,7 +1780,9 @@ const AR = {
     checkFailed: 'فشل',
     empty: 'لا توجد عناصر في هذا العرض بعد.',
     viewAll: 'فتح في اللوحة ←',
-    filterChip: 'قرارات مفتوحة'
+    filterChip: 'قرارات مفتوحة',
+    showMore: 'عرض المزيد',
+    showLess: 'عرض أقل'
   },
   timeline: {
     criticalPath: 'المسار الحرج',

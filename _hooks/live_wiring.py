@@ -795,8 +795,12 @@ def steward_post_close_dispatch(
     )
     ctx_eff = ctx if ctx is not None else getattr(_rs, "get_plugin_ctx", lambda: None)()
     cfg = dict(_runtime_cfg() or {})
+    warden_pre = _mod("_stewards.warden")
+    default_rsi = str(getattr(warden_pre, "DEFAULT_RSI_MODE", "propose_only") or "propose_only")
+    if "rsi_mode" not in cfg or cfg.get("rsi_mode") is None or str(cfg.get("rsi_mode")).strip() == "":
+        cfg["rsi_mode"] = default_rsi
     ctx_rsi = _ctx_config(ctx_eff, "rsi_mode", None)
-    if ctx_rsi is not None and str(cfg.get("rsi_mode") or "off").strip().lower() == "off":
+    if ctx_rsi is not None and str(ctx_rsi).strip() != "":
         cfg["rsi_mode"] = ctx_rsi
     db_file = _conn_db_file(conn)
 
@@ -808,10 +812,11 @@ def steward_post_close_dispatch(
             with contextlib.suppress(Exception):
                 warden_mod = _mod("_stewards.warden")
                 ledger_mod = _mod("_stewards.canary_ledger")
+                resolved_mode = warden_mod.resolve_rsi_mode(config=cfg) if warden_mod is not None else "off"
                 if (
                     warden_mod is not None
                     and ledger_mod is not None
-                    and warden_mod.resolve_rsi_mode(config=cfg) == "canary_auto"
+                    and resolved_mode in ("canary_auto", "propose_only")
                 ):
                     ledger_mod.observe_run_outcome(
                         active_conn,
@@ -897,6 +902,38 @@ def steward_post_close_dispatch(
         return {"ok": False, "scheduled": "", "error": f"{type(exc).__name__}: {exc}", "critical_path_wait_ms": 0}
 
 
+def _collect_close_proof_inputs(conn: Any, scope_id: str) -> tuple[int, int, list[dict[str, Any]]]:
+    """Read-only summary of deliverable/proof/evidence artifacts for the close proof capsule."""
+    deliv_cnt = 0
+    checks_cnt = 0
+    proofs: list[dict[str, Any]] = []
+    if conn is None or not scope_id:
+        return deliv_cnt, checks_cnt, proofs
+    _proof_types = frozenset({"screenshot", "image", "visual_diff", "proof_log", "proof_report"})
+    _internal_names = frozenset({"submit", "completion-receipt.json", "verdict", "artifact.md"})
+    with contextlib.suppress(Exception):
+        rows = conn.execute(
+            "SELECT id, type, name, meta_json FROM artifacts WHERE scope_id=? ORDER BY id DESC LIMIT 200",
+            (scope_id,),
+        ).fetchall()
+        for r in rows:
+            atype = str((r["type"] if isinstance(r, Mapping) else r[1]) or "").strip().lower()
+            aname = str((r["name"] if isinstance(r, Mapping) else r[2]) or "").strip()
+            aid = r["id"] if isinstance(r, Mapping) else r[0]
+            raw_meta = (r["meta_json"] if isinstance(r, Mapping) else r[3]) or "{}"
+            mime = ""
+            with contextlib.suppress(Exception):
+                meta = json.loads(raw_meta) if isinstance(raw_meta, str) else (raw_meta if isinstance(raw_meta, Mapping) else {})
+                mime = str(meta.get("mime_type") or "").strip().lower()
+            if atype == "evidence":
+                checks_cnt += 1
+            elif atype in _proof_types or mime.startswith("image/"):
+                proofs.append({"id": aid, "type": atype, "name": aname, "mime_type": mime})
+            elif atype == "file" and aname.lower() not in _internal_names:
+                deliv_cnt += 1
+    return deliv_cnt, checks_cnt, proofs
+
+
 def run_close_time_hooks(conn: Any, scope_id: str, *, result: Any = None, cancelled: bool = False) -> dict[str, Any]:
     """Run every deferred v0.28 close-time hook for one closing scope (fail-safe per hook)."""
     out: dict[str, Any] = {
@@ -906,6 +943,8 @@ def run_close_time_hooks(conn: Any, scope_id: str, *, result: Any = None, cancel
         "wiki": {},
         "ssh_devbox": {},
         "stewards": {},
+        "proof_capsule": {},
+        "roi": {},
     }
     try:
         scope = _scope_row(conn, scope_id)
@@ -918,34 +957,148 @@ def run_close_time_hooks(conn: Any, scope_id: str, *, result: Any = None, cancel
         verified = bool(res_d.get("verified"))
         summary = str(res_d.get("summary") or "")
         closed_by = str(res_d.get("closed_by") or "")
+        steps_for_root: list[dict[str, Any]] = []
+        with contextlib.suppress(Exception):
+            if conn is not None:
+                steps_for_root = [
+                    dict(r) for r in conn.execute("SELECT * FROM steps WHERE scope_id=?", (scope_id,)).fetchall()
+                ]
+        vision_anchor = str(scope.get("vision_anchor") or "").strip()
+        if not vision_anchor:
+            raw_va = scope.get("vision_anchor_json")
+            if isinstance(raw_va, Mapping):
+                vision_anchor = str(raw_va.get("goal") or raw_va.get("vision") or raw_va.get("text") or "").strip()
+            elif isinstance(raw_va, str) and raw_va.strip():
+                with contextlib.suppress(Exception):
+                    parsed_va = json.loads(raw_va)
+                    if isinstance(parsed_va, str):
+                        vision_anchor = parsed_va.strip()
+                    elif isinstance(parsed_va, Mapping):
+                        vision_anchor = str(
+                            parsed_va.get("goal") or parsed_va.get("vision") or parsed_va.get("text") or ""
+                        ).strip()
+                if not vision_anchor and not raw_va.lstrip().startswith(("{", "[")):
+                    vision_anchor = raw_va.strip().strip('"')
+        if not vision_anchor:
+            with contextlib.suppress(Exception):
+                raw_lp = scope.get("loop_spec_json")
+                lp = json.loads(raw_lp) if isinstance(raw_lp, str) and raw_lp.strip() else {}
+                if isinstance(lp, Mapping):
+                    vision_anchor = str(lp.get("goal") or "").strip()
+        layout = _mod("_brain.layout")
+        deliverable_root = project_root
+        if layout is not None and callable(getattr(layout, "resolve_deliverable_root", None)) and project_root:
+            with contextlib.suppress(Exception):
+                deliverable_root = str(
+                    layout.resolve_deliverable_root(project_root, goal=vision_anchor, steps=steps_for_root) or project_root
+                )
         out["project_root"] = project_root
+        out["deliverable_root"] = deliverable_root
         out["repo_janitor"] = repo_janitor_close_sweep(conn, scope_id, project_root, owner=owner)
         out["wiki"] = wiki_close_update(
             scope_id,
-            project_root,
+            deliverable_root,
             verified=verified,
             cancelled=cancelled,
             summary=summary,
             closed_by=closed_by,
         )
-        out["ssh_devbox"] = ssh_devbox_close_report(conn, scope_id, project_root)
+        out["ssh_devbox"] = ssh_devbox_close_report(conn, scope_id, deliverable_root)
         out["stewards"] = steward_post_close_dispatch(
-            conn, scope, scope_id, project_root, verified=verified, cancelled=cancelled
+            conn, scope, scope_id, deliverable_root, verified=verified, cancelled=cancelled
         )
+        # Seed NORTH_STAR.md (if still placeholder), build proof_capsule, and append ledger.json (zero LLM).
+        ns_seeded = False
+        ledger_updated = False
+        capsule: dict[str, Any] = {}
+        try:
+            deliv_cnt, checks_cnt, proofs = _collect_close_proof_inputs(conn, scope_id)
+            if layout is not None and callable(getattr(layout, "build_proof_capsule", None)):
+                capsule = layout.build_proof_capsule(
+                    scope_id,
+                    deliverable_root=deliverable_root,
+                    verified=verified,
+                    cancelled=cancelled,
+                    summary=summary,
+                    deliverables_count=deliv_cnt,
+                    proof_artifacts=proofs,
+                    checks_count=checks_cnt,
+                )
+                out["proof_capsule"] = capsule
+            if deliverable_root and os.path.isdir(deliverable_root) and layout is not None:
+                if callable(getattr(layout, "resolve_swarm_dir", None)):
+                    proj_swarm_dir = Path(layout.resolve_swarm_dir(deliverable_root))
+                    scope_swarm_dir = Path(layout.resolve_swarm_dir(deliverable_root, scope_id=scope_id))
+                else:
+                    proj_swarm_dir = None
+                    scope_swarm_dir = None
+                if proj_swarm_dir is not None:
+                    domain_name = Path(deliverable_root).name if deliverable_root != project_root else ""
+                    if callable(getattr(layout, "seed_north_star_if_placeholder", None)) and vision_anchor:
+                        ns_seeded = bool(
+                            layout.seed_north_star_if_placeholder(
+                                proj_swarm_dir,
+                                primary_session=owner,
+                                domain=domain_name,
+                                vision_anchor=vision_anchor,
+                            )
+                        )
+                        if scope_swarm_dir is not None and scope_swarm_dir != proj_swarm_dir:
+                            layout.seed_north_star_if_placeholder(
+                                scope_swarm_dir,
+                                primary_session=owner,
+                                domain=domain_name,
+                                vision_anchor=vision_anchor,
+                            )
+                    if callable(getattr(layout, "append_ledger_outcome", None)) and not cancelled:
+                        lres = layout.append_ledger_outcome(
+                            proj_swarm_dir,
+                            {
+                                "scope_id": scope_id,
+                                "deliverable_root": deliverable_root,
+                                "verified": bool(verified),
+                                "summary": summary[:300],
+                                "closed_by": closed_by,
+                                "deliverables_count": deliv_cnt,
+                                "proof_count": len(proofs),
+                                "checks_count": checks_cnt,
+                                "proof_refs": capsule.get("proof_refs") or [],
+                                "ts": capsule.get("ts") or time.time(),
+                            },
+                        )
+                        ledger_updated = bool(lres.get("ok"))
+        except Exception as exc:
+            out["brain_error"] = f"{type(exc).__name__}: {exc}"
+        warden_roi = _mod("_stewards.warden")
+        cfg_roi = dict(_runtime_cfg() or {})
+        out["roi"] = {
+            "north_star_seeded": ns_seeded,
+            "ledger_updated": ledger_updated,
+            "proof_capsule_present": bool(capsule),
+            "steward_triggers_count": len((out.get("stewards") or {}).get("triggers") or []),
+            "rsi_mode": (
+                warden_roi.resolve_rsi_tier(config=cfg_roi)
+                if warden_roi is not None and callable(getattr(warden_roi, "resolve_rsi_tier", None))
+                else str(cfg_roi.get("rsi_mode") or "shadow")
+            ),
+        }
         # Persist the close-hook report under the resolved swarm state dir (external
         # `$HERMES_HOME/plugin-data/hermes-swarm/state/scopes/<scope_id>/close_hooks/` for clean
-        # repos; `<project_root>/.swarm/close_hooks/` only when `.swarm/` already exists).
+        # repos; `<deliverable_root>/.swarm/close_hooks/` only when `.swarm/` already exists).
         try:
-            if not cancelled and project_root and os.path.isdir(project_root):
-                layout = _mod("_brain.layout")
+            if not cancelled and deliverable_root and os.path.isdir(deliverable_root):
                 if layout is not None and callable(getattr(layout, "resolve_swarm_dir", None)):
-                    swarm_dir = Path(layout.resolve_swarm_dir(project_root, scope_id=scope_id))
-                elif (Path(project_root) / ".swarm").exists():
-                    swarm_dir = Path(project_root) / ".swarm"
+                    swarm_dir = Path(layout.resolve_swarm_dir(deliverable_root, scope_id=scope_id))
+                elif (Path(deliverable_root) / ".swarm").exists():
+                    swarm_dir = Path(deliverable_root) / ".swarm"
                 else:
-                    env_home = str(os.environ.get("HERMES_HOME") or "").strip()
-                    home = Path(env_home).expanduser() if env_home else Path.home() / ".hermes"
-                    swarm_dir = home / "plugin-data" / "hermes-swarm" / "state" / "scopes" / str(scope_id)
+                    pu = _mod("path_utils")
+                    if pu is not None and callable(getattr(pu, "hermes_swarm_state_root", None)):
+                        swarm_dir = Path(pu.hermes_swarm_state_root()) / "scopes" / str(scope_id)
+                    else:
+                        env_home = str(os.environ.get("HERMES_HOME") or "").strip()
+                        home = Path(env_home).expanduser() if env_home else Path.home() / ".hermes"
+                        swarm_dir = home / "plugin-data" / "hermes-swarm" / "state" / "scopes" / str(scope_id)
                 report_dir = swarm_dir / "close_hooks"
                 report_dir.mkdir(parents=True, exist_ok=True)
                 report_path = report_dir / f"{scope_id}.json"

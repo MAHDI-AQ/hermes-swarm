@@ -145,6 +145,7 @@ const FILES_IMAGES_PAGE = 8
 const FILES_LIST_PAGE = 15
 
 const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, onSelectMember, onOpenBoardSeq, onSelectScope }) {
+  const [viewTier, setViewTier] = useState('deliverables')
   const [filter, setFilter] = useState('all')
   const [query, setQuery] = useState('')
   const [openKey, setOpenKey] = useState('')
@@ -155,23 +156,34 @@ const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, on
   useEffect(() => {
     setImagesCap(FILES_IMAGES_PAGE)
     setListCap(FILES_LIST_PAGE)
-  }, [scopeId, filter, query])
+  }, [scopeId, viewTier, filter, query])
 
   const files = useMemo(() => normalizeFilesData(data), [data])
   const members = data.members || []
   const isAllView = (data.scopes_tree || []).length > 1
   const q = query.trim().toLowerCase()
 
+  const tierPool = useMemo(
+    () => (viewTier === 'internal' ? files.internalLogs : [...files.proofGallery, ...files.deliverables]),
+    [viewTier, files.internalLogs, files.proofGallery, files.deliverables]
+  )
+  const tierImages = useMemo(() => tierPool.filter(isRasterImageAttachment), [tierPool])
+  const tierNonImg = useMemo(() => tierPool.filter(it => !isRasterImageAttachment(it)), [tierPool])
+  const tierChecks = useMemo(() => tierNonImg.filter(isCheckFileEntry), [tierNonImg])
+  const tierNotes = useMemo(() => tierNonImg.filter(it => !isCheckFileEntry(it) && isNoteFileEntry(it)), [tierNonImg])
+  const tierDiffs = useMemo(() => tierNonImg.filter(it => !isCheckFileEntry(it) && !isNoteFileEntry(it)), [tierNonImg])
+  const delivTotal = files.proofGallery.length + files.deliverables.length
+
   useEffect(() => {
     const counts = {
-      all: files.all.length + files.locks.length,
-      images: files.images.length,
-      diffs: files.diffs.length,
-      notes: files.notes.length,
-      checks: files.checks.length
+      all: tierPool.length + (viewTier === 'deliverables' ? files.locks.length : 0),
+      images: tierImages.length,
+      diffs: tierDiffs.length,
+      notes: tierNotes.length,
+      checks: tierChecks.length
     }
     if (filter !== 'all' && (counts[filter] || 0) === 0) setFilter('all')
-  }, [filter, files.all.length, files.locks.length, files.images.length, files.diffs.length, files.notes.length, files.checks.length])
+  }, [viewTier, filter, tierPool.length, files.locks.length, tierImages.length, tierDiffs.length, tierNotes.length, tierChecks.length])
 
   const resolveProducerSession = item => {
     if (!item) return ''
@@ -190,22 +202,22 @@ const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, on
 
   const filteredImages = useMemo(() => {
     if (filter !== 'all' && filter !== 'images') return []
-    return files.images.filter(matchesQuery)
-  }, [files.images, filter, q])
+    return tierImages.filter(matchesQuery)
+  }, [tierImages, filter, q])
 
   const filteredList = useMemo(() => {
     const src =
       filter === 'images'
         ? []
         : filter === 'diffs'
-          ? files.diffs
+          ? tierDiffs
           : filter === 'notes'
-            ? files.notes
+            ? tierNotes
             : filter === 'checks'
-              ? files.checks
-              : [...files.diffs, ...files.notes, ...files.checks]
+              ? tierChecks
+              : [...tierDiffs, ...tierNotes, ...tierChecks]
     return src.filter(matchesQuery)
-  }, [files.diffs, files.notes, files.checks, filter, q])
+  }, [tierDiffs, tierNotes, tierChecks, filter, q])
 
   if (!files.all.length && !files.locks.length) {
     return jsx(PanelEmpty, {
@@ -216,14 +228,17 @@ const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, on
   }
 
   const filterOptions = [
-    { id: 'all', label: t('files.filterAll'), count: files.all.length },
-    { id: 'images', label: t('files.filterImages'), count: files.images.length },
-    { id: 'diffs', label: t('files.filterDiffs'), count: files.diffs.length },
-    { id: 'notes', label: t('files.filterNotes'), count: files.notes.length },
-    { id: 'checks', label: t('files.filterChecks'), count: files.checks.length }
+    { id: 'all', label: t('files.filterAll'), count: tierPool.length },
+    { id: 'images', label: t('files.filterImages'), count: tierImages.length },
+    { id: 'diffs', label: t('files.filterDiffs'), count: tierDiffs.length },
+    { id: 'notes', label: t('files.filterNotes'), count: tierNotes.length },
+    { id: 'checks', label: t('files.filterChecks'), count: tierChecks.length }
   ]
 
-  const shownAny = filteredImages.length > 0 || filteredList.length > 0 || (filter === 'all' && files.locks.length > 0 && !q)
+  const shownAny =
+    filteredImages.length > 0 ||
+    filteredList.length > 0 ||
+    (viewTier === 'deliverables' && filter === 'all' && ((files.locks.length > 0 && !q) || (files.verdicts.length > 0 && !q)))
   const visibleLocks = locksExpanded || files.locks.length <= FILES_LOCKS_CAP ? files.locks : files.locks.slice(0, FILES_LOCKS_CAP)
   const hiddenLocks = files.locks.length - visibleLocks.length
   const visibleImages = filteredImages.length > imagesCap ? filteredImages.slice(0, imagesCap) : filteredImages
@@ -234,6 +249,57 @@ const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, on
   return jsxs('div', {
     className: 'hsw-files',
     children: [
+      jsxs(
+        'div',
+        {
+          className: 'hsw-files-tier-bar',
+          role: 'tablist',
+          'aria-label': t('files.title'),
+          children: [
+            jsxs(
+              'button',
+              {
+                type: 'button',
+                role: 'tab',
+                'data-files-tier': 'deliverables',
+                'aria-selected': viewTier === 'deliverables',
+                className: cn('hsw-files-tier-btn', viewTier === 'deliverables' && 'is-on'),
+                onClick: () => {
+                  setViewTier('deliverables')
+                  setFilter('all')
+                },
+                children: [
+                  jsx('span', { children: t('files.viewDeliverables') }, 'l'),
+                  jsx('span', { className: 'hsw-mono hsw-dim', children: String(delivTotal) }, 'c')
+                ]
+              },
+              'tier-deliv'
+            ),
+            files.internalLogs.length > 0
+              ? jsxs(
+                  'button',
+                  {
+                    type: 'button',
+                    role: 'tab',
+                    'data-files-tier': 'internal',
+                    'aria-selected': viewTier === 'internal',
+                    className: cn('hsw-files-tier-btn', viewTier === 'internal' && 'is-on'),
+                    onClick: () => {
+                      setViewTier('internal')
+                      setFilter('all')
+                    },
+                    children: [
+                      jsx('span', { children: t('files.viewInternal') }, 'l'),
+                      jsx('span', { className: 'hsw-mono hsw-dim', children: String(files.internalLogs.length) }, 'c')
+                    ]
+                  },
+                  'tier-int'
+                )
+              : null
+          ]
+        },
+        'tier-bar'
+      ),
       jsxs(
         'div',
         {
@@ -292,7 +358,10 @@ const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, on
         {
           className: 'hsw-files-scroll',
           children: [
-            files.locks.length > 0 && filter === 'all' && !q
+            viewTier === 'internal'
+              ? jsx('div', { className: 'hsw-files-internal-hint', children: t('files.internalLogsHint') }, 'int-hint')
+              : null,
+            viewTier === 'deliverables' && files.locks.length > 0 && filter === 'all' && !q
               ? jsxs(
                   'div',
                   {
@@ -359,13 +428,48 @@ const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, on
                   'locks'
                 )
               : null,
+            viewTier === 'deliverables' && files.verdicts.length > 0 && filter === 'all' && !q
+              ? jsxs(
+                  'section',
+                  {
+                    className: 'hsw-section hsw-files-verdicts',
+                    children: [
+                      jsx('div', { className: 'hsw-section-label', children: t('files.verdictsTitle') }, 'vlbl'),
+                      ...files.verdicts.slice(0, 8).map((vd, idx) => {
+                        const isSelf = Boolean((vd.meta && vd.meta.self_verdict) || vd.self_verdict)
+                        const exactV = String((vd.meta && vd.meta.verdict) || vd.verdict || vd.outcome || '').trim().toUpperCase()
+                        const isPass = !isSelf && exactV === 'PASS'
+                        const isFail = exactV === 'FAIL'
+                        const vProd = cleanHandle(vd.producer_label || '')
+                        return jsxs(
+                          'div',
+                          {
+                            className: 'hsw-files-verdict-row',
+                            children: [
+                              jsx('span', { className: cn('hsw-chip hsw-mono', isPass && 'hsw-pill-ok', isFail && 'is-kind-fail'), children: isPass ? 'PASS' : isFail ? 'FAIL' : vd.friendly_kind || t('files.typeCheck') }, 'st'),
+                              vProd ? jsx('span', { className: 'hsw-mono hsw-muted', children: jsx('bdi', { dir: 'ltr', children: `@${vProd}` }) }, 'pr') : null,
+                              vd.step_id ? jsx('span', { className: 'hsw-mono hsw-dim', children: jsx('bdi', { dir: 'ltr', children: `#${vd.step_id}` }) }, 'sid') : null,
+                              vd.body ? jsx('span', { className: 'hsw-dim hsw-ellipsis', children: cleanUiText(String(vd.body)).slice(0, 140) }, 'bd') : null
+                            ]
+                          },
+                          `vd-${vd.id || idx}`
+                        )
+                      }),
+                      files.verdicts.length > 8
+                        ? jsx('div', { className: 'hsw-dim hsw-mono', children: `+${files.verdicts.length - 8}` }, 'v-more')
+                        : null
+                    ]
+                  },
+                  'verdicts-sec'
+                )
+              : null,
             filteredImages.length > 0
               ? jsxs(
                   'section',
                   {
                     className: 'hsw-section',
                     children: [
-                      jsx('div', { className: 'hsw-section-label', children: t('files.filterImages') }, 'lbl'),
+                      jsx('div', { className: 'hsw-section-label', children: viewTier === 'deliverables' ? t('files.proofGallery') : t('files.filterImages') }, 'lbl'),
                       jsx(
                         'div',
                         {
@@ -444,6 +548,9 @@ const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, on
                     className: 'hsw-files-list',
                     'data-files-list-window': String(visibleList.length),
                     children: [
+                      viewTier === 'deliverables' && filter === 'all'
+                        ? jsx('div', { className: 'hsw-section-label', children: t('files.deliverablesTitle') }, 'dlbl')
+                        : null,
                       ...visibleList.map((item, idx) => {
                       const key = String(item.sha256 || item.artifact_id || item.id || `${item.name || 'f'}-${idx}`)
                       const artScope = item.scope_id || (scopeId === 'all' ? '' : scopeId || '')
@@ -655,8 +762,8 @@ const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, on
             !shownAny
               ? jsx(PanelEmpty, {
                   icon: 'search',
-                  title: t('files.noMatch'),
-                  description: t('files.emptyHint')
+                  title: q || filter !== 'all' ? t('files.noMatch') : t('files.emptyDeliverables'),
+                  description: q || filter !== 'all' ? t('files.emptyHint') : t('files.emptyDeliverablesHint')
                 }, 'nomatch')
               : null
           ]

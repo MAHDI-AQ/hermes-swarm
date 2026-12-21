@@ -49,37 +49,37 @@ The block below is generated from this checkout, not transcribed, and it is chec
 CRLF checkout measures exactly like an LF one.
 
 <!-- BEGIN GENERATED INVENTORY (scripts/verify_doc_truth.py — do not edit by hand) -->
-**Measured inventory, `git rev-parse --short HEAD` = `f9796df`.** This block is generated from the
+**Measured inventory, `git rev-parse --short HEAD` = `f910c73`.** This block is generated from the
 tree it is committed in; `python scripts/verify_doc_truth.py --write` regenerates it and CI fails
 when it disagrees with the checkout. Line counts are bytes-counted `\n`, so a CRLF checkout
 measures the same as an LF one.
 
 | Area | Files | LOC |
 |---|---:|---:|
-| `*.py` (top level) | 19 | 11,722 |
-| `_board/` | 14 | 13,471 |
-| `_brain/` | 8 | 6,715 |
-| `_bus/` | 26 | 34,491 |
+| `*.py` (top level) | 19 | 11,750 |
+| `_board/` | 14 | 14,003 |
+| `_brain/` | 8 | 6,958 |
+| `_bus/` | 26 | 34,656 |
 | `_devops/` | 3 | 1,722 |
 | `_guard/` | 10 | 7,554 |
-| `_hooks/` | 19 | 23,538 |
+| `_hooks/` | 19 | 23,815 |
 | `_host/` | 6 | 4,864 |
 | `_hub/` | 5 | 3,118 |
 | `_hygiene/` | 7 | 3,179 |
-| `_oracles/` | 14 | 10,455 |
+| `_oracles/` | 14 | 10,688 |
 | `_policies/` | 7 | 4,080 |
 | `_protocols/` | 4 | 2,416 |
-| `_runner/` | 35 | 35,740 |
+| `_runner/` | 35 | 35,855 |
 | `_se/` | 3 | 937 |
 | `_spaces/` | 10 | 6,722 |
-| `_stewards/` | 10 | 5,458 |
-| `_tools/` | 13 | 23,489 |
-| `_watchdog/` | 7 | 5,365 |
-| `dashboard/` | 7 | 9,219 |
+| `_stewards/` | 10 | 5,461 |
+| `_tools/` | 13 | 23,915 |
+| `_watchdog/` | 7 | 5,389 |
+| `dashboard/` | 7 | 9,237 |
 | `scripts/` | 10 | 4,166 |
-| `desktop-src/src/` | 33 | 35,022 |
-| `tests/` | 306 | 127,595 |
-| **runtime Python (no tests)** | **227** | **214,255** |
+| `desktop-src/src/` | 33 | 35,493 |
+| `tests/` | 314 | 129,926 |
+| **runtime Python (no tests)** | **227** | **216,319** |
 
 `store_schema.py`: `SCHEMA_VERSION = 12`, `LINEAGE_SCHEMA_VERSION = 2`, `26` tables in `ALL_TABLES` (measured by import, not transcribed).
 <!-- END GENERATED INVENTORY -->

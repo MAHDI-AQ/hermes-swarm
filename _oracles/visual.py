@@ -41,13 +41,18 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import tempfile
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping, TypeVar
 from urllib.parse import urlparse
+
+_T = TypeVar("_T")
 
 #: Screenshot / page sizes; deterministic so before/after compare cleanly.
 VIEWPORT = (1280, 800)
@@ -384,57 +389,260 @@ def _console_errors(lines: Iterable[str]) -> tuple[list[str], list[str]]:
     return errs, warnings
 
 
-def _run_chrome_cli(binary: str, url: str, shot: Path, *, timeout_s: float) -> dict[str, Any]:
-    """Headless Chrome screenshot + stderr console classification."""
-    profile = Path(tempfile.mkdtemp(prefix="swarm-browser-"))
-    argv = [
-        binary,
-        "--headless=new",
-        "--disable-gpu",
-        "--no-sandbox",
-        "--disable-dev-shm-usage",
-        "--disable-extensions",
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--hide-scrollbars",
-        "--force-device-scale-factor=1",
-        f"--window-size={VIEWPORT[0]},{VIEWPORT[1]}",
-        "--virtual-time-budget=3000",
-        "--enable-logging=stderr",
-        "--v=0",
-        f"--user-data-dir={profile}",
-        f"--screenshot={shot}",
-        "--dump-dom",
-        url,
-    ]
-    kwargs: dict[str, Any] = {"capture_output": True, "text": True, "errors": "replace", "timeout": max(5.0, timeout_s)}
-    if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
-        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+_TRANSIENT_CDP_ERR_RE = re.compile(
+    r"(?:websocket|ws[_ -]?handshake|handshake|econnrefused|econnreset|connection\s+(?:refused|reset|closed)|broken\s+pipe|target\s+closed|browser\s+has\s+been\s+closed|timed?\s*out|\b503\b|address\s+already\s+in\s+use|profile\s+appears\s+to\s+be\s+in\s+use)",
+    re.IGNORECASE,
+)
+
+
+def _is_transient_cdp_error(exc: BaseException) -> bool:
+    if isinstance(exc, (ConnectionError, TimeoutError)):
+        return True
+    return bool(_TRANSIENT_CDP_ERR_RE.search(str(exc or "")))
+
+
+def probe_cdp_version(
+    port: int,
+    *,
+    host: str = "127.0.0.1",
+    timeout_s: float = 1.5,
+) -> tuple[bool, dict[str, Any]]:
+    """Probe a Chrome DevTools ``/json/version`` endpoint before WS connect."""
     try:
-        res = subprocess.run(argv, **kwargs)
-    except subprocess.TimeoutExpired:
-        return {"ok": False, "fatal": f"headless browser timed out after {timeout_s:g}s", "errors": [], "rc": 124, "dom": ""}
+        port_i = int(port)
+    except (TypeError, ValueError):
+        return False, {"error": f"invalid port: {port!r}"}
+    if port_i <= 0 or port_i > 65535:
+        return False, {"error": f"port out of range: {port_i}"}
+    host_s = str(host or "127.0.0.1").strip()
+    fmt_host = f"[{host_s}]" if ":" in host_s and not host_s.startswith("[") else host_s
+    url = f"http://{fmt_host}:{port_i}/json/version"
+    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=max(0.2, float(timeout_s))) as resp:
+            status = int(getattr(resp, "status", 200) or 200)
+            raw = resp.read(65536).decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        return False, {"error": f"HTTP {exc.code}", "status": int(exc.code)}
+    except (urllib.error.URLError, OSError, TimeoutError, ValueError) as exc:
+        return False, {"error": str(exc)[:240]}
+    if status != 200:
+        return False, {"error": f"HTTP {status}", "status": status}
+    try:
+        data = json.loads(raw)
     except Exception as exc:
-        return {"ok": False, "fatal": f"headless browser could not start: {exc}", "errors": [], "rc": 126, "dom": ""}
-    finally:
-        shutil.rmtree(profile, ignore_errors=True)
-    stderr_lines = (res.stderr or "").splitlines()
-    dom = res.stdout or ""
-    fatal = ""
-    for line in stderr_lines:
-        if "Page load failed" in line:
-            fatal = line.strip()[-300:]
-            break
-    errors, resource_errors = _console_errors(stderr_lines)
-    rendered = shot.exists() and shot.stat().st_size > 0 and bool(dom.strip())
-    if fatal:
-        return {"ok": False, "fatal": fatal, "errors": errors, "resource_errors": resource_errors,
-                "rc": int(res.returncode or 0), "dom": dom[:2000]}
-    if not rendered:
-        return {"ok": False, "fatal": "the page produced no DOM/screenshot", "errors": errors,
-                "resource_errors": resource_errors, "rc": int(res.returncode or 0), "dom": dom[:2000]}
-    return {"ok": not errors, "fatal": "", "errors": errors, "resource_errors": resource_errors,
-            "rc": int(res.returncode or 0), "dom": dom[:2000]}
+        return False, {"error": f"invalid json: {exc}"[:240]}
+    if not isinstance(data, dict):
+        return False, {"error": "unexpected /json/version payload"}
+    return True, data
+
+
+def wait_for_cdp_ready(
+    port: int,
+    *,
+    host: str = "127.0.0.1",
+    total_timeout_s: float = 6.0,
+    retry_interval_s: float = 0.2,
+    max_interval_s: float = 1.0,
+) -> dict[str, Any]:
+    """Poll ``/json/version`` with bounded backoff until CDP is ready."""
+    deadline = time.monotonic() + max(0.2, float(total_timeout_s))
+    delay = max(0.05, float(retry_interval_s))
+    max_delay = max(delay, float(max_interval_s))
+    last_err = ""
+    while True:
+        remaining = deadline - time.monotonic()
+        probe_to = min(1.5, max(0.2, remaining))
+        ok, payload = probe_cdp_version(port, host=host, timeout_s=probe_to)
+        if ok:
+            return payload
+        last_err = str(payload.get("error") or "not ready")
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"CDP on {host}:{port} not ready after {total_timeout_s:g}s: {last_err}")
+        sleep_s = min(delay, max(0.0, deadline - time.monotonic()))
+        if sleep_s > 0:
+            time.sleep(sleep_s)
+        delay = min(max_delay, delay * 1.6)
+
+
+def run_with_cdp_retry(
+    connect_fn: Callable[[], _T],
+    *,
+    attempts: int = 5,
+    base_delay_s: float = 0.2,
+    max_delay_s: float = 1.5,
+) -> _T:
+    """Invoke ``connect_fn`` with bounded retry/backoff on transient CDP/WS errors."""
+    max_tries = max(1, int(attempts))
+    delay = max(0.05, float(base_delay_s))
+    max_delay = max(delay, float(max_delay_s))
+    last_exc: BaseException | None = None
+    for idx in range(max_tries):
+        try:
+            return connect_fn()
+        except Exception as exc:
+            last_exc = exc
+            if idx + 1 >= max_tries or not _is_transient_cdp_error(exc):
+                raise
+            time.sleep(min(delay, max_delay))
+            delay = min(max_delay, delay * 1.7)
+    if last_exc is not None:  # pragma: no cover - defensive
+        raise last_exc
+    raise RuntimeError("CDP retry exhausted with no result")
+
+
+def _kill_process_tree(pid: int) -> None:
+    """Best-effort teardown of a browser subprocess and its children."""
+    try:
+        pid_i = int(pid)
+    except (TypeError, ValueError):
+        return
+    if pid_i <= 0:
+        return
+    if os.name == "nt":
+        tk_kw: dict[str, Any] = {
+            "capture_output": True,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "timeout": 5.0,
+        }
+        if hasattr(subprocess, "CREATE_NO_WINDOW"):
+            tk_kw["creationflags"] = subprocess.CREATE_NO_WINDOW
+        try:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid_i)], **tk_kw)
+        except Exception:
+            pass
+        return
+    try:
+        os.killpg(pid_i, signal.SIGKILL)
+    except Exception:
+        try:
+            os.kill(pid_i, signal.SIGKILL)
+        except Exception:
+            pass
+
+
+def _run_chrome_cli(
+    binary: str,
+    url: str,
+    shot: Path,
+    *,
+    timeout_s: float,
+    max_attempts: int = 2,
+) -> dict[str, Any]:
+    """Headless Chrome screenshot + stderr console classification with tree teardown."""
+    eff_timeout = max(5.0, float(timeout_s))
+    last_result: dict[str, Any] = {
+        "ok": False,
+        "fatal": "headless browser did not run",
+        "errors": [],
+        "rc": 126,
+        "dom": "",
+    }
+    tries = max(1, int(max_attempts))
+    for attempt_idx in range(tries):
+        profile = Path(tempfile.mkdtemp(prefix="swarm-browser-"))
+        argv = [
+            binary,
+            "--headless=new",
+            "--disable-gpu",
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+            "--disable-extensions",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--hide-scrollbars",
+            "--force-device-scale-factor=1",
+            f"--window-size={VIEWPORT[0]},{VIEWPORT[1]}",
+            "--virtual-time-budget=3000",
+            "--enable-logging=stderr",
+            "--v=0",
+            f"--user-data-dir={profile}",
+            f"--screenshot={shot}",
+            "--dump-dom",
+            url,
+        ]
+        popen_kw: dict[str, Any] = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+        }
+        if os.name == "nt":
+            if hasattr(subprocess, "CREATE_NO_WINDOW"):
+                popen_kw["creationflags"] = subprocess.CREATE_NO_WINDOW
+        else:
+            popen_kw["start_new_session"] = True
+        proc: subprocess.Popen[str] | None = None
+        stdout = ""
+        stderr = ""
+        rc = 126
+        try:
+            proc = subprocess.Popen(argv, **popen_kw)
+            stdout, stderr = proc.communicate(timeout=eff_timeout)
+            rc = int(proc.returncode or 0)
+        except subprocess.TimeoutExpired:
+            if proc is not None:
+                _kill_process_tree(proc.pid)
+                try:
+                    proc.communicate(timeout=2.0)
+                except Exception:
+                    pass
+            return {
+                "ok": False,
+                "fatal": f"headless browser timed out after {timeout_s:g}s",
+                "errors": [],
+                "rc": 124,
+                "dom": "",
+            }
+        except Exception as exc:
+            if proc is not None:
+                _kill_process_tree(proc.pid)
+            last_result = {
+                "ok": False,
+                "fatal": f"headless browser could not start: {exc}",
+                "errors": [],
+                "rc": 126,
+                "dom": "",
+            }
+            if attempt_idx + 1 < tries and _is_transient_cdp_error(exc):
+                time.sleep(0.25 * (attempt_idx + 1))
+                continue
+            return last_result
+        finally:
+            if proc is not None and proc.poll() is None:
+                _kill_process_tree(proc.pid)
+            shutil.rmtree(profile, ignore_errors=True)
+        stderr_lines = (stderr or "").splitlines()
+        dom = stdout or ""
+        fatal = ""
+        for line in stderr_lines:
+            if "Page load failed" in line:
+                fatal = line.strip()[-300:]
+                break
+        errors, resource_errors = _console_errors(stderr_lines)
+        rendered = shot.exists() and shot.stat().st_size > 0 and bool(dom.strip())
+        if fatal:
+            return {"ok": False, "fatal": fatal, "errors": errors, "resource_errors": resource_errors,
+                    "rc": rc, "dom": dom[:2000]}
+        if not rendered:
+            last_result = {
+                "ok": False,
+                "fatal": "the page produced no DOM/screenshot",
+                "errors": errors,
+                "resource_errors": resource_errors,
+                "rc": rc,
+                "dom": dom[:2000],
+            }
+            if attempt_idx + 1 < tries and not errors and _TRANSIENT_CDP_ERR_RE.search(stderr or ""):
+                time.sleep(0.25 * (attempt_idx + 1))
+                continue
+            return last_result
+        return {"ok": not errors, "fatal": "", "errors": errors, "resource_errors": resource_errors,
+                "rc": rc, "dom": dom[:2000]}
+    return last_result
 
 
 def _run_playwright(url: str, shot: Path, *, timeout_s: float, executable_path: str = "") -> dict[str, Any]:
@@ -448,15 +656,20 @@ def _run_playwright(url: str, shot: Path, *, timeout_s: float, executable_path: 
     dom = ""
     try:
         with sync_playwright() as pw:
-            launch_kw: dict[str, Any] = {"args": ["--no-sandbox", "--disable-dev-shm-usage"]}
-            try:
-                browser = pw.chromium.launch(**launch_kw)
-            except Exception as first_exc:
-                if executable_path and Path(executable_path).is_file():
-                    launch_kw["executable_path"] = executable_path
-                    browser = pw.chromium.launch(**launch_kw)
-                else:
+            def _launch_browser() -> Any:
+                launch_kw: dict[str, Any] = {
+                    "headless": True,
+                    "args": ["--no-sandbox", "--disable-dev-shm-usage"],
+                }
+                try:
+                    return pw.chromium.launch(**launch_kw)
+                except Exception as first_exc:
+                    if executable_path and Path(executable_path).is_file():
+                        launch_kw["executable_path"] = executable_path
+                        return pw.chromium.launch(**launch_kw)
                     raise first_exc
+
+            browser = run_with_cdp_retry(_launch_browser, attempts=3, base_delay_s=0.25, max_delay_s=1.0)
             try:
                 page = browser.new_page(viewport={"width": VIEWPORT[0], "height": VIEWPORT[1]})
                 def _on_console(msg: Any) -> None:
@@ -478,7 +691,10 @@ def _run_playwright(url: str, shot: Path, *, timeout_s: float, executable_path: 
                 page.screenshot(path=str(shot), full_page=True)
                 dom = page.content()[:2000]
             finally:
-                browser.close()
+                try:
+                    browser.close()
+                except Exception:
+                    pass
     except Exception as exc:
         return {"ok": False, "fatal": f"playwright render failed: {exc}", "errors": errors,
                 "resource_errors": resource_errors, "rc": 126, "dom": dom}
@@ -699,11 +915,28 @@ def attachment_meta(result: Mapping[str, Any]) -> dict[str, Any]:
     if not after:
         return {}
     name = Path(after).name
+    byte_sz = 0
+    sha_hex = ""
+    try:
+        p_after = Path(after)
+        if p_after.is_file():
+            byte_sz = int(p_after.stat().st_size)
+            if byte_sz <= 8 * 1024 * 1024:
+                digest = hashlib.sha256()
+                with p_after.open("rb") as fh:
+                    for chunk in iter(lambda: fh.read(65536), b""):
+                        digest.update(chunk)
+                sha_hex = digest.hexdigest()
+    except OSError:
+        pass
     meta: dict[str, Any] = {
         "name": name,
         "kind": "image",
         "type": "visual_diff" if before else "screenshot",
+        "tier": "proof",
         "mime": "image/png",
+        "bytes": byte_sz if byte_sz > 0 else None,
+        "sha256": sha_hex,
         "path": after,
         "after_path": after,
         "before_path": before,

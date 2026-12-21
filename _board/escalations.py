@@ -647,8 +647,7 @@ def _apply_escalations_cadence_and_mascot(
 
 
 def _build_team_preview(members: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Build team preview (coordinator + leads + up to 3 active/recent members)."""
-    # Team preview (coordinator + leads + up to 3 active/recent members)
+    """Build full prioritized team preview (no silent [:5] truncation; UI paginates with Show more)."""
     team_preview: list[dict[str, Any]] = []
     seen_preview: set[str] = set()
     prioritized_members = sorted(
@@ -659,7 +658,7 @@ def _build_team_preview(members: list[dict[str, Any]]) -> list[dict[str, Any]]:
             -(m["last_seq"] or 0),
         ),
     )
-    for m in prioritized_members[:5]:
+    for m in prioritized_members:
         if m["session"] in seen_preview:
             continue
         seen_preview.add(m["session"])
@@ -942,6 +941,7 @@ def _build_viewer_and_badges(
         ),
         "redundant_work_rate": round(repeated_cnt / len(steps), 3) if steps else None,
         "cache_hit_pct": cache_efficiency["cache_hit_pct"],
+        "team_preview_total": len(team_preview),
     }
     return {
         "eff_viewer": eff_viewer,

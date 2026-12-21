@@ -1693,6 +1693,30 @@ const CSS = `
 .hsw-companion-cta:hover{background:color-mix(in srgb,var(--ui-accent) 28%,transparent)}
 .hsw-tab-lead-icon{display:inline-flex;align-items:center;justify-content:center;flex:none}
 .hsw-approval-detail,.hsw-band-dot,.hsw-band-m-tok,.hsw-brain-row,.hsw-chat-overlay-anchor,.hsw-copy-btn,.hsw-details-title,.hsw-diag-wrap,.hsw-explorer,.hsw-foot-cache,.hsw-room-composer-row,.hsw-room-input,.hsw-root--standby,.hsw-sidecar-root,.hsw-spark-svg,.hsw-studio-head,.hsw-thinking-caret,.hsw-thinking-text,.hsw-thinking-time{min-width:0}
+.hsw-files-tier-bar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:6px 10px 0;min-width:0}
+.hsw-files-tier-btn{appearance:none;display:inline-flex;align-items:center;gap:5px;min-height:26px;padding:0 10px;border:1px solid var(--ui-stroke-tertiary);border-radius:999px;background:color-mix(in srgb,var(--ui-bg-tertiary) 86%,var(--hsw-chip-bg-mix));color:var(--ui-text-secondary);font:inherit;font-size:.69rem;font-weight:600;cursor:pointer;white-space:nowrap}
+.hsw-files-tier-btn:hover{background:var(--ui-row-hover-background);color:var(--ui-text-primary);border-color:var(--ui-stroke-secondary)}
+.hsw-files-tier-btn.is-on{background:color-mix(in srgb,var(--ui-accent) 18%,var(--hsw-chip-bg-mix));color:var(--ui-text-primary);border-color:color-mix(in srgb,var(--ui-accent) 52%,var(--ui-stroke-secondary))}
+.hsw-files-internal-hint{font-size:.68rem;color:var(--ui-text-tertiary);padding:4px 2px;overflow-wrap:anywhere}
+.hsw-files-verdicts{display:flex;flex-direction:column;gap:5px;min-width:0}
+.hsw-files-verdict-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:5px 8px;border:1px solid var(--ui-stroke-tertiary);border-radius:7px;background:var(--hsw-sink-1);font-size:.7rem;min-width:0}
+.hsw-shipped-card{display:flex;flex-direction:column;gap:8px;padding:10px 12px;border:1px solid var(--ui-stroke-secondary);border-radius:10px;background:var(--ui-bg-secondary);min-width:0}
+.hsw-shipped-card.is-verified{border-color:color-mix(in srgb,var(--hsw-good-fg) 36%,var(--ui-stroke-secondary));background:color-mix(in srgb,var(--hsw-good-fg) 7%,var(--ui-bg-secondary))}
+.hsw-shipped-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
+.hsw-shipped-title{font-size:.78rem;font-weight:700;color:var(--ui-text-primary)}
+.hsw-shipped-meta{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:.66rem;color:var(--ui-text-secondary);margin-inline-start:auto}
+.hsw-shipped-summary{font-size:.74rem;line-height:1.45;color:var(--ui-text-primary);overflow-wrap:anywhere}
+.hsw-shipped-proofs{display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:8px;min-width:0}
+.hsw-shipped-run{display:flex;flex-direction:column;gap:4px;padding:7px 9px;border:1px solid var(--ui-stroke-tertiary);border-radius:8px;background:var(--hsw-sink-1);min-width:0}
+.hsw-shipped-cmd{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0;font-size:.7rem;color:var(--ui-text-primary);overflow-wrap:anywhere}
+.hsw-shipped-copy{appearance:none;flex:none;min-height:24px;padding:0 8px;border:1px solid var(--ui-stroke-secondary);border-radius:6px;background:color-mix(in srgb,var(--ui-bg-tertiary) 92%,var(--hsw-chip-bg-mix));color:var(--ui-text-primary);font:inherit;font-size:.64rem;font-weight:600;cursor:pointer}
+.hsw-shipped-copy:hover{background:var(--ui-row-hover-background)}
+.hsw-shipped-foot{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap}
+.hsw-bb-key{display:inline-flex;align-items:center;max-width:100%;padding:1px 6px;border:1px solid var(--ui-stroke-tertiary);border-radius:5px;background:var(--hsw-sink-2);color:var(--ui-text-primary);font-family:var(--dt-font-mono,ui-monospace,SFMono-Regular,Menlo,monospace);font-size:.66rem;font-weight:600;overflow-wrap:anywhere}
+.hsw-bb-val{font-size:.72rem;line-height:1.4;color:var(--ui-text-secondary);min-width:0;overflow-wrap:anywhere;flex:1 1 160px}
+.hsw-bb-val.is-clamped{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.hsw-bb-more-btn{appearance:none;border:0;background:transparent;color:var(--ui-accent);font:inherit;font-size:.64rem;font-weight:600;padding:0 2px;cursor:pointer;flex:none}
+.hsw-bb-more-btn:hover{text-decoration:underline}
 
 `
 

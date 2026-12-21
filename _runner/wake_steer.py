@@ -675,16 +675,21 @@ def _paused_pod_for_member(conn: Any, scope_id: str, member: Any, *, step_id: in
 
 def _is_priority_directive(msg: Any, *, owners: frozenset[str] = frozenset()) -> bool:
     """True for a steer/decision/contract/verdict or a direct order from the owner."""
-    kind = str((msg or {}).get("kind") or "").strip().lower()
+    if not hasattr(msg, "get"):
+        return False
+    # v0.35 L2: wake-exempt system announcements (e.g. spawn echoes "Assigned @role") are never directives.
+    if msg.get("wake_exempt"):
+        return False
+    kind = str(msg.get("kind") or "").strip().lower()
     if kind in _DIRECTIVE_KINDS:
         return True
-    if not str((msg or {}).get("to_session") or "").strip():
+    if not str(msg.get("to_session") or "").strip():
         # A bare @mention inside a broadcast info body is chatter, not an order.
         return False
-    sender = str((msg or {}).get("sender_session") or "").strip()
+    sender = str(msg.get("sender_session") or "").strip()
     if sender and sender in owners:
         return True
-    name = str((msg or {}).get("sender_name") or "").strip().lstrip("@").strip().lower()
+    name = str(msg.get("sender_name") or "").strip().lstrip("@").strip().lower()
     return name in _DIRECTIVE_SENDER_NAMES
 
 
@@ -2127,7 +2132,35 @@ def reset_resumption_retries_for_tests() -> int:
 
 _SEAT_RESUME_LOCK = threading.Lock()
 _RECENT_SEAT_RESUMES: dict[tuple[Any, ...], float] = {}
-SEAT_RESUME_COALESCE_S = 3.0
+SEAT_RESUME_COALESCE_S = 15.0
+_SEAT_STOP_NOTIFIED: dict[tuple[str, str], float] = {}
+
+
+def mark_seat_stop_notified(scope_id: str, seat_session: str) -> None:
+    """Record that the stop hook notified Primary/coordinator for this seat turn (v0.35 L2)."""
+    sc = str(scope_id or "").strip()
+    sid = str(seat_session or "").strip()
+    if not (sc and sid):
+        return
+    now_m = time.monotonic()
+    with _SEAT_RESUME_LOCK:
+        if len(_SEAT_STOP_NOTIFIED) > 512:
+            for k_old in [k for k, ts in _SEAT_STOP_NOTIFIED.items() if now_m - ts > 120.0]:
+                _SEAT_STOP_NOTIFIED.pop(k_old, None)
+            while len(_SEAT_STOP_NOTIFIED) > 512:
+                _SEAT_STOP_NOTIFIED.pop(next(iter(_SEAT_STOP_NOTIFIED)), None)
+        _SEAT_STOP_NOTIFIED[(sc, sid)] = now_m
+
+
+def was_seat_stop_notified(scope_id: str, seat_session: str, *, within_s: float = 30.0) -> bool:
+    """True when ``seat_stop`` already notified Primary/coordinator recently for *(scope_id, seat_session)*."""
+    sc = str(scope_id or "").strip()
+    sid = str(seat_session or "").strip()
+    if not (sc and sid):
+        return False
+    with _SEAT_RESUME_LOCK:
+        ts = _SEAT_STOP_NOTIFIED.get((sc, sid))
+    return ts is not None and (time.monotonic() - ts) <= float(within_s)
 
 
 def resume_coordinator_after_seat(
@@ -2168,16 +2201,23 @@ def resume_coordinator_after_seat(
     seat_lbl = str(seat_name or "").strip()
     status_txt = str(status or "").strip() or ("finished" if reason == "seat_stop" else "update")
     summary_txt = _clip(str(summary or "").strip(), 500)
-    sig = (sc, seat_sid, int(step_id or 0), status_txt, summary_txt[:160], reason)
+    # v0.35 L2: coalesce per (scope_id, seat_session) across 15s regardless of step_id/status/reason
+    # so the stop hook (seat_stop) always supersedes the runner's finally turn_end fallback.
+    sig = (sc, seat_sid)
     now_m = time.monotonic()
     with _SEAT_RESUME_LOCK:
         stale = [k for k, ts in _RECENT_SEAT_RESUMES.items() if now_m - ts > SEAT_RESUME_COALESCE_S * 4]
         for k_old in stale:
             _RECENT_SEAT_RESUMES.pop(k_old, None)
+        if len(_RECENT_SEAT_RESUMES) > 512:
+            for k_old in list(_RECENT_SEAT_RESUMES)[:128]:
+                _RECENT_SEAT_RESUMES.pop(k_old, None)
         prev = _RECENT_SEAT_RESUMES.get(sig)
         if prev is not None and (now_m - prev) < SEAT_RESUME_COALESCE_S:
             return {"ok": True, "woke": False, "coalesced": True, "reason": "coalesced_seat_resume", "scope_id": sc}
         _RECENT_SEAT_RESUMES[sig] = now_m
+        if reason == "seat_stop":
+            _SEAT_STOP_NOTIFIED[(sc, seat_sid)] = now_m
 
     coord = None
     try:
@@ -2214,6 +2254,9 @@ def resume_coordinator_after_seat(
     )
 
     if coord_cs and coord_cs != seat_sid:
+        sc_live = _bus.scope_get(conn, sc) or {}
+        if str(sc_live.get("state") or "") != "open" or sc_live.get("closed_ts"):
+            return {"ok": False, "woke": False, "skipped": "scope_closed", "scope_id": sc}
         msg = f"@{lead_lbl} {body_core}"
         res = wake_teammate(
             root_id,
@@ -2277,6 +2320,9 @@ def resume_coordinator_after_seat(
                 "scope_id": sc,
             }
         is_root = not scope.get("parent_scope_id")
+        sc_live_own = _bus.scope_get(conn, sc) or {}
+        if str(sc_live_own.get("state") or "") != "open" or sc_live_own.get("closed_ts"):
+            return {"ok": False, "woke": False, "skipped": "scope_closed", "scope_id": sc}
         label = "primary" if is_root else "coordinator"
         msg = f"@{label} {body_core}"
         res = notify_owner_or_wake(

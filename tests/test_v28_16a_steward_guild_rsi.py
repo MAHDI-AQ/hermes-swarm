@@ -665,14 +665,14 @@ def test_warden_budget_share_modes_canonicalization_compaction_and_asi06(env):
     assert warden.resolve_rsi_max_budget_share(env={"HERMES_SWARM_RSI_MAX_BUDGET_SHARE": "0.07"}) == 0.07
     assert warden.resolve_rsi_max_budget_share(0.05, config={"rsi_max_budget_share": 0.2}) == 0.05
 
-    assert warden.resolve_rsi_mode() == "off"
+    assert warden.resolve_rsi_mode() == "propose_only"
     assert warden.resolve_rsi_mode("canary_auto") == "canary_auto"
     assert warden.resolve_rsi_mode("propose_only") == "propose_only"
     assert warden.resolve_rsi_mode("off") == "off"
     assert warden.resolve_rsi_mode(config={"rsi_mode": "propose_only"}) == "propose_only"
     assert warden.resolve_rsi_mode(env={"HERMES_SWARM_RSI_MODE": "canary_auto"}) == "canary_auto"
-    assert warden.resolve_rsi_mode("bogus") == "off"
-    assert warden.rsi_enabled() is False
+    assert warden.resolve_rsi_mode("bogus") == "propose_only"
+    assert warden.rsi_enabled() is True
     assert warden.rsi_enabled(mode="canary_auto") is True
     assert warden.rsi_enabled(mode="off") is False
     assert warden.rsi_enabled(0, mode="canary_auto") is False

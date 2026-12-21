@@ -263,16 +263,15 @@ def _step_paths(step: Mapping[str, Any]) -> list[str]:
 
 
 def _root_of_path(norm: str) -> str:
-    """Return directory write-root for a normalized relative path (stripping globs and filenames)."""
+    """Return file- or directory-level write-root for a normalized relative path.
+
+    Strips only wildcard suffixes and trailing slashes — preserving distinct sibling
+    filenames (e.g. ``app/js/physics.js`` vs ``app/js/audio.js``) so disjoint file
+    owners are never collapsed into a single directory root.
+    """
     clean = norm.split("*", 1)[0].split("?", 1)[0].rstrip("/")
     if not clean:
         return ""
-    if "/" in clean:
-        parent, base = clean.rsplit("/", 1)
-        if "." in base and not base.startswith("."):
-            return parent
-        return clean
-    # Bare file at repo root counts as its own path unless shared; never treat '.' as disjoint dir.
     return clean
 
 

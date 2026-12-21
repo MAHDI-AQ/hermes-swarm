@@ -1,0 +1,388 @@
+# Draft Hermes Plugin Catalog entry for hermes-swarm (v0.35.0 unified Marketplace package).
+#
+# Target path in NousResearch/hermes-agent: plugin-catalog/hermes-swarm.yaml
+# This file is a DRAFT kept in this repository so packaging stays reviewable before submission.
+# `version` is kept in lockstep with root `plugin.yaml` via `scripts/bump_version.py`.
+# Update `sha` to the tagged v0.35.0 release commit SHA before opening a catalog PR.
+name: hermes-swarm
+title: Hermes Swarm
+repo: https://github.com/MAHDI-AQ/hermes-swarm
+sha: "715812a1e255b7cb7ff0ff30e32a41990619d9c5"  # pre-v0.35.0 HEAD; pin final v0.35.0 tag commit at release
+subdir: "."
+maintainer: MAHDI-AQ
+tier: community
+category: automation
+version: "0.35.0"
+requires_hermes: ">=0.21.4"
+docs_url: https://github.com/MAHDI-AQ/hermes-swarm/tree/main/docs
+readme: true
+platforms: [linux, macos, windows]
+onboarding: false
+default: false
+description: >-
+  Dynamic, session-bound multi-agent orchestration for Hermes packaged as a single unified
+  Marketplace plugin at the repository root: stays dormant on simple single-step chats and
+  activates Vision-Only Primary + @coordinator teams over 9 static hive_* tools, with native
+  async turn-parking, clean Stop cancellation, Sovereign Primary control plane (0 = unlimited
+  honesty law, zero silent death per EL-22), Topic Spaces, real RSI/Steward Guild, 3-Tier Brain,
+  time-travel replay and counterfactual fork, hierarchical flamegraph, Artifact Studio, and a
+  multi-placement Desktop cockpit (Sidecar, Composer, In-Chat Overlay) shipped at desktop/plugin.js.
+  Disclosure (Catalog Rule 13) — local SQLite stores only under $HERMES_HOME/plugin-data/
+  (swarm-bus/ and hermes-swarm/), Topic Spaces under $HERMES_HOME/swarm-spaces/, plus optional
+  .swarm/ in project roots; reads Hermes config and the host state.db read-only through the
+  documented plugin API (no direct state.db SQL, no .env/auth.json reads, no stored credentials,
+  no telemetry, no third-party network calls or model calls of its own — model calls go through
+  the host's configured route via ctx.llm / the agent loop); optional dashboard routes
+  (/api/plugins/hermes-swarm/state, /events SSE, /ws, /flamegraph, /say, /fork, /plugin-config)
+  run inside the host gateway on localhost; runs shell/git/terminal commands and creates git
+  worktrees for isolated workers, may run user-configured remote devbox SSH commands, and
+  registers optional idle/watchdog tasks via ctx.register_idle_task; guarded try/except
+  fallback imports remain only for older hosts without newer public seams (listed under
+  known_issues), with zero edits to Hermes core.
+capabilities:
+  provides_tools:
+    - hive_scope
+    - hive_spawn
+    - hive_post
+    - hive_inbox
+    - hive_submit
+    - hive_memory
+    - hive_artifact
+    - hive_task
+    - hive_review
+  provides_hooks:
+    - pre_tool_call
+    - post_tool_call
+    - transform_terminal_output
+    - subagent_start
+    - subagent_stop
+    - pre_verify
+    - pre_llm_call
+    - post_llm_call
+    - pre_api_request
+    - post_api_request
+    - api_request_error
+    - post_compaction
+    - on_session_end
+    - agent_loop_stopped
+    - on_interim_message
+    - on_session_reset
+    - on_session_delete
+    - on_session_finalize
+    - pre_approval_request
+    - post_approval_response
+    - gateway_platform_event
+  provides_middleware: null
+  requires_env: []
+config_schema:
+  activation_mode:
+    type: string
+    label: "Activation Mode"
+    description: "How swarm mode arms for a session (dynamic matches explicit launch requests, explicit requires tool/command, slash_only requires /swarm, off disables swarm activation)."
+    choices: [dynamic, explicit, slash_only, "off"]
+    default: dynamic
+  interaction_mode:
+    type: string
+    label: "Human Interaction Mode"
+    description: "Who the human interacts with while a swarm runs: pyramid (default) keeps interaction strictly User <-> Primary <-> @coordinator (subagents never message the human directly; needs_you only for genuine ambiguity or Tier-3 approvals), while room (opt-in) unlocks direct human/agent and group-room interaction like /swarm say @agent."
+    choices: [pyramid, room]
+    default: pyramid
+  proactive_suggestions:
+    type: string
+    label: "Proactive Suggestions"
+    description: "How Primary's concierge pitches 2-3 concrete next-step options: off (default) disables proactive pitches, smart pitches only for open-ended cold requests, frequent pitches at most turns."
+    choices: [smart, frequent, "off"]
+    default: "off"
+  max_concurrent_children:
+    type: integer
+    label: "Max Concurrent Workers"
+    description: "Leaf-only concurrent worker semaphore (0 = unlimited); coordinator and @lead wakes never wait for leaf slots."
+    default: 16
+    min: 0
+  tree_cap:
+    type: integer
+    label: "Max Teammates per Swarm"
+    description: "Maximum live members across the swarm tree (0 = unlimited)."
+    default: 0
+    min: 0
+  swarm_max_members:
+    type: integer
+    label: "Max Members per Scope"
+    description: "Maximum live members inside a single coordination scope (0 = unlimited)."
+    default: 0
+    min: 0
+  max_spawn_depth:
+    type: integer
+    label: "Max Sub-Swarm Depth"
+    description: "Maximum nested sub-swarm depth with cycle detection (0 = unlimited)."
+    default: 0
+    min: 0
+  max_wakes_per_member:
+    type: integer
+    label: "Max Wakes per Member"
+    description: "Maximum wakes per teammate across a scope lifecycle (0 = unlimited)."
+    default: 0
+    min: 0
+  max_pair_bounces:
+    type: integer
+    label: "Max Peer Pair Bounces"
+    description: "Maximum consecutive peer-to-peer wakes before the ping-pong breaker pauses unproductive loops (0 = unlimited)."
+    default: 6
+    min: 0
+  profile:
+    type: string
+    label: "Team Profile"
+    description: "Default team shape and governance preset (auto sizes the team from the goal at launch; P3 Pocket, P5 Squad, P7 Team, P9 Program, P12 Studio, P16 Crew, P24 Division, P32 Enterprise, P48 Federation, P64 Corporation, P128 Portfolio). A preset, not a role cap."
+    choices: [auto, P3, P5, P7, P9, P12, P16, P24, P32, P48, P64, P128]
+    default: P5
+  default_topology:
+    type: string
+    label: "Default Swarm Topology"
+    description: "Default orchestration pattern selected when planning a new swarm."
+    choices: [auto, hub_spoke, workstream_pods, pipeline, adversarial, research_council, minimal, managed, triad]
+    default: auto
+  qa_gate_mode:
+    type: string
+    label: "QA Gate Mode"
+    description: "How strictly independent QA and evidence gates are enforced before closing."
+    choices: [strict, adaptive, advisory]
+    default: strict
+  require_visual_qa:
+    type: boolean
+    label: "Require Visual QA"
+    description: "Require non-blinded visual inspection when UI/screenshot artifacts are present."
+    default: true
+  mascot_motion:
+    type: string
+    label: "Mascot Motion"
+    description: "Animation level for the live Desktop pixel-art mascot studio."
+    choices: [smooth, minimal, reduced, full, "off"]
+    default: smooth
+  default_members_density:
+    type: string
+    label: "Members Grid Density"
+    description: "Default layout mode for the Desktop Mission Control Members view."
+    choices: [auto, cards, matrix, compact, expanded]
+    default: auto
+  collapse_completed_threshold:
+    type: integer
+    label: "Collapse Completed Threshold"
+    description: "Collapse settled/completed teammates when total swarm members exceed this count (0 = never auto-collapse)."
+    default: 12
+    min: 0
+  max_cost_usd_default:
+    type: number
+    label: "Default Campaign Cost Cap (USD)"
+    description: "Default USD spend cap for autonomous campaigns (0 = unlimited)."
+    default: 0
+    min: 0
+  max_scope_tokens_default:
+    type: integer
+    label: "Default Whole-Scope Token Budget"
+    description: "Default whole-scope total token budget ceiling (0 = unlimited)."
+    default: 0
+    min: 0
+  scope_max_uncached_tokens_default:
+    type: integer
+    label: "Default Scope Uncached Token Budget"
+    description: "Default whole-scope uncached token budget ceiling (0 = unlimited)."
+    default: 0
+    min: 0
+  child_response_max_tokens:
+    type: integer
+    label: "Child Response Max Tokens"
+    description: "Per-response completion token limit for worker turns (0 = provider default)."
+    default: 8192
+    min: 0
+  launch_tokens_per_seat:
+    type: integer
+    label: "Launch Auto-Envelope Tokens per Seat"
+    description: "Optional auto-derived per-seat token ceiling stamped at launch (0 = unlimited / disabled)."
+    default: 0
+    min: 0
+  launch_min_token_envelope:
+    type: integer
+    label: "Launch Auto-Envelope Minimum Tokens"
+    description: "Optional minimum token floor when launch_tokens_per_seat > 0 (0 = disabled)."
+    default: 0
+    min: 0
+  launch_seat_ceiling:
+    type: integer
+    label: "Launch Seat Envelope Ceiling"
+    description: "Optional maximum spawn envelope ceiling applied at launch (0 = unlimited)."
+    default: 0
+    min: 0
+  budget_freeze_action:
+    type: string
+    label: "Budget Freeze Action"
+    description: "What happens when an explicit scope budget hits 100%: pause_workers (default) pauses workers while keeping Primary tools unlocked; warn advises without blocking; pause_all pauses non-settlement tools."
+    choices: [warn, pause_workers, pause_all]
+    default: pause_workers
+  confirm_above_usd:
+    type: number
+    label: "Pre-Flight Spend Confirmation (USD)"
+    description: "Optional USD threshold above which launch requests human confirmation (0 = disabled)."
+    default: 0
+    min: 0
+  max_single_file_commit_bytes:
+    type: integer
+    label: "Max Single-File Commit Bytes"
+    description: "Optional per-file size limit for automatic lane commits (0 = unlimited)."
+    default: 0
+    min: 0
+  notebook_output_strip_bytes:
+    type: integer
+    label: "Notebook Output Strip Threshold (Bytes)"
+    description: "Optional .ipynb output stripping threshold (0 = disabled)."
+    default: 0
+    min: 0
+  preflight_cap_ms:
+    type: integer
+    label: "Preflight Probe Cap (ms)"
+    description: "Soft time budget for launch preflight repository checks in milliseconds (0 = no cap)."
+    default: 2000
+    min: 0
+  auto_oracle_run_cap:
+    type: integer
+    label: "Auto Oracle Run Cap"
+    description: "Maximum automatic verification oracle runs per submission (0 = unlimited)."
+    default: 12
+    min: 0
+  verifier_green_max_tool_calls:
+    type: integer
+    label: "Verifier Probe Cap (Green Bundle)"
+    description: "Hard probe tool-call cap for verifiers when bundle tests are green (0 = unlimited)."
+    default: 0
+    min: 0
+  verifier_red_max_tool_calls:
+    type: integer
+    label: "Verifier Probe Cap (Red Bundle)"
+    description: "Hard probe tool-call cap for verifiers/judges when bundle tests are red or absent (0 = unlimited)."
+    default: 0
+    min: 0
+  maker_soft_tool_call_reminder:
+    type: integer
+    label: "Tier-1 Maker Soft Tool-Call Reminder"
+    description: "Soft wrap reminder threshold for Tier-1 makers (0 = off)."
+    default: 0
+    min: 0
+  maker_hard_max_tool_calls:
+    type: integer
+    label: "Tier-1 Maker Hard Tool-Call Cap"
+    description: "Hard submit gate threshold for Tier-1 makers (0 = unlimited)."
+    default: 0
+    min: 0
+  max_step_turns:
+    type: integer
+    label: "Max Turns per Step"
+    description: "Optional maximum agent turns per step (0 = unlimited / host default)."
+    default: 0
+    min: 0
+  default_epoch_cap:
+    type: integer
+    label: "Default Epoch Cap"
+    description: "Default maximum epochs for bounded or overnight campaigns (0 = unlimited)."
+    default: 10
+    min: 0
+  retention_days:
+    type: integer
+    label: "Retention Days"
+    description: "Days to retain archived swarm session data and blobs before cleanup (0 = keep forever)."
+    default: 14
+    min: 0
+  claims_enforce:
+    type: string
+    label: "Claim Enforcement Mode"
+    description: "How overlapping file claims are enforced across concurrent writers."
+    choices: [auto, "off", warn, refuse]
+    default: auto
+  auto_model_routing:
+    type: boolean
+    label: "Auto Model Routing"
+    description: "Automatically route roles by default_model_tier (reasoning, coding, fast, vision) when configured."
+    default: false
+  swarm_model_tiers:
+    type: object
+    label: "Swarm Model Tiers"
+    description: "Optional mapping of tier names (reasoning, coding, fast, vision) to {provider, model, reasoning_effort, service_tier} specs."
+    default: {}
+  delegation_provider_opt_in:
+    type: boolean
+    label: "Opt-In Swarm DelegationProvider"
+    description: "Advanced: register the legacy hermes-swarm DelegationProvider for swarm_model_tiers role routing. Off by default so advanced-delegation stays the sole owner of delegation routing."
+    default: false
+  notify_on_complete:
+    type: boolean
+    label: "Notify on Completion"
+    description: "Send OS notifications when a swarm or campaign completes, converges, or pauses."
+    default: true
+  isolation_mode:
+    type: string
+    label: "Worker Isolation Mode"
+    description: "How parallel writers isolate edits (auto uses git worktrees when available, falling back to shared claims)."
+    choices: [auto, worktree, shared_claims]
+    default: auto
+  tier3_overnight_policy:
+    type: string
+    label: "Tier-3 Overnight Policy"
+    description: "How irreversible/external Tier-3 actions are handled during unattended overnight campaigns."
+    choices: [queue, block]
+    default: queue
+  oracle_anti_tamper:
+    type: boolean
+    label: "Oracle Anti-Tamper Guard"
+    description: "Block builders from weakening or skipping assertions in oracle-protected test/spec paths without an approved amendment."
+    default: true
+  playbooks_opt_in:
+    type: boolean
+    label: "Opt-In Reflexion Playbooks"
+    description: "Enable isolated playbooks.db rule injection (max 3 sanitized bullets <=120 tokens) and post-run rule mining; never touches MEMORY.md."
+    default: false
+  enable_flamegraph_spans:
+    type: boolean
+    label: "Enable Flamegraph Spans"
+    description: "Record lightweight execution spans for the Desktop Critical-Path Token/Latency Flamegraph."
+    default: true
+  dynamic_topology_morph:
+    type: boolean
+    label: "Dynamic Topology Morphing"
+    description: "Emit topology morph recommendations when a step fails >=2 verifications or exceeds 70% budget."
+    default: true
+  record_globs:
+    type: string
+    label: "Record-Write Globs"
+    description: "Comma-separated project-relative globs that every writable lane may always write, using .swarm/** by default or custom patterns."
+    default: ""
+  sandbox_backend:
+    type: string
+    label: "Sandbox Burst Backend"
+    description: "Which backend isolated burst sandboxes use. auto picks the first available in local > docker > ssh > modal > daytona > vercel order; an explicit unavailable backend fails loudly."
+    choices: [auto, local, docker, ssh, modal, daytona, vercel]
+    default: auto
+  cross_profile_repo_lock:
+    type: boolean
+    label: "Cross-Profile Repo Lock"
+    description: "Coordinate repository mutations across Hermes profiles (hermes -p) with .git/hermes-swarm.lock plus a $TMPDIR/hermes-swarm-locks mirror."
+    default: true
+  ui_placement:
+    type: string
+    label: "Cockpit Placement"
+    description: "Default Hermes Desktop placement for the Swarm Cockpit (sidecar right panel, composer.top band, or floating chat overlay)."
+    choices: [sidecar, composer, chat]
+    default: sidecar
+  rsi_mode:
+    type: string
+    label: "RSI Steward Mode"
+    description: "Recursive Self-Improvement mode for the Steward Guild (off: zero overhead no-op, shadow: default — observe outcomes and record proposals/lessons without mutating live files or prompts, active: full 3-run canary-guarded loop)."
+    choices: ["off", "shadow", "active"]
+    default: "shadow"
+  rsi_max_budget_share:
+    type: number
+    label: "RSI Max Budget Share"
+    description: "Maximum fraction of run budget the Steward Guild may spend (0.0 disables paid RSI steps; default 0.03 = 3%)."
+    default: 0.03
+    min: 0.0
+    max: 1.0
+known_issues:
+  - Guarded try/except fallback imports of older host internals remain for hosts without newer public seams (tools.calls, tools.context, agent.title_generator, agent.usage_pricing, agent.subagents.toolsets); they never run on hosts exposing the public plugin API.
+  - Contributors should use scripts/dev-link.py (symlink/Windows junction) for instant Desktop reload on desktop/plugin.js rebuilds; end users use native `hermes plugins install`.

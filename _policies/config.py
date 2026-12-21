@@ -103,7 +103,7 @@ CONFIG_DEFAULTS: dict[str, Any] = {
     "interaction_mode": "pyramid",
     "proactive_suggestions": "off",
     "ui_placement": "sidecar",
-    "rsi_mode": "off",
+    "rsi_mode": "shadow",
     "rsi_max_budget_share": 0.03,
 }
 

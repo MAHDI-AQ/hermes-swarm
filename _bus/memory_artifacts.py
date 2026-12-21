@@ -577,6 +577,7 @@ def fact_put(
     clean_key = (key or "").strip()[:160]
     if not scope_id or not clean_key:
         raise ValueError("scope_id and key are required")
+    raw_trust_empty = trust_origin is None or not str(trust_origin).strip()
     trust = normalize_trust_origin(trust_origin, default=TRUST_HUMAN_DIRECT)
     ns = (namespace or "workspace").strip().lower()[:64] or "workspace"
     if kind is None:
@@ -599,8 +600,6 @@ def fact_put(
         if math.isnan(conf) or math.isinf(conf) or conf < 0.0 or conf > 1.0:
             return {"ok": False, "error": "confidence must be a finite number between 0.0 and 1.0"}
     pk = (project_key or "").strip()[:160]
-    stored_value = fence_untrusted_value(value) if trust == TRUST_UNTRUSTED_EXTERNAL else value
-    val_json = json.dumps(stored_value, ensure_ascii=False)
     def _op() -> dict[str, Any]:
         _ensure_facts_trust_column(conn)
         scope = _b.scope_get(conn, scope_id)
@@ -608,6 +607,14 @@ def fact_put(
             raise ValueError(f"no such scope {scope_id!r}")
         m = _b.member_row(conn, scope_id, author_session) if author_session else None
         canon = str(m["child_session"]) if m else str(author_session or "")
+        owner_sess = str(scope.get("owner_session") or "").strip()
+        # P0 EL-19: worker-authored facts without an explicit origin default to verified_local_tool,
+        # never human_direct. Explicit origins and direct owner/anonymous calls retain prior defaults.
+        row_trust = trust
+        if raw_trust_empty and canon and owner_sess and canon != owner_sess:
+            row_trust = TRUST_VERIFIED_LOCAL_TOOL
+        stored_value = fence_untrusted_value(value) if row_trust == TRUST_UNTRUSTED_EXTERNAL else value
+        val_json = json.dumps(stored_value, ensure_ascii=False)
         aname = (author_name or (str(m.get("role_name") or "") if m else "")).strip()[:128]
         prev_rows = conn.execute(
             "SELECT id FROM facts WHERE scope_id=? AND lower(trim(key))=lower(?) AND status IN ('active', 'verified') ORDER BY id DESC",
@@ -625,7 +632,7 @@ def fact_put(
         fid = int(conn.execute(
             "INSERT INTO facts(scope_id, project_key, namespace, key, value_json, kind, confidence, status, author_session, author_name, evidence_ref, supersedes_id, trust_origin, created_ts)"
             " VALUES(?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?)",
-            (scope_id, pk, ns, clean_key, val_json, kd, conf, canon, aname, (evidence_ref or "").strip()[:512], sup_id, trust, now),
+            (scope_id, pk, ns, clean_key, val_json, kd, conf, canon, aname, (evidence_ref or "").strip()[:512], sup_id, row_trust, now),
         ).lastrowid or 0)
         for pr in prev_rows:
             _fts_delete_fact(conn, int(pr["id"]))

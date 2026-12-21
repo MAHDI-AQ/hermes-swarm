@@ -55,10 +55,15 @@ def _safe_blob_root(scope_or_root_id: str) -> str:
 def _mem_blobs_dir() -> Path:
     """Resolve EL-13 external tmp dir for :memory: blob vaults (never repo root/cwd)."""
     env_home = str(os.environ.get("HERMES_HOME") or "").strip()
-    if env_home:
-        base = Path(env_home).expanduser() / "plugin-data" / "hermes-swarm" / "tmp" / "mem-blobs"
-    else:
-        base = Path.home() / ".hermes" / "plugin-data" / "hermes-swarm" / "tmp" / "mem-blobs"
+    try:
+        import path_utils as _pu  # noqa: PLC0415
+
+        base = _pu.hermes_swarm_tmp_root() / "mem-blobs"
+    except Exception:
+        if env_home:
+            base = Path(env_home).expanduser() / "plugin-data" / "hermes-swarm" / "state" / "tmp" / "mem-blobs"
+        else:
+            base = Path.home() / ".hermes" / "plugin-data" / "hermes-swarm" / "state" / "tmp" / "mem-blobs"
     try:
         plugin_root = Path(__file__).resolve().parent.parent
         cwd = Path.cwd().resolve()

@@ -254,7 +254,11 @@ def _is_homeless_home(raw_path: str | os.PathLike[str] | None) -> bool:
 
 def _looks_like_topic_space(raw_path: str) -> bool:
     norm = str(raw_path or "").replace("\\", "/").lower()
-    return "/swarm-spaces/" in norm or "/plugin-data/hermes-swarm/spaces/" in norm
+    return (
+        "/swarm-spaces/" in norm
+        or "/plugin-data/hermes-swarm/state/spaces/" in norm
+        or "/plugin-data/hermes-swarm/spaces/" in norm
+    )
 
 
 def _lease_from_rows(member: Mapping[str, Any] | None, packet: Mapping[str, Any] | None) -> str:
