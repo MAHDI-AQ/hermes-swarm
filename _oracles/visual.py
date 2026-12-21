@@ -533,26 +533,26 @@ def _git_base_copy(root: str, path: str, dest: Path, *, timeout_s: float = 15.0)
     }
     kwargs: dict[str, Any] = {
         "capture_output": True,
-        "text": True,
-        "encoding": "utf-8",
-        "errors": "replace",
+        "text": False,
         "env": scrubbed_env,
         "timeout": max(3.0, timeout_s),
     }
     if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
         kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+    cmd = [git, "--no-optional-locks", "-c", "core.hooksPath=", "-c", "core.quotepath=false"]
+    if os.name == "nt":
+        cmd.extend(["-c", "core.longpaths=true"])
+    cmd.extend(["-C", work, "show", f"HEAD:{rel}"])
     try:
-        res = subprocess.run(
-            [git, "--no-optional-locks", "-c", "core.hooksPath=", "-C", work, "show", f"HEAD:{rel}"],
-            **kwargs,
-        )
+        res = subprocess.run(cmd, **kwargs)
     except Exception as exc:
         return {"ok": False, "reason": f"git show failed: {exc.__class__.__name__}"}
-    if res.returncode != 0 or not (res.stdout or "").strip():
+    if res.returncode != 0 or res.stdout is None:
         return {"ok": False, "reason": "page has no committed baseline (new or untracked file)"}
-    content_hash = hashlib.sha1(res.stdout.encode("utf-8", errors="replace")).hexdigest()[:16]
+    raw_bytes = res.stdout if isinstance(res.stdout, (bytes, bytearray)) else str(res.stdout).encode("utf-8", errors="replace")
+    content_hash = hashlib.sha1(raw_bytes).hexdigest()[:16]
     try:
-        dest.write_text(res.stdout, encoding="utf-8")
+        dest.write_bytes(bytes(raw_bytes))
     except Exception as exc:
         return {"ok": False, "reason": f"could not write baseline copy: {exc}"}
     return {"ok": True, "reason": "", "ref": f"git:HEAD:{rel}", "path": str(dest), "content_hash": content_hash}

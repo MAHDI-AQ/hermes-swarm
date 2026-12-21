@@ -42,6 +42,25 @@ _USER_STOPPED_SCOPES: "OrderedDict[str, float]" = OrderedDict()
 _USER_STOP_EXIT_REASONS = frozenset(
     {"interrupted", "aborted", "cancelled", "canceled"}
 )
+# GBA-03: explicit allowlist for loop-stop / user-stop events that may stamp USER_PAUSE.
+# Lifecycle/infra reasons (gateway_shutdown, restart, oom, idle_timeout, loop_stopped, error, "")
+# MUST NEVER be misclassified as an intentional user pause.
+_EXPLICIT_USER_STOP_REASONS = frozenset(
+    {
+        "user_stop",
+        "user_cancel",
+        "interrupted_by_user",
+        "ctrl_c",
+        "stop",
+        "/stop",
+        "cancel",
+        "/cancel",
+        "cancelled",
+        "canceled",
+        "aborted",
+        "interrupted",
+    }
+)
 _TRANSIENT_INTERRUPT_REASONS = frozenset(
     {
         "interrupted_during_api_call",
@@ -162,7 +181,7 @@ def halt_owner_scopes_on_user_stop(owner_session_id: str, reason: str = "user_st
             owner_candidates,
         ).fetchone()
         if not direct_owner_hit:
-            with contextlib.suppress(Exception):
+            try:
                 child_hit = conn.execute(
                     f"SELECT 1 FROM roster r JOIN scopes s ON s.scope_id = r.scope_id"
                     f" WHERE (r.child_session IN ({ph0}) OR r.tip_session_id IN ({ph0}))"
@@ -170,13 +189,22 @@ def halt_owner_scopes_on_user_stop(owner_session_id: str, reason: str = "user_st
                     f" AND s.closed_ts IS NULL LIMIT 1",
                     (*owner_candidates, *owner_candidates),
                 ).fetchone()
-                if child_hit:
-                    logger.debug(
-                        "halt_owner_scopes_on_user_stop ignored for child seat=%s reason=%s",
-                        owner_sid,
-                        why,
-                    )
-                    return []
+            except Exception as exc:
+                # GBA-05: fail CLOSED on roster lookup error — never risk halting a parent swarm
+                # because the child-seat isolation check could not read the roster table.
+                logger.warning(
+                    "halt_owner_scopes_on_user_stop fail-closed on roster check (%s): %s",
+                    owner_sid,
+                    exc,
+                )
+                return []
+            if child_hit:
+                logger.debug(
+                    "halt_owner_scopes_on_user_stop ignored for child seat=%s reason=%s",
+                    owner_sid,
+                    why,
+                )
+                return []
 
         # CI5-03: expand rotated Primary sessions via lineage_resolve so deleting A2 halts A1's scope.
         bus_m_lin = _rs._bus_mod()
@@ -216,7 +244,9 @@ def halt_owner_scopes_on_user_stop(owner_session_id: str, reason: str = "user_st
             if sc_id and sc_id not in seen_sids:
                 seen_sids.add(sc_id)
                 matched.append((sc_id, rt_id))
-            if rt_id:
+            # GBA-01: only add root_swarm_id to seen_roots when this caller actually owns the root.
+            # A sub-scope owner MUST NOT cascade-halt its parent root swarm or sibling sub-scopes!
+            if rt_id and sc_id == rt_id:
                 seen_roots.add(rt_id)
         if lineage_roots:
             ph_lr = ",".join("?" * len(lineage_roots))
@@ -234,7 +264,7 @@ def halt_owner_scopes_on_user_stop(owner_session_id: str, reason: str = "user_st
                     if sc_id and sc_id not in seen_sids:
                         seen_sids.add(sc_id)
                         matched.append((sc_id, rt_id))
-                    if rt_id:
+                    if rt_id and sc_id == rt_id:
                         seen_roots.add(rt_id)
 
         # Fallback for messaging /stop or /new where only owner_route_key (session_key) is known.
@@ -243,7 +273,7 @@ def halt_owner_scopes_on_user_stop(owner_session_id: str, reason: str = "user_st
                 open_rows = conn.execute(
                     "SELECT scope_id, root_swarm_id, loop_spec_json FROM scopes "
                     "WHERE COALESCE(state, 'open') NOT IN ('closed', 'cancelled', 'canceled', 'retired') "
-                    "  AND closed_ts IS NULL ORDER BY created_ts DESC LIMIT 32"
+                    "  AND closed_ts IS NULL ORDER BY created_ts DESC LIMIT 256"
                 ).fetchall()
                 for r in open_rows or []:
                     raw_lp = r["loop_spec_json"]
@@ -254,10 +284,31 @@ def halt_owner_scopes_on_user_stop(owner_session_id: str, reason: str = "user_st
                         if sc_id and sc_id not in seen_sids:
                             seen_sids.add(sc_id)
                             matched.append((sc_id, rt_id))
-                        if rt_id:
+                        if rt_id and sc_id == rt_id:
                             seen_roots.add(rt_id)
 
-        # Include open descendant scopes in the same root_swarm_id tree so nested sub-swarms halt too.
+        # GBA-01: BFS downward along parent_scope_id from every matched scope so sub-scope halts
+        # stay strictly scoped to their own subtree (never climbing to parent or siblings).
+        bfs_queue = [sc_id for sc_id, _ in matched]
+        while bfs_queue:
+            cur_parent = bfs_queue.pop(0)
+            with contextlib.suppress(Exception):
+                kid_rows = conn.execute(
+                    "SELECT scope_id, root_swarm_id FROM scopes "
+                    "WHERE parent_scope_id = ? "
+                    "  AND COALESCE(state, 'open') NOT IN ('closed', 'cancelled', 'canceled', 'retired') "
+                    "  AND closed_ts IS NULL",
+                    (cur_parent,),
+                ).fetchall()
+                for kr in kid_rows or []:
+                    k_sid = str(kr["scope_id"] or "").strip()
+                    k_rt = str(kr["root_swarm_id"] or k_sid).strip()
+                    if k_sid and k_sid not in seen_sids:
+                        seen_sids.add(k_sid)
+                        matched.append((k_sid, k_rt))
+                        bfs_queue.append(k_sid)
+
+        # Also include open descendant scopes for owned root_swarm_id trees.
         for rt_id in list(seen_roots):
             with contextlib.suppress(Exception):
                 desc_rows = conn.execute(
@@ -881,19 +932,19 @@ def _on_subagent_start(
             if callable(transfer_fn):
                 try:
                     transfer_fn(conn, scope_id, old_holder, canon_sid)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("claim_transfer failed (%s / %s -> %s): %s", scope_id, old_holder, canon_sid, exc)
             else:
                 try:
                     _rs._run_write(conn, lambda: conn.execute("UPDATE claims SET holder_session=? WHERE scope_id=? AND holder_session=?", (canon_sid, scope_id, old_holder)))
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("claim holder update failed (%s / %s -> %s): %s", scope_id, old_holder, canon_sid, exc)
 
         if step and sub_id_str:
             try:
                 _rs._run_write(conn, lambda: conn.execute("UPDATE steps SET subagent_id=? WHERE step_id=? AND (subagent_id IS NULL OR subagent_id='')", (sub_id_str, int(step["step_id"]))))
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("step subagent_id backfill failed (step=%s): %s", step.get("step_id"), exc)
 
         spawner_row = _rs._roster_row(conn, scope_id, parent_sid)
         role_profile = str((step or {}).get("role_profile") or (existing_member or {}).get("role_profile") or _infer_role_profile(declared, bool(spawner_row)))
@@ -926,13 +977,13 @@ def _on_subagent_start(
                 if callable(tip_fn):
                     try:
                         tip_fn(conn, canon_sid, child_sid, bump_compaction=False)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.warning("roster_update_tip failed (%s -> %s): %s", canon_sid, child_sid, exc)
             if str(existing_member.get("state") or "") != "active":
                 try:
                     _rs._run_write(conn, lambda: conn.execute("UPDATE roster SET state='active', stopped_ts=NULL, last_seen_ts=? WHERE scope_id=? AND child_session=? AND state!='retired'", (time.time(), scope_id, canon_sid)))
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("roster active state update failed (%s / %s): %s", scope_id, canon_sid, exc)
         else:
             ph_raw = str(existing_member["child_session"]) if existing_member else ""
             ph_sid = ph_raw if (ph_raw and (str((existing_member or {}).get("state") or "") == "spawning" or ph_raw.startswith(("spawning:", "pending-")))) else ""
@@ -999,7 +1050,7 @@ def _on_subagent_start(
                     bind_ram(canon_sid, root_swarm_id, scope_id, role_profile=role_profile)
             except Exception:
                 pass
-
+        _schedule_subagent_session_title(child_sid, role_name=role_name or role_profile, goal=goal, step=step)
         if allowed_paths and not _policies.is_coordinator_role(role_profile):
             conflicts = _claim_concrete_allowed_paths(conn, scope_id, canon_sid, allowed_paths, role_profile=role_profile)
             if conflicts:
@@ -1175,12 +1226,14 @@ def _on_subagent_stop(
             and depart_low not in _CRASH_DEPART_STATUSES
             and "max_iterations" not in summary.lower()
         )
+        is_transient_depart = is_transient_interrupt_reason(depart_low)
         crashed = (
             False
             if (
                 scope_closing_or_closed
                 or cancel_kind
                 or scope_stopped_or_suspended
+                or is_transient_depart
                 or (is_coord_or_lead_hint and clean_depart)
             )
             else bool(
@@ -1630,9 +1683,9 @@ def _on_session_end(
         coords = _rs._session_coords_get(canon) or _rs._session_coords_get(sid)
         exit_low = str(turn_exit_reason or "").strip().lower()
         is_transient_int = is_transient_interrupt_reason(exit_low)
-        # INT-SKIP (line 40): transient interrupts (e.g. interrupted_during_api_call) must NEVER
-        # short-circuit via bool(interrupted) into halt_owner_scopes_on_user_stop / USER_PAUSE.
-        is_user_stop = (exit_low in _USER_STOP_EXIT_REASONS) or (bool(interrupted) and not is_transient_int)
+        # GBA-03 / INT-SKIP: require an explicit user-stop reason in _EXPLICIT_USER_STOP_REASONS —
+        # NEVER stamp USER_PAUSE on transient interrupts OR ambiguous (interrupted=True, reason="").
+        is_user_stop = bool(exit_low) and (exit_low in _EXPLICIT_USER_STOP_REASONS) and not is_transient_int
         if is_user_stop:
             with contextlib.suppress(Exception):
                 halt_owner_scopes_on_user_stop(sid, reason=exit_low or "interrupted", actor="user")
@@ -1658,7 +1711,7 @@ def _on_session_end(
         if coords or has_stream:
             r_id = coords[0] if coords else ""
             sc_id = coords[1] if coords else ""
-            if is_abort_or_fail:
+            if is_abort_or_fail and not is_transient_int:
                 clear_targets = [canon]
                 if sid != canon and sid in _event_hub.LIVE_MEMBER_STREAM:
                     clear_targets.append(sid)
@@ -1674,29 +1727,40 @@ def _on_session_end(
 
 def _on_agent_loop_stopped(*, session_key: str = "", session_id: str = "", reason: str = "", **_: Any) -> None:
     try:
-        why = str(reason or "loop_stopped")
-        is_transient_int = is_transient_interrupt_reason(why)
+        why = str(reason or "").strip()
+        why_low = why.lower()
+        is_transient_int = is_transient_interrupt_reason(why_low)
+        # GBA-03: explicit allowlist — NEVER stamp USER_PAUSE on gateway_shutdown, restart,
+        # oom, idle_timeout, loop_stopped, error, or empty reason!
+        is_explicit_user_stop = bool(why_low) and (why_low in _EXPLICIT_USER_STOP_REASONS) and not is_transient_int
+        eff_reason = why or "loop_stopped"
         sids = _rs._sessions_for_key_or_id(session_key, session_id)
         for sid in sids:
-            if not is_transient_int:
+            if is_explicit_user_stop:
                 with contextlib.suppress(Exception):
-                    halt_owner_scopes_on_user_stop(sid, reason=why, actor="user")
+                    halt_owner_scopes_on_user_stop(sid, reason=eff_reason, actor="user")
             else:
-                logger.debug("agent_loop_stopped transient interrupt kept recoverable: sid=%s reason=%s", sid, why)
+                logger.debug("agent_loop_stopped non-user reason kept recoverable: sid=%s reason=%s", sid, eff_reason)
             canon = _rs._tip_alias_get(sid) or sid
             coords = _rs._session_coords_get(canon) or _rs._session_coords_get(sid)
-            _rs._clear_live_activity(canon, sid, reason=why)
+            _rs._clear_live_activity(canon, sid, reason=eff_reason)
             if coords or canon in _event_hub.LIVE_MEMBER_STREAM or sid in _event_hub.LIVE_MEMBER_STREAM:
                 r_id = coords[0] if coords else ""
                 sc_id = coords[1] if coords else ""
-                clear_targets = [canon]
-                if sid != canon and sid in _event_hub.LIVE_MEMBER_STREAM:
-                    clear_targets.append(sid)
-                _rs._clear_member_stream_immediate(*clear_targets, root_swarm_id=r_id, scope_id=sc_id, reason=why)
+                if is_explicit_user_stop:
+                    clear_targets = [canon]
+                    if sid != canon and sid in _event_hub.LIVE_MEMBER_STREAM:
+                        clear_targets.append(sid)
+                    _rs._clear_member_stream_immediate(*clear_targets, root_swarm_id=r_id, scope_id=sc_id, reason=eff_reason)
+                else:
+                    if canon in _event_hub.LIVE_MEMBER_STREAM:
+                        _rs._settle_member_stream(canon, root_swarm_id=r_id, scope_id=sc_id, reason=eff_reason)
+                    if sid != canon and sid in _event_hub.LIVE_MEMBER_STREAM:
+                        _rs._settle_member_stream(sid, root_swarm_id=r_id, scope_id=sc_id, reason=eff_reason)
         skey = str(session_key or "").strip()
-        if skey and skey not in sids and not is_transient_int:
+        if skey and skey not in sids and is_explicit_user_stop:
             with contextlib.suppress(Exception):
-                halt_owner_scopes_on_user_stop(skey, reason=why, actor="user")
+                halt_owner_scopes_on_user_stop(skey, reason=eff_reason, actor="user")
     except Exception as exc:
         logger.debug("agent_loop_stopped live activity clear skipped: %s", exc)
 
@@ -2832,3 +2896,38 @@ try:
     _install_user_stop_clear_hooks()
 except Exception as exc:  # pragma: no cover - hooks must never fail plugin load
     logger.debug("user-stop clear hook install skipped: %s", exc)
+
+
+def _schedule_subagent_session_title(
+    child_sid: str,
+    *,
+    role_name: str = "",
+    goal: str = "",
+    step: Any = None,
+) -> None:
+    """Best-effort native Hermes title upgrade for a spawned swarm child (EL-08 safe)."""
+    if not child_sid:
+        return
+    try:
+        objective = ""
+        if isinstance(step, Mapping):
+            raw_wp = step.get("work_packet_json") or step.get("work_packet")
+            if isinstance(raw_wp, str) and raw_wp.strip():
+                with contextlib.suppress(Exception):
+                    parsed = json.loads(raw_wp)
+                    if isinstance(parsed, Mapping):
+                        objective = str(parsed.get("objective") or "").strip()
+            elif isinstance(raw_wp, Mapping):
+                objective = str(raw_wp.get("objective") or "").strip()
+            if not objective:
+                objective = str(step.get("name") or "").strip()
+        from . import opt_in as _opt_in
+
+        _opt_in._maybe_title_subagent_session(
+            child_sid,
+            role_name=role_name,
+            goal=goal,
+            objective=objective,
+        )
+    except Exception as exc:
+        logger.debug("subagent session title scheduling skipped for %s: %s", child_sid, exc)

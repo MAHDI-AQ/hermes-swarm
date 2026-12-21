@@ -16,7 +16,8 @@ def _import_parent_sibling(mod_suffix: str, filename: str, *, required: bool = T
         except ImportError:
             if not required:
                 return None
-    existing = sys.modules.get(mod_suffix) or sys.modules.get(f"hermes_swarm_{mod_suffix}")
+    alias = f"hermes_swarm_{mod_suffix}"
+    existing = sys.modules.get(alias) or sys.modules.get(mod_suffix)
     if existing is not None:
         return existing
     fp = Path(__file__).resolve().parent.parent / filename
@@ -24,11 +25,12 @@ def _import_parent_sibling(mod_suffix: str, filename: str, *, required: bool = T
         if not required:
             return None
         raise ImportError(f"sibling module not found: {fp}")
-    spec = importlib.util.spec_from_file_location(mod_suffix, fp)
+    # AC-05: register fallback under a plugin-private alias, never hijack bare sys.modules[mod_suffix].
+    spec = importlib.util.spec_from_file_location(alias, fp)
     if spec is None or spec.loader is None:
         return None
     m = importlib.util.module_from_spec(spec)
-    sys.modules[mod_suffix] = m
+    sys.modules[alias] = m
     spec.loader.exec_module(m)
     return m
 
@@ -710,7 +712,7 @@ _NEXT_HINTS: dict[str, str] = {
     "bus_busy": "Retry the same call in a few seconds; concurrent writers hold the SQLite write lock.",
     "bus_unavailable": "Check HERMES_HOME and the plugin-data/swarm-bus directory, then retry.",
     "timeout": "Retry the same call; if it repeats, split the work into smaller steps.",
-    "internal_error": "Read the error text, fix the invalid argument or state, and retry once.",
+    "internal_error": "Inspect the returned error detail and fix the invalid argument or state; inspect swarm status via hive_scope(action='inspect') if it persists.",
     "evidence_required": "Run the acceptance command and pass evidence=['<command> (exit 0)'] to hive_submit.",
     "verification_required": "Have a separate verifier record a PASS, then close the scope.",
     "budget_exceeded": (
@@ -729,7 +731,7 @@ _NEXT_HINTS: dict[str, str] = {
         "Re-check step ownership with hive_task(action='dag') and submit only from the step's active owner session."
     ),
     "depth_limit": "Route the work through your parent @coordinator instead of spawning deeper.",
-    "rejected": "Read the error text and resend a corrected call.",
+    "rejected": "Correct the rejected field or precondition named in the error (or inspect via hive_scope(action='inspect')) and resend.",
 }
 
 _FIX_EXAMPLES: dict[str, dict[str, Any]] = {
@@ -757,7 +759,7 @@ _FIX_EXAMPLES: dict[str, dict[str, Any]] = {
 _FIX_EXAMPLES_BY_CODE: dict[str, dict[str, Any]] = {
     "no_scope": {"action": "launch", "goal": "describe the goal"},
     "coordinator_required": {"action": "launch", "goal": "describe the goal"},
-    "unauthorized": {"to": "@coordinator", "message": "requesting action"},
+    "unauthorized": {"to": "primary", "kind": "need_decision", "message": "requesting decision"},
     "conflict": {"action": "lease", "op": "release"},
     "scope_closed": {"action": "reopen", "reason": "continuing work"},
     "not_found": {"action": "dag"},
@@ -769,26 +771,45 @@ _FIX_EXAMPLES_BY_CODE: dict[str, dict[str, Any]] = {
     "invalid_kind": {"to": "@worker", "kind": "steer", "message": "updated instruction"},
 }
 
+_FIX_EXAMPLES_BY_TOOL: dict[str, dict[str, Any]] = {
+    "hive_scope": {"action": "status"},
+    "hive_task": {"action": "dag"},
+    "hive_post": {"to": "@coordinator", "kind": "info", "message": "status update"},
+    "hive_inbox": {"since_seq": 0, "compact": False, "max_chars": 12000},
+    "hive_submit": {"outcome": "done", "summary": "what changed and how it was verified"},
+    "hive_memory": {"action": "query", "query": "topic"},
+    "hive_artifact": {"action": "list"},
+    "hive_review": {"action": "status", "review_id": 1},
+    "hive_spawn": {"name": "worker", "role": "coder", "brief": "task objective"},
+}
+
 
 def _fix_example_for(error: str, code: str, extra: dict[str, Any]) -> str:
-    """Concrete JSON call example for every error payload (role/code-aware)."""
+    """Concrete JSON call example for every error payload (tool/role/code-aware)."""
     explicit = extra.get("fix_example")
     if isinstance(explicit, str) and explicit.strip():
         return _scrub(explicit.strip())
     low = str(error or "").lower()
     if str(extra.get("role") or "").strip().lower() in ("verifier", "judge", "reviewer", "qa", "security_auditor"):
         return json.dumps({"outcome": "pass", "summary": "verification findings and evidence"}, ensure_ascii=False)
+    tool_name = str(extra.get("tool") or extra.get("tool_name") or "").strip().lower()
     match = re.search(r"\b([a-z][a-z0-9_]{1,40})\b\s+(?:is required|must be|not found|not provided|is invalid)", low)
     if match:
         example = _FIX_EXAMPLES.get(match.group(1))
         if example is not None:
-            return json.dumps(example, ensure_ascii=False)
+            if not (tool_name == "hive_scope" and example.get("action") == "dag"):
+                return json.dumps(example, ensure_ascii=False)
     code_example = _FIX_EXAMPLES_BY_CODE.get(code)
     if code_example is not None:
+        # Prevent cross-tool dag/launch mismatch when caller specifies the failing tool.
+        if tool_name == "hive_scope" and code_example.get("action") == "dag":
+            return json.dumps({"action": "status"}, ensure_ascii=False)
+        if tool_name == "hive_task" and code_example.get("action") == "launch":
+            return json.dumps({"action": "dag"}, ensure_ascii=False)
         return json.dumps(code_example, ensure_ascii=False)
-    if code == "missing_param":
-        return ""
-    if code == "invalid_param":
+    if tool_name in _FIX_EXAMPLES_BY_TOOL:
+        return json.dumps(_FIX_EXAMPLES_BY_TOOL[tool_name], ensure_ascii=False)
+    if code in ("missing_param", "invalid_param"):
         return ""
     return ""
 
@@ -1591,6 +1612,8 @@ _PORT_LEASE_SPAN = 1000
 _PORT_LEASE_HOST = "127.0.0.1"
 _PORT_LEASE_LOCK = threading.Lock()
 _LANE_PORT_LEASES: dict[tuple[str, str], dict[str, Any]] = {}
+_LANE_PORT_LEASES_CAP = 512
+_SCOPE_DEV_SERVER_PIDS_CAP = 256
 
 
 def _port_is_free(port: int, *, host: str = _PORT_LEASE_HOST) -> bool:
@@ -1612,8 +1635,12 @@ def _port_is_free(port: int, *, host: str = _PORT_LEASE_HOST) -> bool:
 
 
 def _port_in_use_by_lease(port: int) -> bool:
-    return any(int(lease.get("port") or 0) == int(port) or int(lease.get("extra") or 0) == int(port)
-               for lease in _LANE_PORT_LEASES.values())
+    # S4B-13: snapshot safely when called outside _PORT_LEASE_LOCK; safe under non-reentrant Lock via copy fallback.
+    target = int(port)
+    for lease in list(_LANE_PORT_LEASES.values()):
+        if int(lease.get("port") or 0) == target or int(lease.get("extra") or 0) == target:
+            return True
+    return False
 
 
 def _lane_lease_key(scope_id: str, lane_key: str) -> tuple[str, str]:
@@ -1678,6 +1705,9 @@ def allocate_lane_port(
             "pid": os.getpid(),
             "leased_ts": time.time(),
         }
+        if key not in _LANE_PORT_LEASES and len(_LANE_PORT_LEASES) >= _LANE_PORT_LEASES_CAP:
+            for _old_lk in list(_LANE_PORT_LEASES)[:128]:
+                _LANE_PORT_LEASES.pop(_old_lk, None)
         _LANE_PORT_LEASES[key] = dict(lease)
         return lease
 
@@ -1784,6 +1814,9 @@ def _dev_server_listeners() -> dict[int, set[int]]:
     table: dict[int, set[int]] = {}
     try:
         if os.name == "nt":
+            # WIN-01: language-agnostic Windows netstat parsing (non-English locales translate "LISTENING")
+            # + CREATE_NO_WINDOW so helper forks never flash a console.
+            _nt_flags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0) or 0)
             proc = subprocess.run(
                 ["netstat", "-ano", "-p", "tcp"],
                 capture_output=True,
@@ -1791,10 +1824,18 @@ def _dev_server_listeners() -> dict[int, set[int]]:
                 encoding="utf-8",
                 errors="replace",
                 timeout=10.0,
+                creationflags=_nt_flags,
             )
             for line in str(proc.stdout or "").splitlines():
                 parts = line.split()
-                if len(parts) < 5 or parts[0].upper() != "TCP" or parts[3].upper() != "LISTENING":
+                if len(parts) < 5 or parts[0].upper() != "TCP":
+                    continue
+                # Listening TCP sockets have wildcard foreign address (:0 / 0.0.0.0:0 / [::]:0)
+                # regardless of localized state word ("LISTENING", "ABHÖREN", "ÉCOUTE", etc.).
+                foreign_tail = parts[2].rsplit(":", 1)
+                state_tok = parts[3].upper()
+                is_listen = state_tok == "LISTENING" or (len(foreign_tail) == 2 and foreign_tail[1] == "0")
+                if not is_listen:
                     continue
                 tail = parts[1].rsplit(":", 1)
                 pid_txt = parts[-1]
@@ -2055,6 +2096,9 @@ def register_scope_dev_server_pid(scope_id: str, pid: int) -> None:
     if not sc or p <= 0 or p in _dev_server_own_pids():
         return
     with _PORT_LEASE_LOCK:
+        if sc not in _SCOPE_DEV_SERVER_PIDS and len(_SCOPE_DEV_SERVER_PIDS) >= _SCOPE_DEV_SERVER_PIDS_CAP:
+            for _old_sc in list(_SCOPE_DEV_SERVER_PIDS)[:64]:
+                _SCOPE_DEV_SERVER_PIDS.pop(_old_sc, None)
         _SCOPE_DEV_SERVER_PIDS.setdefault(sc, set()).add(p)
 
 

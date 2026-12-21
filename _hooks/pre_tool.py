@@ -345,6 +345,7 @@ _GIT_INTEGRITY_ESCAPES: dict[str, dict[str, Any]] = {}
 _GIT_INTEGRITY_WATCH_TTL_S = 300.0
 _GIT_INTEGRITY_ESCAPE_TTL_S = 900.0
 _GIT_INTEGRITY_WATCH_CAP = 128
+_GIT_INTEGRITY_ESCAPES_CAP = 256
 _GIT_ENV_SCRUB_RE = re.compile(
     r"^GIT_(?:DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|COMMON_DIR|CEILING_DIRECTORIES"
     r"|ALTERNATE_OBJECT_DIRECTORIES|NAMESPACE|PREFIX|SUPER_PREFIX|CONFIG|EXEC_PATH)$",
@@ -1594,16 +1595,6 @@ def _git_root_containing_git(path_obj: Path) -> Path | None:
     return Path(*parts[:idx]) if idx > 0 else None
 
 
-def _git_same_dir(a: str, b: str) -> bool:
-    if not str(a or "").strip() or not str(b or "").strip():
-        return False
-    for av in _ig._realpath_variants(Path(_ig._from_msys_drive_path(a))):
-        for bv in _ig._realpath_variants(Path(_ig._from_msys_drive_path(b))):
-            if str(av).lower().rstrip("/\\") == str(bv).lower().rstrip("/\\"):
-                return True
-    return False
-
-
 def _git_effective_repo(parsed: Mapping[str, Any], base_cwd: str) -> dict[str, Any]:
     """Resolve the repository a git invocation actually targets from argv AND git env vars."""
     cur: Path | None = None
@@ -1663,11 +1654,6 @@ def _git_effective_repo(parsed: Mapping[str, Any], base_cwd: str) -> dict[str, A
         "unknown": unknown,
         "sources": sources or ["cwd"],
     }
-
-
-def _git_effective_dir(parsed: Mapping[str, Any], base_cwd: str) -> str:
-    """Back-compat helper: the effective work tree directory of *parsed*."""
-    return str(_git_effective_repo(parsed, base_cwd).get("worktree") or "")
 
 
 def _git_alias_anchor(parsed: Mapping[str, Any], fallback: str) -> str:
@@ -2052,6 +2038,19 @@ def _note_project_root_escape(session_id: str, detail: Mapping[str, Any]) -> Non
     # The lane id is the ack target the owner/coordinator must name to clear exactly this latch.
     rec.setdefault("lane", sid)
     with _GIT_INTEGRITY_LOCK:
+        if sid not in _GIT_INTEGRITY_ESCAPES and len(_GIT_INTEGRITY_ESCAPES) >= _GIT_INTEGRITY_ESCAPES_CAP:
+            now_m = time.monotonic()
+            for _old_k in [
+                k for k, v in _GIT_INTEGRITY_ESCAPES.items()
+                if now_m - float(v.get("ts") or 0.0) > _GIT_INTEGRITY_ESCAPE_TTL_S
+            ]:
+                _GIT_INTEGRITY_ESCAPES.pop(_old_k, None)
+            while len(_GIT_INTEGRITY_ESCAPES) >= _GIT_INTEGRITY_ESCAPES_CAP:
+                _oldest = min(
+                    _GIT_INTEGRITY_ESCAPES.items(),
+                    key=lambda kv: float(kv[1].get("ts") or 0.0),
+                )[0]
+                _GIT_INTEGRITY_ESCAPES.pop(_oldest, None)
         _GIT_INTEGRITY_ESCAPES[sid] = {"ts": time.monotonic(), "detail": rec}
 
 
@@ -2066,11 +2065,6 @@ def _project_root_escape_for(session_id: str) -> dict[str, Any] | None:
             _GIT_INTEGRITY_ESCAPES.pop(sid, None)
             entry = None
     return entry
-
-
-def _clear_project_root_escape(session_id: str) -> None:
-    """Single pop path for a latch (kept narrow so nothing clears on the side)."""
-    acknowledge_root_escape([session_id])
 
 
 def project_root_escape_latches() -> dict[str, dict[str, Any]]:

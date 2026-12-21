@@ -701,7 +701,7 @@ def register(ctx: Any) -> None:
         try:
             ctx.register_hook(hook_name, fn)
         except Exception as exc:
-            _rs.logger.debug("hermes-swarm %s hook registration skipped: %s", hook_name, exc)
+            _rs.logger.warning("hermes-swarm %s hook registration skipped: %s", hook_name, exc)
 
     for cmd_name, cmd_fn, desc, arg_mode in (
         ("swarm", _commands._make_swarm_launch_handler(ctx), "Start a swarm for a goal in this chat: /swarm <goal>. Also /swarm status | pause | resume | stop.", "text"),

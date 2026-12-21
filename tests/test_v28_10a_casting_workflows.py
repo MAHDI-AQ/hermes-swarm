@@ -14,7 +14,9 @@ Covers:
 
 from __future__ import annotations
 
+import contextlib
 import json
+import sqlite3
 import uuid
 from pathlib import Path
 from typing import Any
@@ -315,8 +317,6 @@ def test_review_blind_round_columns_are_additive_and_migrated(env):
         cols2 = {str(r[1]) for r in conn2.execute("PRAGMA table_info(reviews)").fetchall()}
         assert {"blind_round", "protected_dissent", "commitments_json", "dissents_json"} <= cols2
     finally:
-        try:
+        with contextlib.suppress(sqlite3.Error):
             conn2.close()
-        except Exception:
-            pass
         bus.close_pooled(env["tmp"] / "legacy_reviews.db")

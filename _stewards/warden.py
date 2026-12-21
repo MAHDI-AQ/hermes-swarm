@@ -86,14 +86,6 @@ PROTECTED_DIR_PREFIXES: tuple[str, ...] = (".swarm/tools/",)
 #: Surfaces the calibrator (and every other Steward) may never weaken.
 PROTECTED_SURFACES: tuple[str, ...] = ("verdict_record", "tier3", "tier-3", "tier_3", "asi06", "asi_06")
 
-_TAINT_MARKERS: tuple[str, ...] = (
-    "untrusted_external",
-    "untrusted-external",
-    "untrusted external",
-    "<<<begin untrusted",
-    "begin untrusted peer content",
-)
-
 _ZERO_WIDTH_RE = re.compile(r"[\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]")
 
 _WEAKENING_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -347,26 +339,6 @@ def is_protected_target(path: Any) -> bool:
     if base in PROTECTED_FILENAMES:
         return True
     return any(low == pref.rstrip("/") or low.startswith(pref) for pref in PROTECTED_DIR_PREFIXES)
-
-
-def _iter_strings(value: Any, *, depth: int = 0) -> list[str]:
-    """Flatten strings from a proposal for taint inspection (bounded depth)."""
-    if depth > 4:
-        return []
-    if isinstance(value, str):
-        return [value]
-    if isinstance(value, Mapping):
-        out: list[str] = []
-        for k, v in value.items():
-            if str(k).lower() in ("content", "text", "body", "summary", "source", "provenance", "trust_tier", "trust", "taint", "tainted", "untrusted"):
-                out.extend(_iter_strings(v, depth=depth + 1))
-        return out
-    if isinstance(value, (list, tuple, set)):
-        out = []
-        for item in value:
-            out.extend(_iter_strings(item, depth=depth + 1))
-        return out
-    return []
 
 
 def _iter_all_strings(

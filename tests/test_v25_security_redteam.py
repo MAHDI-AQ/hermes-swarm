@@ -592,7 +592,7 @@ def test_sec04_path_escape_corpus_is_confined(sec, tmp_path):
         str(inside) + "::$DATA",
     ]
     for cand in escapes:
-        with pytest.raises(Exception) as excinfo:
+        with pytest.raises(ValueError) as excinfo:
             conf._resolve_confined_attachment_path(cand, allowed, [root], allow_readonly_deps=False)
         assert any(token in str(excinfo.value) for token in ("outside the allowed", "Attachment", "not found")), cand
 

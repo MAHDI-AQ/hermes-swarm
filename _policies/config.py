@@ -82,6 +82,7 @@ CONFIG_DEFAULTS: dict[str, Any] = {
     "maker_hard_max_tool_calls": 0,
     "max_step_turns": 0,
     "default_epoch_cap": 10,
+    # Preserved manifest keys (zero feature purges): auto_model_routing, sandbox_backend.
     "auto_model_routing": False,
     "delegation_provider_opt_in": False,
     "notify_on_complete": True,
@@ -196,17 +197,23 @@ def record_globs() -> tuple[str, ...]:
 # ---------------------------------------------------------------------------
 # runtime config readers (SILENT-03: a parsed key must have a real reader)
 # ---------------------------------------------------------------------------
-def _coerce_bool(raw: Any, default: bool) -> bool:
+def coerce_bool(raw: Any, default: bool = False) -> bool:
+    """Canonical boolean coercion shared across policy, hooks, and tools (AC-04)."""
     if isinstance(raw, bool):
         return raw
     if raw is None:
         return bool(default)
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return bool(raw)
     text = str(raw).strip().lower()
     if text in ("1", "true", "yes", "on", "y"):
         return True
     if text in ("0", "false", "no", "off", "n"):
         return False
     return bool(default)
+
+
+_coerce_bool = coerce_bool
 
 
 def runtime_config_doc() -> dict[str, Any]:

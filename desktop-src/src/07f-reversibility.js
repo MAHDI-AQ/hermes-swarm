@@ -166,7 +166,14 @@ const PausedScopeCard = memo(function PausedScopeCard({ t, ctx, viewer, scopeId 
   const stoppedSteps = pauseSummary && Array.isArray(pauseSummary.stopped_steps) ? pauseSummary.stopped_steps.slice(0, 3) : []
   const suspendedBy = String((pauseSummary && pauseSummary.actor) || spec.suspended_by || (data && data.suspended_by) || '').trim().toLowerCase()
   const isBudgetPause = budgetFrozen || /budget|freeze_100|cap/i.test(suspendReason)
-  const humanReason = suspendReason ? suspendReason.replace(/^paused_/i, '').replace(/_/g, ' ') : ''
+  const pauseCodeKey = String(pauseReasonCode || suspendReason || '').trim().toLowerCase().replace(/[^a-z0-9_]/g, '_')
+  const pauseMapped = pauseCodeKey ? t(`overview.pauseReasons.${pauseCodeKey}`) : ''
+  const humanReason =
+    pauseMapped && pauseMapped !== `overview.pauseReasons.${pauseCodeKey}`
+      ? pauseMapped
+      : pauseReasonCode
+        ? t('overview.pauseReasons.unknown')
+        : suspendReason
   const isWatchdogActive = !isBudgetPause && activeCount > 0 && suspendedBy === 'watchdog'
   const cardTitle = isBudgetPause
     ? t('budget.freezeTitle')
@@ -262,7 +269,7 @@ const PausedScopeCard = memo(function PausedScopeCard({ t, ctx, viewer, scopeId 
   }
 
   const onCustomKeyDown = e => {
-    if (e.nativeEvent && e.nativeEvent.isComposing) return
+    if (isImeComposing(e)) return
     if (e.key === 'Escape') {
       e.stopPropagation()
       setCustomOpen(false)

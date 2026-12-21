@@ -59,9 +59,22 @@ import _prereq  # noqa: E402
 _DEFAULT_SKILLS = ("swarm", "swarm-cooperation")
 
 
+def _load_path_utils():
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    try:
+        import path_utils as _pu  # type: ignore[import-not-found]
+        return _pu
+    except Exception:
+        return None
+
+
 def _resolve_home(raw: str | Path | None) -> Path:
     if raw:
         return Path(raw).expanduser().resolve()
+    pu = _load_path_utils()
+    if pu is not None and callable(getattr(pu, "resolve_hermes_home", None)):
+        return pu.resolve_hermes_home().resolve()
     env = (os.environ.get("HERMES_HOME") or "").strip()
     if env:
         return Path(env).expanduser().resolve()
@@ -187,6 +200,7 @@ def _run(
     env = _env()
     if env_extra:
         env.update(env_extra)
+    nt_kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if (os.name == "nt" and getattr(subprocess, "CREATE_NO_WINDOW", 0)) else {}
     return subprocess.run(
         argv,
         cwd=str(cwd) if cwd else None,
@@ -197,6 +211,7 @@ def _run(
         env=env,
         timeout=timeout,
         check=False,
+        **nt_kw,
     )
 
 
@@ -246,11 +261,17 @@ def resolve_source(spec: str) -> tuple[Path, Path | None]:
     # Treat it as a git ref: `git archive` is read-only and works with no worktree.
     tmp = Path(tempfile.mkdtemp(prefix="swarm-rollback-"))
     try:
+        pu = _load_path_utils()
+        git_env = pu.scrubbed_git_env() if (pu is not None and callable(getattr(pu, "scrubbed_git_env", None))) else _env()
+        git_prefix = pu.git_cmd_prefix() if (pu is not None and callable(getattr(pu, "git_cmd_prefix", None))) else ["git"]
+        nt_kw = pu.subprocess_nt_kwargs() if (pu is not None and callable(getattr(pu, "subprocess_nt_kwargs", None))) else {}
         proc = subprocess.run(
-            ["git", "-C", str(REPO_ROOT), "archive", "--format=tar", spec],
+            [*git_prefix, "-C", str(REPO_ROOT), "archive", "--format=tar", spec],
             capture_output=True,
             check=False,
             timeout=300,
+            env=git_env,
+            **nt_kw,
         )
         if proc.returncode != 0 or not proc.stdout:
             raise RollbackError(
@@ -723,6 +744,13 @@ def main(argv: list[str] | None = None) -> int:
         help="Install the target even when it cannot read the current bus database",
     )
     parser.add_argument("--keep", action="store_true", help="With --drill: keep the temporary HERMES_HOME")
+    for stream in (sys.stdout, sys.stderr):
+        rec = getattr(stream, "reconfigure", None)
+        if callable(rec):
+            try:
+                rec(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     args = parser.parse_args(argv)
 
     missing = _prereq.missing_requirements()

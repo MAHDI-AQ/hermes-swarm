@@ -307,7 +307,10 @@ def test_import_pack_quarantines_tools_and_refuses_malicious_pack(env, tmp_path)
     }
     good_path = tmp_path / "good.swarm.yaml"
     good_path.write_text(cascade.yaml_dump_text(good), encoding="utf-8")
-    res = packs.import_pack(good_path, project_root=project)
+    # [SG-02] Omitting trust_origin fails closed to 'untrusted_external'.
+    res_untrusted = packs.import_pack(good_path, project_root=project)
+    assert res_untrusted["ok"] is True and res_untrusted["trust_origin"] == "untrusted_external"
+    res = packs.import_pack(good_path, project_root=project, trust_origin="verified_local_tool")
     assert res["ok"] is True, res
     assert res["trust_origin"] == "verified_local_tool"
     sdir = Path(res["swarm_dir"])

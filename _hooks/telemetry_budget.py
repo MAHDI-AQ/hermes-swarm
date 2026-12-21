@@ -1571,6 +1571,16 @@ def _notify_budget_wrapup(
         return False
 
 
+_BUDGET_PHASE_CAP = 512
+
+
+def _set_budget_phase_recorded_locked(sid: str, phase: str) -> None:
+    if sid not in _BUDGET_PHASE_RECORDED and len(_BUDGET_PHASE_RECORDED) >= _BUDGET_PHASE_CAP:
+        for _old_bp in list(_BUDGET_PHASE_RECORDED)[:128]:
+            _BUDGET_PHASE_RECORDED.pop(_old_bp, None)
+    _BUDGET_PHASE_RECORDED[sid] = phase
+
+
 def record_scope_budget_phase(
     conn: Any,
     scope_id: str,
@@ -1589,7 +1599,7 @@ def record_scope_budget_phase(
     note_scope_budget_snapshot(sid, sn)
     with _BUDGET_RAM_LOCK:
         prev = str(_BUDGET_PHASE_RECORDED.get(sid) or "")
-        _BUDGET_PHASE_RECORDED[sid] = phase
+        _set_budget_phase_recorded_locked(sid, phase)
     if phase == prev:
         return {"ok": True, "changed": False, "phase": phase}
     record = {
@@ -1721,7 +1731,7 @@ def _note_post_api_budget(
         prev = str(_BUDGET_PHASE_RECORDED.get(sid) or "")
         if phase not in ("downshift", "wrapup"):
             if sid not in _BUDGET_PHASE_RECORDED:
-                _BUDGET_PHASE_RECORDED[sid] = phase
+                _set_budget_phase_recorded_locked(sid, phase)
             return sn
     if prev == phase:
         return sn
@@ -1736,7 +1746,7 @@ def _note_post_api_budget(
             record_scope_budget_phase(conn, sid, sn, root_id=root_id, ctx=_rs.get_plugin_ctx())
         else:
             with _BUDGET_RAM_LOCK:
-                _BUDGET_PHASE_RECORDED[sid] = phase
+                _set_budget_phase_recorded_locked(sid, phase)
     except Exception as exc:
         logger.debug("hermes-swarm budget phase persist skipped (%s): %s", sid, exc)
     finally:

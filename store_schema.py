@@ -1032,9 +1032,6 @@ def ensure_v7_columns(conn: sqlite3.Connection) -> None:
     ensure_v10_board_schema(conn)
 
 
-_ensure_v7_columns = ensure_v7_columns
-
-
 def _ensure_all_v8(conn: sqlite3.Connection) -> None:
     for stmt in SCHEMA_STATEMENTS:
         conn.execute(stmt)

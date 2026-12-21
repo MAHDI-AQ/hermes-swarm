@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import sqlite3
 import uuid
 from types import SimpleNamespace
 from typing import Any
@@ -531,7 +532,7 @@ def test_pre_llm_hook_opens_read_only_and_cannot_write(env, monkeypatch):
     assert ro_conn is not None
     try:
         assert ro_conn.execute("SELECT 1").fetchone()[0] == 1
-        with pytest.raises(Exception) as excinfo:
+        with pytest.raises(sqlite3.OperationalError) as excinfo:
             ro_conn.execute("CREATE TABLE IF NOT EXISTS kv_probe(x INTEGER)")
             ro_conn.commit()
         assert "readonly" in str(excinfo.value).lower() or "read-only" in str(excinfo.value).lower()

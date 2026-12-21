@@ -807,12 +807,36 @@ def _live_stream_for_member(board: Any, session_ids: tuple[str, ...], life: str 
     return None
 
 
+def _redact_secrets_value(value: Any) -> Any:
+    """Recursively redact secrets via ``_guard.secrets.redact_secrets`` (fallback: ``_redact_error_text``)."""
+    if isinstance(value, str):
+        pkg_root = (__package__ or "").rpartition(".")[0]
+        for cand in ([f"{pkg_root}._guard.secrets"] if pkg_root else []) + ["_guard.secrets"]:
+            try:
+                sec_mod = importlib.import_module(cand)
+                fn = getattr(sec_mod, "redact_secrets", None)
+                if callable(fn):
+                    return str(fn(value))
+                break
+            except Exception:
+                continue
+        return _redact_error_text(value)
+    if isinstance(value, dict):
+        return {k: _redact_secrets_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact_secrets_value(v) for v in value]
+    if isinstance(value, tuple):
+        return [_redact_secrets_value(v) for v in value]
+    return value
+
+
 def _audit(entry: dict[str, Any]) -> None:
-    """One line per human action: who, what, to whom, when. Never raises."""
+    """One line per human action: who, what, to whom, when. Redacts secrets; never raises."""
     try:
         folder = _data_dir()
         folder.mkdir(parents=True, exist_ok=True)
-        line = json.dumps({**entry, "ts": time.time()}, ensure_ascii=False)
+        safe_entry = _redact_secrets_value(dict(entry or {}))
+        line = json.dumps({**safe_entry, "ts": time.time()}, ensure_ascii=False)
         with open(folder / AUDIT_FILENAME, "a", encoding="utf-8") as fh:
             fh.write(line + "\n")
     except OSError as exc:

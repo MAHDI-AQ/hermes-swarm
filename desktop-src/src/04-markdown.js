@@ -362,7 +362,7 @@ const InlineDiffBlock = memo(function InlineDiffBlock({
         {
           className: 'hsw-diff-bar',
           role: 'group',
-          'aria-label': 'Diff view mode',
+          'aria-label': typeof t === 'function' && t('files.diffViewMode') !== 'files.diffViewMode' ? t('files.diffViewMode') : 'Diff view mode',
           children: [
             modeBtn('unified', 'u', lblUnified),
             modeBtn('split', 's', lblSplit),
@@ -397,7 +397,7 @@ const InlineDiffBlock = memo(function InlineDiffBlock({
                         className: 'hsw-prose-diff-old',
                         'data-hsw-prose-removed': String(proseRemoved.length),
                         children: [
-                          jsx('div', { className: 'hsw-prose-diff-old-h', children: 'Removed prose' }, 'hd'),
+                          jsx('div', { className: 'hsw-prose-diff-old-h', children: typeof t === 'function' ? t('files.removedProse') : 'Removed prose' }, 'hd'),
                           jsx(
                             'ul',
                             {
@@ -457,8 +457,16 @@ const InlineDiffBlock = memo(function InlineDiffBlock({
                         ),
                         'data-line': meta.line || undefined,
                         'data-side': meta.side,
-                        title: meta.line > 0 ? `Line ${meta.line} — click to comment or quick-edit` : undefined,
+                        role: meta.side !== 'meta' && meta.line > 0 ? 'button' : undefined,
+                        tabIndex: meta.side !== 'meta' && meta.line > 0 ? 0 : undefined,
+                        title: meta.line > 0 ? (typeof t === 'function' ? t('files.diffLineTitle', meta.line) : `Line ${meta.line} — click to comment or quick-edit`) : undefined,
                         onClick: () => selectLine(meta),
+                        onKeyDown: ev => {
+                          if (meta.side !== 'meta' && meta.line > 0 && (ev.key === 'Enter' || ev.key === ' ')) {
+                            ev.preventDefault()
+                            selectLine(meta)
+                          }
+                        },
                         children: meta.ln || ' '
                       },
                       `dl-${meta.idx}`
@@ -516,7 +524,7 @@ const InlineDiffBlock = memo(function InlineDiffBlock({
                   className: 'hsw-diff-review-head',
                   children: [
                     jsx('span', { className: 'hsw-mono', children: `${path || 'diff'}:${selected.line}` }, 'loc'),
-                    jsx('span', { className: 'hsw-dim', children: selected.side === 'old' ? ' (removed line)' : '' }, 'sd'),
+                    jsx('span', { className: 'hsw-dim', children: selected.side === 'old' ? (typeof t === 'function' ? ` (${t('files.removedLineTag')})` : ' (removed line)') : '' }, 'sd'),
                     jsx('span', { className: 'hsw-spacer' }, 'sp'),
                     selected.side !== 'old'
                       ? jsx(
@@ -526,7 +534,7 @@ const InlineDiffBlock = memo(function InlineDiffBlock({
                             className: 'hsw-link',
                             'data-hsw-quick-edit-open': '1',
                             onClick: () => startQuickEdit(selected),
-                            children: 'Quick edit'
+                            children: typeof t === 'function' ? t('files.quickEdit') : 'Quick edit'
                           },
                           'qe'
                         )
@@ -544,7 +552,7 @@ const InlineDiffBlock = memo(function InlineDiffBlock({
                             className: 'hsw-diff-comment-input',
                             value: editDraft,
                             rows: 2,
-                            'aria-label': 'Quick edit line',
+                            'aria-label': typeof t === 'function' ? t('files.quickEditAria') : 'Quick edit line',
                             onChange: e => setEditDraft(e.target.value)
                           }, 'inp'),
                           jsxs('div', {
@@ -558,7 +566,7 @@ const InlineDiffBlock = memo(function InlineDiffBlock({
                                   disabled: Boolean(busy) || !canPost,
                                   'data-hsw-quick-edit-apply': '1',
                                   onClick: applyQuickEdit,
-                                  children: busy === 'edit' ? 'Saving…' : 'Apply quick edit'
+                                  children: busy === 'edit' ? (typeof t === 'function' ? t('files.savingEdit') : 'Saving…') : (typeof t === 'function' ? t('files.applyQuickEdit') : 'Apply quick edit')
                                 },
                                 'apply'
                               ),
@@ -568,7 +576,7 @@ const InlineDiffBlock = memo(function InlineDiffBlock({
                                   type: 'button',
                                   className: 'hsw-link',
                                   onClick: () => setEditing(null),
-                                  children: 'Cancel'
+                                  children: typeof t === 'function' ? t('files.cancel') : 'Cancel'
                                 },
                                 'cancel'
                               )
@@ -588,8 +596,8 @@ const InlineDiffBlock = memo(function InlineDiffBlock({
                             className: 'hsw-diff-comment-input',
                             value: draft,
                             rows: 2,
-                            placeholder: 'Line-anchored review comment for @coder…',
-                            'aria-label': 'Review comment',
+                            placeholder: typeof t === 'function' ? t('files.commentPlaceholder') : 'Line-anchored review comment for @coder…',
+                            'aria-label': typeof t === 'function' ? t('files.commentAria') : 'Review comment',
                             'data-hsw-comment-input': '1',
                             onChange: e => setDraft(e.target.value)
                           }, 'inp'),
@@ -601,7 +609,7 @@ const InlineDiffBlock = memo(function InlineDiffBlock({
                               disabled: !draft.trim(),
                               'data-hsw-comment-add': '1',
                               onClick: addComment,
-                              children: 'Add comment'
+                              children: typeof t === 'function' ? t('files.addComment') : 'Add comment'
                             },
                             'add'
                           )
@@ -659,7 +667,7 @@ const InlineDiffBlock = memo(function InlineDiffBlock({
               'data-hsw-request-changes-retry': '1',
               disabled: Boolean(busy) || !canPost,
               onClick: submitChanges,
-              children: 'Retry Request Changes'
+              children: typeof t === 'function' ? t('files.retryRequestChanges') : 'Retry Request Changes'
             },
             'retry'
           )

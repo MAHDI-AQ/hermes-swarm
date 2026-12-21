@@ -165,17 +165,17 @@ def _run_scope(
     if _discovery._is_watchdog_workspace_pause(scope):
         ws_rec = _discovery.enforce_workspace_present(conn, scope, root_scope, scope_id=scope_id, root_id=root_id, now_ts=now_ts)
         return [ws_rec["action"]] if (ws_rec is not None and ws_rec.get("restored") and ws_rec.get("action")) else []
-    # TOPO-07: a suspended scope (or one under a suspended root) is deliberately parked by the
-    # operator. Nudging, requeueing or abandoning lanes there would fight the pause, so the
-    # watchdog stays out of the whole tree until a resume lands in SQLite.
+    # TOPO-07 + GBA-02: ONLY user-owned pauses stay completely quiet in Watchdog.
+    # System/transient pauses (suspended_by='system' / transient interrupt) must NOT silently die forever.
+    user_pause_fn = getattr(b, "is_user_owned_pause", None)
     paused_fn = getattr(b, "scope_is_paused", None)
     if callable(paused_fn):
         with contextlib.suppress(Exception):
-            if paused_fn(conn, scope_id):
+            if paused_fn(conn, scope_id) and (not callable(user_pause_fn) or user_pause_fn(scope)):
                 return []
-            if root_id != scope_id and paused_fn(conn, root_id):
+            if root_id != scope_id and paused_fn(conn, root_id) and (not callable(user_pause_fn) or user_pause_fn(root_scope)):
                 return []
-    if _discovery._scope_row_suspended(scope):
+    if _discovery._scope_row_suspended(scope) and (not callable(user_pause_fn) or user_pause_fn(scope)):
         return []
     wd_get = getattr(b, "scope_watchdog_state_get", None)
     if callable(wd_get):

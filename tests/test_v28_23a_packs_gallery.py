@@ -271,7 +271,7 @@ def test_every_pack_imports_exports_and_round_trips(gallery_env):
         sentinel = "# personal local overrides\nroutes:\n  default: local-only\n"
         (project2 / ".swarm").mkdir(parents=True, exist_ok=True)
         (project2 / ".swarm" / "local.yaml").write_text(sentinel, encoding="utf-8")
-        reimported = packs.import_pack(out_file, project_root=str(project2))
+        reimported = packs.import_pack(out_file, project_root=str(project2), trust_origin="verified_local_tool")
         assert reimported["ok"] is True and reimported["skipped"] == []
         assert (project2 / ".swarm" / "local.yaml").read_text(encoding="utf-8") == sentinel
         for rel, body in files.items():
@@ -499,7 +499,7 @@ def test_pack_validation_rejects_malformed_tampered_and_injected_manifests(galle
     sentinel = "routes:\n  default: keep\n"
     (dest / ".swarm").mkdir(parents=True, exist_ok=True)
     (dest / ".swarm" / "local.yaml").write_text(sentinel, encoding="utf-8")
-    res_mixed = packs.import_pack(_write(mixed, "mixed.swarmpack"), project_root=str(dest))
+    res_mixed = packs.import_pack(_write(mixed, "mixed.swarmpack"), project_root=str(dest), trust_origin="verified_local_tool")
     assert res_mixed["ok"] is True
     assert res_mixed["files"] == ["roles/ok.md", "tools/helper.py"]
     assert sorted(res_mixed["skipped"]) == ["../escape.txt", "local.yaml"]

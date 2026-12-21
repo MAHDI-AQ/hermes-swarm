@@ -78,7 +78,9 @@ def pid_alive(pid: int) -> bool:
             if not handle:
                 return ctypes.get_last_error() == 5
             k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+            k32.GetExitCodeProcess.restype = ctypes.c_int
             k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            k32.CloseHandle.restype = ctypes.c_int
             try:
                 code = ctypes.c_ulong(0)
                 return bool(k32.GetExitCodeProcess(handle, ctypes.byref(code)) and int(code.value) == 259)
@@ -1073,6 +1075,16 @@ def begin_lane_run(
     return lease
 
 
+def _drop_lane_state_locked(lid: str, sid: str = "", cs: str = "") -> int:
+    """Atomically drop per-lane Win32 tracking dicts and return any Job handle to close."""
+    if sid and cs:
+        with _LOCK:
+            _LANE_PROCESSES.pop((sid, cs), None)
+    with _SWEEP_LOCK:
+        _WIN_LANE_PIDS.pop(lid, None)
+        return int(_WIN_JOBS.pop(lid, 0) or 0)
+
+
 def end_lane_run(scope_id: str, session_id: str, *, lease: str = "") -> dict[str, Any]:
     """Close the lane's process lease: unbind the thread and prune what already exited.
 
@@ -1112,9 +1124,9 @@ def end_lane_run(scope_id: str, session_id: str, *, lease: str = "") -> dict[str
         job_to_close = 0
         with _SWEEP_LOCK:
             tracked_pids = list(_WIN_LANE_PIDS.get(lid) or ())
-            if not any(pid_alive(p) for p in tracked_pids):
-                _WIN_LANE_PIDS.pop(lid, None)
-                job_to_close = _WIN_JOBS.pop(lid, 0)
+            still_alive = any(pid_alive(p) for p in tracked_pids)
+        if not still_alive:
+            job_to_close = _drop_lane_state_locked(lid, sid, cs)
         if job_to_close:
             _win_close_job(job_to_close)
     if not has_live:
@@ -1379,6 +1391,10 @@ def _win_job_for_lane(lid: str) -> int:
             ("PeakJobMemoryUsed", ctypes.c_size_t),
         ]
 
+    with _SWEEP_LOCK:
+        existing = _WIN_JOBS.get(lid, 0)
+        if existing:
+            return existing
     k32 = _win_kernel32()
     handle = int(k32.CreateJobObjectW(None, None) or 0)
     if not handle:
@@ -1398,6 +1414,7 @@ def _win_job_for_lane(lid: str) -> int:
             k32.CloseHandle(ctypes.c_void_p(handle))
         return 0
     duplicate_handle = 0
+    warn_count = 0
     with _SWEEP_LOCK:
         existing = _WIN_JOBS.get(lid, 0)
         if existing:
@@ -1405,8 +1422,16 @@ def _win_job_for_lane(lid: str) -> int:
             handle = existing
         else:
             _WIN_JOBS[lid] = handle
+            if len(_WIN_JOBS) > 256:
+                warn_count = len(_WIN_JOBS)
     if duplicate_handle:
         _win_close_job(duplicate_handle)
+    if warn_count:
+        import logging as _logging
+
+        _logging.getLogger("hermes_swarm.proc_tree").warning(
+            "proc_tree: _WIN_JOBS reached %d handles (expected <=256)", warn_count
+        )
     return handle
 
 

@@ -129,6 +129,11 @@ def _post_escape_board_note(session_id: str, detail: Mapping[str, Any]) -> None:
             f"(head_changed={bool(detail.get('head_changed'))}, paths={detail.get('paths') or []}). "
             "Further mutating calls from this lane are blocked until it escalates."
         )
+        with contextlib.suppress(Exception):
+            _sec_mod = _import_plugin_module(__package__, "_guard.secrets")
+            _red_fn = getattr(_sec_mod, "redact_secrets", None) if _sec_mod is not None else None
+            if callable(_red_fn):
+                body = str(_red_fn(body))
         post_fn(conn, scope_id, str(session_id), "swarm-guard", "need_decision", body, urgency="high", pin=True)
     except Exception as exc:
         logger.debug("project_root_escape board note skipped: %s", exc)

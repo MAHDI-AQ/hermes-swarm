@@ -138,6 +138,7 @@ const RoomComposer = memo(function RoomComposer({ t, ctx, viewer = '', scopeId, 
             style: { flex: '1 1 auto', minWidth: 0 },
             onChange: ev => setText(ev.target.value),
             onKeyDown: ev => {
+              if (isImeComposing(ev)) return
               if (ev.key === 'Enter') {
                 ev.preventDefault()
                 send()

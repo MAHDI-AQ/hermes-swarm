@@ -1101,11 +1101,6 @@ def _inline_payload_is_trivial(payload: str) -> bool:
     return bool(statements) and all(_TRIVIAL_PRINT_RE.match(s) for s in statements)
 
 
-_SETUP_PREFIX_VERBS = frozenset({
-    "rm", "rmdir", "mkdir", "md", "cp", "copy", "mv", "move", "touch", "true",
-    "del", "erase", "remove-item", "new-item", "copy-item", "move-item", "set-content",
-    "clear", "cls", "echo", "write-host", "write-output",
-})
 _VERBOSE_SUBCOMMANDS = frozenset({"test", "pytest", "run", "build", "check", "bench", "verify"})
 
 

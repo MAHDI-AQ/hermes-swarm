@@ -5,7 +5,6 @@ import contextlib
 import json
 import os
 import sqlite3
-import subprocess
 import sys
 import threading
 import time
@@ -686,20 +685,9 @@ def _scan_gateway_lease_scopes(db_paths: list[str]) -> list[dict[str, Any]]:
     return out
 
 
-from .nudges import (  # Wave 29.1 bounded aux/vision timeouts + auto-gateway idle notice
+from .nudges import (  # bounded aux/vision timeouts + auto-gateway idle notice
     host_active_work_api,
     _hold_public_keepalive,
-    AUX_CALL_TIMEOUT_S,
-    VISION_CALL_TIMEOUT_S,
-    vision_call_timeout_s,
-    aux_call_timeout_s,
-    bounded_aux_call,
-    bounded_tool_call,
-    IDLE_EXIT_FLAG,
-    PERSISTENT_GATEWAY_FLAG,
-    _scan_process_cmdlines,
-    detect_idle_exit_gateway,
-    emit_auto_gateway_idle_notice,
     schedule_auto_gateway_idle_notice,
     reset_idle_exit_notice_for_tests,
 )

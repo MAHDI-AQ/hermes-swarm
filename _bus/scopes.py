@@ -1489,7 +1489,16 @@ def scope_cancel(conn: sqlite3.Connection, scope_id: str, *, reason: str = "canc
             raise ValueError(f"no such scope {scope_id!r}")
         cur_sc_st = str(scope.get("state") or "open").strip().lower()
         cur_sc_cb = str(scope.get("closed_by") or "").strip().lower()
-        if (cur_sc_st in ("closed", "cancelled", "canceled") or scope.get("closed_ts")) and not force:
+        if cur_sc_st == "closed" and cur_sc_cb not in _b.CANCELLED_CLOSED_BY:
+            # GBA-05: Never overwrite an already-verified closed scope with cancelled, even when force=True.
+            return {
+                "ok": False, "already_closed": True, "cancelled": False, "closed": True,
+                "error_code": "already_closed",
+                "error": f"scope {scope_id!r} is already closed (closed_by={scope.get('closed_by') or ''!r}); refusing to overwrite with cancel",
+                "scope_id": scope_id,
+                "closed_by": str(scope.get("closed_by") or ""),
+            }
+        if (cur_sc_st in ("cancelled", "canceled") or scope.get("closed_ts")) and not force:
             if cur_sc_st in ("cancelled", "canceled") or cur_sc_cb in _b.CANCELLED_CLOSED_BY:
                 return {
                     "ok": True, "already": True, "cancelled": True, "closed": True, "scope_id": scope_id,

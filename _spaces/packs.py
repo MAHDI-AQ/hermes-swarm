@@ -96,29 +96,42 @@ _TRUST_ALIASES = {
 }
 
 
-def _normalize_pack_origin(raw: Any = "", *, default: str = "verified_local_tool") -> str:
+def _normalize_pack_origin(raw: Any = "", *, default: str = "untrusted_external") -> str:
     if _trust is not None:
         try:
             return str(_trust.normalize_trust_origin(raw, default=default))
         except Exception:
             pass
     if raw is None or not str(raw).strip():
-        return default if default in _TRUST_ORIGINS else "verified_local_tool"
+        return default if default in _TRUST_ORIGINS else "untrusted_external"
     key = str(raw).strip().lower().replace(" ", "_").replace("-", "_")
     return _TRUST_ALIASES.get(key, "untrusted_external")
 
 
 def _fence_untrusted(content: Any) -> str:
+    start, end = "<untrusted_external_fact>", "</untrusted_external_fact>"
+    s = str(content if content is not None else "")
     if _trust is not None:
         try:
-            return str(_trust.fence_untrusted_external(content))
+            fenced = str(_trust.fence_untrusted_external(s))
+            if (
+                fenced.lower().startswith(start)
+                and fenced.lower().endswith(end)
+                and not re.search(
+                    r"<\s*/?\s*untrusted_external_fact\s*>",
+                    fenced[len(start) : -len(end)],
+                    flags=re.IGNORECASE,
+                )
+            ):
+                return fenced
         except Exception:
             pass
-    s = str(content if content is not None else "")
-    start, end = "<untrusted_external_fact>", "</untrusted_external_fact>"
-    if s.strip().startswith(start) and s.strip().endswith(end):
-        return s.strip()
-    return f"{start}\n{s}\n{end}"
+    body = s.strip()
+    if body.lower().startswith(start) and body.lower().endswith(end):
+        body = body[len(start) : -len(end)].strip()
+    # Always neutralize any nested opening/closing fence tags so payloads cannot break out.
+    body = re.sub(r"<\s*(/?)\s*untrusted_external_fact\s*>", r"[\1untrusted_external_fact]", body, flags=re.IGNORECASE)
+    return f"{start}\n{body}\n{end}"
 
 
 def _is_behavioral_rel(rel: str) -> bool:
@@ -254,7 +267,22 @@ def pack_permission_manifest(
 ) -> dict[str, Any]:
     """Build the Pack Permission Manifest shown before importing a ``.swarmpack``."""
     files, name, err = _extract_pack_files(pack, path=path)
-    origin = _normalize_pack_origin(trust_origin or "untrusted_external")
+    # Shipped built-in gallery packs inside <PLUGIN_ROOT>/packs/ are verified local files;
+    # all external/arbitrary pack paths default fail-closed to "untrusted_external" ([SG-02]).
+    _builtin_default = "untrusted_external"
+    if not str(trust_origin or "").strip() and path is not None:
+        try:
+            _p = Path(path).expanduser()
+            _gallery_dir = (Path(__file__).resolve().parent.parent / "packs").resolve()
+            if (
+                not _p.is_symlink()
+                and _p.resolve().parent == _gallery_dir
+                and _p.suffix.lower() == ".swarmpack"
+            ):
+                _builtin_default = "verified_local_tool"
+        except Exception:
+            pass
+    origin = _normalize_pack_origin(trust_origin or _builtin_default)
     scan_res = dict(scan) if isinstance(scan, Mapping) else scan_pack(files)
     findings = list(scan_res.get("findings") or [])
     flagged_files = {str(f.get("file") or "") for f in findings}
@@ -642,7 +670,21 @@ def import_pack(
     files = doc.get("files")
     if not isinstance(files, dict):
         return {"ok": False, "error": "pack has no files mapping"}
-    origin = _normalize_pack_origin(trust_origin or "verified_local_tool")
+    # Shipped built-in gallery packs inside <PLUGIN_ROOT>/packs/ are verified local files;
+    # all external/arbitrary pack paths default fail-closed to "untrusted_external" ([SG-02]).
+    _builtin_default = "untrusted_external"
+    if not str(trust_origin or "").strip():
+        try:
+            _gallery_dir = (Path(__file__).resolve().parent.parent / "packs").resolve()
+            if (
+                not src.is_symlink()
+                and src.resolve().parent == _gallery_dir
+                and src.suffix.lower() == ".swarmpack"
+            ):
+                _builtin_default = "verified_local_tool"
+        except Exception:
+            pass
+    origin = _normalize_pack_origin(trust_origin or _builtin_default)
     scan_res = scan_pack(doc)
     manifest = pack_permission_manifest(doc, scan=scan_res, trust_origin=origin)
     signoff = bool(human_diff_signoff or owner_approved)

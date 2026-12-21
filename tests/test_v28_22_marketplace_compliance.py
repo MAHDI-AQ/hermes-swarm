@@ -22,6 +22,7 @@ checks (``hermes plugins doctor`` / ``validate``) run only when a ``hermes`` CLI
 from __future__ import annotations
 
 import ast
+from collections import Counter
 import json
 import os
 import re
@@ -220,16 +221,16 @@ def test_pyproject_is_zero_dependency_and_python311_floor():
 # Every private Hermes-core import that remains is a guarded try/except fallback for hosts
 # that lack the newer public seam. Exact baseline: a new private import fails this test, and
 # removing one requires updating the baseline (so the list never silently rots).
-PRIVATE_BASELINE = sorted(
-    [
-        "_hooks/lifecycle.py:1015 tools.calls.suppress_post_tool_call_hook",
-        "_hooks/opt_in.py:255 agent.title_generator",
-        "_hooks/telemetry_store.py:280 agent.usage_pricing.CanonicalUsage",
-        "_hooks/telemetry_store.py:280 agent.usage_pricing.estimate_usage_cost",
-        "_hooks/telemetry_store.py:280 agent.usage_pricing.normalize_usage",
-        "_policies/capability.py:363 agent.subagents.toolsets._expand_parent_toolsets",
-        "_runner/sync_baton.py:234 tools.context",
-    ]
+PRIVATE_BASELINE = Counter(
+    {
+        ("_hooks/lifecycle.py", "tools.calls.suppress_post_tool_call_hook"): 1,
+        ("_hooks/opt_in.py", "agent.title_generator"): 1,
+        ("_hooks/telemetry_store.py", "agent.usage_pricing.CanonicalUsage"): 1,
+        ("_hooks/telemetry_store.py", "agent.usage_pricing.estimate_usage_cost"): 1,
+        ("_hooks/telemetry_store.py", "agent.usage_pricing.normalize_usage"): 1,
+        ("_policies/capability.py", "agent.subagents.toolsets._expand_parent_toolsets"): 1,
+        ("_runner/sync_baton.py", "tools.context"): 1,
+    }
 )
 
 HERMES_ROOTS = frozenset(
@@ -367,14 +368,14 @@ def _is_guarded_private_import(node: ast.AST, tree: ast.AST) -> bool:
 def test_private_core_import_audit_is_exact_and_guarded():
     sites = _hermes_import_sites()
     private_sites = [s for s in sites if not _is_public(s[2], s[3])]
-    actual = sorted(
-        f"{rel}:{line} {f'{module}.{name}' if name else module}"
-        for rel, line, module, name, _node, _tree in private_sites
+    actual = Counter(
+        (rel, f"{module}.{name}" if name else module)
+        for rel, _line, module, name, _node, _tree in private_sites
     )
     assert actual == PRIVATE_BASELINE, (
         "private Hermes-core imports drifted from the documented baseline; use public ctx.*/plugin APIs "
-        f"or update PRIVATE_BASELINE with a reason.\nnew: {sorted(set(actual) - set(PRIVATE_BASELINE))}\n"
-        f"gone: {sorted(set(PRIVATE_BASELINE) - set(actual))}"
+        f"or update PRIVATE_BASELINE with a reason.\nnew: {sorted((actual - PRIVATE_BASELINE).items())}\n"
+        f"gone: {sorted((PRIVATE_BASELINE - actual).items())}"
     )
     # Every remaining private import must be a guarded fallback that degrades when the host
     # module is absent — never an unconditional dependency on a core internal.

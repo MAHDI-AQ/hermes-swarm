@@ -57,8 +57,8 @@ function createTransportLeaseEntry(ctx, key, { viewer, scopeId, storedSessionId 
     for (const fn of listeners) {
       try {
         fn({ kind: 'status', live, transport })
-      } catch {
-        /* isolate subscriber */
+      } catch (err) {
+        console.warn('[hermes-swarm] transport status listener failed:', err)
       }
     }
   }
@@ -67,8 +67,8 @@ function createTransportLeaseEntry(ctx, key, { viewer, scopeId, storedSessionId 
     for (const fn of listeners) {
       try {
         fn({ kind: 'msg', msg, live, transport })
-      } catch {
-        /* isolate subscriber */
+      } catch (err) {
+        console.warn('[hermes-swarm] transport message listener failed:', err)
       }
     }
   }
@@ -160,7 +160,8 @@ function createTransportLeaseEntry(ctx, key, { viewer, scopeId, storedSessionId 
         if (ev && typeof ev.data === 'string' && ev.data) {
           try {
             parsed = JSON.parse(ev.data)
-          } catch {
+          } catch (err) {
+            console.warn('[hermes-swarm] SSE event JSON parse failed:', err)
             parsed = null
           }
         }
@@ -180,7 +181,8 @@ function createTransportLeaseEntry(ctx, key, { viewer, scopeId, storedSessionId 
           startHttpPollFallback()
         }
       }
-    } catch {
+    } catch (err) {
+      console.warn('[hermes-swarm] SSE open failed, falling back to poll:', err)
       closeStreamOnly()
       if (!wsFrameSeen) {
         setStatus(false, 'poll')
@@ -320,7 +322,8 @@ function createTransportLeaseEntry(ctx, key, { viewer, scopeId, storedSessionId 
         setStatus(true, 'ws')
         emitMsg(msg)
       })
-    } catch {
+    } catch (err) {
+      console.warn('[hermes-swarm] WebSocket open failed, falling back to poll:', err)
       roomReady = false
       wsFrameSeen = false
       disposeSocket = null
@@ -347,8 +350,8 @@ function createTransportLeaseEntry(ctx, key, { viewer, scopeId, storedSessionId 
         try {
           fn({ kind: 'status', live, transport })
           if (lastHello && roomReady) fn({ kind: 'msg', msg: lastHello, live, transport })
-        } catch {
-          /* isolate subscriber */
+        } catch (err) {
+          console.warn('[hermes-swarm] lease replay listener failed:', err)
         }
       }
     },

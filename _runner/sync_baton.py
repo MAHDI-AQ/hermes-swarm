@@ -28,10 +28,10 @@ from typing import Any
 logger = logging.getLogger("hermes_swarm.sync_baton")
 
 try:  # package relative (the normal plugin + _kit load path)
-    from .v30_contracts import PrecomputedVerifyBundle, SyncLaunchOptions
+    from .verify_contracts import PrecomputedVerifyBundle, SyncLaunchOptions
 except Exception:  # pragma: no cover - defensive fallback for odd loaders
     try:
-        from _runner.v30_contracts import PrecomputedVerifyBundle, SyncLaunchOptions
+        from _runner.verify_contracts import PrecomputedVerifyBundle, SyncLaunchOptions
     except Exception:  # pragma: no cover
 
         class SyncLaunchOptions:  # type: ignore[no-redef]

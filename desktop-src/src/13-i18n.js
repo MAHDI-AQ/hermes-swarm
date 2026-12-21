@@ -197,6 +197,57 @@ const EN = {
     issueCount: n => (Number(n) === 1 ? '· 1 issue' : `· ${n} issues`),
     approveBody: n => `Approved escalation #${n}`,
     replyPlaceholder: n => `Reply to #${n}…`,
+    showMore: n => `Show ${n} more`,
+    moreOptions: 'More cockpit options',
+    placementHeading: 'Placement',
+    defaultWorkstream: 'Swarm workstream',
+    plusMore: n => `+${n} more`,
+    less: 'Less',
+    filterWorkstreams: 'Filter workstreams…',
+    filterWorkstreamsLabel: 'Filter workstreams',
+    showMorePlus: n => `Show more (+${n})`,
+    showAllAgents: n => `Show all ${n} agents`,
+    viewAllMembers: n => `View all ${n} in Members →`,
+    teamRunning: n => `${n} running`,
+    teamQueued: n => `${n} queued`,
+    teamDone: n => `${n} done`,
+    teamCancelled: n => `${n} cancelled`,
+    stepsCompleted: (done, total) => `${done} of ${total} steps completed`,
+    landNowTitle: 'Workstreams · Land now',
+    stagingBranch: branch => `staging ${branch}`,
+    verified: 'Verified',
+    unverified: 'Unverified',
+    stepsRatio: (done, total) => `${done}/${total} steps`,
+    ownedGlobs: text => `owned: ${text}`,
+    contractsApproved: (a, r) => `Contracts approved (${a}/${r})`,
+    contractsLocked: n => `Contract gate locked (${n} pending)`,
+    healthPct: pct => `health ${pct}%`,
+    landingBusy: 'Landing…',
+    landWorkstreamNow: 'Land Workstream Now',
+    landedWorkstreams: n => (n === 1 ? '1 landed workstream' : `${n} landed workstreams`),
+    pauseReasons: {
+      paused_user: 'Paused by you',
+      user_pause: 'Paused by you',
+      user_stop: 'Stopped by you',
+      paused_provider: 'Temporary connection issue',
+      provider_outage: 'Model service temporarily unavailable',
+      transient_interrupt: 'Interrupted by a temporary glitch',
+      interrupted_during_api_call: 'Interrupted during a model call',
+      budget_exhausted: 'Budget limit reached',
+      budget_freeze: 'Budget limit reached',
+      paused_budget: 'Budget limit reached',
+      workspace_missing: 'Project folder not found',
+      paused_workspace_missing: 'Project folder not found',
+      watchdog_pause: 'Paused after stalled progress',
+      system_pause: 'Paused by the system',
+      nudge_exhausted: 'No progress after follow-up nudges',
+      stalled: 'Progress stalled',
+      paused_stalled: 'Progress stalled',
+      suspended: 'Paused',
+      cancelled: 'Cancelled',
+      closed: 'Closed',
+      unknown: 'Paused'
+    },
     rev: {
       pausedTitle: 'Swarm paused',
       pausedHint: 'New steps are held while Primary tools stay unlocked. Resume to continue, or stop cleanly.',
@@ -228,6 +279,9 @@ const EN = {
       undoConfirm: 'Revert this swarm\'s landed commits? Unrelated changes are left untouched.',
       attnAria: 'Attention Zone receipt',
       attnTitle: 'Attention Zones',
+      zoneRedCount: n => `● ${n} Needs review`,
+      zoneYellowCount: n => `● ${n} Worth checking`,
+      zoneGreenCount: n => `● ${n} Auto-verified`,
       redZone: 'Red Zone',
       yellowZone: 'Yellow Zone',
       greenZone: 'Green Zone',
@@ -307,7 +361,8 @@ const EN = {
     emptyHint: 'Members show up here the moment @coordinator spawns a teammate for this scope. If you just started the swarm, give it a second and it will appear.',
     windowed: (shown, total) => `Showing ${shown} of ${total} members`,
     showMore: n => `Show ${n} more`,
-    showAll: 'Show all'
+    showAll: 'Show all',
+    switchToMatrix: 'Switch to Matrix'
   },
   attachments: {
     image: 'Image',
@@ -471,7 +526,29 @@ const EN = {
         ? `${hunks} more hunk${hunks === 1 ? '' : 's'} · ${lines} lines hidden of ${total}`
         : `${lines} lines hidden of ${total}`,
     diffShowAll: 'Show all hunks',
-    diffCollapse: 'Collapse hunks'
+    diffCollapse: 'Collapse hunks',
+    removedProse: 'Removed prose',
+    removedLineTag: ' (removed line)',
+    diffLineTitle: n => `Line ${n} — click to comment or quick-edit`,
+    quickEdit: 'Quick edit',
+    quickEditAria: 'Quick edit line',
+    applyQuickEdit: 'Apply quick edit',
+    savingEdit: 'Saving…',
+    cancel: 'Cancel',
+    commentPlaceholder: 'Line-anchored review comment…',
+    commentAria: 'Review comment',
+    addComment: 'Add comment',
+    sendingChanges: 'Sending…',
+    retryRequestChanges: 'Retry Request Changes'
+  },
+  brain: {
+    ariaLabel: 'Project brain and leases',
+    chip: '🧠 Brain',
+    pathLabel: 'brain: ',
+    missionLabel: 'mission: ',
+    leases: n => `leases ${n}`,
+    leasesTip: n => `${n} active lease(s) on disk`,
+    ledger: (passed, total) => `ledger ${passed}/${total}`
   },
   resilience: {
     sectionFailed: 'This section could not render.',
@@ -502,7 +579,84 @@ const EN = {
     limitsSaved: 'Limits saved.',
     limitsReset: 'Reset to Defaults',
     limitsSource: src => `source: ${src}`,
-    placementSaveFailed: err => `Placement synced locally; gateway save failed: ${err}`
+    placementSaveFailed: err => `Placement synced locally; gateway save failed: ${err}`,
+    delegationTitle: 'Advanced Delegation Routes (read-only)',
+    delegationHint: 'Active model routes are managed by Hermes. They are shown here for reference only.',
+    delegationDefault: ' · default',
+    delegationReasoning: v => `reasoning ${v}`,
+    delegationTier: v => `tier ${v}`,
+    delegationEmptyOffline: 'No active routes were returned by this gateway. Configure them in Hermes.',
+    delegationEmptyNone: 'No active model routes configured.',
+    delegationConfigureCmd: 'Configure in Hermes: ',
+    validationNumber: 'expected a number',
+    validationMin: min => `must be ≥ ${min}`,
+    validationMax: max => `must be ≤ ${max}`,
+    validationChoice: list => `not one of ${list}`,
+    validationJsonObject: 'expected a JSON object or list',
+    validationJsonInvalid: 'invalid JSON',
+    validationUnknown: 'unknown field',
+    fields: {
+      activation_mode: {
+        label: 'Activation Mode',
+        desc: 'When a chat starts a swarm. Automatic watches for launch requests; explicit waits for a command or tool; slash-only requires /swarm; off disables it.'
+      },
+      profile: {
+        label: 'Team Profile',
+        desc: 'Default team size preset. Auto picks a size from your goal; larger presets handle bigger projects.'
+      },
+      max_concurrent_children: {
+        label: 'Max Parallel Workers',
+        desc: 'How many teammates run at the same time (0 = unlimited). The coordinator never waits in line.'
+      },
+      max_cost_usd_default: {
+        label: 'Default Cost Cap (USD)',
+        desc: 'Default spending cap for autonomous runs in US dollars (0 = unlimited).'
+      },
+      notify_on_complete: {
+        label: 'Notify on Completion',
+        desc: 'Send a desktop notification when a swarm finishes, converges, or pauses.'
+      },
+      max_scope_tokens_default: {
+        label: 'Total Token Limit',
+        desc: 'Maximum total tokens for a whole swarm run (0 = unlimited).'
+      },
+      scope_max_uncached_tokens_default: {
+        label: 'Fresh Token Limit',
+        desc: 'Maximum non-cached tokens for a whole swarm run (0 = unlimited).'
+      },
+      launch_tokens_per_seat: {
+        label: 'Tokens per Teammate',
+        desc: 'Starting token allowance given to each teammate at launch (0 = unlimited).'
+      },
+      budget_freeze_action: {
+        label: 'When Budget Is Reached',
+        desc: 'What happens if a spending cap is hit. Your own tools stay available unless you choose to pause everything.'
+      },
+      proactive_suggestions: {
+        label: 'Chat Suggestions',
+        desc: 'Optional hints in chat suggesting useful swarm commands (off by default).'
+      },
+      preflight_cap_ms: {
+        label: 'Startup Check Timeout (ms)',
+        desc: 'How long to wait for quick folder checks before launching (0 = no timeout).'
+      },
+      max_step_turns: {
+        label: 'Max Turns per Task',
+        desc: 'Maximum model replies allowed per assigned task (0 = unlimited).'
+      },
+      verifier_green_max_tool_calls: {
+        label: 'Reviewer Quick-Check Limit',
+        desc: 'Maximum tool calls when a reviewer confirms passing work (0 = unlimited).'
+      },
+      verifier_red_max_tool_calls: {
+        label: 'Reviewer Investigation Limit',
+        desc: 'Maximum tool calls when a reviewer inspects a failing task (0 = unlimited).'
+      },
+      maker_hard_max_tool_calls: {
+        label: 'Builder Tool Call Limit',
+        desc: 'Hard maximum tool calls allowed per builder turn (0 = unlimited).'
+      }
+    }
   },
   budget: {
     unlimited: '∞ Unlimited',
@@ -554,7 +708,10 @@ const EN = {
     statusActive: 'Active',
     statusBlocked: 'Blocked',
     statusWaiting: 'Standby',
-    statusDone: 'Done'
+    statusDone: 'Done',
+    showMoreLanes: n => (n === 1 ? 'Show 1 more lane' : `Show ${n} more lanes`),
+    flameTime: 'Time',
+    flameTokens: 'Tokens'
   },
   palette: {
     placeholder: 'Jump to view, teammate, workstream, or action…',
@@ -845,7 +1002,15 @@ const EN = {
     close: 'Close',
     recipePalette: 'Recipe palette (Ctrl+K or ?)',
     roomOn: 'Room composer is on',
-    roomOff: 'Room composer is tucked in Pyramid mode'
+    roomOff: 'Room composer is tucked in Pyramid mode',
+    intents: {
+      code_ssh_architecture: 'Code & SSH/Architecture',
+      devops_incidents: 'DevOps & Incidents',
+      research_synthesis: 'Research & Synthesis',
+      decide_debate: 'Decide & Debate',
+      write_document_craft: 'Write & Document Craft',
+      organize_customize: 'Organize & Customize'
+    }
   },
   statusBar: {
     cachePct: pct => `${pct}% cache`
@@ -906,7 +1071,7 @@ const AR = {
     label: 'القناة الحيّة',
     ws: 'ws',
     sse: 'sse',
-    poll: 'poll',
+    poll: 'استطلاع',
     wsTitle: 'اتصال مباشر عبر WebSocket — التحديثات تصل فوراً',
     sseTitle: 'بديل SSE — الاتصال المباشر متوقف والأحداث تُبثّ عبر HTTP',
     pollTitle: 'بديل الاستطلاع — تُحدَّث الحالة كل بضع ثوانٍ'
@@ -1072,6 +1237,57 @@ const AR = {
     issueCount: n => (Number(n) === 1 ? '· مشكلة واحدة' : `· ${n} مشكلات`),
     approveBody: n => `موافقة على التصعيد #${n}`,
     replyPlaceholder: n => `رد على #${n}…`,
+    showMore: n => `عرض ${n} إضافية`,
+    moreOptions: 'خيارات إضافية للوحة',
+    placementHeading: 'الموضع',
+    defaultWorkstream: 'مسار عمل السرب',
+    plusMore: n => `+${n} أخرى`,
+    less: 'أقل',
+    filterWorkstreams: 'تصفية مسارات العمل…',
+    filterWorkstreamsLabel: 'تصفية مسارات العمل',
+    showMorePlus: n => `عرض المزيد (+${n})`,
+    showAllAgents: n => `عرض كل الوكلاء (${n})`,
+    viewAllMembers: n => `عرض الكل (${n}) في الأعضاء ←`,
+    teamRunning: n => `${n} يعمل`,
+    teamQueued: n => `${n} منتظر`,
+    teamDone: n => `${n} منجز`,
+    teamCancelled: n => `${n} ملغى`,
+    stepsCompleted: (done, total) => `أُنجزت ${done} من ${total} خطوة`,
+    landNowTitle: 'مسارات العمل · دمج الآن',
+    stagingBranch: branch => `فرع التجهيز ${branch}`,
+    verified: 'مُتحقَّق',
+    unverified: 'غير مُتحقَّق',
+    stepsRatio: (done, total) => `${done}/${total} خطوة`,
+    ownedGlobs: text => `النطاق: ${text}`,
+    contractsApproved: (a, r) => `العقود معتمدة (${a}/${r})`,
+    contractsLocked: n => `بوابة العقود مغلقة (${n} معلّق)`,
+    healthPct: pct => `الصحة ${pct}%`,
+    landingBusy: 'جارٍ الدمج…',
+    landWorkstreamNow: 'دمج مسار العمل الآن',
+    landedWorkstreams: n => (n === 1 ? 'مسار عمل مُدمَج واحد' : `${n} مسارات عمل مُدمَجة`),
+    pauseReasons: {
+      paused_user: 'أوقفته مؤقتاً',
+      user_pause: 'أوقفته مؤقتاً',
+      user_stop: 'أوقفته',
+      paused_provider: 'مشكلة اتصال مؤقتة',
+      provider_outage: 'خدمة النموذج غير متاحة مؤقتاً',
+      transient_interrupt: 'توقف بسبب انقطاع مؤقت',
+      interrupted_during_api_call: 'انقطع أثناء استدعاء النموذج',
+      budget_exhausted: 'تم بلوغ حد الميزانية',
+      budget_freeze: 'تم بلوغ حد الميزانية',
+      paused_budget: 'تم بلوغ حد الميزانية',
+      workspace_missing: 'مجلد المشروع غير موجود',
+      paused_workspace_missing: 'مجلد المشروع غير موجود',
+      watchdog_pause: 'توقف مؤقتاً لعدم إحراز تقدم',
+      system_pause: 'أوقفه النظام مؤقتاً',
+      nudge_exhausted: 'لا يوجد تقدم بعد التنبيهات المتتالية',
+      stalled: 'توقف التقدم',
+      paused_stalled: 'توقف التقدم',
+      suspended: 'متوقف مؤقتاً',
+      cancelled: 'ملغى',
+      closed: 'مغلق',
+      unknown: 'متوقف مؤقتاً'
+    },
     rev: {
       pausedTitle: 'السرب متوقف مؤقتاً',
       pausedHint: 'الخطوات الجديدة متوقفة بينما تبقى أدوات الرئيسي متاحة. استأنف للمتابعة أو أوقف بهدوء.',
@@ -1103,6 +1319,9 @@ const AR = {
       undoConfirm: 'التراجع عن كوميتات هذا السرب؟ التغييرات غير المتعلقة تبقى كما هي.',
       attnAria: 'إيصال مناطق الانتباه',
       attnTitle: 'مناطق الانتباه',
+      zoneRedCount: n => `● ${n} بحاجة لمراجعة`,
+      zoneYellowCount: n => `● ${n} يستحق الفحص`,
+      zoneGreenCount: n => `● ${n} مُتحقَّق تلقائياً`,
       redZone: 'المنطقة الحمراء',
       yellowZone: 'المنطقة الصفراء',
       greenZone: 'المنطقة الخضراء',
@@ -1182,7 +1401,8 @@ const AR = {
     emptyHint: 'يظهر الأعضاء هنا بمجرد أن يُنشئ @coordinator عضواً لهذا النطاق. إن كنت قد بدأت السرب للتوّ فامنحه لحظة.',
     windowed: (shown, total) => `يُعرض ${shown} من ${total} عضواً`,
     showMore: n => `إظهار ${n} أخرى`,
-    showAll: 'إظهار الكل'
+    showAll: 'إظهار الكل',
+    switchToMatrix: 'التبديل إلى المصفوفة'
   },
   attachments: {
     image: 'صورة',
@@ -1346,7 +1566,29 @@ const AR = {
         ? `${hunks} مقطع إضافي · ${lines} سطراً مخفياً من ${total}`
         : `${lines} سطراً مخفياً من ${total}`,
     diffShowAll: 'إظهار كل المقاطع',
-    diffCollapse: 'طيّ المقاطع'
+    diffCollapse: 'طيّ المقاطع',
+    removedProse: 'نص محذوف',
+    removedLineTag: ' (سطر محذوف)',
+    diffLineTitle: n => `السطر ${n} — انقر للتعليق أو التعديل السريع`,
+    quickEdit: 'تعديل سريع',
+    quickEditAria: 'تعديل السطر سريعاً',
+    applyQuickEdit: 'تطبيق التعديل السريع',
+    savingEdit: 'جارٍ الحفظ…',
+    cancel: 'إلغاء',
+    commentPlaceholder: 'تعليق مراجعة مرتبط بالسطر…',
+    commentAria: 'تعليق مراجعة',
+    addComment: 'إضافة تعليق',
+    sendingChanges: 'جارٍ الإرسال…',
+    retryRequestChanges: 'إعادة طلب التعديلات'
+  },
+  brain: {
+    ariaLabel: 'ذاكرة المشروع والأقفال',
+    chip: '🧠 الذاكرة',
+    pathLabel: 'الذاكرة: ',
+    missionLabel: 'المهمة: ',
+    leases: n => `الأقفال ${n}`,
+    leasesTip: n => `${n} قفل نشط على القرص`,
+    ledger: (passed, total) => `السجل ${passed}/${total}`
   },
   resilience: {
     sectionFailed: 'تعذّر عرض هذا القسم.',
@@ -1377,7 +1619,84 @@ const AR = {
     limitsSaved: 'تم حفظ الحدود.',
     limitsReset: 'إعادة الضبط للافتراضي',
     limitsSource: src => `المصدر: ${src}`,
-    placementSaveFailed: err => `تم التبديل محلياً؛ تعذّر الحفظ في البوابة: ${err}`
+    placementSaveFailed: err => `تم التبديل محلياً؛ تعذّر الحفظ في البوابة: ${err}`,
+    delegationTitle: 'مسارات التفويض المتقدمة (للقراءة فقط)',
+    delegationHint: 'تُدار مسارات النماذج النشطة بواسطة Hermes وتُعرض هنا للمراجعة فقط.',
+    delegationDefault: ' · افتراضي',
+    delegationReasoning: v => `استدلال ${v}`,
+    delegationTier: v => `فئة ${v}`,
+    delegationEmptyOffline: 'لم تُعِد البوابة مسارات نشطة. أعدّها في Hermes.',
+    delegationEmptyNone: 'لا توجد مسارات نماذج نشطة مُعدّة.',
+    delegationConfigureCmd: 'الإعداد في Hermes: ',
+    validationNumber: 'يُتوقع رقم',
+    validationMin: min => `يجب أن يكون ≥ ${min}`,
+    validationMax: max => `يجب أن يكون ≤ ${max}`,
+    validationChoice: list => `ليس من الخيارات: ${list}`,
+    validationJsonObject: 'يُتوقع كائن أو قائمة JSON',
+    validationJsonInvalid: 'صيغة JSON غير صالحة',
+    validationUnknown: 'حقل غير معروف',
+    fields: {
+      activation_mode: {
+        label: 'وضع التفعيل',
+        desc: 'متى يبدأ السرب في المحادثة. تلقائي يلتقط طلبات الإطلاق؛ صريح ينتظر أمراً أو أداة؛ بالأمر فقط يتطلب ‎/swarm؛ إيقاف يعطّله.'
+      },
+      profile: {
+        label: 'ملف الفريق',
+        desc: 'الحجم الافتراضي للفريق. تلقائي يختار الحجم حسب هدفك؛ الملفات الأكبر تناسب المشاريع الأضخم.'
+      },
+      max_concurrent_children: {
+        label: 'أقصى عدد للعمال المتوازين',
+        desc: 'عدد الزملاء الذين يعملون في وقت واحد (0 = بلا حدود). المنسّق لا ينتظر في الطابور أبداً.'
+      },
+      max_cost_usd_default: {
+        label: 'سقف التكلفة الافتراضي (دولار)',
+        desc: 'الحد الافتراضي للإنفاق للتشغيلات الذاتية بالدولار الأمريكي (0 = بلا حدود).'
+      },
+      notify_on_complete: {
+        label: 'إشعار عند الاكتمال',
+        desc: 'إرسال إشعار على سطح المكتب عند انتهاء السرب أو تقاربه أو توقفه مؤقتاً.'
+      },
+      max_scope_tokens_default: {
+        label: 'حد إجمالي الرموز',
+        desc: 'أقصى عدد من الرموز لتشغيل سرب كامل (0 = بلا حدود).'
+      },
+      scope_max_uncached_tokens_default: {
+        label: 'حد الرموز الجديدة',
+        desc: 'أقصى عدد من الرموز غير المخبّأة لتشغيل سرب كامل (0 = بلا حدود).'
+      },
+      launch_tokens_per_seat: {
+        label: 'رموز كل زميل',
+        desc: 'رصيد الرموز الابتدائي الممنوح لكل زميل عند الإطلاق (0 = بلا حدود).'
+      },
+      budget_freeze_action: {
+        label: 'عند بلوغ الميزانية',
+        desc: 'ماذا يحدث عند الوصول إلى سقف الإنفاق. تبقى أدواتك متاحة ما لم تختر إيقاف الجميع.'
+      },
+      proactive_suggestions: {
+        label: 'اقتراحات المحادثة',
+        desc: 'تلميحات اختيارية داخل المحادثة تقترح أوامر سرب مفيدة (متوقفة افتراضياً).'
+      },
+      preflight_cap_ms: {
+        label: 'مهلة الفحص الأولي (مللي ثانية)',
+        desc: 'المدة المسموح بها لفحص المجلد بسرعة قبل الإطلاق (0 = بلا مهلة).'
+      },
+      max_step_turns: {
+        label: 'أقصى عدد للردود لكل مهمة',
+        desc: 'الحد الأقصى لردود النموذج المسموح بها لكل مهمة مُسندة (0 = بلا حدود).'
+      },
+      verifier_green_max_tool_calls: {
+        label: 'حد فحص المراجع السريع',
+        desc: 'أقصى عدد من استدعاءات الأدوات عندما يؤكد المراجع نجاح العمل (0 = بلا حدود).'
+      },
+      verifier_red_max_tool_calls: {
+        label: 'حد تحقيق المراجع عند الفشل',
+        desc: 'أقصى عدد من استدعاءات الأدوات عندما يفحص المراجع مهمة فاشلة (0 = بلا حدود).'
+      },
+      maker_hard_max_tool_calls: {
+        label: 'حد استدعاءات أدوات المنفّذ',
+        desc: 'الحد الأقصى الصارم لاستدعاءات الأدوات في كل دورة للمنفّذ (0 = بلا حدود).'
+      }
+    }
   },
   budget: {
     unlimited: '∞ بلا حدود',
@@ -1429,7 +1748,10 @@ const AR = {
     statusActive: 'نشط',
     statusBlocked: 'معلّق',
     statusWaiting: 'استعداد',
-    statusDone: 'انتهى'
+    statusDone: 'انتهى',
+    showMoreLanes: n => (n === 1 ? 'عرض مسار إضافي واحد' : `عرض ${n} مسارات إضافية`),
+    flameTime: 'الوقت',
+    flameTokens: 'الرموز'
   },
   palette: {
     placeholder: 'انتقل إلى عرض، عضو، مسار عمل، أو إجراء…',
@@ -1720,7 +2042,15 @@ const AR = {
     close: 'إغلاق',
     recipePalette: 'لوحة الوصفات (Ctrl+K أو ؟)',
     roomOn: 'محرر الغرفة مُفعّل',
-    roomOff: 'محرر الغرفة مخفي في وضع الهرم'
+    roomOff: 'محرر الغرفة مخفي في وضع الهرم',
+    intents: {
+      code_ssh_architecture: 'البرمجة والبنية والاتصال',
+      devops_incidents: 'التشغيل والحوادث',
+      research_synthesis: 'البحث والتلخيص',
+      decide_debate: 'القرار والنقاش',
+      write_document_craft: 'الكتابة والمستندات',
+      organize_customize: 'التنظيم والتخصيص'
+    }
   },
   statusBar: {
     cachePct: pct => `${pct}% مخبّأ`

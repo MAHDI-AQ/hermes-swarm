@@ -94,12 +94,22 @@ def _parse_git_status_paths(root: str) -> list[str]:
         return []
     try:
         git_env = _t._clean_git_env()
-        base = ["git", "--no-optional-locks", "-C", root]
-        top = subprocess.run(
-            [*base, "rev-parse", "--show-toplevel"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=5, check=False, env=git_env,
-        )
+        prefix = ["git", "--no-optional-locks", "-c", "core.quotepath=false"]
+        kw: dict[str, Any] = {
+            "capture_output": True,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "timeout": 5,
+            "check": False,
+            "env": git_env,
+        }
+        if os.name == "nt":
+            prefix.extend(["-c", "core.longpaths=true"])
+            if hasattr(subprocess, "CREATE_NO_WINDOW"):
+                kw["creationflags"] = subprocess.CREATE_NO_WINDOW
+        base = [*prefix, "-C", root]
+        top = subprocess.run([*base, "rev-parse", "--show-toplevel"], **kw)
         if top.returncode != 0:
             return []
         top_dir = str(top.stdout or "").strip()
@@ -109,11 +119,7 @@ def _parse_git_status_paths(root: str) -> list[str]:
             # The root is a subdirectory of some enclosing repository: porcelain paths are
             # relative to that outer worktree, not to this project, so they are not deliverables.
             return []
-        res = subprocess.run(
-            ["git", "--no-optional-locks", "-c", "core.quotepath=false", "-C", root, "status", "--porcelain=v1", "-z"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=5, check=False, env=git_env,
-        )
+        res = subprocess.run([*base, "status", "--porcelain=v1", "-z"], **kw)
     except Exception:
         return []
     if res.returncode != 0:

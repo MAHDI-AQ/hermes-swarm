@@ -18,6 +18,7 @@ from typing import Any
 
 if __package__:
     from . import runtime_state as _rs
+    from ._runner import receipts as _receipts
     try:
         from . import path_utils as _path_utils
     except ImportError:  # pragma: no cover
@@ -29,6 +30,7 @@ else:
     if _plugin_dir not in sys.path:
         sys.path.insert(0, _plugin_dir)
     import runtime_state as _rs  # type: ignore[no-redef]
+    from _runner import receipts as _receipts  # type: ignore[no-redef]
     try:
         import path_utils as _path_utils  # type: ignore[no-redef]
     except ImportError:  # pragma: no cover
@@ -463,35 +465,25 @@ def _launch_progress_lines(
     plan: Mapping[str, Any],
     preflight: Mapping[str, Any],
     judges: list[str],
+    workflow: str = "",
+    topology: str = "",
+    run_mode: str = "",
 ) -> str:
-    """UX-02: progressive phase lines, so the launch reads as progress, not a spinner."""
-    goal_text = _rs._flat(goal, 90).strip() or "this session's current work"
-    pre_bits: list[str] = []
-    if preflight.get("has_git"):
-        pre_bits.append("git repo")
-    if preflight.get("has_test_suite"):
-        pre_bits.append("tests detected")
-    runners = [str(r) for r in (preflight.get("runners") or []) if str(r).strip()]
-    if runners:
-        pre_bits.append("tools: " + ", ".join(runners[:4]))
+    """UX-02 / COPY-01: delegate launch receipt rendering to ``_runner.receipts``."""
     planned = len([s for s in (plan.get("created_step_ids") or [])])
-    lane_names = ", ".join(f"@{name}" for name in (lanes or [])[:6]) or "@coordinator"
-    judge_names = ", ".join(f"@{name}" for name in (judges or [])[:3])
-    lines = [
-        "hermes-swarm: swarm launch queued",
-        f"  ✓ Goal understood — {goal_text}",
-        "  ✓ Preflight — " + (" · ".join(pre_bits) if pre_bits else "ready to run"),
-        f"  ✓ Team sized — {bits['profile']} ({bits['seats']} seats) · {len(lanes or [])} lane(s)",
-        (
-            f"  ✓ Plan — {planned} task(s) queued"
-            if planned
-            else "  ✓ Plan — @coordinator is splitting the work"
-        ),
-        f"  ● First turn dispatched — @coordinator is briefing {lane_names}"
-        + (f" with {judge_names} judging" if judge_names else ""),
-        "  Next: /swarm status shows progress · /swarm-goal <new goal> re-aims it mid-flight",
-    ]
-    return "\n".join(lines)
+    return _receipts.format_launch_receipt(
+        goal=goal,
+        profile=str(bits.get("profile") or ""),
+        seats=int(bits.get("seats") or 0),
+        lanes=lanes,
+        planned_count=planned,
+        preflight=preflight,
+        judges=judges,
+        workflow=workflow,
+        topology=topology,
+        run_mode=run_mode,
+        flat_fn=_rs._flat,
+    )
 
 
 def _launch_swarm(
@@ -565,20 +557,11 @@ def _launch_swarm(
                     plan=plan if isinstance(plan, Mapping) else {},
                     preflight=fused.get("preflight") if isinstance(fused.get("preflight"), Mapping) else {},
                     judges=list(team.get("judges") or []),
+                    workflow=workflow,
+                    topology=topology,
+                    run_mode=run_mode,
                 )
-                head = f"  ✓ Workflow — {workflow} (explicit deterministic path)\n" + head
-                if run_mode in ("room", "pyramid"):
-                    head = head.replace(
-                        "  ✓ Plan —",
-                        f"  ✓ Mode — interaction {run_mode} (this run)\n  ✓ Plan —",
-                        1,
-                    )
                 if topology:
-                    head = head.replace(
-                        "  ✓ Plan —",
-                        f"  ✓ Topology — {topology} (this run)\n  ✓ Plan —",
-                        1,
-                    )
                     with contextlib.suppress(Exception):
                         _persist_scope_topology(session, str(fused.get("scope_id") or ""), topology)
             else:
@@ -591,6 +574,10 @@ def _launch_swarm(
                 )
             try:
                 if _deliver(content):
+                    if session and goal:
+                        with contextlib.suppress(Exception):
+                            from _hooks import opt_in as _hopt
+                            _hopt._maybe_title_swarm_session(session, goal)
                     return head
             except Exception as exc:  # noqa: BLE001
                 _rs.logger.warning("hermes-swarm launch delivery failed: %s", exc)
@@ -650,11 +637,11 @@ def _launch_swarm(
     except Exception as exc:  # noqa: BLE001
         _rs.logger.warning("hermes-swarm Primary dispatch delivery failed: %s", exc)
     if delivered:
-        goal_text = _rs._flat(goal, 90).strip() or "this session's current work"
-        lines = [
-            "hermes-swarm: swarm launch queued",
-            f"  ✓ Goal — {goal_text}",
-        ]
+        if session and goal:
+            with contextlib.suppress(Exception):
+                from _hooks import opt_in as _hopt
+                _hopt._maybe_title_swarm_session(session, goal)
+        workspace_line = ""
         if snapshot and (snapshot.get("file_count") or snapshot.get("dir_count")):
             git = snapshot.get("git") if isinstance(snapshot.get("git"), Mapping) else {}
             git_txt = "none"
@@ -662,19 +649,21 @@ def _launch_swarm(
                 state = "dirty" if git.get("dirty") else ("clean" if git.get("dirty") is False else "unknown")
                 git_txt = f"{git.get('branch') or 'detached'} · {state}"
             elapsed_ms = snapshot.get("elapsed_ms", 0)
-            lines.append(
-                f"  ✓ Workspace — {snapshot.get('file_count', 0)} files · "
+            workspace_line = (
+                f"{snapshot.get('file_count', 0)} files · "
                 f"{snapshot.get('dir_count', 0)} dirs · "
                 f"git {git_txt} · {elapsed_ms} ms"
             )
         elif is_greenfield:
-            lines.append("  ✓ Workspace — greenfield (isolated Topic Space)")
-        if topology:
-            lines.append(f"  ✓ Topology — {topology} (this run)")
-        if run_mode in ("room", "pyramid"):
-            lines.append(f"  ✓ Mode — {run_mode} (this run)")
-        lines.append("  ● Handed to Primary — launching team now")
-        return "\n".join(lines)
+            workspace_line = "greenfield (isolated Topic Space)"
+        return _receipts.format_launch_receipt(
+            goal=goal,
+            topology=topology,
+            run_mode=run_mode,
+            workspace_line=workspace_line,
+            primary_handoff=True,
+            flat_fn=_rs._flat,
+        )
     return (
         "hermes-swarm: launch refused — this host does not let the plugin start a turn.\n"
         "  enable in config.yaml:\n"

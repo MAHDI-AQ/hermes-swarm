@@ -142,6 +142,9 @@ def _record_audit_event(
                 dq.append(now)
                 while dq and (now - dq[0]) > 60.0:
                     dq.popleft()
+                if len(_SPIKE_LAST_EMIT_TS) >= 512:
+                    for _old_sk in list(_SPIKE_LAST_EMIT_TS)[:128]:
+                        _SPIKE_LAST_EMIT_TS.pop(_old_sk, None)
                 last_emit = float(_SPIKE_LAST_EMIT_TS.get(skey, 0.0))
                 if len(dq) >= 5 and (last_emit <= 0.0 or (now - last_emit) >= _SPIKE_COOLDOWN_S):
                     _SPIKE_LAST_EMIT_TS[skey] = now

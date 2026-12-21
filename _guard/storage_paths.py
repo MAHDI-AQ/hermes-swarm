@@ -916,9 +916,25 @@ def _strip_own_space_subpaths(
     return pat.sub(_rep, norm)
 
 
+try:
+    from .secrets import (
+        SENSITIVE_FILE_RE as _SHARED_SENSITIVE_FILE_RE,
+        is_sensitive_store_path as _is_sensitive_store_path,
+    )
+except Exception:  # pragma: no cover - standalone fallback
+    _SHARED_SENSITIVE_FILE_RE = re.compile(
+        r"(?:swarm[-_]bus|session_lineage|playbooks\.db|audit\.log|swarm\.db|state\.db|"
+        r"swarm-blob://|credentials(?:\.json)?|auth\.json|config\.ya?ml|id_(?:rsa|ed25519|ecdsa|dsa)|"
+        r"\.(?:pem|key|p12|pfx)(?=$|[/\s'\"`.;&|)>\]\},])|"
+        r"(?:^|[/\s'\"`])\.env(?!\.(?:example|sample|template)\b)(?:\.[A-Za-z0-9_-]+)?(?=$|[/\s'\"`.;&|)>\]\},]))",
+        re.IGNORECASE,
+    )
+
+    def _is_sensitive_store_path(path: str | os.PathLike[str]) -> bool:
+        return bool(_SHARED_SENSITIVE_FILE_RE.search(Path(str(path or "")).name))
+
 _OWN_LEASE_FORBIDDEN_RE = re.compile(
-    r"(?:\.\.|swarm[-_]bus|session_lineage|playbooks\.db|audit\.log|swarm\.db|state\.db|"
-    r"swarm-blob://|credentials|auth\.json|(?:^|[/\s'\"`])\.env(?=$|[/\s'\"`.;&|)>])|sqlite3)",
+    r"(?:\.\.|sqlite3|" + _SHARED_SENSITIVE_FILE_RE.pattern + r")",
     re.IGNORECASE,
 )
 
@@ -1031,13 +1047,16 @@ def _strip_own_lease_subpaths(
     *,
     allow_env_var: bool = False,
 ) -> str:
-    """Strip verified read-only references to THIS seat's own lease dir (never DB/creds/traversal)."""
+    """Strip verified read-only references to THIS seat's own lease/scratch dir (never DB/creds/traversal)."""
     norm = str(text or "").replace("\\", "/")
     if not norm:
         return ""
     prefixes: list[str] = []
     if allow_env_var:
-        prefixes.extend(("$swarm_lease_dir", "${swarm_lease_dir}", "%swarm_lease_dir%", "$env:swarm_lease_dir"))
+        prefixes.extend((
+            "$swarm_lease_dir", "${swarm_lease_dir}", "%swarm_lease_dir%", "$env:swarm_lease_dir",
+            "$scratch_dir", "${scratch_dir}", "%scratch_dir%", "$env:scratch_dir",
+        ))
     for d in own_lease_dirs:
         win_d = str(d).replace("\\", "/").lower().rstrip("/")
         if not win_d:
@@ -1061,17 +1080,20 @@ def _strip_own_lease_subpaths(
     uniq_prefs = sorted({p for p in prefixes if p}, key=len, reverse=True)
     if not uniq_prefs:
         return norm
-    pat = re.compile(
-        r"(?:" + "|".join(re.escape(p) for p in uniq_prefs) + r")(?:/[^\s'\"`;&|)>\]\},]*)?(?=$|[\s'\"`;&|)>\]\},])",
-        re.IGNORECASE,
-    )
-
     def _rep(m: re.Match[str]) -> str:
         frag = m.group(0)
-        if _OWN_LEASE_FORBIDDEN_RE.search(frag):
+        # Validate forbidden tokens ONLY on the relative suffix AFTER the matched own prefix
+        # (trusted own scratch/lease paths themselves live under `plugin-data/swarm-bus/...`).
+        prefix_hit = m.group(1) or ""
+        suffix = frag[len(prefix_hit) :]
+        if _OWN_LEASE_FORBIDDEN_RE.search(suffix):
             return frag
         return " <own_lease> "
 
+    pat = re.compile(
+        r"(" + "|".join(re.escape(p) for p in uniq_prefs) + r")(?:/[^\s'\"`;&|)>\]\},]*)?(?=$|[\s'\"`;&|)>\]\},])",
+        re.IGNORECASE,
+    )
     return pat.sub(_rep, norm)
 
 
@@ -1083,9 +1105,11 @@ def _is_obfuscated_store_probe(
     active_swarm: bool = False,
     own_space_dirs: list[Path] | tuple[Path, ...] = (),
     own_lease_dirs: list[Path] | tuple[Path, ...] = (),
+    own_scratch_dirs: list[Path] | tuple[Path, ...] = (),
+    own_blob_dirs: list[Path] | tuple[Path, ...] = (),
     is_read_only_op: bool = False,
 ) -> bool:
-    """Detect obfuscated/direct probes targeting swarm-bus internals (never blocking cold $HERMES_HOME safe paths, venv Python exec, own Topic Space, or read-only own lease dir)."""
+    """Detect obfuscated/direct probes targeting swarm-bus internals (never blocking cold $HERMES_HOME safe paths, venv Python exec, own Topic Space, or read-only own lease/scratch/blob dir)."""
     raw_low_src = str(src_text or "").replace("\\", "/").lower()
     raw_low_cands = [str(rc).replace("\\", "/").lower() for rc in raw_cands]
     cold_safe = not active_swarm
@@ -1096,10 +1120,13 @@ def _is_obfuscated_store_probe(
     if own_space_dirs:
         low_src = _strip_own_space_subpaths(low_src, own_space_dirs, hh_vars)
         stripped_cands = [_strip_own_space_subpaths(sc, own_space_dirs, hh_vars) for sc in stripped_cands]
-    if active_swarm and (own_lease_dirs or is_read_only_op):
-        low_src = _strip_own_lease_subpaths(low_src, own_lease_dirs, hh_vars, allow_env_var=is_read_only_op)
+    allowed_own_dirs = tuple(
+        dict.fromkeys([*(own_lease_dirs or ()), *(own_scratch_dirs or ()), *((own_blob_dirs or ()) if is_read_only_op else ())])
+    )
+    if active_swarm and (allowed_own_dirs or is_read_only_op):
+        low_src = _strip_own_lease_subpaths(low_src, allowed_own_dirs, hh_vars, allow_env_var=is_read_only_op)
         stripped_cands = [
-            _strip_own_lease_subpaths(sc, own_lease_dirs, hh_vars, allow_env_var=is_read_only_op)
+            _strip_own_lease_subpaths(sc, allowed_own_dirs, hh_vars, allow_env_var=is_read_only_op)
             for sc in stripped_cands
         ]
     low_all = low_src + "\n" + "\n".join(stripped_cands)
@@ -1108,7 +1135,11 @@ def _is_obfuscated_store_probe(
         ("<hermes_tools>" in sc or "<hermes_cold_safe>" in sc or "<hermes_venv_exec>" in sc or "<own_lease>" in sc)
         for sc in (low_src, *stripped_cands)
     )
-    has_non_tools_store_kw = any(
+    still_touches_hh = any(
+        tok in low_all
+        for tok in ("hermes_home", ".hermes", "appdata/local/hermes", "localappdata/hermes")
+    ) or any(str(hv).replace("\\", "/").lower() in low_all for hv in hh_vars)
+    has_store_kw = any(
         tok in low_all
         for tok in (
             "swarm-bus",
@@ -1120,22 +1151,12 @@ def _is_obfuscated_store_probe(
             "state.db",
             "swarm-blob://",
             "plugin-data",
-            "credentials",
-            "auth.json",
-            "sqlite3",
-            "chr(",
-            "fromhex",
-            "b64decode",
-            "codecs.decode",
-            "/..",
-            "../",
         )
-    ) or bool(re.search(r"(?:^|[/\s'\"`])\.env(?=$|[/\s'\"`.;&|)>])", low_all))
-    still_touches_hh = any(
-        tok in low_all
-        for tok in ("hermes_home", ".hermes", "appdata/local/hermes", "localappdata/hermes")
-    ) or any(str(hv).replace("\\", "/").lower() in low_all for hv in hh_vars)
-    if saw_tools_only_cands and not has_non_tools_store_kw and not still_touches_hh:
+    ) or (still_touches_hh and bool(_SHARED_SENSITIVE_FILE_RE.search(low_all)))
+    has_obf_in_hh = still_touches_hh and any(
+        tok in low_all for tok in ("chr(", "fromhex", "b64decode", "codecs.decode", "/..", "../", "sqlite3")
+    )
+    if saw_tools_only_cands and not has_store_kw and not has_obf_in_hh and not still_touches_hh:
         return False
 
     touches_swarm_store = any(
@@ -1179,13 +1200,12 @@ def _is_obfuscated_store_probe(
         return uses_enum or uses_obfuscation
 
     # Active swarm sessions also cannot enumerate HERMES_HOME/plugin-data/cache outside their own scratch,
-    # nor read sensitive DB/credential/env files under HERMES_HOME, plugin-data, or SWARM_LEASE_DIR.
+    # nor read sensitive DB/credential/env/config/key files under HERMES_HOME, plugin-data, or SWARM_LEASE_DIR.
     touches_env_or_store = touches_swarm_store or any(
         tok in low_all for tok in ("plugin-data", "cache/scratch", "swarm_lease_dir")
     )
-    touches_sensitive_hh_or_lease = (touches_hh or touches_env_or_store) and (
-        any(tok in low_all for tok in ("state.db", "swarm.db", "credentials", "auth.json"))
-        or bool(re.search(r"(?:^|[/\s'\"`])\.env(?=$|[/\s'\"`.;&|)>])", low_all))
+    touches_sensitive_hh_or_lease = (touches_hh or touches_env_or_store) and bool(
+        _SHARED_SENSITIVE_FILE_RE.search(low_all)
     )
     if touches_sensitive_hh_or_lease:
         return True
@@ -1411,6 +1431,8 @@ def _swarm_storage_access_block_reason(
         else []
     )
 
+    own_blob_dirs = _vault_dirs_for_coords(coords, session_id=session_id) if active_swarm else []
+
     obfuscated_probe = (is_shell or is_exec_code) and _is_obfuscated_store_probe(
         norm_cmd,
         raw_cands,
@@ -1418,6 +1440,8 @@ def _swarm_storage_access_block_reason(
         active_swarm=active_swarm,
         own_space_dirs=own_space_dirs,
         own_lease_dirs=own_lease_dirs,
+        own_scratch_dirs=own_scratch_dirs,
+        own_blob_dirs=own_blob_dirs,
         is_read_only_op=not is_actual_mut,
     )
     if not touched_guarded and not has_store_hint and not obfuscated_probe and not touched_protected_hh_mut:
@@ -1538,30 +1562,63 @@ def _swarm_storage_access_block_reason(
         if non_scratch_hh_mut:
             return "[swarm] Modifying protected HERMES_HOME tool directories is blocked for all sessions."
 
-    if obfuscated_probe and not _cmd_mentions_own_scratch(norm_cmd + "\n" + folded_blob, own_scratch_dirs):
+    if obfuscated_probe:
         return (
             "[swarm] Direct enumeration or inspection of internal swarm-bus storage is "
             "blocked for all sessions. Use `hive_*` tools instead."
         )
 
     combined_check = norm_cmd + "\n" + folded_blob
+    # Strip validated Hermes venv/tools executable tokens AND validated own_scratch_dirs
+    # (whose suffix passes _OWN_LEASE_FORBIDDEN_RE) BEFORE checking sensitive store paths
+    # so running `<HERMES_HOME>/.../venv/python` or `ls '<own_scratch>/probe.py'` never
+    # triggers a false-positive swarm-bus block ([FP-01]).
+    _check_no_venv = _strip_hermes_venv_exec_subpaths(combined_check, hh_vars)
+    if own_scratch_dirs:
+        _check_no_venv = _strip_own_lease_subpaths(_check_no_venv, own_scratch_dirs, hh_vars, allow_env_var=False)
+    if not is_mut and own_blob_dirs:
+        _check_no_venv = _strip_own_lease_subpaths(_check_no_venv, own_blob_dirs, hh_vars, allow_env_var=False)
     _touches_hh_or_lease = bool(
-        combined_check
+        _check_no_venv
         and (
-            any(tok in combined_check for tok in ("plugin-data", "swarm_lease_dir", "swarm-bus", "hermes_home", ".hermes"))
-            or any(str(hv).replace("\\", "/").lower() in combined_check for hv in hh_vars)
+            any(tok in _check_no_venv for tok in ("plugin-data", "swarm_lease_dir", "swarm-bus", "hermes_home", ".hermes"))
+            or any(str(hv).replace("\\", "/").lower() in _check_no_venv for hv in hh_vars)
         )
     )
+    _is_own_ro_blob_only = False
+    if is_read_tool and not is_mut and coords is not None and touched_guarded:
+        _allowed_blobs_ro = _vault_dirs_for_coords(coords, session_id=session_id)
+        if _allowed_blobs_ro and all(
+            (".." not in str(_raw))
+            and (
+                str(_raw).lower().startswith("swarm-blob://")
+                or (
+                    any(_rp == _bd or _rp.is_relative_to(_bd) for _bd in _allowed_blobs_ro)
+                    and not _is_sensitive_store_path(_rp)
+                )
+            )
+            for _raw, _rp in touched_guarded
+        ):
+            _is_own_ro_blob_only = True
+    _is_own_scratch_only = False
+    if (is_write_tool or is_read_tool) and coords is not None and touched_guarded and own_scratch_dirs:
+        if all(
+            (".." not in str(_raw))
+            and (not str(_raw).lower().startswith("swarm-blob://"))
+            and any(_rp == _sd or _rp.is_relative_to(_sd) for _sd in own_scratch_dirs)
+            and not _is_sensitive_store_path(_rp)
+            for _raw, _rp in touched_guarded
+        ):
+            _is_own_scratch_only = True
     if combined_check and (
-        _SWARM_STORE_FILES_RE.search(combined_check)
-        or "swarm-bus/audit.log" in combined_check
-        or ("swarm.db" in combined_check and ("sessions/" in combined_check or "swarm-bus" in combined_check or "plugin-data" in combined_check))
+        _SWARM_STORE_FILES_RE.search(_check_no_venv)
+        or "swarm-bus/audit.log" in _check_no_venv
+        or ("swarm.db" in _check_no_venv and ("sessions/" in _check_no_venv or "swarm-bus" in _check_no_venv or "plugin-data" in _check_no_venv))
         or (
             _touches_hh_or_lease
-            and (
-                any(tok in combined_check for tok in ("state.db", "credentials", "auth.json"))
-                or bool(re.search(r"(?:^|[/\s'\"`])\.env(?=$|[/\s'\"`.;&|)>])", combined_check))
-            )
+            and not _is_own_ro_blob_only
+            and not _is_own_scratch_only
+            and bool(_SHARED_SENSITIVE_FILE_RE.search(_check_no_venv))
         )
     ):
         return (

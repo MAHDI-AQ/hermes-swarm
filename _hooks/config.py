@@ -293,18 +293,7 @@ def _read_yaml_plugin_overrides() -> dict[str, Any]:
     return _plugin_config_from_yaml_data(data)
 
 
-def _coerce_bool(val: Any, default: bool) -> bool:
-    if isinstance(val, bool):
-        return val
-    if isinstance(val, str):
-        low = val.strip().lower()
-        if low in ("1", "true", "yes", "on"):
-            return True
-        if low in ("0", "false", "no", "off"):
-            return False
-    if isinstance(val, (int, float)):
-        return bool(val)
-    return default
+_coerce_bool = _policies.coerce_bool
 
 
 #: ``profile: auto`` — size the team from the goal at launch. Mirrors
@@ -496,6 +485,7 @@ def _apply_config(ctx: Any) -> None:
     raw_freeze_act = str(_cfg_get("budget_freeze_action", "pause_workers") or "pause_workers").strip().lower()
     eff_freeze_act = raw_freeze_act if raw_freeze_act in ("warn", "pause_workers", "pause_all") else "pause_workers"
     eff_confirm_usd = _path_utils.clamp_nonneg_float(_cfg_get("confirm_above_usd", 0.0), 0.0, allow_zero_unlimited=True, max_val=None)
+    # Note: auto_model_routing and sandbox_backend remain preserved manifest keys (zero feature purges).
     eff_max_commit_bytes = _path_utils.clamp_nonneg_int(_cfg_get("max_single_file_commit_bytes", 0), 0, allow_zero_unlimited=True, max_val=None)
     eff_nb_strip_bytes = _path_utils.clamp_nonneg_int(_cfg_get("notebook_output_strip_bytes", 0), 0, allow_zero_unlimited=True, max_val=None)
     eff_preflight_ms = _path_utils.clamp_nonneg_int(_cfg_get("preflight_cap_ms", 2000), 2000, allow_zero_unlimited=True, max_val=None)
@@ -761,6 +751,32 @@ def _reapply_current_config() -> None:
             return default
 
     _apply_config(_NullCtx())
+
+
+def get_commit_hygiene_limits() -> dict[str, int]:
+    """Return live ``max_single_file_commit_bytes`` and ``notebook_output_strip_bytes`` (``0 = unlimited``).
+
+    Used by ``_runner/worktrees_git.py`` so operator overrides and env vars take effect live.
+    """
+    snap = get_runtime_config_snapshot().get("values") or {}
+    raw_max_file = os.environ.get("HERMES_SWARM_MAX_SINGLE_FILE_COMMIT_BYTES")
+    raw_nb_strip = os.environ.get("HERMES_SWARM_NOTEBOOK_OUTPUT_STRIP_BYTES")
+    max_file = _path_utils.clamp_nonneg_int(
+        raw_max_file if raw_max_file not in (None, "") else snap.get("max_single_file_commit_bytes", 0),
+        0,
+        allow_zero_unlimited=True,
+        max_val=None,
+    )
+    nb_strip = _path_utils.clamp_nonneg_int(
+        raw_nb_strip if raw_nb_strip not in (None, "") else snap.get("notebook_output_strip_bytes", 0),
+        0,
+        allow_zero_unlimited=True,
+        max_val=None,
+    )
+    return {
+        "max_single_file_commit_bytes": int(max_file),
+        "notebook_output_strip_bytes": int(nb_strip),
+    }
 
 
 def get_runtime_config_snapshot() -> dict[str, Any]:

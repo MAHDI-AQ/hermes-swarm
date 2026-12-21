@@ -142,7 +142,7 @@ def test_hive_scope_suspend_owner_only_and_inspect_coord_allowed(env):
         tools.hive_scope({"action": "suspend", "scope_id": sid, "reason": "stuck"}, session_id="c_lead")
     )
     assert denied_susp["ok"] is False and denied_susp["error_code"] == "unauthorized", denied_susp
-    assert "escalation" in denied_susp["error"].lower()
+    assert "need_decision" in denied_susp["error"].lower()
 
     # Owner CAN suspend and gets pause_summary back.
     ok_susp = json.loads(

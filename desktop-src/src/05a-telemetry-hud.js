@@ -135,23 +135,46 @@ const formatElapsed = secs => {
   return `${m}m ${String(rem).padStart(2, '0')}s`
 }
 
+// Shared 1Hz clock for all mounted LiveElapsedTimer instances (S4B-05):
+// 0 timers when idle/unmounted, exactly 1 timer total even with 100 active agents.
+const _elapsedClockListeners = new Set()
+let _elapsedClockTimer = null
+let _elapsedClockNow = Date.now()
+const _elapsedClockGet = () => _elapsedClockNow
+const _elapsedNoopSubscribe = () => () => {}
+const _elapsedClockSubscribe = cb => {
+  _elapsedClockListeners.add(cb)
+  if (!_elapsedClockTimer && typeof window !== 'undefined' && typeof setInterval === 'function') {
+    _elapsedClockNow = Date.now()
+    _elapsedClockTimer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return
+      _elapsedClockNow = Date.now()
+      for (const fn of _elapsedClockListeners) {
+        try {
+          fn()
+        } catch (err) {
+          console.warn('[hermes-swarm] elapsed clock listener failed:', err)
+        }
+      }
+    }, 1000)
+  }
+  return () => {
+    _elapsedClockListeners.delete(cb)
+    if (_elapsedClockListeners.size === 0 && _elapsedClockTimer) {
+      clearInterval(_elapsedClockTimer)
+      _elapsedClockTimer = null
+    }
+  }
+}
+
 const LiveElapsedTimer = memo(function LiveElapsedTimer({ startedTs, active = true, durationS = 0, className = '' }) {
   const fixedDur = Number(durationS) || 0
   const startSec = Number(startedTs) || 0
-  const computeNow = () => (fixedDur > 0 ? fixedDur : startSec > 0 ? Math.max(0, Date.now() / 1000 - startSec) : 0)
-  const [elapsed, setElapsed] = useState(computeNow)
-
-  useEffect(() => {
-    setElapsed(computeNow())
-    if (!active || fixedDur > 0 || startSec <= 0 || typeof window === 'undefined') return undefined
-    const id = setInterval(() => {
-      if (typeof document !== 'undefined' && document.hidden) return
-      setElapsed(Math.max(0, Date.now() / 1000 - startSec))
-    }, 250)
-    return () => clearInterval(id)
-  }, [active, fixedDur, startSec])
+  const shouldTick = Boolean(active && fixedDur <= 0 && startSec > 0)
+  const nowMs = useSyncExternalStore(shouldTick ? _elapsedClockSubscribe : _elapsedNoopSubscribe, _elapsedClockGet, _elapsedClockGet)
 
   if (fixedDur <= 0 && startSec <= 0) return null
+  const elapsed = fixedDur > 0 ? fixedDur : Math.max(0, (active ? nowMs : Date.now()) / 1000 - startSec)
   return jsx('span', { className: cn('hsw-elapsed', className), children: formatElapsed(elapsed) })
 })
 

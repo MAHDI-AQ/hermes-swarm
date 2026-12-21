@@ -407,7 +407,7 @@ const OutboxTray = memo(function OutboxTray({
                     type: 'button',
                     className: 'hsw-more-btn',
                     onClick: () => setOutboxLimit(5),
-                    children: 'Show less'
+                    children: t('overview.rev.showLess')
                   }, 'less')
                 : null
             ]

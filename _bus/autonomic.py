@@ -680,7 +680,7 @@ def reconcile_conflict_chain(
         settled = settle_conflict_queue_after_verdict(conn, scope_id, verdict, queue_ids=seeded)
         return {"ok": True, "created": False, "settled": settled, "refinery_step_id": ref_id,
                 "reason": "conflict_settled", "verifier_ready": promoted}
-    if ref_id and verdict and "FAIL" in verdict:
+    if ref_id and str(verdict or "").strip().upper() == "FAIL":
         return {"ok": True, "created": False, "failed": True, "refinery_step_id": ref_id,
                 "reason": "verification_failed", "verifier_ready": promoted}
     res = ensure_conflict_refinery(conn, scope_id, strict=strict, actor_session=actor_session)

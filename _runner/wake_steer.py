@@ -133,14 +133,30 @@ def _is_scope_stopped_by_user(
             fresh = _bus.scope_get(conn, sid)
             if isinstance(fresh, dict):
                 rows.append(fresh)
+    user_paused_fn = getattr(_bus, "is_user_owned_pause", None)
     for sc in rows:
         if not isinstance(sc, dict):
             continue
+        # GBA-02: delegate user-pause semantics to canonical _bus.is_user_owned_pause when present
+        # so system/transient pauses never silently mute wakes forever.
+        if callable(user_paused_fn):
+            try:
+                if bool(user_paused_fn(sc)):
+                    return True
+            except Exception:
+                pass
+            continue
         if str(sc.get("state") or "").strip().lower() == "suspended":
+            lp_st = _json_loads(sc.get("loop_spec_json"), {})
+            if isinstance(lp_st, dict) and str(lp_st.get("suspended_by") or "").strip().lower() in ("system", "watchdog", "provider", "budget"):
+                continue
             return True
         lp = _json_loads(sc.get("loop_spec_json"), {})
-        if isinstance(lp, dict) and (lp.get("user_stopped") or lp.get("suspended")):
-            return True
+        if isinstance(lp, dict):
+            if lp.get("user_stopped"):
+                return True
+            if lp.get("suspended") and str(lp.get("suspended_by") or "").strip().lower() not in ("system", "watchdog", "provider", "budget"):
+                return True
     return False
 
 
@@ -218,15 +234,11 @@ from .hermes_bridge import _can_persistent_resume, _resolve_live_parent_agent, _
 from .work_packet import (
     _clip,
     _prebind_member_claims,
-    _reopen_closing_scope,
     _step_fetch,
     compile_work_packet,
 )
 from .cancel_steer import _is_live_in_runtime, _is_runner_exiting, steer_or_wake_active_runner
 from .child_turn import _record_and_check_breaker, _submit_persistent_child_turn
-from .cancel_steer import cancel_scope_runners, cancel_active_runner, drain_steer_tickets_for_session
-from .runtime_kv import note_rate_limit_backoff, note_request_success
-from .spawn import spawn_step
 
 
 # ── Wave 28.19: prefer warm teammates before the provider prefix-cache TTL ────
@@ -507,25 +519,6 @@ _CROSS_WAKE_LOCK = threading.Lock()
 _CROSS_WAKE_CAP = 512
 #: ``(scope_id, resolved_target) -> {"ts", "senders", "coalesced"}`` for the open batch window.
 _RECENT_CROSS_SENDER_WAKES: dict[tuple[str, str], dict[str, Any]] = {}
-
-
-def _target_has_unread_directive(conn: Any, member: Any, scope: Any) -> bool:
-    """True when the wake target still has an unread steer/decision/owner order (CTX-05).
-
-    Batching is disabled while this is true: the directive must be woken for its own watermark
-    advance, otherwise a human steer could sit behind a coalesced "read your inbox" signal.
-    """
-    if conn is None or member is None:
-        return False
-    canon_sid = str((member or {}).get("child_session") or "").strip()
-    m_scope = str((member or {}).get("scope_id") or "").strip()
-    if not canon_sid or not m_scope:
-        return False
-    with contextlib.suppress(Exception):
-        unread = _bus.unread_mentions_for(conn, m_scope, canon_sid, include_broadcast=False)
-        owners = _wake_owner_sessions(scope)
-        return any(_is_priority_directive(m, owners=owners) for m in unread or ())
-    return False
 
 
 def _cross_wake_key(scope_id: str, target: str) -> tuple[str, str]:
@@ -1653,10 +1646,6 @@ def _should_suppress_terminal_step_wake(
     return not _has_actionable_unread(unread_chk, owners=owners)
 
 
-def _exit_race_rewake_should_skip(conn: Any, scope_id: str, child_session: str, step_id: int, *, scope: dict[str, Any] | None = None, reason: str = "") -> bool:
-    return _should_suppress_terminal_step_wake(conn, scope_id, child_session, step_id, scope=scope, reason=reason)
-
-
 def replay_pending_wakes(conn: Any, root_swarm_id: str, *, ctx: Any = None) -> list[dict[str, Any]]:
     """Replay durable pending_wake=1 flags on waiting members after gateway restart."""
     if _SHUTTING_DOWN or not root_swarm_id:
@@ -2380,8 +2369,28 @@ def _notify_owner_or_wake_impl(
                 member = _warm["member"]
 
     is_coord_target = bool(member is not None and is_coordinator_role(str(member.get("role_profile") or "")))
+    is_coord_audience = is_coord_target or str(audience or "").strip().lower() in ("coordinator", "lead")
     prev_dir_seq_before = 0
-    if not bypass_dedup and ticket_int <= 0 and resolved_target and conn is not None and (is_coord_target or str(audience or "").strip().lower() in ("coordinator", "lead")):
+    # GBA-09: record delivered directive seq on ticketed wakes so subsequent unticketed wakes
+    # do not see the already-dispatched directive as newer and bypass coalescing.
+    if ticket_int > 0 and resolved_target and is_coord_audience:
+        c_key_tkt = (scope_id, resolved_target)
+        now_tkt = time.monotonic()
+        with _COORD_WAKE_LOCK:
+            if len(_RECENT_COORD_WAKES) > 512:
+                for k_old in [
+                    k for k, v in _RECENT_COORD_WAKES.items()
+                    if now_tkt - float(v.get("ts") or 0.0) > COORD_WAKE_COALESCE_WINDOW_S * 4
+                ]:
+                    _RECENT_COORD_WAKES.pop(k_old, None)
+            prev_tkt = _RECENT_COORD_WAKES.get(c_key_tkt)
+            prev_d_tkt = int((prev_tkt or {}).get("dir_seq") or 0)
+            prev_dir_seq_before = max(prev_d_tkt, ticket_int)
+            _RECENT_COORD_WAKES[c_key_tkt] = {
+                "ts": now_tkt,
+                "dir_seq": max(prev_d_tkt, ticket_int),
+            }
+    if not bypass_dedup and ticket_int <= 0 and resolved_target and conn is not None and is_coord_audience:
         c_key = (scope_id, resolved_target)
         now_m = time.monotonic()
         owners_cw = _wake_owner_sessions(scope)

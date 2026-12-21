@@ -113,8 +113,11 @@ def scope_manifest(conn: Any, bus: Any, scope_id: str, *, project_root: str = ""
 
     try:
         bus._run_immediate(conn, _persist)
-    except Exception:
-        return merged
+    except Exception as exc:
+        import logging
+
+        logging.getLogger(__name__).warning("scope_manifest persist failed for %s: %s", scope_id, exc)
+        return doc
     return merged
 
 

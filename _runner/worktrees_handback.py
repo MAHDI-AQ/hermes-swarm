@@ -1412,7 +1412,10 @@ def integrate_scope_worktrees(
                         "reason": "verify_integrate_tree_error",
                         "stderr_tail": f"{type(gate_exc).__name__}: {gate_exc}"[:500],
                     }
-                combined_failed = bool(combined_gate.get("ran") and not combined_gate.get("ok"))
+                combined_failed = bool(
+                    (combined_gate.get("ran") and not combined_gate.get("ok"))
+                    or (combined_gate and combined_gate.get("ok") is False)
+                )
                 gated_commit = str(combined_gate.get("commit_sha") or "")
 
             with _git_repo_lock(proj):
@@ -1512,16 +1515,36 @@ def integrate_scope_worktrees(
                             int_sha = str(chk_int.stdout or "").strip()
                             if head_ref and int_sha:
                                 ur = _run_git(proj, ["update-ref", head_ref, int_sha], timeout=20)
-                                rt = _run_git(proj, ["read-tree", "-u", "-m", int_sha], timeout=60) if ur.returncode == 0 else ur
-                                if ur.returncode == 0 and rt.returncode == 0:
+                                rt = None
+                                rt_exc: Exception | None = None
+                                if ur.returncode == 0:
+                                    try:
+                                        rt = _run_git(proj, ["read-tree", "-u", "-m", int_sha], timeout=60)
+                                    except Exception as exc:
+                                        rt_exc = exc
+                                else:
+                                    rt = ur
+                                if ur.returncode == 0 and rt is not None and rt.returncode == 0:
                                     applied = True
                                     apply_method = "unborn-init"
                                 else:
-                                    # GP7-08: roll back the unborn ref move if read-tree failed.
+                                    # GP7-08 / GW-07: roll back the unborn ref move if read-tree failed or raised.
                                     if ur.returncode == 0:
-                                        with contextlib.suppress(Exception):
-                                            _run_git(proj, ["update-ref", "-d", head_ref, int_sha], timeout=20)
-                                    apply_error = (rt.stderr or rt.stdout or "unborn repo init failed").strip()[:300]
+                                        try:
+                                            rb = _run_git(proj, ["update-ref", "-d", head_ref, int_sha], timeout=20)
+                                            if rb.returncode != 0:
+                                                logger.warning(
+                                                    "unborn ref rollback failed for %s (%s): %s",
+                                                    scope_id, head_ref, (rb.stderr or rb.stdout or "").strip()[:200],
+                                                )
+                                        except Exception as rb_exc:
+                                            logger.warning("unborn ref rollback raised for %s (%s): %s", scope_id, head_ref, rb_exc)
+                                    err_txt = (
+                                        f"{type(rt_exc).__name__}: {rt_exc}"
+                                        if rt_exc is not None
+                                        else (rt.stderr or rt.stdout or "unborn repo init failed")
+                                    )
+                                    apply_error = str(err_txt).strip()[:300]
                             else:
                                 apply_error = "unborn HEAD symbolic ref unavailable"
                         else:

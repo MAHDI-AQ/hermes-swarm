@@ -615,13 +615,28 @@ def _num_float(val: Any) -> float:
 
 
 def build_budget_summary(
-    scope_row: Mapping[str, Any] | None,
+    scope_row_or_conn: Any,
+    scope_id: str | None = None,
     *,
     runtime_cfg: Mapping[str, Any] | None = None,
+    token_summary: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Canonical ``budget_summary`` contract shared by hive_scope, /state, /telemetry & Desktop UI."""
-    sc = scope_row if isinstance(scope_row, Mapping) else {}
+    """Canonical ``budget_summary`` contract shared by hive_scope, /state, /telemetry & Desktop UI.
+
+    Accepts either ``build_budget_summary(scope_row, runtime_cfg=..., token_summary=...)``
+    or ``build_budget_summary(conn, scope_id, runtime_cfg=..., token_summary=...)``.
+    When ``token_summary`` reports real tokens (> 0), it is authoritative for display token totals
+    and splits (zero ``max()`` blending against stale async ``budget_json``).
+    """
+    if isinstance(scope_row_or_conn, Mapping) or scope_row_or_conn is None:
+        sc = scope_row_or_conn if isinstance(scope_row_or_conn, Mapping) else {}
+    elif scope_id:
+        fetched = _b.scope_get(scope_row_or_conn, str(scope_id))
+        sc = fetched if isinstance(fetched, Mapping) else {}
+    else:
+        sc = {}
     rc = runtime_cfg if isinstance(runtime_cfg, Mapping) else {}
+    ts_in = token_summary if isinstance(token_summary, Mapping) else {}
     bud = _b._parse_meta(sc.get("budget_json")) if sc else {}
     raw_lim = bud.get("limits") if isinstance(bud.get("limits"), Mapping) else {}
     raw_use = bud.get("usage") if isinstance(bud.get("usage"), Mapping) else {}
@@ -655,13 +670,27 @@ def build_budget_summary(
         "max_loc_churn": eff_loc_lim,
         "max_tool_errors": eff_err_lim,
     }
-    uncached_used = int(_num_float(raw_use.get("uncached_tokens")))
-    cache_read_used = int(_num_float(raw_use.get("cache_read_tokens")))
-    cache_write_used = int(_num_float(raw_use.get("cache_write_tokens")))
-    reasoning_used = int(_num_float(raw_use.get("reasoning_tokens")))
-    total_tokens_used = int(_num_float(raw_use.get("tokens"))) or (uncached_used + cache_read_used)
-    cost_used = round(_num_float(raw_use.get("cost_usd")), 6)
-    raw_cs = str(raw_use.get("cost_status") or "").strip().lower()
+    ts_in_tok = int(_num_float(ts_in.get("input_tokens")))
+    ts_out_tok = int(_num_float(ts_in.get("output_tokens")))
+    ts_cr_tok = int(_num_float(ts_in.get("cache_read_tokens")))
+    ts_cw_tok = int(_num_float(ts_in.get("cache_write_tokens")))
+    ts_rs_tok = int(_num_float(ts_in.get("reasoning_tokens")))
+    ts_total = ts_in_tok + ts_out_tok + ts_cr_tok + ts_cw_tok
+    if ts_total > 0:
+        uncached_used = ts_in_tok + ts_out_tok
+        cache_read_used = ts_cr_tok
+        cache_write_used = ts_cw_tok
+        reasoning_used = ts_rs_tok
+        total_tokens_used = ts_total
+    else:
+        uncached_used = int(_num_float(raw_use.get("uncached_tokens")))
+        cache_read_used = int(_num_float(raw_use.get("cache_read_tokens")))
+        cache_write_used = int(_num_float(raw_use.get("cache_write_tokens")))
+        reasoning_used = int(_num_float(raw_use.get("reasoning_tokens")))
+        total_tokens_used = int(_num_float(raw_use.get("tokens"))) or (uncached_used + cache_read_used + cache_write_used)
+    ts_cost = _num_float(ts_in.get("estimated_cost_usd") or ts_in.get("cost_usd"))
+    cost_used = round(ts_cost if ts_cost > 0 else _num_float(raw_use.get("cost_usd")), 6)
+    raw_cs = str((ts_in.get("cost_status") if ts_in else "") or raw_use.get("cost_status") or "").strip().lower()
     if raw_cs in ("priced", "reported", "estimated", "api_equiv_estimated") or cost_used > 0:
         cost_status = "priced"
     else:
@@ -743,6 +772,7 @@ def build_budget_summary(
         "status": status,
         "phase": phase,
         "frozen": frozen,
+        "budget_frozen": frozen,
         "freeze_reason": freeze_reason if frozen else "",
         "reserve_locked": bool(status == "reserve_locked" or phase == "wrapup"),
         "limits": limits_out,

@@ -80,14 +80,11 @@ def install_policies_facade(
             setattr(m, name, value)
 
     def __delattr__(self: Any, name: str) -> None:
-        owner = owners.get(name)
-        if owner is not None and hasattr(owner, name):
-            delattr(owner, name)
-        for m in mirrors.get(name, ()):
-            if hasattr(m, name):
-                delattr(m, name)
+        # Never delete canonical symbols from underlying submodules via facade delattr.
         if name in self.__dict__:
             types.ModuleType.__delattr__(self, name)
+        else:
+            raise AttributeError(name)
 
     def __dir__(self: Any) -> list[str]:
         return sorted(set(self.__dict__.keys()) | set(owners.keys()))

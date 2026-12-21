@@ -493,7 +493,12 @@ def _compile_scope_digest(conn: Any, scope: dict, steps: list[dict]) -> str:
                 (scope_id,),
             ).fetchall()
             if verdict_rows:
-                pass_n = sum(1 for r in verdict_rows if "PASS" in str(_json_loads(r["meta_json"], {}).get("verdict") or "").upper())
+                # SB-01: exact canonical verdict enum (never substring match "PASS" in "NOT_PASSED").
+                pass_n = sum(
+                    1
+                    for r in verdict_rows
+                    if str(_json_loads(r["meta_json"], {}).get("verdict") or "").strip().upper() == "PASS"
+                )
                 parts.append(f"Verifications recorded: {pass_n}/{len(verdict_rows)} passed.")
             att_rows = conn.execute(
                 "SELECT name, type, uri, sha256 FROM artifacts WHERE scope_id = ? "
@@ -944,32 +949,6 @@ def _scope_brain_dir(project_root: str, scope_id: str = "") -> str:
     return os.path.join(root, ".swarm", "brain")
 
 
-def _write_promotion_notes(
-    scope: dict,
-    scope_id: str,
-    *,
-    trigger: str,
-    reason: str,
-    blocker_text: str = "",
-    step_id: int = 0,
-) -> str:
-    """Backward-compatible wrapper: writes NOTES.md without a bus connection (best effort)."""
-    project_root = str(_baton_project_root(scope) or "").strip()
-    if not project_root or not os.path.isdir(project_root):
-        return ""
-    bdir = _scope_brain_dir(project_root, scope_id)
-    path = os.path.join(bdir, "missions", scope_id, "coordinator", "NOTES.md")
-    with contextlib.suppress(Exception):
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.write(
-                f"# Promotion NOTES\n\nscope_id: {scope_id}\ntrigger: {trigger}\n"
-                f"step_id: {int(step_id or 0)}\n\n## Blocker state\n{blocker_text or reason}\n"
-            )
-        return path
-    return ""
-
-
 def _promotion_notes(
     conn: Any,
     scope: dict,
@@ -1226,9 +1205,9 @@ def _verifier_fail_count(conn: Any, scope_id: str, target_step_id: int) -> int:
     count = 0
     for r in rows:
         meta = _json_loads(r["meta_json"], {})
-        verdict = str((meta or {}).get("verdict") or "")
-        body = str(r["body"] or "")
-        if "FAIL" in verdict.upper() or "FAIL" in body.upper()[:200]:
+        verdict = str((meta or {}).get("verdict") or "").strip().upper()
+        # SB-01: exact canonical verdict enum (never substring match "FAIL" in "NOT_FAIL" / prose).
+        if verdict == "FAIL":
             count += 1
     return count
 

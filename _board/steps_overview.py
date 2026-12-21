@@ -37,11 +37,32 @@ _TRANSIENT_INTERRUPT_REASONS = frozenset(
 
 
 def _is_transient_interrupt_reason(reason: Any) -> bool:
-    """True when ``reason`` represents a transient API/runtime interrupt (never a human pause)."""
+    """Delegate to ``bus.is_transient_interrupt_reason`` (SSOT in ``_bus/scope_ops.py``)."""
+    try:
+        bus_mod = load_bus()
+        fn = getattr(bus_mod, "is_transient_interrupt_reason", None) if bus_mod is not None else None
+        if callable(fn):
+            return bool(fn(reason))
+    except Exception:
+        pass
     low = str(reason or "").strip().lower()
     if not low:
         return False
     return low in _TRANSIENT_INTERRUPT_REASONS or low.startswith("interrupted_during_")
+
+
+def _is_user_owned_pause(scope_or_lp: Any) -> bool:
+    """Delegate to ``bus.is_user_owned_pause`` (SSOT in ``_bus/scope_ops.py``)."""
+    try:
+        bus_mod = load_bus()
+        fn = getattr(bus_mod, "is_user_owned_pause", None) if bus_mod is not None else None
+        if callable(fn):
+            return bool(fn(scope_or_lp))
+    except Exception:
+        pass
+    if isinstance(scope_or_lp, dict):
+        return bool(scope_or_lp.get("user_stopped") or scope_or_lp.get("user_owned"))
+    return False
 
 
 def _is_auto_placeholder_step(step_row: Any) -> bool:
@@ -101,6 +122,7 @@ def _safe_int(val: Any, default: int = 0) -> int:
 def _build_budget_summary(
     scope_row: Any,
     *,
+    conn: Any = None,
     cost_usd: float | None = None,
     token_summary: dict[str, Any] | None = None,
     wall_seconds: float | None = None,
@@ -109,16 +131,23 @@ def _build_budget_summary(
     max_cost_override: float | None = None,
     freeze_action_default: str = "pause_workers",
 ) -> dict[str, Any]:
-    """Build canonical ``budget_summary`` for every regular and campaign scope (Iter 7 spec §3)."""
+    """Build canonical ``budget_summary`` delegating to ``bus.build_budget_summary`` (SB-02)."""
     srow = scope_row if isinstance(scope_row, dict) else {}
-    # Delegate to bus.build_budget_summary when available (Lane 7B-A contract), then normalize.
+    sid = str(srow.get("scope_id") or "").strip()
     delegated: dict[str, Any] | None = None
     if raw_budget_override is None and max_cost_override is None:
         try:
             bus_mod = load_bus()
             fn = getattr(bus_mod, "build_budget_summary", None) if bus_mod is not None else None
             if callable(fn) and srow:
-                res = fn(srow)
+                res = None
+                if conn is not None and sid:
+                    try:
+                        res = fn(conn, sid, token_summary=token_summary)
+                    except TypeError:
+                        res = None
+                if res is None:
+                    res = fn(srow)
                 if isinstance(res, dict):
                     delegated = res
         except Exception:
@@ -239,6 +268,8 @@ def _build_budget_summary(
     )
     if is_frozen:
         status = "freeze_100"
+    elif reserve_locked or explicit_status == "reserve_locked":
+        status = "reserve_locked"
     elif explicit_status in ("warn_80", "warn") or (not unlimited and pct_used is not None and pct_used >= 80.0):
         status = "warn_80"
     else:
@@ -288,7 +319,7 @@ def _build_budget_summary(
         "binding_dim": binding_limit,
         "source": source,
         "reserve_locked": reserve_locked,
-        "freeze_reason": freeze_reason,
+        "freeze_reason": freeze_reason if is_frozen else "",
         "freeze_action": freeze_action,
     }
 
@@ -811,7 +842,14 @@ def _compute_pause_summary(
 
     is_budget_frozen = bool(budget_summary.get("budget_frozen"))
     is_suspended = bool(active_row.get("suspended") or scope_ls.get("suspended"))
-    is_ws_missing = bool(isinstance(raw_wd, str) and "workspace_missing" in raw_wd)
+    is_ws_missing = bool(
+        wd_obj.get("workspace_missing")
+        or str(wd_obj.get("status") or "").strip().lower() == "workspace_missing"
+        or str(wd_obj.get("reason") or "").strip().lower() == "workspace_missing"
+        or str(ps_wd.get("reason_code") or "").strip().lower() == "workspace_missing"
+        or str(ps_wd.get("kind") or "").strip().lower() == "workspace_missing"
+        or str(ps_wd.get("state") or "").strip().lower() == "workspace_missing"
+    )
     wr_code = str((waiting_reason or {}).get("code") or "")
     is_paused = (not closed and not cancelled) and bool(
         is_budget_frozen
@@ -951,7 +989,11 @@ def _compute_pause_summary(
             actor = "system"
             reason = s_reason or _raw_susp_reason or "Transient API/runtime interrupt"
         else:
-            user_owned = bool(ps_wd.get("user_owned") or scope_ls.get("user_stopped") or (s_by and s_by not in ("watchdog", "budget", "system")))
+            user_owned = bool(
+                ps_wd.get("user_owned")
+                or _is_user_owned_pause(scope_ls)
+                or (s_by and s_by not in ("watchdog", "budget", "system"))
+            )
             kind = "user_suspend" if user_owned else "watchdog_pause"
             reason_code = str(ps_wd.get("reason_code") or ("user_suspended" if user_owned else "watchdog_paused"))
             if s_reason:

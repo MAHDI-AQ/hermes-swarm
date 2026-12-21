@@ -564,3 +564,197 @@ def clamp_nonneg_float(
     if max_val is not None:
         parsed = min(parsed, float(max_val))
     return parsed
+
+
+# ── Lock 2 cross-OS helpers (subprocess, temp, junctions, PID liveness) ─────
+
+_GIT_REDIRECT_ENV_KEYS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_PREFIX",
+    "GIT_SUPER_PREFIX",
+)
+
+
+def resolve_hermes_home() -> Path:
+    """Canonical HERMES_HOME resolver (alias for :func:`hermes_home`)."""
+    return hermes_home()
+
+
+def subprocess_nt_kwargs() -> dict[str, Any]:
+    """Return ``creationflags=CREATE_NO_WINDOW`` kwargs on Windows, else ``{}``."""
+    import subprocess as _sp
+
+    if os.name == "nt":
+        cf = getattr(_sp, "CREATE_NO_WINDOW", 0)
+        if cf:
+            return {"creationflags": cf}
+    return {}
+
+
+def subprocess_text_kwargs() -> dict[str, Any]:
+    """Return UTF-8 safe text subprocess kwargs plus Windows ``CREATE_NO_WINDOW``."""
+    return {
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        **subprocess_nt_kwargs(),
+    }
+
+
+def scrubbed_git_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    """Return a copy of ``os.environ`` with repo-redirecting ``GIT_*`` variables removed."""
+    env = {str(k): str(v) for k, v in os.environ.items()}
+    for k in _GIT_REDIRECT_ENV_KEYS:
+        env.pop(k, None)
+    env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    env.setdefault("GIT_OPTIONAL_LOCKS", "0")
+    if extra:
+        for k, v in extra.items():
+            env[str(k)] = str(v)
+    return env
+
+
+def git_cmd_prefix() -> list[str]:
+    """Canonical ``git`` prefix with ``core.quotepath=false`` and Windows ``core.longpaths=true``."""
+    cmd = ["git", "-c", "core.quotepath=false"]
+    if os.name == "nt":
+        cmd.extend(["-c", "core.longpaths=true"])
+    return cmd
+
+
+def reconfigure_stdio_utf8() -> None:
+    """Reconfigure ``sys.stdout`` and ``sys.stderr`` to UTF-8 with replacement (no ASCII/cp1252 crashes)."""
+    for stream in (getattr(sys, "stdout", None), getattr(sys, "stderr", None)):
+        rec = getattr(stream, "reconfigure", None)
+        if callable(rec):
+            try:
+                rec(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+def safe_tempdir(prefix: str = "hermes-swarm-") -> Path:
+    """Return a temp root strictly outside ``<REPO_ROOT>`` and ``os.getcwd()``."""
+    plugin_root = norm_abs_path(Path(__file__).resolve().parent, resolve_symlinks=True)
+    try:
+        cwd = norm_abs_path(os.getcwd(), resolve_symlinks=True)
+    except OSError:
+        cwd = plugin_root
+
+    def _is_forbidden(cand: Path) -> bool:
+        try:
+            res = norm_abs_path(cand, resolve_symlinks=True)
+        except Exception:
+            return True
+        if is_within_root(res, plugin_root, resolve_symlinks=True):
+            return True
+        if is_within_root(res, cwd, resolve_symlinks=True):
+            return True
+        return False
+
+    candidates: list[Path] = list(safe_temp_roots())
+    candidates.append(hermes_home() / "plugin-data" / "hermes-swarm" / "tmp")
+    for cand in candidates:
+        try:
+            if not _is_forbidden(cand) and cand.is_dir():
+                return cand
+        except OSError:
+            continue
+    # Last-resort: create a subdir under HERMES_HOME/plugin-data/hermes-swarm/tmp (or prefix fallback).
+    fallback = hermes_home() / "plugin-data" / "hermes-swarm" / "tmp"
+    if not _is_forbidden(fallback):
+        fallback.mkdir(parents=True, exist_ok=True)
+        return fallback
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "-", str(prefix or "hermes-swarm-")).strip("-") or "hermes-swarm"
+    alt = Path.home() / f".{safe_name}-tmp"
+    alt.mkdir(parents=True, exist_ok=True)
+    return alt
+
+
+def mklink_junction(link_path: str | os.PathLike[str], target_path: str | os.PathLike[str]) -> bool:
+    """Create an NTFS directory junction (Windows) or directory symlink (POSIX) safely."""
+    import subprocess as _sp
+
+    dst = strip_win32_verbatim_prefix(str(link_path or "")).strip()
+    src = strip_win32_verbatim_prefix(str(target_path or "")).strip()
+    if not dst or not src:
+        return False
+    dst_p = Path(dst)
+    dst_p.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        # Avoid cmd.exe %VAR% / ^ / & / ! expansion when paths contain shell metacharacters.
+        if any(ch in dst or ch in src for ch in ("%", "^", "&", "!", "(", ")")):
+            ps_dst = dst.replace("'", "''")
+            ps_src = src.replace("'", "''")
+            proc = _sp.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    f"New-Item -ItemType Junction -Path '{ps_dst}' -Target '{ps_src}' | Out-Null",
+                ],
+                capture_output=True,
+                check=False,
+                **subprocess_text_kwargs(),
+            )
+            return proc.returncode == 0 and dst_p.exists()
+        proc = _sp.run(
+            ["cmd", "/c", "mklink", "/J", dst, src],
+            capture_output=True,
+            check=False,
+            **subprocess_text_kwargs(),
+        )
+        return proc.returncode == 0 and dst_p.exists()
+    os.symlink(src, dst, target_is_directory=True)
+    return True
+
+
+def pid_is_alive(pid: int) -> bool:
+    """Cross-OS PID liveness probe; never calls ``os.kill(pid, 0)`` on Windows."""
+    try:
+        p = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if p <= 0:
+        return False
+    if p == os.getpid():
+        return True
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            k32.OpenProcess.restype = ctypes.c_void_p
+            k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD)]
+            k32.GetExitCodeProcess.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            k32.CloseHandle.restype = wintypes.BOOL
+            handle = k32.OpenProcess(0x1000, False, p)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not handle:
+                return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED => alive
+            try:
+                exit_code = wintypes.DWORD(0)
+                if k32.GetExitCodeProcess(ctypes.c_void_p(int(handle)), ctypes.byref(exit_code)):
+                    return int(exit_code.value) == 259  # STILL_ACTIVE
+                return True
+            finally:
+                k32.CloseHandle(ctypes.c_void_p(int(handle)))
+        except Exception:
+            return False
+    try:
+        os.kill(p, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False

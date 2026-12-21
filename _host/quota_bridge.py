@@ -26,6 +26,7 @@ from __future__ import annotations
 import contextlib
 import importlib
 import json
+import logging
 import os
 import re
 import sys
@@ -35,6 +36,8 @@ from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger("hermes_swarm.quota_bridge")
 
 QUOTA_CACHE_NAME = "quota_cache.json"
 QUOTA_EXHAUSTED_PERCENT = 90.0
@@ -1101,8 +1104,8 @@ def _write_watchdog_state(conn: Any, bus: Any, scope_id: str, state: dict[str, A
         try:
             setter(conn, scope_id, state)
             return True
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("scope_watchdog_state_set failed (%s): %s", scope_id, exc)
     try:
         conn.execute(
             "UPDATE scopes SET watchdog_state_json=? WHERE scope_id=?",
@@ -1110,19 +1113,26 @@ def _write_watchdog_state(conn: Any, bus: Any, scope_id: str, state: dict[str, A
         )
         conn.commit()
         return True
-    except Exception:
+    except Exception as exc:
+        logger.warning("watchdog_state_json fallback commit failed (%s): %s", scope_id, exc)
         return False
 
 
-def _set_watchdog_muted(conn: Any, bus: Any, scope_id: str, muted: bool) -> None:
+def _set_watchdog_muted(conn: Any, bus: Any, scope_id: str, muted: bool) -> bool:
     fn = getattr(bus, "scope_set_watchdog_muted", None) if bus is not None else None
     if callable(fn):
-        with contextlib.suppress(Exception):
+        try:
             fn(conn, scope_id, bool(muted))
-        return
-    with contextlib.suppress(Exception):
+            return True
+        except Exception as exc:
+            logger.warning("scope_set_watchdog_muted failed (%s): %s", scope_id, exc)
+    try:
         conn.execute("UPDATE scopes SET watchdog_muted=? WHERE scope_id=?", (1 if muted else 0, scope_id))
         conn.commit()
+        return True
+    except Exception as exc:
+        logger.warning("watchdog_muted fallback commit failed (%s): %s", scope_id, exc)
+        return False
 
 
 def park_quota_timer(

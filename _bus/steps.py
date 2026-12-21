@@ -1149,3 +1149,166 @@ def step_retry_or_freeze(conn: sqlite3.Connection, scope_id: str, step_id: int, 
             out.update({"message_id": msg_id, "board_seq": bseq})
         return out
     return _b._run_immediate(conn, _op)
+
+
+STEP_CONTROL_OPS = ("skip", "cancel", "reset_attempts", "unblock", "reset", "retry", "pause", "resume")
+
+
+def step_control(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    step_id: int,
+    op: str,
+    *,
+    reason: str = "",
+    note: str = "",
+    actor: str = "owner",
+) -> dict[str, Any]:
+    """Canonical single-SSOT step control mutation (used by both ``_tools/scope.py`` and ``dashboard/routes_write.py``).
+
+    Strictly ``WHERE scope_id = ? AND step_id = ?`` inside ``_run_immediate``.
+    Canonical semantics for all 8 ops:
+    - ``pause``: ``status='paused'``, records ``pkt['pause']`` (preserving ``prev_status``).
+    - ``resume``: clears ``pkt['pause']``, restores ``prev_status`` if ``'active'`` else ``'pending'``.
+    - ``skip``: ``status='skipped'``, sets ``ended_ts``.
+    - ``cancel``: ``status='cancelled'``, sets ``ended_ts``, stamps ``pkt['cancelled']=True``, resolves open escalation.
+    - ``unblock``: clears ``escalation_json``, sets ``status='pending'``, ``ended_ts=NULL``.
+    - ``reset``: clears ``escalation_json``, sets ``status='pending'``, ``attempt=0``, clears owner/timestamps.
+    - ``retry``: clears ``escalation_json``, increments ``attempt``, sets ``status='pending'``, ``ended_ts=NULL``.
+    - ``reset_attempts``: sets ``attempt=0``.
+    """
+    sid = str(scope_id or "").strip()
+    st_id = int(step_id or 0)
+    op_low = str(op or "").strip().lower()
+    if not sid or st_id <= 0 or op_low not in STEP_CONTROL_OPS:
+        return {
+            "ok": False,
+            "error_code": "invalid_param",
+            "error": f"scope_id, step_id (>0), and op ({'|'.join(STEP_CONTROL_OPS)}) are required",
+        }
+    eff_reason = str(reason or note or f"{actor} step_control:{op_low}").strip()[:500]
+    eff_actor = str(actor or "owner").strip()[:128] or "owner"
+    now = _b._now()
+
+    def _op() -> dict[str, Any]:
+        row = conn.execute(
+            "SELECT * FROM steps WHERE scope_id = ? AND step_id = ?",
+            (sid, st_id),
+        ).fetchone()
+        if row is None:
+            return {
+                "ok": False,
+                "error_code": "not_found",
+                "error": f"step #{st_id} not found in scope {sid!r}",
+            }
+        st = dict(row)
+        cur_status = str(st.get("status") or "pending").strip().lower()
+        cur_att = max(0, int(st.get("attempt") or 0))
+        pkt = _b._parse_meta(st.get("work_packet_json"))
+        if not isinstance(pkt, dict):
+            pkt = {}
+        esc_raw = st.get("escalation_json")
+
+        def _clear_esc_if_open(raw_val: Any) -> str:
+            if not raw_val:
+                return ""
+            esc = _b._parse_meta(raw_val)
+            if isinstance(esc, dict) and esc.get("state") == "open":
+                esc.update({"state": "resolved", "resolved_by": f"step_control:{op_low}", "resolved_ts": now, "updated_ts": now})
+                return json.dumps(esc, ensure_ascii=False)
+            return str(raw_val or "")
+
+        if op_low == "skip":
+            new_esc = _clear_esc_if_open(esc_raw)
+            if eff_reason:
+                pkt["skip_reason"] = eff_reason
+            conn.execute(
+                "UPDATE steps SET status = 'skipped', ended_ts = COALESCE(ended_ts, ?),"
+                " work_packet_json = ?, escalation_json = ? WHERE scope_id = ? AND step_id = ?",
+                (now, json.dumps(pkt, ensure_ascii=False), new_esc, sid, st_id),
+            )
+        elif op_low == "cancel":
+            pkt["cancelled"] = True
+            pkt["cancel_reason"] = eff_reason
+            new_esc = _clear_esc_if_open(esc_raw)
+            conn.execute(
+                "UPDATE steps SET status = 'cancelled', ended_ts = COALESCE(ended_ts, ?),"
+                " work_packet_json = ?, escalation_json = ? WHERE scope_id = ? AND step_id = ?",
+                (now, json.dumps(pkt, ensure_ascii=False), new_esc, sid, st_id),
+            )
+        elif op_low == "pause":
+            prev_st = cur_status if cur_status != "paused" else str((pkt.get("pause") or {}).get("prev_status") or "pending")
+            pkt["pause"] = {
+                "prev_status": prev_st,
+                "reason": eff_reason,
+                "actor": eff_actor,
+                "paused_ts": now,
+                "scope_wide": False,
+            }
+            conn.execute(
+                "UPDATE steps SET status = 'paused', work_packet_json = ? WHERE scope_id = ? AND step_id = ?",
+                (json.dumps(pkt, ensure_ascii=False), sid, st_id),
+            )
+        elif op_low == "resume":
+            pause_rec = pkt.pop("pause", None)
+            prev_st = str((pause_rec or {}).get("prev_status") or "").strip().lower() if isinstance(pause_rec, dict) else ""
+            target_st = "active" if prev_st == "active" else "pending"
+            conn.execute(
+                "UPDATE steps SET status = ?, ended_ts = NULL, work_packet_json = ? WHERE scope_id = ? AND step_id = ?",
+                (target_st, json.dumps(pkt, ensure_ascii=False), sid, st_id),
+            )
+        elif op_low == "unblock":
+            conn.execute(
+                "UPDATE steps SET status = 'pending', ended_ts = NULL, escalation_json = '' WHERE scope_id = ? AND step_id = ?",
+                (sid, st_id),
+            )
+        elif op_low == "reset":
+            pkt.pop("cancelled", None)
+            pkt.pop("cancel_reason", None)
+            pkt.pop("pause", None)
+            conn.execute(
+                "UPDATE steps SET status = 'pending', attempt = 0, child_session = NULL, subagent_id = NULL,"
+                " started_ts = NULL, ended_ts = NULL, escalation_json = '', work_packet_json = ?"
+                " WHERE scope_id = ? AND step_id = ?",
+                (json.dumps(pkt, ensure_ascii=False), sid, st_id),
+            )
+        elif op_low == "retry":
+            next_att = cur_att + 1
+            conn.execute(
+                "UPDATE steps SET status = 'pending', attempt = ?, ended_ts = NULL, escalation_json = ''"
+                " WHERE scope_id = ? AND step_id = ?",
+                (next_att, sid, st_id),
+            )
+        elif op_low == "reset_attempts":
+            conn.execute(
+                "UPDATE steps SET attempt = 0 WHERE scope_id = ? AND step_id = ?",
+                (sid, st_id),
+            )
+
+        updated_row = conn.execute(
+            "SELECT * FROM steps WHERE scope_id = ? AND step_id = ?",
+            (sid, st_id),
+        ).fetchone()
+        updated = dict(updated_row) if updated_row is not None else {}
+        return {
+            "ok": True,
+            "scope_id": sid,
+            "step_id": st_id,
+            "op": op_low,
+            "status": str(updated.get("status") or ""),
+            "attempt": int(updated.get("attempt") or 0),
+            "step": updated,
+        }
+
+    res = _b._run_immediate(conn, _op)
+    if res.get("ok"):
+        sc_row = _b.scope_get(conn, sid) or {}
+        _b._publish_scope_event(
+            conn,
+            "step.controlled",
+            root_swarm_id=str(sc_row.get("root_swarm_id") or sid),
+            scope_id=sid,
+            session_id=eff_actor,
+            payload={"step_id": st_id, "op": op_low, "status": res.get("status", ""), "attempt": res.get("attempt", 0)},
+        )
+    return res

@@ -192,7 +192,8 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
     target_hint = _s(c.get("target_hint")).lstrip("@")
     target_part = f", target='@{target_hint}'" if target_hint else ""
     scratch_dir = _s(c.get("scratch_dir"))
-    allow_scratch = bool(c.get("allow_scratch_write", True)) and bool(scratch_dir)
+    _role_low = _s(c.get("role")).strip().lower().lstrip("@")
+    allow_scratch = bool(c.get("allow_scratch_write", _role_low != "warden")) and bool(scratch_dir)
     lines = ["How to finish:"]
     if allow_scratch:
         lines.append(

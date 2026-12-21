@@ -149,63 +149,16 @@ _PROACTIVE_SUGGESTION_MODES = frozenset(
     _POLICY_CHOICES.get("proactive_suggestions", ("smart", "frequent", "off"))
 ) | {"smart", "frequent", "off"}
 _PROFILE_CHOICES = frozenset(
-    _POLICY_CHOICES.get("profile", ("P3", "P5", "P7", "P9", "P12", "P16", "P24", "P32", "P48", "P64", "P128"))
-) | {"P3", "P5", "P7", "P9", "P12", "P16", "P24", "P32", "P48", "P64", "P128"}
+    _POLICY_CHOICES.get("profile", ("auto", "P3", "P5", "P7", "P9", "P12", "P16", "P24", "P32", "P48", "P64", "P128"))
+) | {"auto", "P3", "P5", "P7", "P9", "P12", "P16", "P24", "P32", "P48", "P64", "P128"}
+# AC-04: derive runtime config defaults dynamically from _policies.CONFIG_DEFAULTS (single SSOT —
+# never hand-copy 53 keys!). Copy mutable containers so callers cannot mutate policy globals.
 _RUNTIME_CONFIG_DEFAULTS: dict[str, Any] = {
-    "activation_mode": "dynamic",
-    "claims_enforce": "auto",
-    "profile": str(_POLICY_DEFAULTS.get("profile", "P5")),
-    "retention_days": int(_POLICY_DEFAULTS.get("retention_days", 14)),
-    "max_concurrent_children": int(_POLICY_DEFAULTS.get("max_concurrent_children", 16)),
-    "tree_cap": int(_POLICY_DEFAULTS.get("tree_cap", 0)),
-    "swarm_max_members": int(_POLICY_DEFAULTS.get("swarm_max_members", 0)),
-    "max_spawn_depth": int(_POLICY_DEFAULTS.get("max_spawn_depth", 0)),
-    "max_wakes_per_member": int(_POLICY_DEFAULTS.get("max_wakes_per_member", 0)),
-    "max_pair_bounces": int(_POLICY_DEFAULTS.get("max_pair_bounces", 6)),
-    "default_topology": str(_POLICY_DEFAULTS.get("default_topology", "auto")),
-    "qa_gate_mode": str(_POLICY_DEFAULTS.get("qa_gate_mode", "strict")),
-    "require_visual_qa": bool(_POLICY_DEFAULTS.get("require_visual_qa", True)),
-    "mascot_motion": str(_POLICY_DEFAULTS.get("mascot_motion", "smooth")),
-    "default_members_density": str(_POLICY_DEFAULTS.get("default_members_density", "auto")),
-    "collapse_completed_threshold": int(_POLICY_DEFAULTS.get("collapse_completed_threshold", 12)),
-    "max_cost_usd_default": float(_POLICY_DEFAULTS.get("max_cost_usd_default", 0.0)),
-    "max_scope_tokens_default": int(_POLICY_DEFAULTS.get("max_scope_tokens_default", 0)),
-    "scope_max_uncached_tokens_default": int(_POLICY_DEFAULTS.get("scope_max_uncached_tokens_default", 0)),
-    "child_response_max_tokens": int(_POLICY_DEFAULTS.get("child_response_max_tokens", 8192)),
-    "launch_tokens_per_seat": int(_POLICY_DEFAULTS.get("launch_tokens_per_seat", 0)),
-    "launch_min_token_envelope": int(_POLICY_DEFAULTS.get("launch_min_token_envelope", 0)),
-    "launch_seat_ceiling": int(_POLICY_DEFAULTS.get("launch_seat_ceiling", 0)),
-    "budget_freeze_action": str(_POLICY_DEFAULTS.get("budget_freeze_action", "pause_workers")),
-    "confirm_above_usd": float(_POLICY_DEFAULTS.get("confirm_above_usd", 0.0)),
-    "max_single_file_commit_bytes": int(_POLICY_DEFAULTS.get("max_single_file_commit_bytes", 0)),
-    "notebook_output_strip_bytes": int(_POLICY_DEFAULTS.get("notebook_output_strip_bytes", 0)),
-    "preflight_cap_ms": int(_POLICY_DEFAULTS.get("preflight_cap_ms", 2000)),
-    "auto_oracle_run_cap": int(_POLICY_DEFAULTS.get("auto_oracle_run_cap", 12)),
-    "verifier_green_max_tool_calls": int(_POLICY_DEFAULTS.get("verifier_green_max_tool_calls", 0)),
-    "verifier_red_max_tool_calls": int(_POLICY_DEFAULTS.get("verifier_red_max_tool_calls", 0)),
-    "maker_soft_tool_call_reminder": int(_POLICY_DEFAULTS.get("maker_soft_tool_call_reminder", 0)),
-    "maker_hard_max_tool_calls": int(_POLICY_DEFAULTS.get("maker_hard_max_tool_calls", 0)),
-    "max_step_turns": int(_POLICY_DEFAULTS.get("max_step_turns", 0)),
-    "default_epoch_cap": int(_POLICY_DEFAULTS.get("default_epoch_cap", 10)),
-    "auto_model_routing": bool(_POLICY_DEFAULTS.get("auto_model_routing", False)),
-    "delegation_provider_opt_in": bool(_POLICY_DEFAULTS.get("delegation_provider_opt_in", False)),
-    "swarm_model_tiers": dict(_POLICY_DEFAULTS.get("swarm_model_tiers", {}) or {}),
-    "notify_on_complete": bool(_POLICY_DEFAULTS.get("notify_on_complete", True)),
-    "isolation_mode": str(_POLICY_DEFAULTS.get("isolation_mode", "auto")),
-    "tier3_overnight_policy": str(_POLICY_DEFAULTS.get("tier3_overnight_policy", "queue")),
-    "interaction_mode": str(_POLICY_DEFAULTS.get("interaction_mode", "pyramid")),
-    "proactive_suggestions": str(_POLICY_DEFAULTS.get("proactive_suggestions", "off")),
-    "oracle_anti_tamper": bool(_POLICY_DEFAULTS.get("oracle_anti_tamper", True)),
-    "playbooks_opt_in": bool(_POLICY_DEFAULTS.get("playbooks_opt_in", False)),
-    "enable_flamegraph_spans": bool(_POLICY_DEFAULTS.get("enable_flamegraph_spans", True)),
-    "dynamic_topology_morph": bool(_POLICY_DEFAULTS.get("dynamic_topology_morph", True)),
-    "record_globs": str(_POLICY_DEFAULTS.get("record_globs", "")),
-    "sandbox_backend": str(_POLICY_DEFAULTS.get("sandbox_backend", "auto")),
-    "cross_profile_repo_lock": bool(_POLICY_DEFAULTS.get("cross_profile_repo_lock", True)),
-    "ui_placement": str(_POLICY_DEFAULTS.get("ui_placement", "sidecar")),
-    "rsi_mode": str(_POLICY_DEFAULTS.get("rsi_mode", "off")),
-    "rsi_max_budget_share": float(_POLICY_DEFAULTS.get("rsi_max_budget_share", 0.03)),
+    k: (dict(v) if isinstance(v, dict) else list(v) if isinstance(v, list) else v)
+    for k, v in dict(_POLICY_DEFAULTS or {}).items()
 }
+_RUNTIME_CONFIG_DEFAULTS.setdefault("activation_mode", "dynamic")
+_RUNTIME_CONFIG_DEFAULTS.setdefault("claims_enforce", "auto")
 _DEFAULT_ACTIVATION_MODE: str = str(_POLICY_DEFAULTS.get("activation_mode", "dynamic") or "dynamic").strip().lower()
 _SHARED_RUNTIME_MOD_KEY = "_hermes_swarm_shared_runtime_v24"
 

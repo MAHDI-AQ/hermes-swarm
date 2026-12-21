@@ -8,8 +8,41 @@ from typing import Any
 from ._ref import bus_ref as _b
 
 _RETENTION_LOCK = threading.Lock()
+_LAST_RETENTION_TS_CAP = 128
 _LAST_RETENTION_TS: dict[str, float] = {}
 _RETENTION_INTERVAL_S = 3600.0
+
+
+def _git_exec_mod() -> Any:
+    """Lazily load ``_runner.git_exec`` in package or flat import mode."""
+    try:
+        from .._runner import git_exec as mod
+
+        return mod
+    except Exception:
+        pass
+    try:
+        import importlib
+
+        return importlib.import_module("_runner.git_exec")
+    except Exception:
+        return None
+
+
+def _worktrees_git_mod() -> Any:
+    """Lazily load ``_runner.worktrees_git`` in package or flat import mode."""
+    try:
+        from .._runner import worktrees_git as mod
+
+        return mod
+    except Exception:
+        pass
+    try:
+        import importlib
+
+        return importlib.import_module("_runner.worktrees_git")
+    except Exception:
+        return None
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -597,10 +630,14 @@ def _branch_merged(repo: str, branch: str, base: str) -> bool:
         return False
     for argv in tests:
         try:
-            git_env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_PREFIX", "GIT_ALTERNATE_OBJECT_DIRECTORIES")}
-            git_env["GIT_TERMINAL_PROMPT"] = "0"
-            cflags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0) or 0) if os.name == "nt" else 0
-            proc = subprocess.run(argv, capture_output=True, timeout=_GIT_TIMEOUT_S, check=False, env=git_env, creationflags=cflags)
+            gex = _git_exec_mod()
+            if gex is not None:
+                proc = gex.run_git(argv[3:], cwd=repo, timeout=_GIT_TIMEOUT_S, text=False, readonly=True)
+            else:
+                git_env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_PREFIX", "GIT_SUPER_PREFIX", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CEILING_DIRECTORIES", "GIT_CONFIG", "GIT_EXEC_PATH", "GIT_NAMESPACE"))}
+                git_env["GIT_TERMINAL_PROMPT"] = "0"
+                cflags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0) or 0) if os.name == "nt" else 0
+                proc = subprocess.run(argv, capture_output=True, timeout=_GIT_TIMEOUT_S, check=False, env=git_env, creationflags=cflags)
         except Exception:
             continue
         if proc.returncode == 0:
@@ -1037,22 +1074,44 @@ def rematerialize_worktree(
     if not ref:
         return {"ok": False, "rematerialized": False, "error": "no branch or base sha to restore from"}
     try:
+        import contextlib as _cl
+
+        if path.is_symlink() or (hasattr(os, "lstat") and bool(getattr(os.lstat(path.parent), "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)) if path.parent.exists() else False):
+            return {"ok": False, "rematerialized": False, "error": "worktree path or parent is a symlink/reparse point"}
         path.parent.mkdir(parents=True, exist_ok=True)
-        git_env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_PREFIX", "GIT_ALTERNATE_OBJECT_DIRECTORIES")}
-        git_env["GIT_TERMINAL_PROMPT"] = "0"
-        cflags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0) or 0) if os.name == "nt" else 0
-        proc = subprocess.run(
-            ["git", "-C", project_root, "worktree", "add", str(path), ref],
-            capture_output=True,
-            timeout=_GIT_TIMEOUT_S,
-            check=False,
-            env=git_env,
-            creationflags=cflags,
-        )
+        wg = _worktrees_git_mod()
+        lock_cm = wg._git_repo_lock(project_root) if (wg is not None and callable(getattr(wg, "_git_repo_lock", None))) else _cl.nullcontext()
+        with lock_cm:
+            if wg is not None and callable(getattr(wg, "_add_worktree_native", None)):
+                proc = wg._add_worktree_native(project_root, str(path), str(path), ref)
+            else:
+                gex = _git_exec_mod()
+                if gex is not None:
+                    proc = gex.run_git(["worktree", "add", str(path), ref], cwd=project_root, timeout=_GIT_TIMEOUT_S, text=False)
+                else:
+                    git_env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_PREFIX", "GIT_SUPER_PREFIX", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CEILING_DIRECTORIES", "GIT_CONFIG", "GIT_EXEC_PATH", "GIT_NAMESPACE"))}
+                    git_env["GIT_TERMINAL_PROMPT"] = "0"
+                    cflags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0) or 0) if os.name == "nt" else 0
+                    proc = subprocess.run(
+                        ["git", "-c", "core.quotepath=false", *(["-c", "core.longpaths=true"] if os.name == "nt" else []), "-C", project_root, "worktree", "add", str(path), ref],
+                        capture_output=True,
+                        timeout=_GIT_TIMEOUT_S,
+                        check=False,
+                        env=git_env,
+                        creationflags=cflags,
+                    )
+            if proc.returncode == 0 and wg is not None:
+                if callable(getattr(wg, "_ensure_submodules", None)):
+                    with _cl.suppress(Exception):
+                        wg._ensure_submodules(str(path))
+                if callable(getattr(wg, "_write_wt_sidecar", None)):
+                    with _cl.suppress(Exception):
+                        wg._write_wt_sidecar(str(path), str(row["scope_id"]), str(row["branch_name"] or "").rsplit("/", 1)[-1] or "lane", str(row["branch_name"] or ""))
     except Exception as exc:
         return {"ok": False, "rematerialized": False, "error": f"git worktree add failed: {exc}"}
     if proc.returncode != 0:
-        stderr = (proc.stderr or b"").decode("utf-8", errors="replace").strip()[:240]
+        raw_err = proc.stderr if isinstance(proc.stderr, (bytes, bytearray)) else str(proc.stderr or "").encode("utf-8", errors="replace")
+        stderr = raw_err.decode("utf-8", errors="replace").strip()[:240]
         return {"ok": False, "rematerialized": False, "error": stderr or "git worktree add failed"}
     # SILENT-02: a re-materialized checkout is live again, so the row must stop claiming "missing".
     reg = getattr(_b, "worktree_register", None)
@@ -1132,6 +1191,10 @@ def retention_pass(
         if not force and last_ts is not None and (now_mono - last_ts) < float(_RETENTION_INTERVAL_S):
             return {"ok": True, "skipped": "throttled"}
         _LAST_RETENTION_TS[throttle_key] = now_mono
+        if len(_LAST_RETENTION_TS) > _LAST_RETENTION_TS_CAP:
+            oldest_k = min(_LAST_RETENTION_TS, key=lambda k: _LAST_RETENTION_TS[k])
+            if oldest_k != throttle_key:
+                _LAST_RETENTION_TS.pop(oldest_k, None)
 
     deadline = time.monotonic() + max(0.01, float(max_budget_ms or 50.0) / 1000.0)
     now = _b._now()

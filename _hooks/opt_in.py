@@ -260,14 +260,164 @@ def _load_hermes_title_helpers() -> tuple[Any, Any, Any, Any]:
 _DEFAULT_LOAD_HERMES_TITLE_HELPERS = _load_hermes_title_helpers
 
 
-def _maybe_title_composer_paste_session(session_id: str, user_msg: Any) -> None:
+_SWARM_ARMED_DISPATCH_RE = re.compile(
+    r"^\s*\[System note:\s*/swarm armed[^\]]*\]\s*\n+Goal:\s*\n+(.*?)"
+    r"(?=\n+\s*<workspace_facts>|\n+\s*Pinned run preferences:|\n+\s*You are Primary\.|\Z)",
+    re.IGNORECASE | re.DOTALL,
+)
+_SUBAGENT_JUNK_TITLE_RE = re.compile(
+    r"^\s*(?:Subagent:\s*)?(?:CONTEXT\s*:|\[Stratum\s+0\b|\[sw-[A-Za-z0-9_-]+(?:#\d+)?\])",
+    re.IGNORECASE,
+)
+_SWARM_TAG_PREFIX_RE = re.compile(r"^\s*\[sw-[A-Za-z0-9_-]+(?:#\d+)?\]\s*", re.IGNORECASE)
+_CONTEXT_STRATUM_PREFIX_RE = re.compile(
+    r"^\s*CONTEXT\s*:\s*(?:\[Stratum\s+\d+[^\]]*\]\s*|#\d+\s*)?",
+    re.IGNORECASE,
+)
+_OBJECTIVE_LINE_RE = re.compile(r"^\s*(?:Objective|Task|Goal)\s*:\s*(.+?)\s*$", re.IGNORECASE | re.MULTILINE)
+
+
+def _extract_swarm_goal_for_title(value: Any) -> str:
+    """Extract the clean user goal from a `/swarm` Primary dispatch or composer-paste opener."""
+    raw = _extract_message_text(value, 262144).strip()
+    if not raw:
+        return ""
+    m = _SWARM_ARMED_DISPATCH_RE.match(raw)
+    if m:
+        extracted = str(m.group(1) or "").strip()
+        if extracted:
+            return re.sub(r"^/swarm\s+", "", extracted, count=1, flags=re.IGNORECASE).strip()
+    return _composer_paste_title_prompt(value)
+
+
+def _read_session_title_and_source(persistence: Any, session_id: str) -> tuple[str, str]:
+    """Read `(title, source)` from either Hermes `persistence` or legacy `SessionDB` mocks."""
+    title = ""
+    source = ""
+    sessions = getattr(persistence, "sessions", None)
+    try:
+        getter = getattr(sessions, "get_title", None) if sessions is not None else None
+        if callable(getter):
+            title = str(getter(session_id) or "").strip()
+        else:
+            legacy_get = getattr(persistence, "get_session_title", None)
+            if callable(legacy_get):
+                title = str(legacy_get(session_id) or "").strip()
+    except Exception:
+        title = ""
+    try:
+        src_getter = getattr(sessions, "get_title_source", None) if sessions is not None else None
+        if callable(src_getter):
+            raw_src = src_getter(session_id)
+            source = str(getattr(raw_src, "value", raw_src) or "").strip().lower()
+        else:
+            legacy_src = getattr(persistence, "get_session_title_source", None)
+            if callable(legacy_src):
+                raw_src = legacy_src(session_id)
+                source = str(getattr(raw_src, "value", raw_src) or "").strip().lower()
+    except Exception:
+        source = ""
+    return title, source
+
+
+def _truncate_title(text: str, max_chars: int = 64) -> str:
+    clean = " ".join(str(text or "").split()).strip()
+    if len(clean) <= max_chars:
+        return clean
+    cut = clean[: max_chars - 1].rstrip()
+    if " " in cut and len(cut) > max_chars // 2:
+        cut = cut.rsplit(" ", 1)[0].rstrip(" ,;:-—")
+    return f"{cut}…"
+
+
+def _format_clean_subagent_title(
+    role_name: str = "",
+    goal: str = "",
+    *,
+    objective: str = "",
+    title_gen: Any = None,
+    max_chars: int = 64,
+) -> str:
+    """Format a swarm child title as ``Subagent: @role — <short obj>`` matching Hermes style."""
+    clean_role = str(role_name or "").strip().lstrip("@").strip()
+    clean_role = re.sub(r"\s+", "-", clean_role)[:24]
+    role_label = f"@{clean_role}" if clean_role else ""
+
+    source_text = str(objective or "").strip() or str(goal or "").strip()
+    clean_obj = ""
+    if source_text:
+        # Strip swarm tags and Stratum-0 CONTEXT boilerplate without touching child prompts (EL-08).
+        body = _SWARM_TAG_PREFIX_RE.sub("", source_text).strip()
+        m_obj = _OBJECTIVE_LINE_RE.search(body)
+        if m_obj and not _SUBAGENT_JUNK_TITLE_RE.match(str(m_obj.group(1) or "")):
+            clean_obj = str(m_obj.group(1) or "").strip()
+        if not clean_obj:
+            for line in body.splitlines():
+                ln = _SWARM_TAG_PREFIX_RE.sub("", line).strip()
+                ln = _CONTEXT_STRATUM_PREFIX_RE.sub("", ln).strip()
+                if not ln or ln.startswith(("#", "---", "```", "[Stratum", "<workspace_facts>")):
+                    continue
+                if re.match(r"^(?:ROLE|SEAT|STEP|SCOPE|WORKSPACE|SCRATCH|DELIVERABLE_ROOT)\s*:", ln, re.IGNORECASE):
+                    continue
+                if re.match(r"^#\d+$", ln):
+                    continue
+                if _SUBAGENT_JUNK_TITLE_RE.match(ln):
+                    continue
+                clean_obj = ln
+                break
+        if clean_obj:
+            clean_obj = _SWARM_TAG_PREFIX_RE.sub("", clean_obj).strip()
+            clean_obj = re.sub(r"^\[[^\]]+\]\s*", "", clean_obj).strip()
+            derive_fn = getattr(title_gen, "derive_title", None) if title_gen is not None else None
+            if callable(derive_fn):
+                try:
+                    derived = derive_fn(clean_obj)
+                    if derived and not _SUBAGENT_JUNK_TITLE_RE.match(str(derived)):
+                        clean_obj = str(derived).strip()
+                except Exception:
+                    pass
+            clean_obj = " ".join(clean_obj.split()).strip(" .;,:-—")
+
+    if role_label and clean_obj:
+        prefix = f"Subagent: {role_label} — "
+        budget = max(12, max_chars - len(prefix))
+        return f"{prefix}{_truncate_title(clean_obj, budget)}"
+    if role_label:
+        return _truncate_title(f"Subagent: {role_label}", max_chars)
+    if clean_obj:
+        prefix = "Subagent: "
+        return f"{prefix}{_truncate_title(clean_obj, max(12, max_chars - len(prefix)))}"
+    return ""
+
+
+_TITLE_EXECUTOR_LOCK = threading.Lock()
+_TITLE_EXECUTOR: Any = None
+
+
+def _submit_title_task(fn: Any, *, name: str = "swarm-title") -> None:
+    """Run native session titling on a single bounded background executor (S4B-06)."""
+    global _TITLE_EXECUTOR
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with _TITLE_EXECUTOR_LOCK:
+            if _TITLE_EXECUTOR is None:
+                _TITLE_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="hsw-title")
+            ex = _TITLE_EXECUTOR
+        ex.submit(fn)
+    except Exception:
+        threading.Thread(target=fn, name=name, daemon=True).start()
+
+
+def _maybe_title_swarm_session(session_id: str, clean_goal: str, *, raw_user_msg: Any = None) -> None:
+    """Title a `/swarm` Primary chat using Hermes's native instant + async upgrade pipeline."""
     sid = str(session_id or "").strip()
     if not sid:
         return
-    with _rs._TITLED_PASTE_LOCK:
-        if sid in _rs._TITLED_PASTE_SESSIONS:
-            return
-    clean_prompt = _composer_paste_title_prompt(user_msg)
+    clean_prompt = str(clean_goal or "").strip()
+    if not clean_prompt and raw_user_msg is not None:
+        clean_prompt = _extract_swarm_goal_for_title(raw_user_msg)
+    clean_prompt = re.sub(r"^/swarm\s+", "", clean_prompt, count=1, flags=re.IGNORECASE).strip()
     if not clean_prompt:
         return
     with _rs._TITLED_PASTE_LOCK:
@@ -302,7 +452,23 @@ def _maybe_title_composer_paste_session(session_id: str, user_msg: Any) -> None:
             has_upgraded = getattr(title_gen, "_has_upgraded_title", None)
             if callable(has_upgraded) and has_upgraded(p, sid, persistence=p):
                 return
-            title_gen.apply_instant_title(p, sid, clean_prompt, persistence=p)
+            cur_title, cur_source = _read_session_title_and_source(p, sid)
+            if cur_source == "user":
+                return
+            if cur_title and not cur_title.lstrip().lower().startswith("[system note:"):
+                return
+            if cur_title.lstrip().lower().startswith("[system note:"):
+                derive_fn = getattr(title_gen, "derive_title", None)
+                derived = (derive_fn(clean_prompt) if callable(derive_fn) else None) or _truncate_title(clean_prompt, 48)
+                persist_fn = getattr(title_gen, "_persist_session_title", None)
+                if callable(persist_fn) and derived:
+                    # Replace stale `[System note:` at `llm` authority (never `user`, so manual renames stay distinct).
+                    persist_fn(p, sid, derived, source="llm", persistence=p)
+                    return
+                if derived:
+                    title_gen.apply_instant_title(p, sid, clean_prompt, persistence=p)
+            else:
+                title_gen.apply_instant_title(p, sid, clean_prompt, persistence=p)
             model_upgrade = getattr(title_gen, "_model_title_upgrade_enabled", None)
             if callable(model_upgrade) and not model_upgrade():
                 return
@@ -333,13 +499,15 @@ def _maybe_title_composer_paste_session(session_id: str, user_msg: Any) -> None:
                 th.start()
                 hold = None
             else:
+                local_hold = hold
+                hold = None
                 try:
-                    upgrade_target(hold, hold, sid, clean_prompt, persistence=hold)
+                    upgrade_target(local_hold, local_hold, sid, clean_prompt, persistence=local_hold)
                 finally:
-                    hold.close()
-                    hold = None
+                    with contextlib.suppress(Exception):
+                        local_hold.close()
         except Exception as exc:
-            _rs.logger.debug("composer-pastes native titling skipped: %s", exc)
+            _rs.logger.debug("swarm native titling skipped: %s", exc)
         finally:
             if hold is not None:
                 try:
@@ -355,7 +523,93 @@ def _maybe_title_composer_paste_session(session_id: str, user_msg: Any) -> None:
     if is_patched:
         _run_title()
     else:
-        threading.Thread(target=_run_title, name="swarm-paste-title", daemon=True).start()
+        _submit_title_task(_run_title, name="swarm-primary-title")
+
+
+def _maybe_title_subagent_session(
+    session_id: str,
+    *,
+    role_name: str = "",
+    goal: str = "",
+    objective: str = "",
+) -> None:
+    """Replace empty / ``Subagent: CONTEXT: #N`` titles with ``Subagent: @role — <short obj>``."""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return
+    if not (str(role_name or "").strip() or str(objective or "").strip() or str(goal or "").strip()):
+        return
+    dedupe_key = f"sub:{sid}"
+    with _rs._TITLED_PASTE_LOCK:
+        if dedupe_key in _rs._TITLED_PASTE_SESSIONS:
+            return
+        _rs._TITLED_PASTE_SESSIONS[dedupe_key] = time.monotonic()
+        _rs._TITLED_PASTE_SESSIONS.move_to_end(dedupe_key)
+        while len(_rs._TITLED_PASTE_SESSIONS) > _rs._TELEMETRY_CAP:
+            _rs._TITLED_PASTE_SESSIONS.popitem(last=False)
+
+    loader = _load_hermes_title_helpers
+    is_patched = loader is not _DEFAULT_LOAD_HERMES_TITLE_HELPERS
+
+    def _run_sub_title() -> None:
+        try:
+            get_hermes_home, open_persistence, (profile_scope, store_exists), title_gen = loader()
+        except Exception:
+            return
+        try:
+            scope = profile_scope(home=get_hermes_home())
+            if not store_exists(scope):
+                return
+        except Exception:
+            return
+        p = None
+        try:
+            p = open_persistence(scope)
+            cur_title, cur_source = _read_session_title_and_source(p, sid)
+            if cur_source == "user":
+                return
+            if cur_title and not _SUBAGENT_JUNK_TITLE_RE.match(cur_title):
+                return
+            candidate = _format_clean_subagent_title(
+                role_name=role_name,
+                goal=goal,
+                objective=objective,
+                title_gen=title_gen,
+            )
+            if not candidate:
+                return
+            persist_fn = getattr(title_gen, "_persist_session_title", None)
+            if callable(persist_fn):
+                # Write at `llm` provenance so DERIVED < LLM < USER: upgrades existing
+                # `Subagent: CONTEXT: #N`, prevents Hermes's turn-1 apply_subagent_title
+                # from clobbering it, and never overwrites a user rename.
+                persist_fn(p, sid, candidate, source="llm", persistence=p)
+                return
+            sessions = getattr(p, "sessions", None)
+            auto_fn = getattr(sessions, "set_auto_title", None) if sessions is not None else getattr(p, "set_auto_title", None)
+            if callable(auto_fn):
+                auto_fn(sid, candidate, source="llm")
+                return
+        except Exception as exc:
+            _rs.logger.debug("subagent native titling skipped for %s: %s", sid, exc)
+        finally:
+            if p is not None:
+                try:
+                    p.close()
+                except Exception:
+                    pass
+
+    if is_patched:
+        _run_sub_title()
+    else:
+        _submit_title_task(_run_sub_title, name="swarm-subagent-title")
+
+
+def _maybe_title_composer_paste_session(session_id: str, user_msg: Any) -> None:
+    """Backward-compatible entry point called from ``pre_llm_call``."""
+    clean_prompt = _extract_swarm_goal_for_title(user_msg)
+    if clean_prompt:
+        _maybe_title_swarm_session(session_id, clean_prompt)
 
 
 def _parse_json_mapping(raw: Any) -> dict[str, Any] | None:

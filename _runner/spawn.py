@@ -688,8 +688,24 @@ def _toolsets_report(
 
 
 _PREWARM_LOCK = threading.Lock()
+_PREWARM_CAP = 64
 _PREWARM_THREADS: dict[str, threading.Thread] = {}
 _PREWARM_CANCEL: dict[str, threading.Event] = {}
+
+
+def _prune_prewarm_locked() -> None:
+    """Drop completed background prewarm entries while holding ``_PREWARM_LOCK``."""
+    dead = [sid for sid, th in _PREWARM_THREADS.items() if not th.is_alive()]
+    for sid in dead:
+        _PREWARM_THREADS.pop(sid, None)
+        _PREWARM_CANCEL.pop(sid, None)
+    # Also prune orphan cancel events with no live thread.
+    for sid in [k for k in _PREWARM_CANCEL if k not in _PREWARM_THREADS]:
+        _PREWARM_CANCEL.pop(sid, None)
+    while len(_PREWARM_THREADS) > _PREWARM_CAP:
+        oldest = next(iter(_PREWARM_THREADS))
+        _PREWARM_THREADS.pop(oldest, None)
+        _PREWARM_CANCEL.pop(oldest, None)
 
 
 def cancel_prewarm_for_scope(scope_id: str) -> bool:
@@ -778,6 +794,7 @@ def prewarm_next_worktree(
     if not lane:
         return ""
     with _PREWARM_LOCK:
+        _prune_prewarm_locked()
         running = _PREWARM_THREADS.get(scope_id)
         if running is not None and running.is_alive():
             return ""

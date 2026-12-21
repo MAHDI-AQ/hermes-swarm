@@ -695,20 +695,47 @@ def _ws_repo_lock(project_root: str) -> _ws_threading.RLock:
         return lk
 
 
+def _git_exec_mod() -> Any:
+    try:
+        from .._runner import git_exec as mod
+
+        return mod
+    except Exception:
+        pass
+    try:
+        import importlib
+
+        return importlib.import_module("_runner.git_exec")
+    except Exception:
+        return None
+
+
 def _git_env_clean() -> dict[str, str]:
+    gex = _git_exec_mod()
+    if gex is not None:
+        return gex.scrubbed_git_env()
     drop = {
         "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
-        "GIT_OBJECT_DIRECTORY", "GIT_PREFIX", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_OBJECT_DIRECTORY", "GIT_PREFIX", "GIT_SUPER_PREFIX",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CEILING_DIRECTORIES",
+        "GIT_CONFIG", "GIT_EXEC_PATH", "GIT_NAMESPACE",
     }
-    env = {k: v for k, v in os.environ.items() if k not in drop}
+    env = {k: v for k, v in os.environ.items() if k.upper() not in drop}
     env["GIT_TERMINAL_PROMPT"] = "0"
     return env
 
 
-def _git(args: list[str], cwd: str, *, timeout: int = 30) -> subprocess.CompletedProcess:
+def _git(args: list[str], cwd: str, *, timeout: int = 30, readonly: bool = False) -> subprocess.CompletedProcess:
+    gex = _git_exec_mod()
+    if gex is not None:
+        return gex.run_git(args, cwd=cwd, timeout=timeout, readonly=readonly)
+    cmd = ["git", *(["--no-optional-locks"] if readonly else []), "-c", "core.quotepath=false"]
+    if os.name == "nt":
+        cmd.extend(["-c", "core.longpaths=true"])
+    cmd.extend(args)
     cflags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0) or 0) if os.name == "nt" else 0
     return subprocess.run(
-        ["git", *args],
+        cmd,
         cwd=cwd,
         capture_output=True,
         text=True,
@@ -718,6 +745,18 @@ def _git(args: list[str], cwd: str, *, timeout: int = 30) -> subprocess.Complete
         env=_git_env_clean(),
         creationflags=cflags,
     )
+
+
+def _git_identity_args(cwd: str) -> list[str]:
+    gex = _git_exec_mod()
+    if gex is not None:
+        return gex.identity_fallback_args(cwd, fallback_name="hermes-swarm", fallback_email="hermes-swarm@localhost")
+    extra: list[str] = []
+    if _git(["config", "--get", "user.name"], cwd, timeout=10, readonly=True).returncode != 0:
+        extra.extend(["-c", "user.name=hermes-swarm"])
+    if _git(["config", "--get", "user.email"], cwd, timeout=10, readonly=True).returncode != 0:
+        extra.extend(["-c", "user.email=hermes-swarm@localhost"])
+    return extra
 
 
 def _git_rev(project_root: str, ref: str) -> str:
@@ -816,15 +855,11 @@ def workstream_land(
         if not proj or not os.path.isdir(proj) or _git_rev(proj, "HEAD") == "":
             return {"ok": False, "error": "project root is not a git repository", "error_code": "not_a_repo"}
     slug = rec["slug"]
-    id_args: list[str] = []
-    if not (_git(["config", "user.name"], proj, timeout=5).stdout or "").strip():
-        id_args.extend(["-c", "user.name=hermes-swarm"])
-    if not (_git(["config", "user.email"], proj, timeout=5).stdout or "").strip():
-        id_args.extend(["-c", "user.email=hermes-swarm@localhost"])
+    id_args = _git_identity_args(proj)
     with _ws_repo_lock(proj):
         head_before = _git_rev(proj, "HEAD")
         # Check for uncommitted dirty edits (tracked + untracked) using -z and quotepath=false.
-        st_chk = _git(["-c", "core.quotepath=false", "status", "--porcelain", "-z"], proj, timeout=15)
+        st_chk = _git(["status", "--porcelain=v1", "-z", "--untracked-files=all"], proj, timeout=15, readonly=True)
         dirty_paths: set[str] = set()
         if int(st_chk.returncode or 0) == 0:
             entries = (st_chk.stdout or "").split("\0")
@@ -835,10 +870,18 @@ def workstream_land(
                 if len(rec_ln) >= 4:
                     xy = rec_ln[:2]
                     raw_p = rec_ln[3:]
+                    dirty_paths.add(os.path.normcase(raw_p.replace("\\", "/").lstrip("./")))
                     if ("R" in xy or "C" in xy) and i < len(entries):
-                        raw_p = entries[i]
+                        old_p = entries[i]
                         i += 1
-                    dirty_paths.add(os.path.normcase(raw_p.replace("\\", "/")))
+                        if old_p:
+                            dirty_paths.add(os.path.normcase(old_p.replace("\\", "/").lstrip("./")))
+        ls_hd = _git(["ls-tree", "-r", "--name-only", "-z", "HEAD"], proj, timeout=15, readonly=True)
+        tracked_head: set[str] = {
+            os.path.normcase(p.replace("\\", "/").lstrip("./"))
+            for p in str(ls_hd.stdout or "").split("\0")
+            if p.strip()
+        } if int(ls_hd.returncode or 0) == 0 else set()
         candidates: list[str] = []
         requested = str(branch or "").strip()
         if requested:
@@ -910,18 +953,23 @@ def workstream_land(
             if _git_ancestor(proj, cand, "HEAD"):
                 landed.append({"branch": cand, "commit": _git_rev(proj, cand), "already_landed": True})
                 continue
-            diff_chk = _git(["-c", "core.quotepath=false", "diff", "--name-only", "-z", f"HEAD...{cand}"], proj, timeout=15)
+            diff_chk = _git(["diff", "--name-only", "-z", f"HEAD...{cand}"], proj, timeout=15, readonly=True)
             cand_files = [
-                ln.replace("\\", "/")
+                ln.replace("\\", "/").lstrip("./")
                 for ln in (diff_chk.stdout or "").split("\0")
                 if ln
             ]
+            overlap_set: set[str] = set()
             if dirty_paths:
                 cand_norm = {os.path.normcase(p) for p in cand_files}
-                overlap = sorted(dirty_paths & cand_norm)
-                if overlap:
-                    conflicts.append({"branch": cand, "reason": "dirty_overlap", "conflict_files": overlap})
-                    continue
+                overlap_set.update(dirty_paths & cand_norm)
+            for cf_rel in cand_files:
+                cf_key = os.path.normcase(cf_rel)
+                if cf_key not in tracked_head and os.path.lexists(os.path.join(proj, cf_rel)):
+                    overlap_set.add(cf_key)
+            if overlap_set:
+                conflicts.append({"branch": cand, "reason": "dirty_overlap", "conflict_files": sorted(overlap_set)})
+                continue
             if foreign_claims and cand_files:
                 claim_hits: list[str] = []
                 overlap_fn = getattr(_b, "_paths_overlap", None)

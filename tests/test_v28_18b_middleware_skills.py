@@ -40,7 +40,7 @@ post_tool = load("_hooks.post_tool")
 CARD_NAMES = (
     "01-topologies-and-workstreams.md",
     "02-file-brain-and-long-horizon.md",
-    "03-board-v2-messaging-and-mentions.md",
+    "03-messaging-and-mentions.md",
     "04-all-worlds-workflows-and-casting.md",
     "05-se-ssh-tdd-and-prs.md",
     "06-devops-iac-and-sre.md",

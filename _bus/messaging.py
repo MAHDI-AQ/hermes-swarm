@@ -1,11 +1,13 @@
 """Swarm bus submodule: messaging."""
 from __future__ import annotations
 
-import json, os, re, sqlite3, time
+import json, logging, os, re, sqlite3, time
 from typing import Any
 
 from ._ref import bus_ref as _b
 from .pool import DEFAULT_CHANNEL, PREVIEW_BODY_CHARS
+
+_log = logging.getLogger("hermes_swarm.bus.messaging")
 
 def _roster_names(conn: sqlite3.Connection, scope_id: str) -> dict[str, str]:
     names = {str(r["role_name"] or "").strip().lower(): str(r["child_session"])
@@ -546,8 +548,9 @@ def _set_huddle_meta(conn: sqlite3.Connection, scope_id: str, thread_id: str, ma
             " ON CONFLICT(scope_id, key) DO UPDATE SET value_json=excluded.value_json, updated_ts=excluded.updated_ts",
             (scope_id, f"huddle:{thread_id}", payload, _b._now()),
         )
-    except Exception:
-        pass
+    except Exception as exc:
+        _log.warning("_set_huddle_meta failed (%s/%s): %s", scope_id, thread_id, exc)
+        raise
 
 
 def huddle_turn_count(conn: sqlite3.Connection, scope_id: str, thread_id: str) -> int:

@@ -195,33 +195,58 @@ export function resolveSwarmSettingsFields(rawFields) {
   return { advanced, quick }
 }
 
+function localizeSettingField(t, field) {
+  if (!field || typeof t !== 'function') return field
+  const lk = `settings.fields.${field.key}.label`
+  const dk = `settings.fields.${field.key}.desc`
+  const lVal = t(lk)
+  const dVal = t(dk)
+  return {
+    ...field,
+    label: lVal && lVal !== lk ? lVal : field.label,
+    description: dVal && dVal !== dk ? dVal : field.description
+  }
+}
+
 /** Text → wire value; `error` is the field's validation message. */
-export function coerceSwarmSettingValue(field, raw) {
-  if (!field) return { error: 'unknown field', ok: false }
+export function coerceSwarmSettingValue(field, raw, t = null) {
+  const msg = (k, fb, ...args) => {
+    if (typeof t === 'function') {
+      const v = t(k, ...args)
+      if (v && v !== k) return v
+    }
+    return fb
+  }
+  if (!field) return { error: msg('settings.validationUnknown', 'unknown field'), ok: false }
   const text = raw === undefined || raw === null ? '' : String(raw)
   if (field.type === 'boolean') {
     const on = text === true || text === 'true' || text === 'on' || text === '1'
     return { ok: true, value: on }
   }
   if (field.type === 'number') {
-    if (!text.trim()) return { error: 'expected a number', ok: false }
+    if (!text.trim()) return { error: msg('settings.validationNumber', 'expected a number'), ok: false }
     const n = Number(text)
-    if (!Number.isFinite(n)) return { error: 'expected a number', ok: false }
-    if (field.min !== undefined && n < field.min) return { error: `must be ≥ ${field.min}`, ok: false }
-    if (field.max !== undefined && n > field.max) return { error: `must be ≤ ${field.max}`, ok: false }
+    if (!Number.isFinite(n)) return { error: msg('settings.validationNumber', 'expected a number'), ok: false }
+    if (field.min !== undefined && n < field.min) return { error: msg('settings.validationMin', `must be ≥ ${field.min}`, field.min), ok: false }
+    if (field.max !== undefined && n > field.max) return { error: msg('settings.validationMax', `must be ≤ ${field.max}`, field.max), ok: false }
     return { ok: true, value: n }
   }
   if (field.type === 'enum') {
-    if (field.choices.length && !field.choices.includes(text)) return { error: `not one of ${field.choices.join(', ')}`, ok: false }
+    if (field.choices.length && !field.choices.includes(text)) {
+      const joined = field.choices.join(', ')
+      return { error: msg('settings.validationChoice', `not one of ${joined}`, joined), ok: false }
+    }
     return { ok: true, value: text }
   }
   if (field.type === 'json') {
     try {
       const parsed = JSON.parse(text || 'null')
-      if (parsed === null || typeof parsed !== 'object') return { error: 'expected a JSON object or list', ok: false }
+      if (parsed === null || typeof parsed !== 'object') {
+        return { error: msg('settings.validationJsonObject', 'expected a JSON object or list'), ok: false }
+      }
       return { ok: true, value: parsed }
     } catch (err) {
-      return { error: String((err && err.message) || 'invalid JSON'), ok: false }
+      return { error: String((err && err.message) || msg('settings.validationJsonInvalid', 'invalid JSON')), ok: false }
     }
   }
   return { ok: true, value: text }
@@ -237,12 +262,12 @@ function swarmSettingDraftValue(field) {
 }
 
 /** Parse a whole draft into `{ values, errors }` (only fields present in the draft are sent). */
-function swarmSettingsValuesFromDraft(fields, draft) {
+function swarmSettingsValuesFromDraft(fields, draft, t = null) {
   const values = {}
   const errors = []
   for (const field of Array.isArray(fields) ? fields : []) {
     if (!draft || draft[field.key] === undefined) continue
-    const out = coerceSwarmSettingValue(field, draft[field.key])
+    const out = coerceSwarmSettingValue(field, draft[field.key], t)
     if (out.ok) values[field.key] = out.value
     else errors.push({ error: out.error, key: field.key, label: field.label })
   }
@@ -287,7 +312,7 @@ export const SWARM_CONTROL_LIMIT_FALLBACK = [
     label: 'Proactive Suggestions',
     description: 'Concierge hints in chat (off by default to prevent noise).',
     type: 'enum',
-    choices: ['off', 'smart', 'always'],
+    choices: ['off', 'smart', 'frequent'],
     default: 'off'
   },
   {
@@ -608,13 +633,14 @@ export function SwarmSettingsPage({ ctx }) {
   const controlFields = useMemo(
     () =>
       SWARM_CONTROL_LIMIT_FALLBACK.map(base => {
+        const localized = localizeSettingField(t, base)
         const curVal = limitValues[base.key] !== undefined ? limitValues[base.key] : base.default
         const src = limitSources[base.key] || 'default'
         return {
-          ...base,
+          ...localized,
           value: curVal,
           source: src,
-          description: `${base.description} (${t('settings.limitsSource', src)})`
+          description: `${localized.description} (${t('settings.limitsSource', src)})`
         }
       }),
     [limitValues, limitSources, t]
@@ -623,7 +649,7 @@ export function SwarmSettingsPage({ ctx }) {
   const dirtyLimitKeys = controlFields.filter(f => limitDraft[f.key] !== undefined && limitDraft[f.key] !== swarmSettingDraftValue(f)).map(f => f.key)
 
   const onSaveLimits = useCallback(async () => {
-    const { values, errors } = swarmSettingsValuesFromDraft(controlFields, limitDraft)
+    const { values, errors } = swarmSettingsValuesFromDraft(controlFields, limitDraft, t)
     if (errors.length) {
       setLimitStatus({ kind: 'error', text: `${errors[0].label}: ${errors[0].error}` })
       return
@@ -664,7 +690,13 @@ export function SwarmSettingsPage({ ctx }) {
     setLimitStatus({ kind: 'saved', text: t('settings.limitsSaved') })
   }, [ctx, t])
 
-  const groups = useMemo(() => resolveSwarmSettingsFields(fields.length ? fields : null), [fields])
+  const groups = useMemo(() => {
+    const raw = resolveSwarmSettingsFields(fields.length ? fields : null)
+    return {
+      quick: raw.quick.map(f => localizeSettingField(t, f)),
+      advanced: raw.advanced.map(f => localizeSettingField(t, f))
+    }
+  }, [fields, t])
   const allFields = useMemo(() => [...groups.quick, ...groups.advanced], [groups])
 
   useEffect(() => {
@@ -742,7 +774,7 @@ export function SwarmSettingsPage({ ctx }) {
   const dirtyKeys = allFields.filter(field => draft[field.key] !== undefined && draft[field.key] !== swarmSettingDraftValue(field)).map(f => f.key)
 
   const onSave = useCallback(async () => {
-    const { values, errors } = swarmSettingsValuesFromDraft(allFields, draft)
+    const { values, errors } = swarmSettingsValuesFromDraft(allFields, draft, t)
     if (errors.length) {
       const first = errors[0]
       setStatus({ kind: 'error', text: `${first.label}: ${first.error}` })
@@ -995,14 +1027,14 @@ export function SwarmSettingsPage({ ctx }) {
           children: [
             jsx(
               'h3',
-              { id: 'hsw-settings-delegation', className: 'hsw-section-label', children: 'Advanced Delegation Routes (read-only)' },
+              { id: 'hsw-settings-delegation', className: 'hsw-section-label', children: t('settings.delegationTitle') },
               'h'
             ),
             jsx(
               'div',
               {
                 className: 'hsw-dim hsw-settings-hint',
-                children: 'Active routes are owned by Hermes advanced-delegation (delegation.backends). They are shown here read-only.'
+                children: t('settings.delegationHint')
               },
               'hint'
             ),
@@ -1028,7 +1060,7 @@ export function SwarmSettingsPage({ ctx }) {
                                     'div',
                                     {
                                       className: 'hsw-settings-label',
-                                      children: `${route.name}${route.name === delegation.defaultRoute ? ' · default' : ''}`
+                                      children: `${route.name}${route.name === delegation.defaultRoute ? t('settings.delegationDefault') : ''}`
                                     },
                                     'name'
                                   ),
@@ -1039,8 +1071,8 @@ export function SwarmSettingsPage({ ctx }) {
                                       children: [
                                         route.description,
                                         route.model ? `${route.provider ? route.provider + '/' : ''}${route.model}` : '',
-                                        route.reasoningEffort ? `reasoning ${route.reasoningEffort}` : '',
-                                        route.serviceTier ? `tier ${route.serviceTier}` : ''
+                                        route.reasoningEffort ? t('settings.delegationReasoning', route.reasoningEffort) : '',
+                                        route.serviceTier ? t('settings.delegationTier', route.serviceTier) : ''
                                       ]
                                         .filter(Boolean)
                                         .join(' · ')
@@ -1066,8 +1098,8 @@ export function SwarmSettingsPage({ ctx }) {
                     'data-hsw-delegation-empty': 'true',
                     children:
                       delegation.loaded && delegation.source === 'unavailable'
-                        ? 'No active routes were exposed by this gateway; configure them in Hermes.'
-                        : 'No active model_map routes configured.'
+                        ? t('settings.delegationEmptyOffline')
+                        : t('settings.delegationEmptyNone')
                   },
                   'noroutes'
                 ),
@@ -1093,7 +1125,7 @@ export function SwarmSettingsPage({ ctx }) {
                                     'div',
                                     {
                                       className: 'hsw-settings-label',
-                                      children: `${profile.name}${profile.name === delegation.defaultProfile ? ' · default' : ''}`
+                                      children: `${profile.name}${profile.name === delegation.defaultProfile ? t('settings.delegationDefault') : ''}`
                                     },
                                     'name'
                                   ),
@@ -1118,7 +1150,7 @@ export function SwarmSettingsPage({ ctx }) {
               {
                 className: 'hsw-settings-delegation-command',
                 children: [
-                  jsx('span', { className: 'hsw-dim', children: 'Configure in Hermes: ' }, 'lbl'),
+                  jsx('span', { className: 'hsw-dim', children: t('settings.delegationConfigureCmd') }, 'lbl'),
                   jsx('code', { className: 'hsw-mono', 'data-hsw-delegation-command': DELEGATION_CONFIG_COMMAND, children: DELEGATION_CONFIG_COMMAND }, 'cmd')
                 ]
               },

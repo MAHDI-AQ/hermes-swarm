@@ -349,7 +349,7 @@ const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, on
                                 type: 'button',
                                 className: 'hsw-btn hsw-more-btn',
                                 onClick: () => setLocksExpanded(false),
-                                children: 'Show less'
+                                children: t('overview.rev.showLess')
                               },
                               'lk-less'
                             )
@@ -788,7 +788,7 @@ const CommandPalette = memo(function CommandPalette({
     for (const recipe of COCKPIT_RECIPES) {
       out.push({
         id: `recipe:${recipe.id}`,
-        section: `${copy.sectionRecipes} · ${recipe.intentTitle}`,
+        section: `${copy.sectionRecipes} · ${(copy.intents && copy.intents[recipe.intentId]) || recipe.intentTitle}`,
         label: recipe.label,
         meta: recipe.command,
         run: () => {
@@ -1059,12 +1059,12 @@ const CapabilityExplorer = memo(function CapabilityExplorer({
                   type: 'button',
                   className: cn('hsw-filter-pill', intentId === it.id && 'is-on'),
                   onClick: () => setIntentId(it.id),
-                  children: it.title
+                  children: (copy.intents && copy.intents[it.id]) || it.title
                 }, it.id)
               )
             ] }, 'intents'),
             ...visible.flatMap(it => [
-              jsx('div', { className: 'hsw-palette-sec', children: it.title }, `sec:${it.id}`),
+              jsx('div', { className: 'hsw-palette-sec', children: (copy.intents && copy.intents[it.id]) || it.title }, `sec:${it.id}`),
               ...it.shownCommands.map(([cmd, desc]) =>
                 jsxs('button', {
                   type: 'button',
@@ -1747,9 +1747,8 @@ function useRootSwarmNotifications(ctx, data, t) {
 
 function SwarmSurface({ ctx }) {
   const hostT = usePluginI18n(ID)
-  // UX-08 + 28.21B — the cockpit container carries the direction, so Arabic flips the whole
-  // surface even when the host shell keeps a LTR document. `localeState.toggleLocale` backs the
-  // EN/ع button and persists the choice; the standalone shell can pin a locale via config.
+  // The cockpit container carries the direction so Arabic flips the whole surface
+  // even when the host shell keeps an LTR document.
   const localeState = useCockpitLocale(ctx)
   const dir = localeState.dir
   const locale = localeState.locale || 'en'
@@ -1764,353 +1763,9 @@ function SwarmSurface({ ctx }) {
   const ui = useValue($ui)
   const fxMode = useFxMode()
   const expanded = Boolean(uiKey && uiAt(ui, uiKey, 'expanded'))
-  const rawTab = uiAt(ui, uiKey, 'tab')
-  const tab = TABS.includes(rawTab) ? rawTab : 'overview'
-  const rawScopeId = uiKey ? uiAt(ui, uiKey, 'scopeId') : undefined
-  const scopeId = rawScopeId !== undefined ? String(rawScopeId || '') : standaloneCfg.scopeId || 'all'
-  const height = uiKey ? uiAt(ui, uiKey, 'height') || 0 : 0
-  const scopeKey = `${viewer}|${scopeId || 'all'}`
-  const [selectedMember, setSelectedMember] = useState(null)
-  const [pushedState, setPushedState] = useState(null)
-  const [pushedTele, setPushedTele] = useState(null)
-  const committedRef = useRef({ key: '', rootId: '', headSeq: -1, liveRev: -1, rev: '', data: null })
-  const refetchRef = useRef(null)
-  const mountIdRef = useRef(null)
-  if (mountIdRef.current === null) mountIdRef.current = `hsw-m-${++_mountSeq}`
 
-  useEffect(() => {
-    setPushedState(null)
-    setPushedTele(null)
-  }, [scopeKey])
-
-  useEffect(() => {
-    setSelectedMember(null)
-    committedRef.current = { key: '', rootId: '', headSeq: -1, liveRev: -1, rev: '', data: null }
-    setPushedState(null)
-    setPushedTele(null)
-  }, [viewer])
-
-  const onStateHint = useCallback(msg => {
-    if (msg && (msg.type === 'heartbeat' || msg.type === 'ping')) return
-    const force = Boolean(msg && (msg.forceRefresh || isScopeLifecycleEvent(msg.type)))
-    if (!force && msg && msg.rev && committedRef.current.rev && String(msg.rev) === committedRef.current.rev) {
-      return
-    }
-    if (typeof refetchRef.current === 'function') refetchRef.current()
-  }, [])
-
-  const onScopeReopened = useCallback(
-    payload => {
-      const stateKey = stateQueryKey(viewer, scopeId, effStoredSession)
-      committedRef.current = { ...committedRef.current, liveRev: -1, rev: '' }
-      if (SdkQueryClient && typeof SdkQueryClient.setQueryData === 'function') {
-        SdkQueryClient.setQueryData(stateKey, prev => applyOptimisticReopenState(prev, payload))
-      } else {
-        setPushedState(prev =>
-          prev && prev.key === scopeKey && prev.data ? { key: scopeKey, data: applyOptimisticReopenState(prev.data, payload) } : prev
-        )
-      }
-      if (viewer || effStoredSession) {
-        const cur = $swarmStatus.get()
-        const keys = [viewer, effStoredSession].filter(Boolean)
-        let changed = false
-        const next = { ...cur }
-        for (const k of keys) {
-          if (!cur[k] || cur[k].known !== true || cur[k].open !== true) {
-            next[k] = { known: true, open: true }
-            changed = true
-          }
-        }
-        if (changed) $swarmStatus.set(next)
-      }
-    },
-    [viewer, effStoredSession, scopeId, scopeKey]
-  )
-
-  const onPushPatch = useCallback(
-    msg => {
-      if (!msg || typeof msg !== 'object') return
-      const stateKey = stateQueryKey(viewer, scopeId, effStoredSession)
-      const teleKey = telemetryQueryKey(viewer, scopeId, effStoredSession)
-      if (msg.type === 'hello') {
-        const nextSt = msg.state
-        if (nextSt && typeof nextSt === 'object') {
-          if (nextSt.ok) syncLiveStreamsFromMembers(nextSt.members)
-          if (SdkQueryClient && typeof SdkQueryClient.setQueryData === 'function') {
-            SdkQueryClient.setQueryData(stateKey, prev => reconcileStateData(prev, nextSt))
-          } else {
-            setPushedState(prev => ({ key: scopeKey, data: reconcileStateData(prev && prev.key === scopeKey ? prev.data : null, nextSt) }))
-          }
-        }
-        if (msg.telemetry && msg.telemetry.ok) {
-          if (SdkQueryClient && typeof SdkQueryClient.setQueryData === 'function') {
-            SdkQueryClient.setQueryData(teleKey, msg.telemetry)
-          } else {
-            setPushedTele({ key: scopeKey, data: msg.telemetry })
-          }
-        }
-        return
-      }
-      if (msg.type === 'patch') {
-        const curBase =
-          (SdkQueryClient && typeof SdkQueryClient.getQueryData === 'function' ? SdkQueryClient.getQueryData(stateKey) : null) ||
-          (committedRef.current.key === scopeKey ? committedRef.current.data : null)
-        const merged = mergeStatePatch(curBase, msg)
-        if (merged) {
-          if (Array.isArray(merged.members)) syncLiveStreamsFromMembers(merged.members)
-          if (SdkQueryClient && typeof SdkQueryClient.setQueryData === 'function') {
-            SdkQueryClient.setQueryData(stateKey, merged)
-          } else {
-            setPushedState({ key: scopeKey, data: merged })
-          }
-        } else if (typeof refetchRef.current === 'function') {
-          refetchRef.current()
-        }
-        if (msg.telemetry && msg.telemetry.ok) {
-          if (SdkQueryClient && typeof SdkQueryClient.setQueryData === 'function') {
-            SdkQueryClient.setQueryData(teleKey, msg.telemetry)
-          } else {
-            setPushedTele({ key: scopeKey, data: msg.telemetry })
-          }
-        }
-      }
-    },
-    [viewer, scopeId, scopeKey]
-  )
-
-  const onLaneDelta = useCallback(
-    msg => {
-      if (!msg || !msg.session_id) return
-      const sid = String(msg.session_id)
-      const tail = Array.isArray(msg.transcript_tail) ? msg.transcript_tail : []
-      const newHead = Number(msg.head) || 0
-      const targetScope = scopeId === 'all' ? '' : scopeId || ''
-      const memMatch =
-        committedRef.current.data && Array.isArray(committedRef.current.data.members)
-          ? committedRef.current.data.members.find(m => m && (m.session === sid || m.tip_session_id === sid))
-          : null
-      const effScope = (memMatch && memMatch.scope_id) || targetScope
-      const memberKey = (memMatch && memMatch.session) || sid
-      const cacheKey = laneCacheKey(viewer, memberKey, effScope, effStoredSession)
-      const cached = txCacheByKey.get(cacheKey)
-      const prevHead = Number((cached && cached.head) || 0)
-
-      const mergedOk = tail.length > 0 && Boolean(cached && cached.ok)
-      if (mergedOk) {
-        const merged = mergeTranscriptData(cached, { ok: true, items: tail, head: newHead }, cacheKey, { isIncremental: true })
-        if (SdkQueryClient && typeof SdkQueryClient.setQueryData === 'function') {
-          SdkQueryClient.setQueryData(laneQueryKey(viewer, memberKey, effScope, effStoredSession), merged)
-        }
-      }
-      const lastTailId = tail.length ? Number((tail[tail.length - 1] && tail[tail.length - 1].id) || 0) : 0
-      const hasHiddenToolRow = newHead > lastTailId && tail.some(it => Array.isArray(it.tool_calls) && it.tool_calls.length > 0)
-      const needsToolSync = !mergedOk ? newHead > prevHead : hasHiddenToolRow
-      if (needsToolSync) {
-        const notify = laneSyncListeners.get(memberKey) || laneSyncListeners.get(sid)
-        if (notify) notify()
-      }
-    },
-    [viewer, scopeId, effStoredSession]
-  )
-
-  const curCommitted = committedRef.current.key === scopeKey ? committedRef.current.data : null
-  const activeBindingMeta = useMemo(() => collectBindingScopeAndMembers(curCommitted), [curCommitted])
-  const activeRootId = getRootSwarmId(curCommitted)
-
-  const events = useSwarmEvents(ctx, viewer, Boolean(viewer), onStateHint, {
-    scopeId,
-    storedSessionId: effStoredSession,
-    mountId: mountIdRef.current,
-    rootSwarmId: activeRootId,
-    scopeIds: activeBindingMeta.scopeIds,
-    onPushPatch,
-    onLaneDelta,
-    onScopeReopened
-  })
-  const query = useSwarm(ctx, viewer, scopeId, expanded, events.live, effStoredSession)
-  const rawQueryData = query.data && query.data.ok === true ? query.data : null
-  const rawData = pushedState && pushedState.key === scopeKey && pushedState.data && pushedState.data.ok === true ? pushedState.data : rawQueryData
-
-  const [olderBoard, setOlderBoard] = useState({ key: '', items: [], hasOlder: undefined, loading: false })
-  const olderBoardKeyRef = useRef(scopeKey)
-  olderBoardKeyRef.current = scopeKey
-  useEffect(() => {
-    setOlderBoard({ key: scopeKey, items: [], hasOlder: undefined, loading: false })
-  }, [scopeKey])
-
-  const loadOlderBoard = useCallback(async () => {
-    const curData = committedRef.current.key === scopeKey ? committedRef.current.data : null
-    if (!curData || !viewer || !ctx || typeof ctx.rest !== 'function') return null
-    const ob = olderBoard.key === scopeKey ? olderBoard : { items: [], hasOlder: undefined, loading: false }
-    if (ob.loading) return null
-    const hasMore = ob.hasOlder !== undefined ? ob.hasOlder : Boolean(curData.board_has_older)
-    if (!hasMore) return null
-    const curList = ob.items.length ? ob.items : Array.isArray(curData.messages) ? curData.messages : []
-    const firstMsg = curList[0]
-    const beforeId = Number(
-      (ob.items.length
-        ? firstMsg && (firstMsg.db_id || firstMsg.board_seq || firstMsg.seq)
-        : curData.board_oldest_id || (firstMsg && (firstMsg.db_id || firstMsg.board_seq || firstMsg.seq))) || 0
-    )
-    if (!beforeId) return null
-    const reqKey = scopeKey
-    const scopeParam = scopeId ? `&scope_id=${encodeURIComponent(scopeId)}` : ''
-    const storedParam = storedSessionQueryParam(viewer, effStoredSession)
-    setOlderBoard(prev => ({
-      ...(prev.key === reqKey ? prev : { items: [], hasOlder: undefined }),
-      key: reqKey,
-      loading: true
-    }))
-    try {
-      const res = await ctx.rest(
-        `/state?viewer=${encodeURIComponent(viewer)}${scopeParam}${storedParam}&board_before=${beforeId}&board_limit=100`
-      )
-      if (olderBoardKeyRef.current !== reqKey) return null
-      const fetched = res && Array.isArray(res.messages) ? res.messages : []
-      setOlderBoard(prev => {
-        const base = prev.key === reqKey && prev.items.length ? prev.items : []
-        const byId = new Map()
-        for (const m of fetched) if (m) byId.set(String(m.db_id || m.board_seq || m.seq), m)
-        for (const m of base) if (m) byId.set(String(m.db_id || m.board_seq || m.seq), m)
-        const combined = [...byId.values()].sort(
-          (a, b) => (Number(a.board_seq ?? a.seq ?? a.db_id) || 0) - (Number(b.board_seq ?? b.seq ?? b.db_id) || 0)
-        )
-        return {
-          key: reqKey,
-          items: combined,
-          hasOlder: Boolean(res && res.board_has_older),
-          loading: false
-        }
-      })
-      return res
-    } catch {
-      if (olderBoardKeyRef.current === reqKey) {
-        setOlderBoard(prev => ({
-          ...(prev.key === reqKey ? prev : { items: [], hasOlder: undefined }),
-          key: reqKey,
-          loading: false
-        }))
-      }
-      return null
-    }
-  }, [viewer, effStoredSession, scopeId, scopeKey, ctx, olderBoard])
-
-  const baseData = useMemo(() => {
-    if (!rawData) return committedRef.current.key === scopeKey ? committedRef.current.data : null
-    const headSeq = Number(rawData.board_head_seq ?? rawData.head_seq ?? 0) || 0
-    const liveRev = Number(rawData.live_rev ?? 0) || 0
-    const rev = String(rawData.rev || '')
-    const nextRootId = getRootSwarmId(rawData)
-    const prev = committedRef.current
-    const prevRootId = prev.rootId || getRootSwarmId(prev.data)
-    const sameSwarm = Boolean(nextRootId && prevRootId ? nextRootId === prevRootId : !nextRootId && !prevRootId)
-    const reopenedTransition = Boolean(
-      prev.data &&
-        (((prev.data.status || {}).closed && !(rawData.status || {}).closed) ||
-          (prev.data._optimisticReopen && !rawData._optimisticReopen))
-    )
-    if (prev.key === scopeKey && prev.data && sameSwarm && !reopenedTransition) {
-      if (headSeq < prev.headSeq || (headSeq === prev.headSeq && liveRev < prev.liveRev)) {
-        return prev.data
-      }
-      if (rev && prev.rev && rev === prev.rev) {
-        return prev.data
-      }
-    }
-    const reconciled = reconcileStateData(prev.key === scopeKey && sameSwarm && !reopenedTransition ? prev.data : null, rawData)
-    committedRef.current = { key: scopeKey, rootId: nextRootId, headSeq, liveRev, rev, data: reconciled }
-    return reconciled
-  }, [rawData, scopeKey])
-
-  const data = useMemo(() => {
-    if (!baseData) return baseData
-    const ob = olderBoard.key === scopeKey ? olderBoard : null
-    if (!ob || (!ob.items.length && ob.hasOlder === undefined && !ob.loading)) return baseData
-    const liveMsgs = Array.isArray(baseData.messages) ? baseData.messages : []
-    if (!ob.items.length) {
-      return {
-        ...baseData,
-        board_has_older: ob.hasOlder !== undefined ? ob.hasOlder : Boolean(baseData.board_has_older),
-        board_loading_older: Boolean(ob.loading)
-      }
-    }
-    const byId = new Map()
-    for (const m of ob.items) if (m) byId.set(String(m.db_id || m.board_seq || m.seq), m)
-    for (const m of liveMsgs) if (m) byId.set(String(m.db_id || m.board_seq || m.seq), m)
-    const mergedMsgs = [...byId.values()].sort(
-      (a, b) => (Number(a.board_seq ?? a.seq ?? a.db_id) || 0) - (Number(b.board_seq ?? b.seq ?? b.db_id) || 0)
-    )
-    return {
-      ...baseData,
-      messages: mergedMsgs,
-      board_has_older: ob.hasOlder !== undefined ? ob.hasOlder : Boolean(baseData.board_has_older),
-      board_loading_older: Boolean(ob.loading)
-    }
-  }, [baseData, olderBoard, scopeKey])
-
-  useEffect(() => {
-    const mid = mountIdRef.current
-    const meta = collectBindingScopeAndMembers(data)
-    const rootId = getRootSwarmId(data)
-    if (viewer) {
-      mountedSessions.set(mid, {
-        viewer,
-        storedSessionId: effStoredSession,
-        rootSwarmId: rootId,
-        scopeIds: meta.scopeIds,
-        memberSessions: meta.memberSessions
-      })
-    } else {
-      mountedSessions.delete(mid)
-    }
-    pruneLiveStreamsToMounted()
-    return undefined
-  }, [viewer, effStoredSession, data])
-
-  useEffect(() => {
-    const mid = mountIdRef.current
-    return () => {
-      mountedSessions.delete(mid)
-      pruneLiveStreamsToMounted()
-    }
-  }, [])
-
-  useEffect(() => {
-    if (!viewer && !effStoredSession) return
-    const ok = Boolean(data && data.ok === true)
-    const resolvedKnown = ok || Boolean(query.data && query.data.ok === false)
-    if (!resolvedKnown) return
-    const open = Boolean(ok && !(data.status || {}).closed)
-    const cur = $swarmStatus.get()
-    const keys = [viewer, effStoredSession].filter(Boolean)
-    let changed = false
-    const next = { ...cur }
-    for (const k of keys) {
-      const prev = cur[k]
-      if (!prev || prev.known !== true || prev.open !== open) {
-        next[k] = { known: true, open }
-        changed = true
-      }
-    }
-    if (changed) $swarmStatus.set(next)
-  }, [viewer, effStoredSession, data, query.data])
-
-  const telemetry = useTelemetry(ctx, viewer, scopeId, Boolean(data), events.live, effStoredSession)
-  const tele =
-    pushedTele && pushedTele.key === scopeKey && pushedTele.data && pushedTele.data.ok === true
-      ? pushedTele.data
-      : telemetry.data && telemetry.data.ok === true
-        ? telemetry.data
-        : null
-
-  refetchRef.current = () => {
-    if (typeof query.refetch === 'function') query.refetch()
-    if (typeof telemetry.refetch === 'function') telemetry.refetch()
-  }
-
-  const onMutate = useCallback(() => {
-    if (typeof refetchRef.current === 'function') refetchRef.current()
-  }, [])
+  const s = useCockpitSessionData({ ctx, viewer, storedSessionId: effStoredSession, uiKey, expanded })
+  const { scopeId, height, events, query, data, tele, paneCtxValue, mountIdRef, refetchRef } = s
 
   const onToggle = useCallback(() => {
     if (!uiKey) return
@@ -2122,87 +1777,17 @@ function SwarmSurface({ ctx }) {
     setExpanded(uiKey, false)
   }, [uiKey])
 
-  const onSelectScope = useCallback(
-    nextScopeId => {
-      if (!uiKey) return
-      setScopeId(uiKey, String(nextScopeId || ''))
-    },
-    [uiKey]
-  )
-
-  const onTabChange = useCallback(
-    name => {
-      if (!uiKey) return
-      setTab(uiKey, name)
-    },
-    [uiKey]
-  )
-
-  const onAsk = useCallback(
-    member => {
-      if (!viewer) return
-      const name = String(member.name || member.role || '').trim()
-      if (!name) return
-      host.composer.insertText(viewer, `@${name} `, { mode: 'prefix' })
-      host.composer.focus(viewer)
-    },
-    [viewer]
-  )
-
-  const onOpenSession = useCallback(member => {
-    const sid = String((member && (member.tip_session_id || member.session)) || '')
-    if (!sid) return
-    host.openSession(sid, { intent: 'tab' })
-  }, [])
-
   useEffect(() => retainFxLayer(), [])
 
-  // Live settings reload (28.21B): `settings.changed` refetches this surface immediately.
+  // Live settings reload: `settings.changed` refetches this surface immediately.
   useEffect(() => {
     if (typeof subscribeSwarmSettingsChanged !== 'function') return undefined
     return subscribeSwarmSettingsChanged(() => {
       if (typeof refetchRef.current === 'function') refetchRef.current()
     })
-  }, [])
+  }, [refetchRef])
 
   useRootSwarmNotifications(ctx, data, t)
-
-  useEffect(() => {
-    if (!viewer) return undefined
-    const counts = (data && (data.tree_counts || data.counts)) || {}
-    const camp = data && data.campaign && typeof data.campaign === 'object' ? data.campaign : null
-    const ov = (data && data.overview) || {}
-    const tTotal = (tele && tele.total) || {}
-    const cachePct = Number(ov.cache_hit_pct ?? tTotal.cache_pct ?? 0) || 0
-    const open = Boolean(data && data.ok === true && !(data.status || {}).closed)
-    const cur = $statusBarSummary.get() || {}
-    const nextEntry = {
-      open,
-      active: Number(counts.active) || 0,
-      total: Number(counts.members) || 0,
-      epoch: camp ? Number(camp.current_epoch) || 0 : 0,
-      cachePct: Math.round(cachePct)
-    }
-    const prev = cur[viewer]
-    if (
-      !prev ||
-      prev.open !== nextEntry.open ||
-      prev.active !== nextEntry.active ||
-      prev.total !== nextEntry.total ||
-      prev.epoch !== nextEntry.epoch ||
-      prev.cachePct !== nextEntry.cachePct
-    ) {
-      $statusBarSummary.set({ ...cur, [viewer]: nextEntry })
-    }
-    return undefined
-  }, [viewer, data, tele])
-
-  const paneCtxValue = useMemo(() => {
-    const prefs = (data && data.ui_prefs && typeof data.ui_prefs === 'object') ? data.ui_prefs : {}
-    const rawMotion = String(prefs.mascot_motion || 'smooth').toLowerCase()
-    const mascotMotion = rawMotion === 'off' || rawMotion === 'minimal' ? rawMotion : 'smooth'
-    return { mountId: mountIdRef.current, mascotMotion, uiPrefs: prefs }
-  }, [data])
 
   if (!viewer) return null
 
@@ -2261,37 +1846,22 @@ function SwarmSurface({ ctx }) {
                   if (typeof refetchRef.current === 'function') refetchRef.current()
                 },
                 t,
-                children: jsx(Panel, {
-                  t,
-                  ctx,
-                  viewer,
-                  scopeId,
-                  data,
-                  ui,
-                  uiKey,
-                  tab,
-                  height,
-                  wsLive: events.live,
-                  selectedMember,
-                  onSelectMember: setSelectedMember,
-                  onTab: onTabChange,
-                  onSelectScope,
-                  onClose,
-                  onAsk,
-                  onOpenSession,
-                  onMutate,
-                  onLoadOlderBoard: loadOlderBoard,
-                  telemetry: tele,
-                  storedSession: effStoredSession,
-                  surface,
-                  dir,
-                  locale,
-                  offline: Boolean(query.isError),
-                  onToggleLocale: localeState.toggleLocale,
-                  onRefresh: () => {
-                    if (typeof refetchRef.current === 'function') refetchRef.current()
-                  }
-                })
+                children: jsx(
+                  Panel,
+                  buildPanelProps(s, {
+                    t,
+                    ctx,
+                    viewer,
+                    storedSessionId: effStoredSession,
+                    uiKey,
+                    height,
+                    surface,
+                    dir,
+                    locale,
+                    localeState,
+                    onClose
+                  })
+                )
               },
               'panel'
             )
@@ -2319,16 +1889,26 @@ function SwarmStatusBarPill({ ctx }) {
     const cLbl = t('statusBar.cachePct', entry.cachePct)
     parts.push(cLbl && cLbl !== 'statusBar.cachePct' ? cLbl : `${entry.cachePct}% cache`)
   }
-  const isEntryPaused = Boolean(entry.paused || String(entry.runStatus || '').toLowerCase() === 'paused')
+  const entryRunStatus = String(entry.runStatus || '').toLowerCase()
+  const isEntryPaused = Boolean(
+    entry.paused ||
+      entryRunStatus === 'paused' ||
+      entryRunStatus === 'stopped' ||
+      entryRunStatus === 'cancelled' ||
+      entryRunStatus === 'closed'
+  )
+  const titleLabel = t('band.title')
+  const swarmLabel = titleLabel && titleLabel !== 'band.title' ? titleLabel : 'Swarm'
 
   return jsxs('button', {
     type: 'button',
     className: 'hsw-sb-pill hsw-mono',
+    'data-hsw-state': isEntryPaused ? 'paused' : 'live',
     title: t('cmd.toggle'),
     onClick: () => key && setExpanded(key, !$ui.get().expanded[key]),
     children: [
       jsx('span', { className: cn(isEntryPaused ? 'hsw-live-dot is-paused' : 'hsw-dot-pulse'), 'aria-hidden': 'true' }, 'd'),
-      jsx('span', { children: `Swarm · ${parts.join(' · ')}` }, 'txt')
+      jsx('span', { children: `${swarmLabel} · ${parts.join(' · ')}` }, 'txt')
     ]
   })
 }

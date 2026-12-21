@@ -647,12 +647,12 @@ const BrainLeaseRow = memo(function BrainLeaseRow({ data }) {
     className: 'hsw-brain-row hsw-mono',
     'data-hsw-brain': 'row',
     'data-hsw-brain-leases': String(displayLeases),
-    'aria-label': 'Project brain and leases',
+    'aria-label': t('brain.ariaLabel'),
     style: { display: 'flex', gap: '8px', padding: '4px 10px', alignItems: 'center', flexWrap: 'wrap' },
     children: [
-      jsx('span', { className: 'hsw-chip', children: '🧠 Brain' }, 'lbl'),
+      jsx('span', { className: 'hsw-chip', children: t('brain.chip') }, 'lbl'),
       projectDir
-        ? jsx('span', { className: 'hsw-dim hsw-ellipsis', title: projectDir, children: ['brain: ', jsx('bdi', { dir: 'ltr', children: shortPath(projectDir) }, 'p')] }, 'pd')
+        ? jsx('span', { className: 'hsw-dim hsw-ellipsis', title: projectDir, children: [t('brain.pathLabel'), jsx('bdi', { dir: 'ltr', children: shortPath(projectDir) }, 'p')] }, 'pd')
         : null,
       displayLeases > 0
         ? jsx(
@@ -1141,6 +1141,7 @@ const Overview = memo(function Overview({
                                                     'aria-label': t('overview.replyPlaceholder', esc.seq),
                                                     onChange: ev => setEscReplyDraft(ev.target.value),
                                                     onKeyDown: ev => {
+                                                      if (isImeComposing(ev)) return
                                                       if (ev.key === 'Enter' && escReplyDraft.trim()) {
                                                         ev.preventDefault()
                                                         submitEscalationDecision(esc, escReplyDraft, 'replied')
@@ -1529,8 +1530,8 @@ const Overview = memo(function Overview({
                     type: 'search',
                     className: 'hsw-scale-search',
                     value: wsQuery,
-                    placeholder: 'Filter workstreams…',
-                    'aria-label': 'Filter workstreams',
+                    placeholder: t('overview.filterWorkstreams'),
+                    'aria-label': t('overview.filterWorkstreamsLabel'),
                     onChange: e => setWsQuery(e.target.value)
                   }, 'search')
                 : null,
@@ -1599,7 +1600,7 @@ const Overview = memo(function Overview({
                             type: 'button',
                             className: 'hsw-more-btn',
                             onClick: () => setWsLimit(0),
-                            children: 'Show less'
+                            children: t('overview.rev.showLess')
                           }, 'less')
                         : null
                     ]
@@ -1742,7 +1743,7 @@ const Overview = memo(function Overview({
                             type: 'button',
                             className: 'hsw-more-btn',
                             onClick: () => setTeamLimit(0),
-                            children: 'Show less'
+                            children: t('overview.rev.showLess')
                           }, 'less')
                         : null,
                       typeof onFilterMembers === 'function' && allTeamCount > effTeamCap

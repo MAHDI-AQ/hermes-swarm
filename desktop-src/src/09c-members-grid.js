@@ -801,7 +801,7 @@ const Members = memo(function Members({
                       type: 'button',
                       className: 'hsw-btn hsw-btn-ghost hsw-more-btn',
                       onClick: () => setDensityPref('matrix'),
-                      children: 'Switch to Matrix'
+                      children: t('members.switchToMatrix')
                     },
                     'mx'
                   )
@@ -813,7 +813,7 @@ const Members = memo(function Members({
                       type: 'button',
                       className: 'hsw-btn hsw-btn-ghost hsw-more-btn',
                       onClick: () => setWindowCap(pageSize),
-                      children: 'Show less'
+                      children: t('overview.rev.showLess')
                     },
                     'less'
                   )

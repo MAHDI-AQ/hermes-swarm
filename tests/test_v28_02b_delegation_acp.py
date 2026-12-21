@@ -691,14 +691,17 @@ def test_commands_register_services_and_render_readonly_routes(monkeypatch):
 
 def test_desktop_settings_declares_readonly_delegation_routes_and_rebuilt_bundle():
     src = (PLUGIN_DIR / "desktop-src" / "src" / "13b-settings.js").read_text(encoding="utf-8")
+    i18n_src = (PLUGIN_DIR / "desktop-src" / "src" / "13-i18n.js").read_text(encoding="utf-8")
     bundle = (PLUGIN_DIR / "desktop" / "plugin.js").read_text(encoding="utf-8")
     for body in (src, bundle):
         assert "hermes delegation config" in body
         assert "data-hsw-delegation-routes" in body
         assert "data-hsw-delegation-command" in body
         assert "normalizeDelegationRoutes" in body
-        assert "Advanced Delegation Routes (read-only)" in body
+        assert "settings.delegationTitle" in body or "Advanced Delegation Routes (read-only)" in body
         assert "plugin.hermes-swarm.delegation_routes" in body
+    assert "Advanced Delegation Routes (read-only)" in i18n_src
+    assert "Advanced Delegation Routes (read-only)" in bundle
     # Only a boolean may survive normalization — never the raw key value.
     assert "hasKey: Boolean(entry.api_key || entry.has_api_key)" in src
     assert "hasKey: Boolean(entry.api_key || entry.has_api_key)" in bundle

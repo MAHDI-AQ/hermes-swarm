@@ -449,7 +449,8 @@ def estimate_tokens_from_chars(chars: Any) -> int:
     return (n + 3) // 4 if n else 0
 
 
-# ── Observed prefix telemetry registry (scope-keyed, RAM only) ───────────────
+# ── Observed prefix telemetry registry (scope-keyed, bounded LRU RAM) ────────
+_RADIX_OBS_CAP = 128
 _RADIX_LOCK = threading.RLock()
 _RADIX_OBS: dict[str, dict[str, dict[str, Any]]] = {}
 _RADIX_LATEST_SCOPE: list[str] = []
@@ -481,9 +482,13 @@ def record_compiled(
     with _RADIX_LOCK:
         bucket = _RADIX_OBS.setdefault(sid, {})
         bucket[ak] = {"shared_prefix_chars": shared, "total_chars": total}
-        if _RADIX_LATEST_SCOPE and _RADIX_LATEST_SCOPE[-1] == sid:
-            _RADIX_LATEST_SCOPE.pop()
+        if sid in _RADIX_LATEST_SCOPE:
+            _RADIX_LATEST_SCOPE.remove(sid)
         _RADIX_LATEST_SCOPE.append(sid)
+        while len(_RADIX_OBS) > _RADIX_OBS_CAP and _RADIX_LATEST_SCOPE:
+            oldest = _RADIX_LATEST_SCOPE.pop(0)
+            if oldest != sid:
+                _RADIX_OBS.pop(oldest, None)
     return scope_prefix_stats(sid)
 
 

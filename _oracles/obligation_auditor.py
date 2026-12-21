@@ -901,12 +901,19 @@ def _probe_db_init(candidate_dir: Path, obligations: list[dict[str, Any]]) -> tu
                     print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}))
                 """
             )
+            _oa_kw: dict[str, Any] = {
+                "cwd": str(candidate_dir),
+                "capture_output": True,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "timeout": 8,
+            }
+            if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+                _oa_kw["creationflags"] = subprocess.CREATE_NO_WINDOW
             proc = subprocess.run(
                 [sys.executable, "-B", "-c", script, str(path), func_name, db_path],
-                cwd=str(candidate_dir),
-                capture_output=True,
-                text=True,
-                timeout=8,
+                **_oa_kw,
             )
             info["dynamic"] = "ran"
             data = _parse_last_json(proc.stdout)
@@ -1199,12 +1206,19 @@ def _probe_negative_output(candidate_dir: Path, obligations: list[dict[str, Any]
                 print(json.dumps(result))
                 """
             )
+            _oa_kw2: dict[str, Any] = {
+                "cwd": str(candidate_dir),
+                "capture_output": True,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "timeout": 8,
+            }
+            if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+                _oa_kw2["creationflags"] = subprocess.CREATE_NO_WINDOW
             proc = subprocess.run(
                 [sys.executable, "-B", "-c", script, str(path), func.name, out_path, payload],
-                cwd=str(candidate_dir),
-                capture_output=True,
-                text=True,
-                timeout=8,
+                **_oa_kw2,
             )
             info["dynamic"] = "ran"
             data = _parse_last_json(proc.stdout)
@@ -1403,12 +1417,20 @@ def _probe_sigterm(candidate_dir: Path, obligations: list[dict[str, Any]]) -> tu
         if script_target is not None:
             path = script_target
             try:
+                _oa_pkw: dict[str, Any] = {
+                    "cwd": str(candidate_dir),
+                    "stdout": subprocess.PIPE,
+                    "stderr": subprocess.PIPE,
+                    "text": True,
+                    "encoding": "utf-8",
+                    "errors": "replace",
+                    "env": {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+                }
+                if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+                    _oa_pkw["creationflags"] = subprocess.CREATE_NO_WINDOW
                 proc = subprocess.Popen(
                     [sys.executable, "-B", str(path)],
-                    cwd=str(candidate_dir),
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
+                    **_oa_pkw,
                 )
                 time.sleep(0.4)
                 if proc.poll() is None:
@@ -1556,7 +1578,7 @@ def _inspect_state(state_path: Path, keys: list[str], *, same_key: bool) -> tupl
     raw = state_path.read_bytes()
     if raw.startswith(b"SQLite format 3\x00"):
         try:
-            conn = sqlite3.connect(f"file:{state_path}?mode=ro", uri=True)
+            conn = sqlite3.connect(f"{state_path.resolve().as_uri()}?mode=ro", uri=True)
         except Exception as exc:
             return True, f"sqlite readable check skipped: {exc}", {}
         try:
@@ -1635,13 +1657,20 @@ def _run_contention_phase(
     }
     procs: list[subprocess.Popen[str]] = []
     for key in keys:
+        _oa_ckw: dict[str, Any] = {
+            "cwd": str(candidate_dir),
+            "env": env,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+        }
+        if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+            _oa_ckw["creationflags"] = subprocess.CREATE_NO_WINDOW
         proc = subprocess.Popen(
             [sys.executable, "-B", str(worker), str(go_file), str(path), fn_name, str(state_path), key, "1"],
-            cwd=str(candidate_dir),
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
+            **_oa_ckw,
         )
         procs.append(proc)
     time.sleep(0.25)

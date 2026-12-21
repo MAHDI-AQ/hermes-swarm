@@ -191,31 +191,29 @@ def _hooks_submodule(subname: str) -> Any:
 
 
 def _clear_scope_budget_freeze_ram(scope_id: str) -> None:
-    """Best-effort clear of in-process budget freeze state (Lane 7B-D2 contract)."""
+    """Clear in-process budget freeze state across BOTH ``db_conn`` and ``telemetry_budget`` (SB-10)."""
     sid = str(scope_id or "").strip()
     if not sid:
         return
-    mod = _hooks_submodule("db_conn")
-    fn = getattr(mod, "clear_scope_budget_freeze_ram", None) if mod is not None else None
+    db_mod = _hooks_submodule("db_conn")
+    fn = getattr(db_mod, "clear_scope_budget_freeze_ram", None) if db_mod is not None else None
     if callable(fn):
         try:
             fn(sid)
-            return
-        except Exception:
-            pass
-    # Fallback for older in-memory module shapes
+        except Exception as exc:
+            logger.debug("db_conn.clear_scope_budget_freeze_ram failed for %s: %s", sid, exc)
     tb = _hooks_submodule("telemetry_budget")
     if tb is not None:
+        set_fn = getattr(tb, "_set_scope_budget_frozen", None)
+        if callable(set_fn):
+            try:
+                set_fn(sid, "")
+            except Exception as exc:
+                logger.debug("telemetry_budget._set_scope_budget_frozen failed for %s: %s", sid, exc)
         buf = getattr(tb, "_SCOPE_USAGE_BUFFER", None)
         if isinstance(buf, dict) and isinstance(buf.get(sid), dict):
             buf[sid]["frozen"] = False
             buf[sid]["freeze_reason"] = ""
-    set_fn = getattr(mod, "_set_scope_budget_frozen", None) if mod is not None else None
-    if callable(set_fn):
-        try:
-            set_fn(sid, "")
-        except Exception:
-            pass
 
 
 def _update_scope_limits_atomic(
@@ -311,15 +309,52 @@ def _update_scope_limits_atomic(
     return {"ok": True, "scope_id": scope_id, "budget": b_dict}
 
 
-def _scope_budget_summary_from_conn(conn: Any, scope_id: str) -> dict[str, Any]:
+def _scope_budget_summary_from_conn(
+    conn: Any,
+    scope_id: str,
+    *,
+    token_summary: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build canonical ``budget_summary`` using ``_bus.build_budget_summary`` + live ``token_summary`` (SB-02)."""
     sc_cols = _auth._table_columns(conn, "scopes")
     sel_cols = ["scope_id"] + [c for c in ("budget_json", "loop_spec_json", "created_ts", "closed_ts", "state") if c in sc_cols]
     row = conn.execute(f"SELECT {', '.join(sel_cols)} FROM scopes WHERE scope_id=? LIMIT 1", (scope_id,)).fetchone()
     row_dict = dict(row) if row is not None else {"scope_id": scope_id}
+    eff_ts = token_summary
+    if eff_ts is None:
+        try:
+            board = _auth._board_state()
+            build_fn = getattr(board, "_build_cache_efficiency_summary", None)
+            if callable(build_fn):
+                s_rows = conn.execute(
+                    "SELECT child_session FROM roster WHERE scope_id=?",
+                    (scope_id,),
+                ).fetchall()
+                sids = {str(r[0]) for r in s_rows if r and r[0]}
+                if sids:
+                    cand = build_fn(sids, root_swarm_id=scope_id, scope_ids=[scope_id])
+                    if isinstance(cand, dict):
+                        eff_ts = cand
+        except Exception as exc:
+            logger.debug("live token_summary lookup skipped for %s: %s", scope_id, exc)
+    try:
+        bus_mod = _auth._bus_module()
+        bus_fn = getattr(bus_mod, "build_budget_summary", None) if bus_mod is not None else None
+        if callable(bus_fn):
+            try:
+                res = bus_fn(conn, scope_id, token_summary=eff_ts)
+                if isinstance(res, dict) and "unlimited" in res:
+                    return res
+            except TypeError:
+                pass
+    except Exception as exc:
+        logger.debug("bus.build_budget_summary lookup skipped for %s: %s", scope_id, exc)
     try:
         from _board.steps_overview import _build_budget_summary as _bs_fn
-        return _bs_fn(row_dict)
-    except Exception:
+
+        return _bs_fn(row_dict, token_summary=eff_ts)
+    except Exception as exc:
+        logger.warning("budget_summary build failed for %s: %s", scope_id, exc)
         return {}
 
 
@@ -768,39 +803,101 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
             if s_row is None:
                 return _auth._error_payload("not_found", f"step {step_id_i} not found in this swarm", response=response)
             s_scope = str(s_row[1] if not isinstance(s_row, dict) else s_row.get("scope_id"))
-            new_status_map = {
-                "skip": "skipped",
-                "cancel": "cancelled",
-                "unblock": "pending",
-                "reset": "pending",
-                "retry": "pending",
-                "pause": "waiting",
-                "resume": "pending",
-            }
-            now_s = time.time()
-            try:
-                if op in ("skip", "cancel"):
-                    conn.execute(
-                        "UPDATE steps SET status=?, ended_ts=? WHERE step_id=?",
-                        (new_status_map[op], now_s, step_id_i),
+            note_txt = str(payload.get("note") or "")
+            sc_fn = getattr(bus_mod, "step_control", None) if bus_mod is not None else None
+            sc_res: dict[str, Any] | None = None
+            if callable(sc_fn):
+                try:
+                    raw_res = sc_fn(
+                        conn,
+                        s_scope,
+                        step_id_i,
+                        op,
+                        reason=body,
+                        note=note_txt,
+                        actor=say_actor,
                     )
-                elif op == "reset_attempts":
-                    conn.execute("UPDATE steps SET attempt=1 WHERE step_id=?", (step_id_i,))
-                elif op in ("unblock", "reset", "retry"):
-                    conn.execute(
-                        "UPDATE steps SET status=?, attempt=1, ended_ts=NULL, escalation_json=NULL WHERE step_id=?",
-                        (new_status_map[op], step_id_i),
+                    if isinstance(raw_res, dict):
+                        sc_res = raw_res
+                except Exception as exc:
+                    return _auth._error_payload(
+                        "internal", f"step_control failed: {_auth._redact_error_text(exc)}", response=response
                     )
-                else:
-                    conn.execute(
-                        "UPDATE steps SET status=?, ended_ts=NULL WHERE step_id=?",
-                        (new_status_map[op], step_id_i),
+            if sc_res is None:
+                # Lock 1 canonical semantics strictly scoped by (scope_id, step_id) inside BEGIN IMMEDIATE.
+                now_s = time.time()
+                started_tx = False
+                cur_status = str(s_row[2] if not isinstance(s_row, dict) else s_row.get("status") or "")
+                try:
+                    if not getattr(conn, "in_transaction", False):
+                        conn.execute("BEGIN IMMEDIATE")
+                        started_tx = True
+                    if op == "skip":
+                        conn.execute(
+                            "UPDATE steps SET status='skipped', ended_ts=? WHERE scope_id=? AND step_id=?",
+                            (now_s, s_scope, step_id_i),
+                        )
+                        out_status = "skipped"
+                    elif op == "cancel":
+                        conn.execute(
+                            "UPDATE steps SET status='cancelled', ended_ts=? WHERE scope_id=? AND step_id=?",
+                            (now_s, s_scope, step_id_i),
+                        )
+                        out_status = "cancelled"
+                    elif op == "pause":
+                        conn.execute(
+                            "UPDATE steps SET status='paused', ended_ts=NULL WHERE scope_id=? AND step_id=?",
+                            (s_scope, step_id_i),
+                        )
+                        out_status = "paused"
+                    elif op == "resume":
+                        conn.execute(
+                            "UPDATE steps SET status='pending', ended_ts=NULL WHERE scope_id=? AND step_id=?",
+                            (s_scope, step_id_i),
+                        )
+                        out_status = "pending"
+                    elif op == "reset_attempts":
+                        conn.execute(
+                            "UPDATE steps SET attempt=0 WHERE scope_id=? AND step_id=?",
+                            (s_scope, step_id_i),
+                        )
+                        out_status = cur_status
+                    elif op == "unblock":
+                        conn.execute(
+                            "UPDATE steps SET status='pending', ended_ts=NULL, escalation_json=NULL "
+                            "WHERE scope_id=? AND step_id=?",
+                            (s_scope, step_id_i),
+                        )
+                        out_status = "pending"
+                    elif op == "reset":
+                        conn.execute(
+                            "UPDATE steps SET status='pending', attempt=0, ended_ts=NULL, escalation_json=NULL "
+                            "WHERE scope_id=? AND step_id=?",
+                            (s_scope, step_id_i),
+                        )
+                        out_status = "pending"
+                    else:  # retry
+                        conn.execute(
+                            "UPDATE steps SET status='pending', attempt=COALESCE(attempt, 0) + 1, "
+                            "ended_ts=NULL, escalation_json=NULL WHERE scope_id=? AND step_id=?",
+                            (s_scope, step_id_i),
+                        )
+                        out_status = "pending"
+                    conn.commit()
+                    sc_res = {"ok": True, "scope_id": s_scope, "step_id": step_id_i, "op": op, "status": out_status}
+                except Exception as exc:
+                    if started_tx or getattr(conn, "in_transaction", False):
+                        with contextlib.suppress(Exception):
+                            conn.rollback()
+                    return _auth._error_payload(
+                        "internal", f"step_control failed: {_auth._redact_error_text(exc)}", response=response
                     )
-                conn.commit()
-            except Exception as exc:
-                with contextlib.suppress(Exception):
-                    conn.rollback()
-                return _auth._error_payload("internal", f"step_control failed: {_auth._redact_error_text(exc)}", response=response)
+            if not sc_res.get("ok"):
+                return _auth._error_payload(
+                    str(sc_res.get("error_code") or "conflict"),
+                    str(sc_res.get("error") or "step_control refused"),
+                    response=response,
+                )
             _auth._signal_board_event()
             _auth._audit({"action": "step_control", "op": op, "room": root_id, "scope_id": s_scope, "step_id": step_id_i, "viewer": eff_viewer})
             return {
@@ -810,7 +907,8 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
                 "swarm": root_id,
                 "scope_id": s_scope,
                 "step_id": step_id_i,
-                "status": new_status_map.get(op, str(s_row[2] if not isinstance(s_row, dict) else s_row.get("status"))),
+                "status": sc_res.get("status", ""),
+                **({k: v for k, v in sc_res.items() if k not in ("ok", "action", "op", "swarm", "scope_id", "step_id", "status")}),
             }
 
         if action in ("resume_scope", "undo_scope", "undo_external", "export_capsule"):

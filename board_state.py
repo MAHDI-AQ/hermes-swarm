@@ -61,11 +61,11 @@ class _FacadeModule(types.ModuleType):
                 setattr(mod, name, value)
 
     def __delattr__(self, name: str) -> None:
-        if name not in _DYNAMIC_SCALARS:
+        # Never delete canonical symbols from underlying submodules via facade delattr.
+        if name not in _DYNAMIC_SCALARS and name in self.__dict__:
             types.ModuleType.__delattr__(self, name)
-        for mod in types.ModuleType.__getattribute__(self, "_FACADE_SUBMODULES"):
-            if name in mod.__dict__:
-                delattr(mod, name)
+        else:
+            raise AttributeError(name)
 
     def __dir__(self) -> list[str]:
         return sorted(set(types.ModuleType.__dir__(self)) | set(_DYNAMIC_SCALARS))

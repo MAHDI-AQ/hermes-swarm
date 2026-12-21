@@ -707,20 +707,13 @@ const WorkstreamCard = memo(function WorkstreamCard({
                       jsx('span', { className: 'hsw-spacer' }, 'sp'),
                       canSteerPod
                         ? jsx(
-                            'span',
+                            'button',
                             {
-                              role: 'button',
-                              tabIndex: 0,
+                              type: 'button',
                               className: cn('hsw-ws-steer-btn', isPodPaused && 'is-paused'),
                               'data-pod-action': isPodPaused ? 'resume' : 'pause',
-                              'aria-disabled': podBusy,
+                              disabled: podBusy,
                               onClick: togglePodPause,
-                              onKeyDown: e => {
-                                if (e.key === 'Enter' || e.key === ' ') {
-                                  e.preventDefault()
-                                  togglePodPause(e)
-                                }
-                              },
                               children: isPodPaused ? t('v20.resumePod') : t('v20.pausePod')
                             },
                             'pod-pause'
@@ -728,25 +721,16 @@ const WorkstreamCard = memo(function WorkstreamCard({
                         : null,
                       canSteerPod
                         ? jsx(
-                            'span',
+                            'button',
                             {
-                              role: 'button',
-                              tabIndex: 0,
+                              type: 'button',
                               className: cn('hsw-ws-steer-btn', whisperOpen && 'is-on'),
                               'data-pod-action': 'whisper',
-                              'aria-disabled': podBusy,
+                              disabled: podBusy,
                               onClick: e => {
                                 e.stopPropagation()
                                 setWhisperOpen(v => !v)
                                 setWhisperNote('')
-                              },
-                              onKeyDown: e => {
-                                if (e.key === 'Enter' || e.key === ' ') {
-                                  e.stopPropagation()
-                                  e.preventDefault()
-                                  setWhisperOpen(v => !v)
-                                  setWhisperNote('')
-                                }
                               },
                               children: t('v20.whisperPod')
                             },
@@ -871,25 +855,19 @@ const WorkstreamCard = memo(function WorkstreamCard({
                     placeholder: t('v20.whisperPlaceholder'),
                     onChange: e => setWhisperDraft(e.target.value),
                     onKeyDown: e => {
+                      if (isImeComposing(e)) return
                       if (e.key === 'Enter') sendPodWhisper(e)
                     }
                   },
                   'in'
                 ),
                 jsx(
-                  'span',
+                  'button',
                   {
-                    role: 'button',
-                    tabIndex: 0,
+                    type: 'button',
                     className: 'hsw-ws-steer-btn is-on',
-                    'aria-disabled': podBusy || !whisperDraft.trim(),
+                    disabled: podBusy || !whisperDraft.trim(),
                     onClick: sendPodWhisper,
-                    onKeyDown: e => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault()
-                        sendPodWhisper(e)
-                      }
-                    },
                     children: t('v20.sendWhisper')
                   },
                   'go'
@@ -1578,7 +1556,7 @@ const BlackboardPanel = memo(function BlackboardPanel({
                                 ? jsx('span', { className: 'hsw-chip', children: friendlyArtifactType(t, item.kind) }, 'kd')
                                 : null,
                               isVerified
-                                ? jsx('span', { className: 'hsw-chip is-kind-verdict', 'aria-label': 'Verified', children: '✓' }, 'ver')
+                                ? jsx('span', { className: 'hsw-chip is-kind-verdict', 'aria-label': t('overview.verified'), children: '✓' }, 'ver')
                                 : null,
                               isFailed
                                 ? jsx(
@@ -1687,6 +1665,7 @@ const BlackboardPanel = memo(function BlackboardPanel({
                                       'aria-label': t('overview.replyPlaceholder', seq),
                                       onChange: ev => onSetReplyDraft(ev.target.value),
                                       onKeyDown: ev => {
+                                        if (isImeComposing(ev)) return
                                         if (ev.key === 'Enter' && escReplyDraft.trim()) {
                                           ev.preventDefault()
                                           onSubmitDecision(item, escReplyDraft, 'replied')
@@ -1847,7 +1826,7 @@ const FirstClassWorkstreamsPanel = memo(function FirstClassWorkstreamsPanel({
                       jsx('span', {
                         className: cn('hsw-pill hsw-ws-fc-verified', verified ? 'is-ok' : 'is-muted'),
                         'data-ws-verified': verified ? '1' : '0',
-                        children: verified ? 'Verified' : 'Unverified'
+                        children: verified ? t('overview.verified') : t('overview.unverified')
                       }, 'ver')
                     ]
                   }, 'top'),
@@ -1927,7 +1906,7 @@ const FirstClassWorkstreamsPanel = memo(function FirstClassWorkstreamsPanel({
                     type: 'button',
                     className: 'hsw-more-btn',
                     onClick: () => setFcLimit(4),
-                    children: 'Show less'
+                    children: t('overview.rev.showLess')
                   }, 'less')
                 : null
             ]

@@ -810,12 +810,33 @@ def _is_hydrated_dep_mutation(
         has_py_link = ".venv" in linked_dep_dirs or "venv" in linked_dep_dirs
         has_node_link = "node_modules" in linked_dep_dirs
         for cand_cmd in _shell_candidate_texts(cmd_str):
-            skel = _analyze_shell(cand_cmd)["skeleton"]
-            if has_py_link and _HYDRATED_PY_PKG_INSTALL_RE.search(skel):
-                dep_name = ".venv" if ".venv" in linked_dep_dirs else "venv"
-                return _err_msg(dep_name, "Python package installation")
-            if has_node_link and _HYDRATED_NODE_PKG_INSTALL_RE.search(skel):
-                return _err_msg("node_modules", "Node package installation")
+            segs = _split_shell_segments_outside_quotes(cand_cmd) or [cand_cmd]
+            for seg in segs:
+                skel = _analyze_shell(seg)["skeleton"]
+                if has_py_link and _HYDRATED_PY_PKG_INSTALL_RE.search(skel):
+                    is_dry_run = bool(re.search(r"(?:^|\s)--dry[-_]run(?:\s|$|=)", seg, re.IGNORECASE))
+                    tgt_m = re.search(r"(?:^|\s)(?:--target(?:=|\s+)|-t\s+)([^\s;&|]+)", seg)
+                    target_outside_venv = False
+                    if tgt_m:
+                        raw_tgt = tgt_m.group(1).strip("'\"")
+                        dep_name = ".venv" if ".venv" in linked_dep_dirs else "venv"
+                        dep_p, dep_real = linked_dep_dirs[dep_name]
+                        try:
+                            tgt_p = Path(raw_tgt) if Path(raw_tgt).is_absolute() else (Path(base_cwd or os.getcwd()) / raw_tgt)
+                            tgt_real = _path_utils.norm_abs_path(tgt_p, resolve_symlinks=True)
+                            in_dep = _path_utils.is_within_root(tgt_p, dep_p, resolve_symlinks=False) or (
+                                dep_real is not None and _path_utils.is_within_root(tgt_real, dep_real, resolve_symlinks=False)
+                            )
+                            target_outside_venv = not in_dep
+                        except Exception:
+                            target_outside_venv = False
+                    if not is_dry_run and not target_outside_venv:
+                        dep_name = ".venv" if ".venv" in linked_dep_dirs else "venv"
+                        return _err_msg(dep_name, "Python package installation")
+                if has_node_link and _HYDRATED_NODE_PKG_INSTALL_RE.search(skel):
+                    is_dry_run = bool(re.search(r"(?:^|\s)--dry[-_]run(?:\s|$|=)", seg, re.IGNORECASE))
+                    if not is_dry_run:
+                        return _err_msg("node_modules", "Node package installation")
     return None
 
 

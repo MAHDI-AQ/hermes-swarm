@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
 import os
 import time
 from typing import Any
 
 from .state import (
-    _AIMD_HYDRATED_DBS,
     _AIMD_LOCK,
     _AIMD_STATE,
     _KV_DDL_DONE_DBS,
@@ -17,7 +15,6 @@ from .state import (
     _SCOPE_DB_PATHS,
     _SCOPE_DB_PATHS_LOCK,
     _bus,
-    _connect_for_scope,
     _db_write,
     _json_loads,
     _max_concurrent_children_cap,
@@ -150,20 +147,6 @@ def _kv_delete(conn: Any, scope_id: str, key: str) -> bool:
         return False
 
 
-def _resolve_aimd_db_path() -> str:
-    with _SCOPE_DB_PATHS_LOCK:
-        for p in _SCOPE_DB_PATHS.values():
-            if p and os.path.exists(p):
-                return p
-    try:
-        base = str(_bus.db_path())
-        if base and os.path.exists(base):
-            return base
-    except Exception:
-        pass
-    return ""
-
-
 def reset_aimd_state() -> dict[str, Any]:
     """Clear in-RAM AIMD rate-limit backoff immediately."""
     with _AIMD_LOCK:
@@ -172,11 +155,6 @@ def reset_aimd_state() -> dict[str, Any]:
         _AIMD_STATE["consecutive_ok"] = 0
         _AIMD_STATE["cooldown_until"] = 0.0
         return dict(_AIMD_STATE)
-
-
-def _persist_aimd_state(snapshot: dict[str, Any], *, conn: Any = None) -> None:
-    """No-op: AIMD backoff is strictly ephemeral in-RAM per process (never cripples future runs)."""
-    return None
 
 
 def hydrate_aimd_state(conn: Any = None, *, force: bool = False) -> dict[str, Any]:

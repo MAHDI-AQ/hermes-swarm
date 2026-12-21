@@ -398,7 +398,7 @@ def test_pack_round_trip_and_excludes_personal_data(home_env):
     assert "roles/secrets.md" not in exported["files"]
     assert "workflows/custom.yaml" in exported["files"]
 
-    imported = packs.import_pack(pack_file, project_root=dst)
+    imported = packs.import_pack(pack_file, project_root=dst, trust_origin="verified_local_tool")
     assert imported["ok"], imported
     dst_swarm = Path(imported["swarm_dir"])
     assert (dst_swarm / "project.yaml").read_text(encoding="utf-8") == (src_swarm / "project.yaml").read_text(encoding="utf-8")
@@ -424,7 +424,7 @@ def test_pack_round_trip_and_excludes_personal_data(home_env):
     bad_file.write_text(cascade.yaml_dump_text(bad), encoding="utf-8")
     dst2 = home_env["tmp"] / "dst2"
     dst2.mkdir()
-    res_bad = packs.import_pack(bad_file, project_root=dst2)
+    res_bad = packs.import_pack(bad_file, project_root=dst2, trust_origin="verified_local_tool")
     assert res_bad["ok"]
     assert not (dst2 / "escape.txt").exists()
     assert "roles/ok.md" in res_bad["files"]

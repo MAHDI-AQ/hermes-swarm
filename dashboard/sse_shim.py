@@ -185,7 +185,9 @@ async def events(
                                 evs.append(hub_q.get_nowait())
                             except asyncio.QueueEmpty:
                                 break
-                        if not last_room or any(
+                        # S4B-03: even on blank chats (not last_room), filter hub events to this viewer
+                        # so foreign room traffic never thrashes _sse_poll_snapshot across idle tabs.
+                        if any(
                             _ws_transport._hub_event_matches_viewer(
                                 e if isinstance(e, dict) else {},
                                 last_room=last_room,
@@ -202,7 +204,8 @@ async def events(
                     await asyncio.sleep(wait_s)
 
                 now = time.monotonic()
-                if not last_room or _ws_transport._lightweight_rev_sig(last_bus_path, board, last_room) != last_sig:
+                cur_sig = _ws_transport._lightweight_rev_sig(last_bus_path, board, last_room)
+                if cur_sig != last_sig:
                     need_snap = True
                 elif now - last_ping >= _auth.SSE_PING_S:
                     yield ": ping\n\n"

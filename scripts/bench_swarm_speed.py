@@ -428,8 +428,17 @@ def build_live_plan(*, bench_dir, repo, seed_dir, prompt_file, run_id, attempt=1
 def _run_step(label, argv, timeout=None):
     print("[canary] %s: %s" % (label, _quote_argv(argv) if os.name != "nt" else " ".join(argv[:4]) + " ..."))
     try:
-        proc = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                              timeout=timeout)
+        kw = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.STDOUT,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "timeout": timeout,
+        }
+        if os.name == "nt" and getattr(subprocess, "CREATE_NO_WINDOW", 0):
+            kw["creationflags"] = subprocess.CREATE_NO_WINDOW
+        proc = subprocess.run(argv, **kw)
         output = proc.stdout or ""
         sys.stdout.write(output)
         if output and not output.endswith("\n"):
@@ -514,7 +523,7 @@ def main(argv=None):
         return 0 if result.get("ok") else 1
 
     if not args.run:
-        print("usage: canary_v30_speed.py --summary <summary.json> | --run [options]", file=sys.stderr)
+        print("usage: bench_swarm_speed.py --summary <summary.json> | --run [options]", file=sys.stderr)
         return 2
 
     bench_dir = resolve_bench_dir(args.bench_dir)

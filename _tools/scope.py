@@ -360,8 +360,31 @@ def _scope_interaction_settings(
     }
 
 
+_CAPABILITIES_DEFAULT_BYTE_BUDGET = 7800
+
+
+def _parse_optional_bool(raw: Any) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return bool(raw)
+    text = str(raw or "").strip().lower()
+    return text in ("1", "true", "yes", "on")
+
+
+def _compact_cap_summary(raw: Any, limit: int = 100) -> str:
+    text = " ".join(str(raw or "").split())
+    if limit > 0 and len(text) > limit:
+        return text[: max(1, limit - 1)].rstrip() + "…"
+    return text
+
+
 def _scope_action_capabilities(args: dict[str, Any], *, session_id: str = "", **kwargs: Any) -> str:
-    """``hive_scope(action='capabilities', intent=..., query=...)`` — sub-5ms catalog lookup."""
+    """``hive_scope(action='capabilities', intent=..., query=..., detail=False)`` — sub-5ms catalog lookup.
+
+    AUX-03: returns a compact ``< 8 KB`` catalog by default; pass ``detail=True``
+    (or ``verbose=True``) for the full verbose catalog entries and contracts.
+    """
     mod = _feature_catalog_module()
     if mod is None:
         return _t._fail("feature catalog unavailable in this build", error_code="catalog_unavailable")
@@ -372,6 +395,8 @@ def _scope_action_capabilities(args: dict[str, Any], *, session_id: str = "", **
         limit = _t._int(args.get("limit"), 0, low=0)
     except (ValueError, OverflowError, TypeError) as exc:
         return _t._fail(str(exc), error_code="invalid_param")
+    raw_detail = args.get("detail") if args.get("detail") is not None else args.get("verbose")
+    detail = _parse_optional_bool(raw_detail)
     result = mod.lookup(intent=intent, query=query, kind=kind, limit=limit)
     if not isinstance(result, dict):
         return _t._fail("feature catalog lookup failed", error_code="catalog_error")
@@ -394,18 +419,100 @@ def _scope_action_capabilities(args: dict[str, Any], *, session_id: str = "", **
                 "or call hive_scope(action='budget'|'inspect'|'config') directly."
             ),
         )
+    if detail:
+        if intent and not result.get("intent"):
+            payload["hint"] = "Unknown intent; choose one of the six intents returned in `intents`."
+        payload.update(
+            {
+                "detail": True,
+                "session_id_present": bool(str(session_id or "").strip()),
+                "interaction_mode": settings.get("interaction_mode", "pyramid"),
+                "interaction_mode_contract": settings.get("interaction_mode_contract") or {},
+                "proactive_suggestions": settings.get("proactive_suggestions", "off"),
+                "proactive_suggestions_contract": settings.get("proactive_suggestions_contract") or {},
+            }
+        )
+        return _t._ok(action="capabilities", **payload)
+
+    raw_features = [f for f in (payload.get("features") or []) if isinstance(f, dict)]
+    compact_intents = [
+        {"id": str(it.get("id") or ""), "label": str(it.get("label") or "")}
+        for it in (payload.get("intents") or [])
+        if isinstance(it, dict) and it.get("id")
+    ]
+    intent_ids = [it["id"] for it in compact_intents]
+    intent_counts: dict[str, int] = {}
+    compact_all: list[dict[str, Any]] = []
+    for f in raw_features:
+        f_intent = str(f.get("intent") or "")
+        if f_intent:
+            intent_counts[f_intent] = intent_counts.get(f_intent, 0) + 1
+        status_low = str(f.get("status") or "active").strip().lower()
+        compact_all.append(
+            {
+                "id": str(f.get("id") or ""),
+                "title": str(f.get("title") or ""),
+                "intent": f_intent,
+                "enabled": status_low not in ("disabled", "off", "deprecated"),
+                "summary": _compact_cap_summary(f.get("summary") or f.get("description") or "", 100),
+            }
+        )
+
+    narrowed = bool(intent or query or kind)
+    total_count = int(payload.get("total_matches") or len(compact_all))
+    compact_payload: dict[str, Any] = {
+        "intent": payload.get("intent", ""),
+        "intent_label": payload.get("intent_label", ""),
+        "query": payload.get("query", query),
+        "kind": payload.get("kind", kind),
+        "catalog_version": payload.get("catalog_version", ""),
+        "detail": False,
+        "session_id_present": bool(str(session_id or "").strip()),
+        "interaction_mode": settings.get("interaction_mode", "pyramid"),
+        "proactive_suggestions": settings.get("proactive_suggestions", "off"),
+        "intents": compact_intents,
+        "intent_ids": intent_ids,
+        "total_count": total_count,
+        "count": 0,
+        "truncated": False,
+        "features": [],
+    }
+    if narrowed:
+        compact_payload["interaction_mode_contract"] = settings.get("interaction_mode_contract") or {}
     if intent and not result.get("intent"):
-        payload["hint"] = "Unknown intent; choose one of the six intents returned in `intents`."
-    payload.update(
-        {
-            "session_id_present": bool(str(session_id or "").strip()),
-            "interaction_mode": settings.get("interaction_mode", "pyramid"),
-            "interaction_mode_contract": settings.get("interaction_mode_contract") or {},
-            "proactive_suggestions": settings.get("proactive_suggestions", "off"),
-            "proactive_suggestions_contract": settings.get("proactive_suggestions_contract") or {},
-        }
-    )
-    return _t._ok(action="capabilities", **payload)
+        compact_payload["hint"] = "Unknown intent; choose one of the six intents returned in `intents`."
+    else:
+        compact_payload["hint"] = "Pass detail=True (or narrow with intent=/query=) for full contracts."
+
+    # Pack entries strictly under the 8 KB budget (measuring the real JSON encoding).
+    packed: list[dict[str, Any]] = []
+    budget_reserve = 320  # room for truncated/intent_counts/hint adjustments & outer ok envelope
+    used_bytes = len(json.dumps({"ok": True, "action": "capabilities", **compact_payload}, ensure_ascii=False).encode("utf-8"))
+    for item in compact_all:
+        item_bytes = len(json.dumps(item, ensure_ascii=False).encode("utf-8")) + 2
+        if used_bytes + item_bytes + budget_reserve > _CAPABILITIES_DEFAULT_BYTE_BUDGET:
+            break
+        packed.append(item)
+        used_bytes += item_bytes
+
+    compact_payload["features"] = packed
+    compact_payload["count"] = len(packed)
+    if len(packed) < len(compact_all) or len(packed) < total_count:
+        compact_payload["truncated"] = True
+        compact_payload["intent_counts"] = intent_counts
+        if not (intent and not result.get("intent")):
+            compact_payload["hint"] = (
+                "Compact catalog capped under 8 KB. Narrow with intent=, query=, or pass detail=True for full metadata."
+            )
+
+    encoded = _t._ok(action="capabilities", **compact_payload)
+    while len(encoded.encode("utf-8")) > 8000 and packed:
+        packed.pop()
+        compact_payload["count"] = len(packed)
+        compact_payload["truncated"] = True
+        compact_payload["intent_counts"] = intent_counts
+        encoded = _t._ok(action="capabilities", **compact_payload)
+    return encoded
 
 
 def _looks_like_git_project(cwd: str) -> bool:
@@ -1699,6 +1806,9 @@ def _cap_scope_response_json(raw: str, *, action: str, scope_id: str, max_chars:
     slim.setdefault("scope_id", scope_id)
     slim["truncated"] = True
     slim["original_chars"] = original_chars
+    _dropped_first = sorted(str(k) for k in parsed.keys() if k not in slim)
+    if _dropped_first:
+        slim["dropped_keys"] = _dropped_first
     compact = json.dumps(slim, ensure_ascii=False, separators=(",", ":"))
     if len(compact) <= max_chars:
         return compact
@@ -1722,6 +1832,7 @@ def _cap_scope_response_json(raw: str, *, action: str, scope_id: str, max_chars:
         "original_chars": original_chars,
         "next": str(parsed.get("next") or "")[:300],
     }
+    _kept_min_keys = set(minimal.keys())
     for _mk in (
         "closed", "rollup", "hint", "error_code",
         "integration_failed", "conflict_files", "conflicts", "unlanded", "needs_refinery",
@@ -1729,6 +1840,8 @@ def _cap_scope_response_json(raw: str, *, action: str, scope_id: str, max_chars:
     ):
         if _mk in parsed:
             minimal[_mk] = _trim_value_for_cap(parsed[_mk], 240)
+            _kept_min_keys.add(_mk)
+    minimal["dropped_keys"] = sorted(str(k) for k in parsed.keys() if k not in _kept_min_keys)
     return json.dumps(minimal, ensure_ascii=False, separators=(",", ":"))
 
 
@@ -3254,10 +3367,10 @@ def _hive_scope_body(
             if not is_owner_sp:
                 return _t._fail(
                     "Only Primary (the owner session) may suspend the swarm (prevents @coordinator self-pause). "
-                    "Raise a decision/blocker via hive_post(to='primary', kind='escalation', message=...) instead.",
+                    "Raise a decision/blocker via hive_post(to='primary', kind='need_decision', message=...) instead.",
                     error_code="unauthorized",
                     scope_id=scope_id,
-                    fix_example='{"to": "primary", "kind": "escalation", "message": "Blocked — need decision to continue."}',
+                    fix_example='{"to": "primary", "kind": "need_decision", "message": "Blocked — need decision to continue."}',
                 )
         lp_patch: dict[str, Any] = {
             "suspended": is_susp,
@@ -3877,14 +3990,24 @@ def _hive_scope_body(
                     "hive_scope(action='resume'), or pass force=True to abandon them."
                 ),
             )
-        res_raw = _t._scope_action_close(tctx, scope_id, session_id=session_id, **kwargs)
+        res_raw = _t._scope_action_close(
+            tctx,
+            scope_id,
+            session_id=session_id,
+            **{k: v for k, v in kwargs.items() if k not in ("tctx", "action", "scope_id", "session_id")},
+        )
         _scope_sync_catalog_verified(conn, res_raw)
         _cancel_scope_resumption_retries(res_raw, scope_id)
         _notify_sync_state(scope_id, reason="closed")
         return _cap_scope_response_json(res_raw, action="close", scope_id=scope_id)
 
     if action == "reopen":
-        res_raw = _t._scope_action_reopen(tctx, scope_id, session_id=session_id, **kwargs)
+        res_raw = _t._scope_action_reopen(
+            tctx,
+            scope_id,
+            session_id=session_id,
+            **{k: v for k, v in kwargs.items() if k not in ("tctx", "action", "scope_id", "session_id")},
+        )
         _clear_scope_user_stopped(scope_id)
         with contextlib.suppress(Exception):
             parsed_ro = json.loads(res_raw) if isinstance(res_raw, str) else {}
@@ -3898,7 +4021,8 @@ def _hive_scope_body(
         return res_raw
 
     if action in ("budget", "limits", "set_limits", "unfreeze", "config", "plugin_config", "inspect", "step_control", "member_control"):
-        return _scope_action_sovereign_control(tctx, action, scope_id, session_id=session_id, **kwargs)
+        _ctl_kw = {k: v for k, v in kwargs.items() if k not in ("tctx", "action", "scope_id", "session_id")}
+        return _scope_action_sovereign_control(tctx, action, scope_id, session_id=session_id, **_ctl_kw)
 
     return _t._fail(
         "action must be one of: status, list, retire, cancel, open, launch, resize, close, reopen, "
@@ -3937,7 +4061,11 @@ _TRANSIENT_INTERRUPT_REASONS: frozenset[str] = frozenset({
 
 
 def _is_transient_interrupt_reason(reason: Any) -> bool:
-    """Canonical v0.33.1 classifier: transient API/stream interrupts are NOT user pauses."""
+    """Canonical ZS-W1 Lock 2 classifier — delegates to ``_bus.is_transient_interrupt_reason``."""
+    bus_fn = getattr(_t._bus, "is_transient_interrupt_reason", None)
+    if callable(bus_fn):
+        with contextlib.suppress(Exception):
+            return bool(bus_fn(reason))
     low = str(reason or "").strip().lower()
     if not low:
         return False
@@ -3959,6 +4087,8 @@ def _compute_scope_pause_summary(conn: Any, scope_id: str, scope_row: Any = None
     st = str(sc.get("state") or "open").strip().lower()
     suspended = bool(lp.get("suspended"))
     user_stopped = bool(lp.get("user_stopped"))
+    _uop_fn = getattr(_t._bus, "is_user_owned_pause", None)
+    _bus_user_owned = bool(_uop_fn(lp)) if callable(_uop_fn) else None
     reason = str(lp.get("suspend_reason") or lp.get("user_stopped_reason") or "").strip()
     transient = _is_transient_interrupt_reason(reason)
     now = time.time()
@@ -3978,7 +4108,7 @@ def _compute_scope_pause_summary(conn: Any, scope_id: str, scope_row: Any = None
         reason_code = "transient_interrupt"
         actor = "system"
         user_owned = False
-    elif suspended and user_stopped:
+    elif suspended and (_bus_user_owned if _bus_user_owned is not None else user_stopped):
         kind = "paused_user"
         reason_code = reason or "user_pause"
         actor = str(lp.get("suspended_by") or "user")
@@ -4151,7 +4281,12 @@ def _build_scope_budget_summary(scope_row: Any, *, conn: Any = None) -> dict[str
         "uncached_tokens": int(raw_use.get("uncached_tokens") or 0),
         "cache_read_tokens": int(raw_use.get("cache_read_tokens") or 0),
         "cost_usd": float(raw_use.get("cost_usd") or 0.0),
-        "cost_status": str(raw_use.get("cost_status") or "unknown"),
+        "cost_status": (
+            "priced"
+            if str(raw_use.get("cost_status") or "").strip().lower() in ("priced", "reported")
+            or float(raw_use.get("cost_usd") or 0.0) > 0
+            else "unknown"
+        ),
         "wall_seconds": float(raw_use.get("wall_seconds") or 0.0),
         "files_changed": int(raw_use.get("files_changed") or 0),
     }
@@ -4514,6 +4649,26 @@ def _scope_action_sovereign_control(
         if not st_row:
             return _t._fail(f"step #{step_id} not found in scope {scope_id!r}", error_code="not_found")
         reason = _t._text(args.get("reason"), "reason", limit=500).strip() or f"primary step_control:{op}"
+        bus_sc = getattr(_t._bus, "step_control", None)
+        if callable(bus_sc):
+            sc_res = bus_sc(conn, scope_id, step_id, op, reason=reason, actor=canon_caller or "owner")
+            if isinstance(sc_res, dict) and sc_res.get("ok") is False:
+                return _t._fail(
+                    str(sc_res.get("error") or f"step_control({op}) failed"),
+                    error_code=str(sc_res.get("error_code") or "invalid_param"),
+                    scope_id=scope_id,
+                    step_id=step_id,
+                )
+            _t._driver.signal_board_event()
+            updated = _t._driver._step_fetch(conn, scope_id, step_id) or {}
+            return _t._ok(
+                action="step_control",
+                scope_id=scope_id,
+                step_id=step_id,
+                op=op,
+                status=str((sc_res or {}).get("status") or updated.get("status") or ""),
+                attempt=int((sc_res or {}).get("attempt") if isinstance(sc_res, dict) and "attempt" in sc_res else (updated.get("attempt") or 0)),
+            )
         if op == "skip":
             _t._driver._db_write(conn, lambda: conn.execute("UPDATE steps SET status = 'skipped' WHERE scope_id = ? AND step_id = ?", (scope_id, step_id)))
         elif op == "cancel":
@@ -4525,7 +4680,7 @@ def _scope_action_sovereign_control(
             _t._driver._db_write(
                 conn,
                 lambda: conn.execute(
-                    "UPDATE steps SET status = 'skipped', work_packet_json = ? WHERE scope_id = ? AND step_id = ?",
+                    "UPDATE steps SET status = 'cancelled', work_packet_json = ? WHERE scope_id = ? AND step_id = ?",
                     (json.dumps(spkt, ensure_ascii=False), scope_id, step_id),
                 ),
             )

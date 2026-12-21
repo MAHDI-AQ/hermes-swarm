@@ -30,8 +30,18 @@ def owner_partition_key(root_owner_session: str) -> str:
     digest = hashlib.sha256(canon.encode("utf-8", errors="replace")).hexdigest()[:12]
     return f"{slug}_{digest}"
 
-def swarm_bus_root(base_db_path: str | os.PathLike[str] | None = None) -> Path:
-    """Return canonical plugin-data/swarm-bus directory given base DB path, partition DB path, dir path, or None."""
+def swarm_bus_root(
+    base_db_path: str | os.PathLike[str] | None = None,
+    *,
+    home: str | os.PathLike[str] | None = None,
+) -> Path:
+    """Return canonical ``plugin-data/swarm-bus`` directory.
+
+    Accepts either a DB/partition/dir path (``base_db_path``) or an explicit Hermes
+    home directory (``home=...``), matching ``path_utils.swarm_bus_root(home=...)``.
+    """
+    if home is not None and base_db_path is None:
+        return Path(home).expanduser().resolve() / "plugin-data" / "swarm-bus"
     raw = base_db_path if base_db_path is not None else _b.db_path()
     p = Path(os.fspath(raw)).resolve()
     if p.is_dir():

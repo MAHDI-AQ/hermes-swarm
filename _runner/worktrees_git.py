@@ -17,7 +17,8 @@ import weakref
 from pathlib import Path
 from typing import Any
 
-from .state import _bus, _json_loads, _path_utils, logger
+from . import git_exec as _git_exec
+from .state import _bus, _json_loads, _path_utils, _read_config_value, logger
 
 
 _SECRET_INCLUDE_RE = re.compile(
@@ -91,6 +92,25 @@ MAX_SINGLE_FILE_COMMIT_BYTES = 0
 
 #: PROJ-08 / GP7-04: notebook output-strip byte threshold (0 = disabled; never silently wipe .ipynb).
 NOTEBOOK_OUTPUT_STRIP_BYTES = 0
+
+
+def _resolve_commit_byte_limit(global_val: int, config_key: str, env_key: str) -> int:
+    """Resolve optional commit byte cap (0 = unlimited/disabled) from global, config, or env."""
+    if int(global_val or 0) > 0:
+        return int(global_val)
+    raw_env = os.environ.get(env_key, "")
+    if str(raw_env).strip():
+        try:
+            return max(0, int(raw_env))
+        except (TypeError, ValueError):
+            pass
+    try:
+        raw_cfg = _read_config_value(None, config_key, default=0)
+        if raw_cfg is not None and str(raw_cfg).strip() != "":
+            return max(0, int(raw_cfg))
+    except Exception:
+        pass
+    return 0
 
 
 def _run_git_scaled(
@@ -205,23 +225,12 @@ def _handback_skip_rel(rel: str) -> bool:
     return False
 
 
-_GIT_REDIRECT_ENV_RE = re.compile(
-    r"^GIT_(?:DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|COMMON_DIR|CEILING_DIRECTORIES"
-    r"|ALTERNATE_OBJECT_DIRECTORIES|NAMESPACE|PREFIX|SUPER_PREFIX|CONFIG|EXEC_PATH)$",
-    re.IGNORECASE,
-)
+_GIT_REDIRECT_ENV_RE = _git_exec._GIT_REDIRECT_ENV_RE
 
 
 def _git_exec_env() -> dict[str, str]:
-    """Environment for plugin-owned git commands with repo-redirecting GIT_* variables removed.
-
-    A shell (or hook) that exports GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE must not silently
-    retarget provisioning, commit or integration at a different repository: git's -C is the
-    only repository selector the plugin uses.
-    """
-    env = {str(k): str(v) for k, v in os.environ.items() if not _GIT_REDIRECT_ENV_RE.match(str(k))}
-    env.setdefault("GIT_TERMINAL_PROMPT", "0")
-    return env
+    """Environment for plugin-owned git commands with repo-redirecting GIT_* variables removed."""
+    return _git_exec.scrubbed_git_env()
 
 
 def _run_git(
@@ -232,36 +241,18 @@ def _run_git(
     input_data: str | bytes | None = None,
     text: bool = True,
 ) -> subprocess.CompletedProcess[Any]:
-    cmd: list[str] = ["git", "-c", "core.quotepath=false"]
-    if os.name == "nt":
-        cmd.extend(["-c", "core.longpaths=true"])
-    cmd.extend(["-C", str(cwd), *args])
-    kw: dict[str, Any] = {
-        "input": input_data,
-        "capture_output": True,
-        "text": text,
-        "timeout": timeout,
-        "check": False,
-        "env": _git_exec_env(),
-    }
-    if text:
-        kw["encoding"] = "utf-8"
-        kw["errors"] = "replace"
-    if os.name == "nt":
-        kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    return subprocess.run(cmd, **kw)
+    return _git_exec.run_git(
+        args,
+        cwd=cwd,
+        timeout=timeout,
+        input_data=input_data,
+        text=text,
+    )
 
 
 def _git_identity_fallback_args(cwd: str | os.PathLike[str]) -> list[str]:
     """Return fallback git -c user.name/user.email args only when unset in git config."""
-    extra: list[str] = []
-    un = _run_git(cwd, ["config", "--get", "user.name"])
-    if un.returncode != 0 or not str(un.stdout or "").strip():
-        extra.extend(["-c", "user.name=Hermes Swarm"])
-    ue = _run_git(cwd, ["config", "--get", "user.email"])
-    if ue.returncode != 0 or not str(ue.stdout or "").strip():
-        extra.extend(["-c", "user.email=swarm@local"])
-    return extra
+    return _git_exec.identity_fallback_args(cwd)
 
 
 def _pid_is_alive(pid: int) -> bool:
@@ -590,27 +581,14 @@ def _run_git_env(
     text: bool = True,
 ) -> subprocess.CompletedProcess[Any]:
     """``_run_git`` with an explicit environment overlay (a private index file, for example)."""
-    cmd: list[str] = ["git", "-c", "core.quotepath=false"]
-    if os.name == "nt":
-        cmd.extend(["-c", "core.longpaths=true"])
-    cmd.extend(["-C", str(cwd), *args])
-    env = _git_exec_env()
-    if extra_env:
-        env.update({str(k): str(v) for k, v in extra_env.items()})
-    kw: dict[str, Any] = {
-        "input": input_data,
-        "capture_output": True,
-        "text": text,
-        "timeout": timeout,
-        "check": False,
-        "env": env,
-    }
-    if text:
-        kw["encoding"] = "utf-8"
-        kw["errors"] = "replace"
-    if os.name == "nt":
-        kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    return subprocess.run(cmd, **kw)
+    return _git_exec.run_git(
+        args,
+        cwd=cwd,
+        timeout=timeout,
+        input_data=input_data,
+        text=text,
+        env=extra_env,
+    )
 
 
 def _unborn_head(repo: str | os.PathLike[str]) -> bool:
@@ -1441,8 +1419,12 @@ def _stage_and_commit_worktree(worktree_path: str, commit_msg: str) -> tuple[boo
     if not paths_to_stage:
         return True, "", False
 
-    # PROJ-08 / GP7-03: honor 0 = unlimited; only reject oversized files when explicitly capped.
-    max_file_bytes = int(MAX_SINGLE_FILE_COMMIT_BYTES or 0)
+    # PROJ-08 / GP7-03: honor 0 = unlimited; read runtime config/env when module global is unset.
+    max_file_bytes = _resolve_commit_byte_limit(
+        MAX_SINGLE_FILE_COMMIT_BYTES,
+        "max_single_file_commit_bytes",
+        "HERMES_SWARM_MAX_SINGLE_FILE_COMMIT_BYTES",
+    )
     oversized: list[str] = []
     if max_file_bytes > 0:
         for rel in paths_to_stage:
@@ -1466,8 +1448,12 @@ def _stage_and_commit_worktree(worktree_path: str, commit_msg: str) -> tuple[boo
             False,
         )
 
-    # PROJ-08 / GP7-04: honor 0 = disabled; never silently wipe .ipynb cell outputs unless configured.
-    nb_strip_bytes = int(NOTEBOOK_OUTPUT_STRIP_BYTES or 0)
+    # PROJ-08 / GP7-04: honor 0 = disabled; read runtime config/env when module global is unset.
+    nb_strip_bytes = _resolve_commit_byte_limit(
+        NOTEBOOK_OUTPUT_STRIP_BYTES,
+        "notebook_output_strip_bytes",
+        "HERMES_SWARM_NOTEBOOK_OUTPUT_STRIP_BYTES",
+    )
     if nb_strip_bytes > 0:
         for rel in paths_to_stage:
             if rel.lower().endswith(".ipynb"):

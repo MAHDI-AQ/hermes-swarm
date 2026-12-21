@@ -5,7 +5,7 @@ Proves, offline and in a few seconds:
     19200/19220/19240 with distinct slot lab roots + TMPDIRs and zero cross-talk;
   * Linux WSL Python enforcement for hidden-suite scoring (LF, no CRLF 85/92 false failure);
   * telemetry reconciliation from `summary.json` matches the frozen fields the canary reads;
-  * the repo `scripts/canary_v30_speed.py` threshold evaluator passes/fails correctly at every
+  * the repo `scripts/bench_swarm_speed.py` threshold evaluator passes/fails correctly at every
     boundary (pure function + offline CLI, no live model calls);
   * the plugin version gate is derived from `plugin.yaml` (never hardcoded);
   * protocol v1.1 pure prompt symmetry (Arm A exact body, Arm B literal '/swarm ' + body);
@@ -32,7 +32,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-CANARY = ROOT / "scripts" / "canary_v30_speed.py"
+CANARY = ROOT / "scripts" / "bench_swarm_speed.py"
 PLUGIN_YAML = ROOT / "plugin.yaml"
 PROMPT_BODY = (
     "Implement the demo widget library in this repository.\n\n"

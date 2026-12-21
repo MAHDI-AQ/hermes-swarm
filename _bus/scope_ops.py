@@ -100,7 +100,7 @@ def scope_reopen(
             }
         now = _b._now()
         conn.execute(
-            "UPDATE scopes SET state='open', closed_ts=NULL, closed_by='', summary='', watchdog_muted=0 WHERE scope_id=?",
+            "UPDATE scopes SET state='open', closed_ts=NULL, closed_by='', summary='', watchdog_muted=0, watchdog_state_json='{}' WHERE scope_id=?",
             (scope_id,),
         )
         _b.scope_patch_loop_spec(
@@ -140,7 +140,7 @@ def scope_reopen(
                 if not d_sid or d_sid == scope_id or d_st != "closed" or d_cb in _b.CANCELLED_CLOSED_BY:
                     continue
                 conn.execute(
-                    "UPDATE scopes SET state='open', closed_ts=NULL, closed_by='', summary='', watchdog_muted=0 WHERE scope_id=?",
+                    "UPDATE scopes SET state='open', closed_ts=NULL, closed_by='', summary='', watchdog_muted=0, watchdog_state_json='{}' WHERE scope_id=?",
                     (d_sid,),
                 )
                 _b.scope_patch_loop_spec(
@@ -631,18 +631,15 @@ def scope_pause(
         scope = _b.scope_get(conn, scope_id)
         if scope is None:
             return {"ok": False, "error": f"no such scope {scope_id!r}"}
-        cur_state_r = str(scope.get("state") or "").strip().lower()
-        if cur_state_r != "open" or scope.get("closed_ts"):
+        cur_state_p = str(scope.get("state") or "").strip().lower()
+        if cur_state_p != "open" or scope.get("closed_ts"):
             return {
                 "ok": False,
-                "error_code": "cannot_resume_closed_or_cancelled",
-                "error": f"scope {scope_id!r} is {cur_state_r or 'closed'}; cannot resume",
+                "error_code": "cannot_pause_closed_or_cancelled",
+                "error": f"scope {scope_id!r} is {cur_state_p or 'closed'}; cannot pause",
                 "state": scope.get("state"),
                 "closed_by": str(scope.get("closed_by") or ""),
             }
-        cur_state_p = str(scope.get("state") or "").strip().lower()
-        if cur_state_p in ("closed", "cancelled", "canceled", "retired") or scope.get("closed_ts"):
-            return {"ok": False, "error": f"scope {scope_id!r} is {cur_state_p or 'closed'}; nothing to pause"}
         # TOPO-07 precedence: the suspension flag is written here unconditionally. A caller that
         # already persisted its own ``loop_spec_json`` (``mark_spec=False``, e.g. the
         # ``hive_scope(action='suspend')`` path) only loses the extra reason/actor fields — it can
@@ -721,10 +718,28 @@ def scope_resume(
         # TOPO-07 precedence: clearing the flag is unconditional for the same reason the pause
         # writes it unconditionally — a resumed scope must never keep reading as suspended, and a
         # caller that wrote its own loop_spec first must not be able to desynchronise the two.
-        spec_patch: dict[str, Any] = {"suspended": False, "resumed_ts": now}
+        # GBA-04: Clear BOTH suspended and user_stopped AND watchdog mute/pause_state atomically
+        # inside scope_resume() (zero reliance on external monkey-patch wrappers!).
+        spec_patch: dict[str, Any] = {"suspended": False, "user_stopped": False, "resumed_ts": now}
         if mark_spec and reason:
             spec_patch["resume_reason"] = str(reason).strip()[:900]
-        _b.scope_patch_loop_spec(conn, scope_id, spec_patch)
+        _b.scope_patch_loop_spec(
+            conn,
+            scope_id,
+            spec_patch,
+            delete_keys=("user_stopped_reason", "user_stopped_ts", "suspend_reason", "suspended_by", "suspended_ts"),
+        )
+        wd_cur = _b._parse_meta(scope.get("watchdog_state_json")) if "watchdog_state_json" in scope else {}
+        if isinstance(wd_cur, dict) and (wd_cur.get("muted") or wd_cur.get("pause_state") or wd_cur.get("paused_msg_id")):
+            wd_cur["muted"] = False
+            wd_cur["pause_state"] = {}
+            wd_cur.pop("paused_msg_id", None)
+            conn.execute(
+                "UPDATE scopes SET watchdog_muted = 0, watchdog_state_json = ? WHERE scope_id = ?",
+                (json.dumps(wd_cur, ensure_ascii=False), scope_id),
+            )
+        else:
+            conn.execute("UPDATE scopes SET watchdog_muted = 0 WHERE scope_id = ?", (scope_id,))
         if resume_paused_steps and callable(resume_step_fn):
             rows = conn.execute(
                 "SELECT * FROM steps WHERE scope_id=? AND status=? ORDER BY step_id ASC",
@@ -1437,12 +1452,46 @@ _TRANSIENT_INTERRUPT_REASONS = frozenset({
 _ORCH_ROLE_PROFILES = frozenset({"coordinator", "lead"})
 
 
+_NON_USER_PAUSE_ACTORS = frozenset({"system", "watchdog", "provider", "budget"})
+
+
 def is_transient_interrupt_reason(reason: Any) -> bool:
     """Canonical classifier shared across bus, tools, hooks, and board (v0.33.1)."""
     low = str(reason or "").strip().lower()
     if not low:
         return False
     return low in _TRANSIENT_INTERRUPT_REASONS or low.startswith("interrupted_during_")
+
+
+def is_user_owned_pause(scope_or_lp: Any) -> bool:
+    """Canonical SSOT: True ONLY when a pause/stop is genuinely owned by the user (EL-22).
+
+    Accepts either a scope row dict (with ``loop_spec_json``) or a parsed ``loop_spec`` dict.
+    System/watchdog/provider/budget pauses and transient API interrupts ALWAYS return ``False``
+    so Watchdog and wake paths never silently mute recoverable system pauses.
+    """
+    if not isinstance(scope_or_lp, dict):
+        return False
+    spec = (
+        _b._parse_meta(scope_or_lp.get("loop_spec_json"))
+        if "loop_spec_json" in scope_or_lp
+        else scope_or_lp
+    )
+    if not isinstance(spec, dict):
+        return False
+    user_stopped = bool(spec.get("user_stopped"))
+    suspended = bool(spec.get("suspended"))
+    if not user_stopped and not suspended:
+        return False
+    reason = str(spec.get("suspend_reason") or spec.get("user_stopped_reason") or "").strip()
+    if is_transient_interrupt_reason(reason):
+        return False
+    if "workspace_missing" in reason.lower():
+        return False
+    actor = str(spec.get("suspended_by") or "").strip().lower()
+    if actor in _NON_USER_PAUSE_ACTORS:
+        return False
+    return True
 
 
 def compute_scope_stop_summary(conn: sqlite3.Connection, scope_id: str, *, now: float | None = None) -> dict[str, Any]:

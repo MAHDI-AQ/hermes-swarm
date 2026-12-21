@@ -13,6 +13,81 @@ from . import auth as _auth
 from .auth import Request, Response
 
 
+_SENSITIVE_ATT_SUFFIXES = (".db", ".sqlite", ".sqlite3", ".db-wal", ".db-shm", ".pem", ".key", ".p12", ".pfx")
+_SENSITIVE_ATT_NAMES = frozenset(
+    {
+        ".env",
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        "id_dsa",
+        "config.yaml",
+        "audit.log",
+        "auth.json",
+        "credentials",
+        "credentials.json",
+    }
+)
+
+
+def _is_disallowed_attachment(p: Path) -> bool:
+    """Shared sensitive-file & internal-store blocklist for ``/say`` attachments (SG-03)."""
+    raw = str(p)
+    pkg_root = (__package__ or "").rpartition(".")[0]
+    for cand in ([f"{pkg_root}._guard.secrets"] if pkg_root else []) + ["_guard.secrets"]:
+        try:
+            import importlib
+
+            sec_mod = importlib.import_module(cand)
+            fn = getattr(sec_mod, "is_sensitive_store_path", None)
+            if callable(fn) and fn(raw):
+                return True
+            break
+        except Exception:
+            continue
+    for cand in ([f"{pkg_root}._tools.confinement_roots"] if pkg_root else []) + ["_tools.confinement_roots"]:
+        try:
+            import importlib
+
+            conf_mod = importlib.import_module(cand)
+            fn = getattr(conf_mod, "_is_disallowed_attachment_file", None)
+            if callable(fn) and fn(p):
+                return True
+            break
+        except Exception:
+            continue
+    low_name = p.name.lower()
+    low_suf = p.suffix.lower()
+    if low_suf in _SENSITIVE_ATT_SUFFIXES:
+        return True
+    if low_name in _SENSITIVE_ATT_NAMES:
+        return True
+    if low_name.startswith(".env.") and not low_name.endswith((".example", ".sample", ".template")):
+        return True
+    if low_name.endswith(("-wal", "-shm", "-journal")) and (".db" in low_name or ".sqlite" in low_name):
+        return True
+    return False
+
+
+def _parse_optional_positive_int(raw: Any) -> tuple[int, bool]:
+    """Parse an optional positive int query/payload value without raising ``ValueError``."""
+    if raw is None or raw == "":
+        return 0, True
+    if isinstance(raw, bool):
+        return 0, False
+    if isinstance(raw, int):
+        return (raw, True) if raw >= 0 else (0, False)
+    text = str(raw).strip()
+    if not text:
+        return 0, True
+    if not text.isdigit():
+        return 0, False
+    return int(text), True
+
+
 def _detect_image_mime(raw: bytes) -> str:
     if raw.startswith(b"\x89PNG\r\n\x1a\n"):
         return "image/png"
@@ -414,7 +489,7 @@ def _artifact_by_id_for_conn(
             payload = {
                 "ok": True,
                 "name": name,
-                "mime": str(claimed_mime or "text/plain"),
+                "mime": "text/plain",
                 "bytes": 0,
                 "kind": raw_type or "file",
                 "text": tomb_text,
@@ -549,8 +624,8 @@ def _sha256_belongs_to_room(
 
 
 def artifact(
-    id: int = 0,
-    artifact_id: int = 0,
+    id: Any = 0,
+    artifact_id: Any = 0,
     viewer: str = "",
     swarm: str = "",
     stored_session: str = "",
@@ -563,13 +638,24 @@ def artifact(
     eff_viewer, aliases, err_payload = _auth._resolve_viewer_or_error(request, viewer, stored_session, response)
     if err_payload is not None:
         return err_payload
+    limited = _auth._rate_limited(
+        request,
+        eff_viewer,
+        response,
+        bucket="artifact_read",
+        limit=_auth.READ_PER_MINUTE,
+        peer_limit=_auth.READ_PEER_PER_MINUTE,
+    )
+    if limited is not None:
+        return limited
     ref = (swarm or "").strip()
     bus_path, resolved_owner, is_legacy = _auth._resolve_viewer_db(aliases, swarm_ref=ref)
     if bus_path is None or not bus_path.exists():
         return _auth._error_payload("no_room", "no_room")
-    art_id = int(artifact_id or id or 0)
-    if art_id <= 0:
-        return _auth._error_payload("invalid_request", "id or artifact_id is required", response=response)
+    raw_art = artifact_id if artifact_id not in (None, "", 0) else id
+    art_id, ok_id = _parse_optional_positive_int(raw_art)
+    if not ok_id or art_id <= 0:
+        return _auth._error_payload("invalid_request", "valid integer id or artifact_id is required", response=response)
 
     try:
         bus = _auth._open_ro(bus_path)
@@ -604,8 +690,8 @@ def artifact(
 
 def attachment(
     sha256: str = "",
-    artifact_id: int = 0,
-    id: int = 0,
+    artifact_id: Any = 0,
+    id: Any = 0,
     scope_id: str = "",
     viewer: str = "",
     swarm: str = "",
@@ -619,10 +705,25 @@ def attachment(
     eff_viewer, aliases, err_payload = _auth._resolve_viewer_or_error(request, viewer, stored_session, response)
     if err_payload is not None:
         return err_payload
+    limited = _auth._rate_limited(
+        request,
+        eff_viewer,
+        response,
+        bucket="attachment_read",
+        limit=_auth.READ_PER_MINUTE,
+        peer_limit=_auth.READ_PEER_PER_MINUTE,
+    )
+    if limited is not None:
+        return limited
     ref = (swarm or "").strip()
     bus_path, resolved_owner, is_legacy = _auth._resolve_viewer_db(aliases, swarm_ref=ref)
     if bus_path is None or not bus_path.exists():
         return _auth._error_payload("no_room", "no_room")
+
+    raw_art = artifact_id if artifact_id not in (None, "", 0) else id
+    art_id, ok_id = _parse_optional_positive_int(raw_art)
+    if not ok_id:
+        return _auth._error_payload("invalid_request", "artifact_id must be a positive integer", response=response)
 
     try:
         bus = _auth._open_ro(bus_path)
@@ -642,7 +743,6 @@ def attachment(
         except Exception:
             bus_mod = None
 
-        art_id = int(artifact_id or id or 0)
         if art_id > 0:
             return _artifact_by_id_for_conn(
                 bus,
@@ -774,7 +874,10 @@ def _resolve_say_attachments(
         else:
             continue
         sha = str(item_dict.get("sha256") or "").strip().lower()
-        art_id = int(item_dict.get("artifact_id") or item_dict.get("id") or 0)
+        raw_item_art = item_dict.get("artifact_id") if item_dict.get("artifact_id") not in (None, "") else item_dict.get("id")
+        art_id, ok_item_id = _parse_optional_positive_int(raw_item_art)
+        if not ok_item_id:
+            art_id = 0
         uri = str(item_dict.get("uri") or "").strip()
         if sha and _auth._SHA256_RE.match(sha):
             ok, nm, kd, mm = _sha256_belongs_to_room(conn, root_id=root_id, sha256=sha)
@@ -812,7 +915,7 @@ def _resolve_say_attachments(
                 rp = Path(raw_p).resolve()
             except Exception:
                 continue
-            if not rp.is_file() or not any(rp.is_relative_to(ad) for ad in allowed_dirs):
+            if not rp.is_file() or _is_disallowed_attachment(rp) or not any(rp.is_relative_to(ad) for ad in allowed_dirs):
                 continue
             try:
                 stored = store_fn(

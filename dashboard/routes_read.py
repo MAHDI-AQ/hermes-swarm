@@ -536,18 +536,33 @@ def _telemetry_for_conn(
         except Exception:
             _ro_build_budget_summary = None
     if callable(_ro_build_budget_summary):
-        budget_summary = _ro_build_budget_summary(
-            target_row_dict,
-            cost_usd=tot_cost_val,
-            token_summary={
-                "input_tokens": tot_pure,
-                "output_tokens": tot_out,
-                "cache_read_tokens": tot_cached,
-                "cache_write_tokens": tot_cwrite,
-                "reasoning_tokens": tot_reasoning,
-                "cost_status": cost_status,
-            },
-        )
+        try:
+            budget_summary = _ro_build_budget_summary(
+                target_row_dict,
+                conn=bus,
+                cost_usd=tot_cost_val,
+                token_summary={
+                    "input_tokens": tot_pure,
+                    "output_tokens": tot_out,
+                    "cache_read_tokens": tot_cached,
+                    "cache_write_tokens": tot_cwrite,
+                    "reasoning_tokens": tot_reasoning,
+                    "cost_status": cost_status,
+                },
+            )
+        except TypeError:
+            budget_summary = _ro_build_budget_summary(
+                target_row_dict,
+                cost_usd=tot_cost_val,
+                token_summary={
+                    "input_tokens": tot_pure,
+                    "output_tokens": tot_out,
+                    "cache_read_tokens": tot_cached,
+                    "cache_write_tokens": tot_cwrite,
+                    "reasoning_tokens": tot_reasoning,
+                    "cost_status": cost_status,
+                },
+            )
     return {
         "ok": True,
         "swarm_id": root_id,

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import os
 import re
 import shutil
 import subprocess
@@ -204,25 +205,36 @@ def _sync_all(version: str, *, rebuild: bool = True, write_docs: bool = True) ->
     if catalog.is_file():
         _set_yaml_version(catalog, version)
 
+    nt_kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if (os.name == "nt" and getattr(subprocess, "CREATE_NO_WINDOW", 0)) else {}
     if rebuild and DESKTOP_BUILD.is_file():
         node = shutil.which("node")
         if not node:
             raise SystemExit("bump_version: node is required to rebuild desktop/plugin.js")
-        res = subprocess.run([node, str(DESKTOP_BUILD)], cwd=str(REPO_ROOT), check=False)
+        res = subprocess.run([node, str(DESKTOP_BUILD)], cwd=str(REPO_ROOT), check=False, **nt_kw)
         if res.returncode != 0:
             raise SystemExit(f"bump_version: desktop-src/build.mjs failed (exit {res.returncode})")
 
     if write_docs and VERIFY_DOC_TRUTH.is_file():
+        doc_env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
         res = subprocess.run(
             [sys.executable, str(VERIFY_DOC_TRUTH), "--write"],
             cwd=str(REPO_ROOT),
+            env=doc_env,
             check=False,
+            **nt_kw,
         )
         if res.returncode != 0:
             raise SystemExit(f"bump_version: verify_doc_truth.py --write failed (exit {res.returncode})")
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        rec = getattr(stream, "reconfigure", None)
+        if callable(rec):
+            try:
+                rec(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--patch", action="store_true", help="Bump patch octet (0.X.Y -> 0.X.Y+1)")

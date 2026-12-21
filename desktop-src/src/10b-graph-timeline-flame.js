@@ -1,4 +1,4 @@
-function ScrubberTrack({ events, cursor, onScrub }) {
+function ScrubberTrack({ events, cursor, onScrub, t = null }) {
   const trackRef = useRef(null)
   const count = events.length
 
@@ -33,12 +33,14 @@ function ScrubberTrack({ events, cursor, onScrub }) {
   const ratio = count > 1 ? Math.max(0, Math.min(1, cursor / (count - 1))) : 1
   const pct = ratio * 100
 
+  const posLbl = typeof t === 'function' ? t('timeline.position') : ''
   return jsxs('div', {
     ref: trackRef,
     role: 'slider',
     tabIndex: count > 1 ? 0 : -1,
     className: cn('hsw-scrubber-track', count <= 1 && 'is-disabled'),
-    'aria-label': 'Timeline position',
+    dir: 'ltr',
+    'aria-label': posLbl && posLbl !== 'timeline.position' ? posLbl : 'Timeline position',
     'aria-valuemin': 0,
     'aria-valuemax': Math.max(0, count - 1),
     'aria-valuenow': Math.max(0, cursor),
@@ -479,7 +481,7 @@ const TimelineCanvas = memo(function TimelineCanvas({
                         type: 'button',
                         className: 'hsw-btn hsw-more-btn',
                         onClick: () => setLaneCap(TIMELINE_LANE_PAGE),
-                        children: 'Show less'
+                        children: t('overview.rev.showLess')
                       },
                       'less'
                     )
@@ -675,7 +677,7 @@ const FlamegraphCanvas = memo(function FlamegraphCanvas({
                       'aria-pressed': metric === 'time',
                       'data-flame-mode': 'time',
                       onClick: () => setMetric('time'),
-                      children: 'Time'
+                      children: t('timeline.flameTime')
                     },
                     'time'
                   ),
@@ -687,7 +689,7 @@ const FlamegraphCanvas = memo(function FlamegraphCanvas({
                       'aria-pressed': metric === 'tokens',
                       'data-flame-mode': 'tokens',
                       onClick: () => setMetric('tokens'),
-                      children: 'Tokens'
+                      children: t('timeline.flameTokens')
                     },
                     'tokens'
                   )
@@ -1355,7 +1357,7 @@ export const GraphTab = memo(function GraphTab({
               },
               'btns'
             ),
-            jsx(ScrubberTrack, { events, cursor: effCursor, onScrub: scrubTo }, 'track'),
+            jsx(ScrubberTrack, { events, cursor: effCursor, onScrub: scrubTo, t }, 'track'),
             jsxs(
               'button',
               {

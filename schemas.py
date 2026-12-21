@@ -355,7 +355,7 @@ HIVE_SCOPE = {
             "target": {"type": ["string", "null"]},
             "op": _s(),
             "key": _s(),
-            "value": {"description": "Value for config op='set'."},
+            "value": {"description": "Config value."},
             "step_id": _i(),
             "member": _s(),
             "max_tokens": _i(),
@@ -475,7 +475,7 @@ def _micro(name: str, description: str, props: dict, required: tuple[str, ...] =
 
 MICRO_SUBMIT = _micro(
     "hive_submit",
-    "Finish in one call: outcome+summary (+inline artifacts/facts/checklist/handoff).",
+    "Finish: outcome+summary (+artifacts/facts/handoff).",
     {
         "outcome": {"type": "string", "enum": ["done", "pass", "fail", "blocked", "needs_info"]},
         "summary": _s(),
@@ -492,30 +492,52 @@ MICRO_SUBMIT = _micro(
 )
 MICRO_POST = _micro(
     "hive_post",
-    "Post a message; @name wakes a teammate, @all broadcasts.",
+    "Post message (@name wakes; @all broadcasts).",
     {"to": _s(), "message": _s(), "kind": {"type": "string", "enum": ["info", "need_decision", "verdict", "steer"]}, "decision": _b(), "attachments": _arr()},
 )
 MICRO_INBOX = _micro(
     "hive_inbox",
-    "Read board messages since the last seen seq.",
+    "Read board messages.",
     {"since_seq": _i(), "limit": _i(), "channel": _s(), "thread_id": _s(), "compact": _b()},
 )
 MICRO_MEMORY = _micro(
     "hive_memory",
-    "Query, record, verify, or retract shared facts.",
-    {"action": {"type": "string", "enum": ["query", "put", "verify", "retract"]}, "key": _s(), "value": {}, "kind": _s(), "namespace": _s(), "fact_id": _i(), "verdict": _s(), "query": _s()},
+    "Query, record, verify, dispute, or retract shared facts.",
+    {
+        "action": {
+            "type": "string",
+            "enum": [
+                "query", "put", "verify", "dispute", "retract", "list", "get", "read",
+                "search", "set", "add", "store", "write", "delete", "remove",
+            ],
+        },
+        "key": _s(),
+        "value": {"description": "Fact value for 'put'."},
+        "kind": _s(),
+        "namespace": _s(),
+        "fact_id": _i(),
+        "verdict": _s(),
+        "query": _s(),
+    },
 )
 MICRO_ARTIFACT = _micro(
     "hive_artifact",
     "Publish, list, fetch, slice, or annotate artifacts.",
-    {"action": {"type": "string", "enum": ["publish", "list", "fetch", "slice", "annotate"]}, "kind": _s(), "name": _s(), "path": _s(), "content": _s(), "artifact_id": _i(), "body": _s()},
+    {"action": {"type": "string", "enum": ["publish", "list", "fetch", "get", "slice", "annotate"]}, "kind": _s(), "name": _s(), "path": _s(), "content": _s(), "artifact_id": _i(), "max_chars": _i(), "body": _s()},
     ("action",),
 )
 MICRO_TASK = _micro(
     "hive_task",
-    "DAG view; claim/split/plan_steps/lease/checkpoint/request_helper.",
+    "DAG/claim/split/plan_steps/lease/helper.",
     {
-        "action": {"type": "string", "enum": ["dag", "claim", "split", "plan_steps", "lease", "checkpoint", "request_helper", "cancel", "skip", "requeue"]},
+        "action": {
+            "type": "string",
+            "enum": [
+                "dag", "claim", "split", "plan_steps", "cancel", "reparent",
+                "skip", "requeue", "lease", "checkpoint", "adopt_winner",
+                "pause_step", "resume_step", "request_helper",
+            ],
+        },
         "filter": {"type": "string", "enum": ["ready", "mine", "all"]},
         "task": _s(),
         "step_id": _i(),
@@ -536,13 +558,38 @@ MICRO_REVIEW = _micro(
 )
 MICRO_SCOPE = _micro(
     "hive_scope",
-    "Manage swarms: launch/resume/status/list/close/reopen/resize/retire/approve/campaign.",
-    {"action": {"type": "string", "enum": ["launch", "resume", "status", "list", "open", "close", "reopen", "retire", "cancel", "resize", "integrate", "approvals_list", "approval_resolve", "history"]}, "target": _s(), "scope_id": _s(), "goal": _s(), "wait": _b(), "summary": _s(), "reason": _s()},
+    "Manage & control swarms.",
+    {
+        "action": {
+            "type": "string",
+            "enum": [
+                "status", "list", "retire", "cancel", "open", "launch", "resize", "close", "reopen",
+                "suspend", "resume", "fork", "integrate",
+                "budget", "limits", "set_limits", "unfreeze", "config", "plugin_config",
+                "inspect", "step_control", "member_control",
+                "campaign_open", "campaign_status", "campaign_next_epoch",
+                "campaign_pause", "campaign_resume", "backlog_add", "backlog_list",
+                "audit_verify", "approvals_list", "approval_resolve",
+                "ack_root_changes", "history", "inspect_archive", "capabilities",
+            ],
+        },
+        "target": _s(),
+        "scope_id": _s(),
+        "goal": _s(),
+        "wait": _b(),
+        "summary": _s(),
+        "reason": _s(),
+        "op": _s(),
+        "key": _s(),
+        "value": {"description": "Config value."},
+        "step_id": _i(),
+        "member": _s(),
+    },
     ("action",),
 )
 MICRO_SPAWN = _micro(
     "hive_spawn",
-    "Add a persistent @name teammate (or batch via workers).",
+    "Spawn teammate(s).",
     {"name": _s(), "role": _s(), "brief": _s(), "paths": _arr(), "workstream": _s(), "read_only": _b(), "workers": _arr(), "scope_id": _s()},
 )
 
@@ -610,8 +657,20 @@ STRUCTURED_PUSH_ONLY_MODES: tuple[str, ...] = (
 #: Decentralized peer topologies that keep hive_inbox/hive_task for peers.
 DECENTRALIZED_PEER_MODES: tuple[str, ...] = ("group_chat", "handoff", "blackboard")
 
-_MANAGER_ROLE_NAMES = frozenset({"coordinator", "lead"})
-_JUDGE_ROLE_NAMES = frozenset({"verifier", "critic", "auditor", "breaker"})
+try:
+    from _policies.profiles import (
+        JUDGE_ROLE_NAMES as _JUDGE_ROLE_NAMES,
+        MANAGER_ROLE_NAMES as _MANAGER_ROLE_NAMES,
+    )
+except Exception:
+    try:
+        from ._policies.profiles import (  # type: ignore[no-redef]
+            JUDGE_ROLE_NAMES as _JUDGE_ROLE_NAMES,
+            MANAGER_ROLE_NAMES as _MANAGER_ROLE_NAMES,
+        )
+    except Exception:
+        _MANAGER_ROLE_NAMES = frozenset({"coordinator", "lead"})
+        _JUDGE_ROLE_NAMES = frozenset({"verifier", "critic", "breaker", "auditor", "security", "judge", "reviewer", "perf"})
 
 _MODE_ALIASES = {
     "p4-ring": "p4_ring", "p4ring": "p4_ring", "p4": "p4_ring",

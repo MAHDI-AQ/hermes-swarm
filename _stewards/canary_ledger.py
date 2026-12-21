@@ -22,6 +22,7 @@ baseline:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -155,6 +156,10 @@ def _open(conn: Any = None) -> tuple[sqlite3.Connection | None, bool]:
     else:
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         c = sqlite3.connect(path, timeout=15.0)
+        with contextlib.suppress(Exception):
+            c.execute("PRAGMA journal_mode=WAL")
+            c.execute("PRAGMA busy_timeout=15000")
+            c.execute("PRAGMA foreign_keys=ON")
     c.row_factory = sqlite3.Row
     _ensure_schema(c)
     return c, True
@@ -166,7 +171,21 @@ def _begin(conn: sqlite3.Connection) -> str:
         sp = "rsi_canary_sp"
         conn.execute(f"SAVEPOINT {sp}")
         return sp
-    conn.execute("BEGIN IMMEDIATE")
+    # S4B-02: retry transient SQLITE_BUSY / locked errors with bounded backoff.
+    import random as _rand
+    import time as _time
+
+    delay = 0.02
+    for attempt in range(6):
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            return ""
+        except sqlite3.OperationalError as exc:
+            msg = str(exc).lower()
+            if ("locked" not in msg and "busy" not in msg) or attempt >= 5:
+                raise
+            _time.sleep(delay * (0.7 + _rand.random() * 0.6))
+            delay = min(0.5, delay * 2.0)
     return ""
 
 

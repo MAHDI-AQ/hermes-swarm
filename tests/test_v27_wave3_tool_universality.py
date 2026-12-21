@@ -27,6 +27,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -530,10 +531,8 @@ def test_cancelled_stuck_thread_is_detached_and_releases_slot(w33_env, monkeypat
         member: dict = {}
         record: dict = {}
         while time.time() < deadline:
-            try:
+            with contextlib.suppress(sqlite3.Error):
                 conn.rollback()  # end any pinned read transaction so the park is visible
-            except Exception:
-                pass
             member = bus.member_row(conn, scope_id, coder) or {}
             record = cancel_steer.abandoned_threads().get(key) or {}
             if str(member.get("state") or "") != "active" and record.get("roster_released") is True:

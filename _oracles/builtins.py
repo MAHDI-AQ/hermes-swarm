@@ -424,14 +424,16 @@ def _strip_js_literals(src: str) -> tuple[str, str]:
 
 def _node_check(node: str, path: str, *, timeout_s: float) -> tuple[bool, str]:
     try:
-        res = subprocess.run(
-            [node, "--check", path],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=max(5.0, timeout_s),
-        )
+        _nc_kw: dict[str, Any] = {
+            "capture_output": True,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "timeout": max(5.0, timeout_s),
+        }
+        if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+            _nc_kw["creationflags"] = subprocess.CREATE_NO_WINDOW
+        res = subprocess.run([node, "--check", path], **_nc_kw)
     except subprocess.TimeoutExpired:
         return False, "node --check timed out"
     except Exception as exc:
@@ -1855,15 +1857,31 @@ def touched_paths(cwd: str = "", *, timeout_s: float = 2.0) -> list[str]:
     if not git or not work or not os.path.isdir(work):
         return []
     try:
-        res = subprocess.run(
-            [git, "--no-optional-locks", "-c", "core.hooksPath=", "-C", work,
-             "status", "--porcelain", "-z", "--untracked-files=all"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=max(1.0, timeout_s),
-        )
+        _gs_env = {
+            str(k): str(v)
+            for k, v in os.environ.items()
+            if k not in (
+                "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_PREFIX", "GIT_SUPER_PREFIX",
+            )
+        }
+        _gs_env.setdefault("GIT_TERMINAL_PROMPT", "0")
+        _gs_env.setdefault("GIT_OPTIONAL_LOCKS", "0")
+        _gs_cmd = [git, "--no-optional-locks", "-c", "core.hooksPath=", "-c", "core.quotepath=false"]
+        _gs_kw: dict[str, Any] = {
+            "capture_output": True,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "timeout": max(1.0, timeout_s),
+            "env": _gs_env,
+        }
+        if os.name == "nt":
+            _gs_cmd.extend(["-c", "core.longpaths=true"])
+            if hasattr(subprocess, "CREATE_NO_WINDOW"):
+                _gs_kw["creationflags"] = subprocess.CREATE_NO_WINDOW
+        _gs_cmd.extend(["-C", work, "status", "--porcelain", "-z", "--untracked-files=all"])
+        res = subprocess.run(_gs_cmd, **_gs_kw)
     except Exception:
         return []
     if res.returncode != 0:

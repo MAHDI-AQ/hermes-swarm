@@ -56,15 +56,29 @@ for _seat_mod in SEAT_COMPOSERS.values():
 
 ACTIVE_SEAT_CAPSULE_MAX_TOKENS = 250
 
-_JUDGE_ROLE_NAMES = frozenset(
-    {"verifier", "critic", "breaker", "auditor", "security", "judge", "reviewer", "perf"}
-)
-_HELPER_ROLE_NAMES = frozenset(
-    {"briefer", "chore", "toolsmith", "secretary", "refinery", "steward", "stewards", "helper", "stewards"}
-)
+try:
+    from _policies.profiles import (
+        COORDINATOR_ROLE_NAMES as _COORDINATOR_ROLE_NAMES,
+        HELPER_ROLE_NAMES as _HELPER_ROLE_NAMES,
+        JUDGE_ROLE_NAMES as _JUDGE_ROLE_NAMES,
+    )
+except Exception:
+    try:
+        from ..._policies.profiles import (  # type: ignore[no-redef]
+            COORDINATOR_ROLE_NAMES as _COORDINATOR_ROLE_NAMES,
+            HELPER_ROLE_NAMES as _HELPER_ROLE_NAMES,
+            JUDGE_ROLE_NAMES as _JUDGE_ROLE_NAMES,
+        )
+    except Exception:
+        _JUDGE_ROLE_NAMES = frozenset(
+            {"verifier", "critic", "breaker", "auditor", "security", "judge", "reviewer", "perf"}
+        )
+        _HELPER_ROLE_NAMES = frozenset(
+            {"briefer", "chore", "toolsmith", "secretary", "refinery", "steward", "stewards", "helper"}
+        )
+        _COORDINATOR_ROLE_NAMES = frozenset({"coordinator", "orchestrator", "manager"})
 _LEAD_ROLE_NAMES = frozenset({"lead", "sub-lead", "sublead", "domain-lead", "domain_lead", "supervisor"})
 _PRIMARY_ROLE_NAMES = frozenset({"primary", "owner", "user", "human"})
-_COORDINATOR_ROLE_NAMES = frozenset({"coordinator", "orchestrator", "manager"})
 
 
 def _norm_role(*values: Any) -> str:

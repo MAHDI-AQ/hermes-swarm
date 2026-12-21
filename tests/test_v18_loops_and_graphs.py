@@ -310,7 +310,7 @@ def test_v18_board_state_and_plugin_api_brief_and_control(v18_env):
     conn = bus.connect(db)
     try:
         st = board_state.state_payload(conn, "sw-v18-api", viewer="sess_v18_pri", scope_id="sw-v18-api")
-        assert st["ui_prefs"]["notify_on_complete"] is False or st["ui_prefs"]["notify_on_complete"] is True
+        assert st["ui_prefs"]["notify_on_complete"] is True
         assert st["campaign"]["campaign_id"] == camp_id and st["campaign"]["mode"] == "overnight"
     finally:
         bus.close_pooled(db)

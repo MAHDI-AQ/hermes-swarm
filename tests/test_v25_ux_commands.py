@@ -214,7 +214,9 @@ def test_help_advertises_only_the_canonical_verbs(ux_env):
 def test_command_registration_is_in_manifest_lockstep(ux_env):
     manifest = yaml.safe_load((PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8"))
     registered = set(ux_env["ctx"].commands)
-    assert registered == set(manifest["provides_tools"]) or len(registered) >= 1
+    assert registered == {"swarm", "swarm-status", "swarm-goal", "swarm-pause", "swarm-resume", "swarm-replay"}
+    assert "provides_commands" not in manifest
+    assert set(ux_env["ctx"].tools) == set(manifest["provides_tools"])
     # The canonical surface is the bare command; the rest are labelled aliases/advanced.
     assert "/swarm status | pause | resume | stop" in ux_env["ctx"].commands["swarm"]["description"]
     for alias_name in ("swarm-status", "swarm-pause", "swarm-resume", "swarm-goal", "swarm-replay"):

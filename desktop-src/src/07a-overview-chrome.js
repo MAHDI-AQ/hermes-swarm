@@ -857,8 +857,8 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
                       className: cn('hsw-icon-btn hsw-head-more-btn', menuOpen && 'is-open'),
                       'aria-haspopup': 'menu',
                       'aria-expanded': menuOpen,
-                      'aria-label': 'More cockpit options',
-                      title: 'More cockpit options',
+                      'aria-label': t('overview.moreOptions'),
+                      title: t('overview.moreOptions'),
                       'data-hsw-head-more': '1',
                       onClick: () => setMenuOpen(v => !v),
                       children: '⋯'
@@ -878,9 +878,9 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
                               {
                                 className: 'hsw-head-menu-group',
                                 role: 'group',
-                                'aria-label': 'Cockpit placement',
+                                'aria-label': t('overview.placementHeading'),
                                 children: [
-                                  jsx('div', { className: 'hsw-head-menu-label', children: 'Placement' }, 'lbl'),
+                                  jsx('div', { className: 'hsw-head-menu-label', children: t('placement.label') }, 'lbl'),
                                   ...placementOptions.map(opt =>
                                     jsxs(
                                       'button',
@@ -1545,7 +1545,7 @@ const WorkstreamFilterBar = memo(function WorkstreamFilterBar({ t, wsIndex, valu
               type: 'button',
               className: 'hsw-filter-pill hsw-ws-filter-more',
               onClick: () => setShowAll(false),
-              children: 'Less'
+              children: t('overview.less')
             }, 'less')
           : null
     ]

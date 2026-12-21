@@ -95,10 +95,31 @@ def _round(value: float, digits: int = 4) -> float:
 def _git_sha(cwd: str = "") -> str:
     try:
         work = cwd if (cwd and os.path.isdir(cwd)) else None
-        kwargs: dict[str, Any] = {"capture_output": True, "text": True, "timeout": 10}
-        if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
-            kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
-        res = subprocess.run(["git", "rev-parse", "HEAD"], cwd=work, **kwargs)
+        env = {
+            str(k): str(v)
+            for k, v in os.environ.items()
+            if k not in (
+                "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_PREFIX", "GIT_SUPER_PREFIX",
+            )
+        }
+        env.setdefault("GIT_TERMINAL_PROMPT", "0")
+        env.setdefault("GIT_OPTIONAL_LOCKS", "0")
+        kwargs: dict[str, Any] = {
+            "capture_output": True,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "timeout": 10,
+            "env": env,
+        }
+        cmd = ["git", "-c", "core.quotepath=false"]
+        if os.name == "nt":
+            cmd.extend(["-c", "core.longpaths=true"])
+            if hasattr(subprocess, "CREATE_NO_WINDOW"):
+                kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+        cmd.extend(["rev-parse", "HEAD"])
+        res = subprocess.run(cmd, cwd=work, **kwargs)
         if int(res.returncode or 0) == 0:
             return str(res.stdout or "").strip()
     except Exception:

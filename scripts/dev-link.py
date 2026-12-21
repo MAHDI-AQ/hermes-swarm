@@ -27,7 +27,20 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 LEGACY_SKILLS = ("swarm", "swarm-cooperation")
 
 
+def _load_path_utils():
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    try:
+        import path_utils as _pu  # type: ignore[import-not-found]
+        return _pu
+    except Exception:
+        return None
+
+
 def _default_home() -> Path:
+    pu = _load_path_utils()
+    if pu is not None and callable(getattr(pu, "resolve_hermes_home", None)):
+        return pu.resolve_hermes_home()
     env = (os.environ.get("HERMES_HOME") or "").strip()
     if env:
         return Path(env)
@@ -63,12 +76,19 @@ def _remove_path_safely(path: Path) -> None:
 
 def _create_link(link_path: Path, target: Path) -> None:
     link_path.parent.mkdir(parents=True, exist_ok=True)
+    pu = _load_path_utils()
+    if pu is not None and callable(getattr(pu, "mklink_junction", None)):
+        if not pu.mklink_junction(link_path, target):
+            raise OSError(f"mklink_junction failed for {link_path} -> {target}")
+        return
     if os.name == "nt":
+        kw: dict[str, object] = {"capture_output": True, "text": True, "encoding": "utf-8", "errors": "replace", "check": False}
+        cf = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if cf:
+            kw["creationflags"] = cf
         res = subprocess.run(
             ["cmd", "/c", "mklink", "/J", str(link_path), str(target)],
-            capture_output=True,
-            text=True,
-            check=False,
+            **kw,  # type: ignore[arg-type]
         )
         if res.returncode != 0:
             raise OSError(f"mklink /J failed: {(res.stderr or res.stdout).strip()}")
@@ -102,7 +122,8 @@ def _link(home: Path, *, skip_enable: bool = False) -> int:
     hermes = shutil.which("hermes")
     if hermes and not skip_enable and (home / "config.yaml").is_file():
         env = {**os.environ, "HERMES_HOME": str(home)}
-        res = subprocess.run([hermes, "plugins", "enable", PLUGIN_NAME], env=env, check=False)
+        nt_kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if (os.name == "nt" and getattr(subprocess, "CREATE_NO_WINDOW", 0)) else {}
+        res = subprocess.run([hermes, "plugins", "enable", PLUGIN_NAME], env=env, check=False, **nt_kw)
         if res.returncode != 0:
             print(f"dev-link: warn: `hermes plugins enable {PLUGIN_NAME}` exited {res.returncode}", file=sys.stderr)
     return 0
@@ -151,6 +172,14 @@ def _verify(home: Path) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    pu = _load_path_utils()
+    if pu is not None and callable(getattr(pu, "reconfigure_stdio_utf8", None)):
+        pu.reconfigure_stdio_utf8()
+    else:
+        for stream in (sys.stdout, sys.stderr):
+            rec = getattr(stream, "reconfigure", None)
+            if callable(rec):
+                rec(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--link", action="store_true", help="Create symlink/junction and clean legacy copies")

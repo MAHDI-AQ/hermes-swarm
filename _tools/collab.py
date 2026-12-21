@@ -746,13 +746,16 @@ def hive_artifact(args: dict, session_id: str = "", task_id: str = "", **kwargs:
                     author_name=caller_name,
                 )
                 _t._driver.signal_board_event()
+                _note_body = str(res.get("body") or "")
                 return _t._ok(
                     scope_id=scope_id,
                     annotation_id=res["id"],
                     artifact_id=res["artifact_id"],
                     severity=res["severity"],
                     anchor=res["anchor"],
-                    body=res["body"],
+                    note_chars=len(_note_body),
+                    preview=_note_body[:240] + ("…" if len(_note_body) > 240 else ""),
+                    truncated=len(_note_body) > 240,
                 )
 
             return _t._fail("action must be one of: publish, list, fetch, slice, annotate")

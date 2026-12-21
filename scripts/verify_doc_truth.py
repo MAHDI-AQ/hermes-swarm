@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import os
 import re
 import subprocess
 import sys
@@ -104,13 +105,33 @@ class Missing(Exception):
 
 def git(root: Path, *args: str) -> str | None:
     """Return stdout of ``git -C root ...`` or ``None`` when git is unusable there."""
-    try:
-        out = subprocess.run(
-            ["git", "-C", str(root), *args],
-            capture_output=True,
-            text=True,
-            timeout=60,
+    env = {
+        str(k): str(v)
+        for k, v in os.environ.items()
+        if k not in (
+            "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_PREFIX", "GIT_SUPER_PREFIX",
         )
+    }
+    env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    env.setdefault("GIT_OPTIONAL_LOCKS", "0")
+    cmd = ["git", "-c", "core.quotepath=false"]
+    kw: dict[str, object] = {
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": 60,
+        "env": env,
+    }
+    if os.name == "nt":
+        cmd.extend(["-c", "core.longpaths=true"])
+        cf = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if cf:
+            kw["creationflags"] = cf
+    cmd.extend(["-C", str(root), *args])
+    try:
+        out = subprocess.run(cmd, **kw)  # type: ignore[arg-type]
     except (OSError, subprocess.SubprocessError):
         return None
     if out.returncode != 0:

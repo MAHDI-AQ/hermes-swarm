@@ -32,6 +32,21 @@ _LOCALIZATION_GLOBS: tuple[str, ...] = (
     "**/*.ftl",
 )
 
+# Canonical role-name SSOTs (ZS-W1 Lock 5 / SB-04) — imported by schemas.py,
+# _runner/packets/__init__.py, and _runner/parallel_verify.py.
+MANAGER_ROLE_NAMES: frozenset[str] = frozenset({"coordinator", "lead"})
+_MANAGER_ROLE_NAMES = MANAGER_ROLE_NAMES
+COORDINATOR_ROLE_NAMES: frozenset[str] = frozenset({"coordinator", "orchestrator", "manager"})
+_COORDINATOR_ROLE_NAMES = COORDINATOR_ROLE_NAMES
+JUDGE_ROLE_NAMES: frozenset[str] = frozenset(
+    {"verifier", "critic", "breaker", "auditor", "security", "judge", "reviewer", "perf"}
+)
+_JUDGE_ROLE_NAMES = JUDGE_ROLE_NAMES
+HELPER_ROLE_NAMES: frozenset[str] = frozenset(
+    {"briefer", "chore", "toolsmith", "secretary", "refinery", "steward", "stewards", "helper"}
+)
+_HELPER_ROLE_NAMES = HELPER_ROLE_NAMES
+
 
 _REQUIRED_SKILLS_TOOLSET = "skills"
 """TOOL-01: `skills` is part of every role's default toolset.

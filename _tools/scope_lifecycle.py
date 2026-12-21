@@ -607,10 +607,17 @@ def _scope_action_retire_cancel(tctx: _ToolCtx, action: str, scope_id: str, *, s
                             _wtp = Path(str(_wtr["worktree_path"] or ""))
                             if not _wtp.is_dir():
                                 continue
+                            _diff_cmd = ["git", "-c", "core.quotepath=false"]
+                            if os.name == "nt":
+                                _diff_cmd.extend(["-c", "core.longpaths=true"])
+                            _diff_cmd.extend(["-C", str(_wtp), "diff", "HEAD"])
                             _diff_proc = _sp_cancel.run(
-                                ["git", "-C", str(_wtp), "diff", "HEAD"],
+                                _diff_cmd,
                                 capture_output=True,
                                 text=True,
+                                encoding="utf-8",
+                                errors="replace",
+                                env=_t._clean_git_env(),
                                 timeout=5.0,
                                 creationflags=int(getattr(_sp_cancel, "CREATE_NO_WINDOW", 0) or 0) if os.name == "nt" else 0,
                             )
@@ -729,7 +736,7 @@ def _scope_action_close(tctx: _ToolCtx, scope_id: str, *, session_id: str = "", 
                 labels = ", ".join(_fmt_unsub(w) for w in active_work[:8])
                 return _t._fail(
                     f"Active teammates have unsubmitted work/artifacts in {scope_id!r}: {labels}. "
-                    "Wait for them to call hive_submit or nudge via hive_post (use force=True only to discard).",
+                    "Wait for them to call hive_submit, nudge them with hive_post, or call hive_scope(action='close', force=True) only to discard.",
                     error_code="active_unsubmitted_work",
                     scope_id=scope_id,
                     active_work=active_work,
@@ -1477,19 +1484,24 @@ def _git(args: list[str], cwd: str, *, timeout: int = 30, input_text: str | None
     if not cwd or not os.path.isdir(cwd):
         return subprocess.CompletedProcess(args, 128, "", "no working directory")
     env = _t._clean_git_env()
+    cmd = ["git", "-c", "core.quotepath=false"]
+    kw: dict[str, Any] = {
+        "cwd": cwd,
+        "input": input_text,
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": timeout,
+        "check": False,
+        "env": env,
+    }
+    if os.name == "nt":
+        cmd.extend(["-c", "core.longpaths=true"])
+        if hasattr(subprocess, "CREATE_NO_WINDOW"):
+            kw["creationflags"] = subprocess.CREATE_NO_WINDOW
     try:
-        return subprocess.run(
-            ["git", *args],
-            cwd=cwd,
-            input=input_text,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            check=False,
-            env=env,
-        )
+        return subprocess.run([*cmd, *args], **kw)
     except Exception as exc:  # missing binary, timeout, permission
         return subprocess.CompletedProcess(args, 124, "", str(exc))
 
@@ -1499,17 +1511,22 @@ def _git_bytes(args: list[str], cwd: str, *, timeout: int = 30, input_bytes: byt
     if not cwd or not os.path.isdir(cwd):
         return subprocess.CompletedProcess(args, 128, b"", b"no working directory")
     env = _t._clean_git_env()
+    cmd = ["git", "-c", "core.quotepath=false"]
+    kw: dict[str, Any] = {
+        "cwd": cwd,
+        "input": input_bytes,
+        "capture_output": True,
+        "text": False,
+        "timeout": timeout,
+        "check": False,
+        "env": env,
+    }
+    if os.name == "nt":
+        cmd.extend(["-c", "core.longpaths=true"])
+        if hasattr(subprocess, "CREATE_NO_WINDOW"):
+            kw["creationflags"] = subprocess.CREATE_NO_WINDOW
     try:
-        return subprocess.run(
-            ["git", *args],
-            cwd=cwd,
-            input=input_bytes,
-            capture_output=True,
-            text=False,
-            timeout=timeout,
-            check=False,
-            env=env,
-        )
+        return subprocess.run([*cmd, *args], **kw)
     except Exception as exc:
         return subprocess.CompletedProcess(args, 124, b"", str(exc).encode("utf-8", errors="replace"))
 

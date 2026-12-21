@@ -142,7 +142,8 @@ _SQLITE_HAS_RETURNING = sqlite3.sqlite_version_info >= (3, 35, 0)
 # process-wide `pool_max_conns()` below (SILENT-09); the constant stays for the changelog and
 # any external reader, but no code paths branch on it.
 _POOL, _POOL_MAX_PER_THREAD, _INIT_LOCK, _INIT_ATTEMPTS, _TX_ATTEMPTS = threading.local(), 2, threading.Lock(), 6, 16
-_INITIALIZED: dict[str, tuple[int, ...]] = {}
+_INITIALIZED: collections.OrderedDict[str, tuple[int, ...]] = collections.OrderedDict()
+_INITIALIZED_MAX = 256
 _GLOBAL_POOL_LOCK = threading.Lock()
 _GLOBAL_POOL_REGISTRY: dict[str, weakref.WeakSet[Any]] = {}
 _TX_LOCK, _TX_DEPTH = threading.Lock(), {}
@@ -178,7 +179,7 @@ _POOL_EVICTED, _POOL_CLOSED = 0, 0
 
 _SHUTDOWN_LOCK, _SHUTDOWN = threading.Lock(), False
 
-_GIT_SHA_TTL, _GIT_SHA_LOCK, _GIT_SHA_CACHE = 2.0, threading.Lock(), {}
+_GIT_SHA_TTL, _GIT_SHA_LOCK, _GIT_SHA_CACHE = 2.0, threading.Lock(), collections.OrderedDict()
 
 # SCALE-01: fair write admission.
 # SQLite allows exactly one writer per database file. Without an in-process gate every
@@ -339,6 +340,38 @@ def invalidate_git_sha_cache(cwd: str = "") -> None:
             _GIT_SHA_CACHE.clear()
             _GIT_COMMIT_CACHE.clear()
 
+_GIT_SCRUB_KEYS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_PREFIX",
+    "GIT_SUPER_PREFIX",
+)
+
+
+def _scrubbed_git_env() -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_SCRUB_KEYS}
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
+def _lru_put(cache: dict[str, Any], key: str, value: Any, cap: int = 64) -> None:
+    if isinstance(cache, collections.OrderedDict):
+        cache[key] = value
+        cache.move_to_end(key)
+        while len(cache) > cap:
+            cache.popitem(last=False)
+        return
+    if key not in cache and len(cache) >= cap:
+        oldest = next(iter(cache), None)
+        if oldest is not None:
+            cache.pop(oldest, None)
+    cache[key] = value
+
+
 def compute_git_tree_sha(cwd: str = "") -> str:
     """Canonical repo state hash (HEAD + porcelain + diff HEAD + stat mtime/size); '' if not a git repo."""
     work, now, index_mtime = cwd or os.getcwd(), time.monotonic(), 0.0
@@ -351,9 +384,12 @@ def compute_git_tree_sha(cwd: str = "") -> str:
     with _GIT_SHA_LOCK:
         cached = _GIT_SHA_CACHE.get(key)
         if cached and (now - cached[0]) < _GIT_SHA_TTL and cached[1] == index_mtime:
+            _GIT_SHA_CACHE.move_to_end(key)
             return cached[2]
-    kw: dict[str, Any] = {"cwd": work, "capture_output": True, "text": True, "encoding": "utf-8", "errors": "replace",
-                          "timeout": 2.0, "env": {**os.environ, "GIT_TERMINAL_PROMPT": "0"}}
+    kw: dict[str, Any] = {
+        "cwd": work, "capture_output": True, "text": True, "encoding": "utf-8", "errors": "replace",
+        "timeout": 2.0, "env": _scrubbed_git_env(),
+    }
     if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
         kw["creationflags"] = subprocess.CREATE_NO_WINDOW
     base, digest = ["git", "--no-optional-locks", "-c", "core.hooksPath=", "-C", work], ""
@@ -377,9 +413,7 @@ def compute_git_tree_sha(cwd: str = "") -> str:
     except Exception:
         digest = ""
     with _GIT_SHA_LOCK:
-        if len(_GIT_SHA_CACHE) >= 64:
-            _GIT_SHA_CACHE.clear()
-        _GIT_SHA_CACHE[key] = (now, index_mtime, digest)
+        _lru_put(_GIT_SHA_CACHE, key, (now, index_mtime, digest), cap=64)
     return digest
 
 
@@ -388,31 +422,32 @@ def compute_git_tree_sha(cwd: str = "") -> str:
 #: the historical code, not from "whatever HEAD is now". Short TTL: HEAD flips on commit, and the
 #: tree digest already invalidates on index churn.
 _GIT_COMMIT_TTL_S = 1.5
-_GIT_COMMIT_CACHE: dict[str, tuple[float, str]] = {}
+_GIT_COMMIT_CACHE: collections.OrderedDict[str, tuple[float, str]] = collections.OrderedDict()
 
 
 def compute_git_commit_sha(cwd: str = "") -> str:
-    """Real 40-hex HEAD commit SHA of *cwd* ('' when not a git repo / unborn HEAD).
+    """Real 40-hex HEAD commit SHA of *cwd* ('' when cwd empty, not a git repo, or unborn HEAD).
 
     Cached for ``_GIT_COMMIT_TTL_S`` seconds so a burst of artifact writes does not shell out per
     row; ``invalidate_git_sha_cache`` clears it alongside the tree fingerprint.
     """
-    work = cwd or os.getcwd()
+    work = str(cwd or "").strip()
+    if not work:
+        return ""
     key = os.path.normcase(os.path.abspath(work))
     now = time.monotonic()
     with _GIT_SHA_LOCK:
         hit = _GIT_COMMIT_CACHE.get(key)
         if hit is not None and (now - hit[0]) < _GIT_COMMIT_TTL_S:
+            _GIT_COMMIT_CACHE.move_to_end(key)
             return hit[1]
     sha = ""
     try:
-        git_env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_PREFIX", "GIT_ALTERNATE_OBJECT_DIRECTORIES")}
-        git_env["GIT_TERMINAL_PROMPT"] = "0"
         cflags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0) or 0) if os.name == "nt" else 0
         res = subprocess.run(
             ["git", "--no-optional-locks", "-C", work, "rev-parse", "--verify", "HEAD"],
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, check=False,
-            env=git_env, creationflags=cflags,
+            env=_scrubbed_git_env(), creationflags=cflags,
         )
         if res.returncode == 0:
             cand = (res.stdout or "").strip().splitlines()
@@ -422,9 +457,7 @@ def compute_git_commit_sha(cwd: str = "") -> str:
     except Exception:
         sha = ""
     with _GIT_SHA_LOCK:
-        if len(_GIT_COMMIT_CACHE) >= 64:
-            _GIT_COMMIT_CACHE.clear()
-        _GIT_COMMIT_CACHE[key] = (now, sha)
+        _lru_put(_GIT_COMMIT_CACHE, key, (now, sha), cap=64)
     return sha
 
 
@@ -817,7 +850,7 @@ def connect(path: str | os.PathLike[str] | None = None, *, read_only: bool = Fal
                 cached_sig = _INITIALIZED.get(key)
                 if cached_sig is None or (cur_sig is not None and cached_sig != cur_sig):
                     _initialize_db(conn)
-                    _INITIALIZED[key] = _db_schema_sig(conn, target) if not is_uri else (0, 0, 0)
+                    _lru_put(_INITIALIZED, key, _db_schema_sig(conn, target) if not is_uri else (0, 0, 0), cap=_INITIALIZED_MAX)
     except Exception:
         conn.close()
         raise
@@ -1044,8 +1077,8 @@ def _run_immediate_locked(conn: sqlite3.Connection, fn: Any, attempts: int = _TX
                     try:
                         conn.execute(f"ROLLBACK TO SAVEPOINT {sp}")
                         conn.execute(f"RELEASE SAVEPOINT {sp}")
-                    except Exception:
-                        pass
+                    except Exception as sp_exc:
+                        _log.warning("SAVEPOINT rollback/release failed for %s: %s", sp, sp_exc)
                     raise
             finally:
                 with _TX_LOCK:

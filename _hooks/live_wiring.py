@@ -18,6 +18,7 @@ import contextlib
 import hashlib
 import inspect
 import json
+import logging
 import os
 import threading
 import time
@@ -28,6 +29,8 @@ from typing import Any
 
 from . import telemetry_budget as _tb
 from .facade import import_plugin_module as _import_plugin_module
+
+logger = logging.getLogger("hermes_swarm.live_wiring")
 
 _rs = _import_plugin_module(__package__, "runtime_state")
 
@@ -421,8 +424,12 @@ def apply_launch_envelope_to_scope(conn: Any, scope: Any) -> dict[str, Any]:
             "applied_at": time.time(),
         }
         conn.execute("UPDATE scopes SET budget_json=? WHERE scope_id=?", (json.dumps(bud, ensure_ascii=False), sid))
-        with contextlib.suppress(Exception):
+        try:
             conn.commit()
+        except Exception as exc:
+            # AC-03: never claim applied=True when commit() failed!
+            logger.warning("apply_launch_envelope_to_scope commit failed (%s): %s", sid, exc)
+            return {"applied": False, "scope_id": sid, "reason": f"commit_failed:{type(exc).__name__}"}
         return {"applied": applied, "scope_id": sid, "token_envelope": int(token_envelope), "spawn_envelope": env.get("spawn_envelope")}
     except Exception as exc:
         return {"applied": False, "reason": f"error:{type(exc).__name__}"}

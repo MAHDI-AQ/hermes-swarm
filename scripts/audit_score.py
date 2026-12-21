@@ -525,6 +525,13 @@ def selftest() -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        rec = getattr(stream, "reconfigure", None)
+        if callable(rec):
+            try:
+                rec(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--findings", nargs="+", type=Path, help="JSON file(s) or directory of auditor findings")
     ap.add_argument("--bank", type=Path, default=Path("docs/v25/question-bank.yaml"), help="question bank for coverage/domain scores")

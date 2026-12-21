@@ -223,8 +223,8 @@ const createMiniStore = initial => {
       for (const fn of subs) {
         try {
           fn()
-        } catch {
-          /* isolate subscriber */
+        } catch (err) {
+          console.warn('[hermes-swarm] state store subscriber failed:', err)
         }
       }
     },
@@ -265,8 +265,8 @@ const readStoredUiPlacement = (storage = null) => {
         return normalizeUiPlacement(v)
       }
     }
-  } catch {
-    /* ignore storage sandbox */
+  } catch (err) {
+    console.warn('[hermes-swarm] failed to read ui_placement from storage:', err)
   }
   return UI_PLACEMENT_DEFAULT
 }
@@ -278,15 +278,15 @@ const setUiPlacement = (next, { persist = true, storage = null } = {}) => {
   if (persist) {
     try {
       if (storage && typeof storage.set === 'function') storage.set(UI_PLACEMENT_KEY, mode)
-    } catch {
-      /* ignore plugin storage errors */
+    } catch (err) {
+      console.warn('[hermes-swarm] failed to write ui_placement to plugin storage:', err)
     }
     try {
       if (typeof window !== 'undefined' && window.localStorage) {
         window.localStorage.setItem(UI_PLACEMENT_KEY, mode)
       }
-    } catch {
-      /* ignore storage sandbox */
+    } catch (err) {
+      console.warn('[hermes-swarm] failed to write ui_placement to localStorage:', err)
     }
   }
   return mode
@@ -303,8 +303,8 @@ const seedUiPlacement = (raw, { storage = null } = {}) => {
         return m
       }
     }
-  } catch {
-    /* ignore plugin storage errors */
+  } catch (err) {
+    console.warn('[hermes-swarm] failed to seed ui_placement into storage:', err)
   }
   const mode = normalizeUiPlacement(raw)
   $placement.set(mode)
@@ -383,8 +383,8 @@ const setFxMode = next => {
     if (typeof window !== 'undefined' && window.localStorage) {
       window.localStorage.setItem(FX_MODE_KEY, mode)
     }
-  } catch {
-    /* ignore storage sandbox */
+  } catch (err) {
+    console.warn('[hermes-swarm] failed to persist fx_mode to localStorage:', err)
   }
 }
 const useFxMode = () => useSyncExternalStore($fxMode.subscribe, $fxMode.get, () => 'full')
@@ -411,8 +411,8 @@ const setLocaleOverride = next => {
       if (value) window.localStorage.setItem(LOCALE_OVERRIDE_KEY, value)
       else window.localStorage.removeItem(LOCALE_OVERRIDE_KEY)
     }
-  } catch {
-    /* ignore storage sandbox */
+  } catch (err) {
+    console.warn('[hermes-swarm] failed to persist locale override to localStorage:', err)
   }
 }
 const useLocaleOverride = () => useSyncExternalStore($localeOverride.subscribe, $localeOverride.get, () => '')

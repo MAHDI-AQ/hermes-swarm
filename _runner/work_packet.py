@@ -1619,7 +1619,7 @@ def upstream_predecessor_digest(
     header = f"Upstream predecessor digest ({len(dep_ids)} prerequisite(s), oldest first):"
     block: list[str] = [header, *shown]
     if omitted:
-        block.append(f"(+{omitted} more predecessor(s) omitted — call hive_task(action='list') for the full graph)")
+        block.append(f"(+{omitted} more predecessor(s) omitted — call hive_task(action='dag') for the full graph)")
     text = "\n".join(block)
     clip = max(120, int(budget_chars or _UPSTREAM_DIGEST_MAX_CHARS))
     if len(text) > clip:

@@ -18,7 +18,7 @@ import time
 import types
 from pathlib import Path
 
-PLUGIN = Path(__file__).resolve().parent.parent / "packages" / "plugin"
+PLUGIN = Path(__file__).resolve().parent.parent
 
 
 def load():

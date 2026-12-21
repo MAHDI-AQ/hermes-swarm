@@ -50,42 +50,42 @@ import time
 from pathlib import Path
 from typing import Any
 
-def _load_v30_contracts() -> Any:
-    """Resolve ``v30_contracts`` canonically so ``isinstance(..., PrecomputedVerifyBundle)`` never splits."""
+def _load_verify_contracts() -> Any:
+    """Resolve ``verify_contracts`` canonically so ``isinstance(..., PrecomputedVerifyBundle)`` never splits."""
     try:  # package import (production + _kit loader)
-        from . import v30_contracts as _mod
+        from . import verify_contracts as _mod
 
         return _mod
     except Exception:
         pass
-    contracts_path = (Path(__file__).resolve().parent / "v30_contracts.py").resolve()
+    contracts_path = (Path(__file__).resolve().parent / "verify_contracts.py").resolve()
     for mod in list(sys.modules.values()):
         if mod is None:
             continue
         mfile = getattr(mod, "__file__", None)
-        if not mfile or os.path.basename(str(mfile)) != "v30_contracts.py":
+        if not mfile or os.path.basename(str(mfile)) != "verify_contracts.py":
             continue
         try:
             if Path(mfile).resolve() == contracts_path:
                 return mod
         except Exception:
             continue
-    for mod_name in ("_runner.v30_contracts", "v30_contracts"):
+    for mod_name in ("_runner.verify_contracts", "verify_contracts"):
         try:
             return importlib.import_module(mod_name)
         except Exception:
             continue
-    spec = importlib.util.spec_from_file_location("_runner.v30_contracts", contracts_path)
+    spec = importlib.util.spec_from_file_location("_runner.verify_contracts", contracts_path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
-    sys.modules["_runner.v30_contracts"] = mod
+    sys.modules["_runner.verify_contracts"] = mod
     spec.loader.exec_module(mod)
     return mod
 
 
-_v30_contracts = _load_v30_contracts()
-ParallelVerifyPlan = _v30_contracts.ParallelVerifyPlan
-PrecomputedVerifyBundle = _v30_contracts.PrecomputedVerifyBundle
+_verify_contracts = _load_verify_contracts()
+ParallelVerifyPlan = _verify_contracts.ParallelVerifyPlan
+PrecomputedVerifyBundle = _verify_contracts.PrecomputedVerifyBundle
 
 __all__ = [
     "plan_parallel_verify",
@@ -150,12 +150,22 @@ _SPEC_LOOKS_LIKE_PATH_RE = re.compile(
     r"(?:[/\\])|\.(?:md|markdown|txt|rst|json|ya?ml|toml|ini|cfg|spec|contract)\b",
     re.I,
 )
-_JUDGE_ROLE_NAMES = frozenset(
-    {"verifier", "critic", "breaker", "auditor", "security", "judge", "reviewer"}
-)
-_COORDINATOR_ROLE_NAMES = frozenset(
-    {"coordinator", "lead", "orchestrator", "manager", "planner", "secretary", "briefer"}
-)
+try:
+    from _policies.profiles import (
+        COORDINATOR_ROLE_NAMES as _COORDINATOR_ROLE_NAMES,
+        JUDGE_ROLE_NAMES as _JUDGE_ROLE_NAMES,
+    )
+except Exception:
+    try:
+        from .._policies.profiles import (  # type: ignore[no-redef]
+            COORDINATOR_ROLE_NAMES as _COORDINATOR_ROLE_NAMES,
+            JUDGE_ROLE_NAMES as _JUDGE_ROLE_NAMES,
+        )
+    except Exception:
+        _JUDGE_ROLE_NAMES = frozenset(
+            {"verifier", "critic", "breaker", "auditor", "security", "judge", "reviewer", "perf"}
+        )
+        _COORDINATOR_ROLE_NAMES = frozenset({"coordinator", "orchestrator", "manager"})
 
 
 # ---------------------------------------------------------------------------
