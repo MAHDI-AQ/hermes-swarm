@@ -100,14 +100,14 @@ const MemberMatrixCell = memo(function MemberMatrixCell({ t, m, tel, active, onS
   const stateTone = isCancelled ? 'cancelled' : toneOf(m)
   const avatarRole = normalizeAvatarRole(m.avatar_role, m.role_profile || m.kind, name)
   const mTel = tel || m.telemetry || {}
-  const callsCount = mTel.tool_calls !== undefined && mTel.tool_calls !== null ? Number(mTel.tool_calls) || 0 : Number(mTel.calls) || 0
-  const apiCallsCount = Number(mTel.calls ?? mTel.api_calls) || 0
+  const callsCount = memberStepsCount(mTel)
+  const toolCallsCount = memberToolCallsCount(mTel)
   const tokCount = Number(mTel.tokens || mTel.proc) || 0
   const statusTxt = isCancelled ? t('state.cancelled') : stateWord(t, m)
   const tipParts = [`@${name}`, m.role_profile || avatarRole, statusTxt]
   if (actInfo.activityDetail) tipParts.push(actInfo.activityDetail)
   if (callsCount > 0) tipParts.push(t('panel.callsCompact', num(callsCount)))
-  if (apiCallsCount > 0 && apiCallsCount !== callsCount) tipParts.push(`${num(apiCallsCount)} API`)
+  if (toolCallsCount > 0 && toolCallsCount !== callsCount) tipParts.push(`${num(toolCallsCount)} tools`)
   if (tokCount > 0) tipParts.push(t('panel.tokensCompact', num(tokCount)))
 
   return jsxs('div', {
@@ -227,7 +227,8 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, comp
   const tasksTotal = Number(m.tasks_total) || 0
   const tasksDone = Number(m.tasks_done) || 0
   const mTel = tel || m.telemetry || {}
-  const callsCount = mTel.tool_calls !== undefined && mTel.tool_calls !== null ? Number(mTel.tool_calls) || 0 : Number(mTel.calls) || 0
+  const callsCount = memberStepsCount(mTel)
+  const toolCallsCount = memberToolCallsCount(mTel)
   const tokCount = Number(mTel.tokens || mTel.proc) || 0
   const unreadCnt = Number(m.unread) || 0
   const waitClean = cleanHandle(m.waiting_on_label)
@@ -303,7 +304,8 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, comp
           gainTone: 'tools',
           placement: 'compact',
           animateFrom: callsOrigin,
-          metricKey: `mb:${m.session || name}:calls`
+          metricKey: `mb:${m.session || name}:calls`,
+          title: toolCallsCount > 0 && toolCallsCount !== callsCount ? `${t('panel.callsTitle')} · ${num(toolCallsCount)} tools` : t('panel.callsTitle')
         },
         'calls'
       )

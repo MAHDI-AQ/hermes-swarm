@@ -1811,12 +1811,12 @@ try {
     )
     const m = analyzeBurst(burst)
     assertCheck(
-      `Wave 4 ${b.label} updates instantly with zero top-layer flying chip portal`,
-      m.spawned.length === 0 && (m.settled?.layerChildren || 0) === 0,
+      `v35.1 ${b.label} spawns gamified flying delta chip in top-layer FX overlay & settles cleanly`,
+      m.spawned.length > 0 && (m.settled?.layerChildren || 0) === 0,
       `flyingChips=${m.spawned.length}, layerEnd=${m.settled?.layerChildren}`
     )
     assertCheck(
-      `Wave 4 ${b.label} updates live counter (${b.expectTxt}) & settles cleanly`,
+      `v35.1 ${b.label} updates live counter (${b.expectTxt}) & settles cleanly`,
       Boolean(m.settled?.valText.includes(b.expectTxt)) && (m.settled?.layerChildren || 0) === 0,
       `texts=${m.uniqueTexts.join('->')}, layerEnd=${m.settled?.layerChildren}, rest=${burst.restColor}->${m.settled?.valColor}`
     )
@@ -1846,9 +1846,9 @@ try {
   const wsAfterTxt = await page.locator('.hsw-ws-card').nth(1).innerText()
   const wsEscapesRows = wsM.spawned.some(s => s.chipRects.some(c => c.inFxLayer && !c.inRows && s.valTop !== null && c.top < s.valTop))
   assertCheck(
-    'WorkstreamCard merges live /ws telemetry (telFor) with zero flying portal chips',
-    !wsBeforeTxt.includes('3.745M') && wsAfterTxt.includes('3.745M') && wsAfterTxt.includes('345 calls') && wsM.spawned.length === 0,
-    `afterTok=${wsAfterTxt.includes('3.745M')}, afterCalls=${wsAfterTxt.includes('345 calls')}, flyingChips=${wsM.spawned.length}`
+    'WorkstreamCard merges live /ws telemetry (telFor) with gamified flying delta chips escaping scrollport',
+    !wsBeforeTxt.includes('3.745M') && wsAfterTxt.includes('3.745M') && wsAfterTxt.includes('345 steps') && wsM.spawned.length > 0 && wsEscapesRows && (wsM.settled?.layerChildren || 0) === 0,
+    `afterTok=${wsAfterTxt.includes('3.745M')}, afterSteps=${wsAfterTxt.includes('345 steps')}, flyingChips=${wsM.spawned.length}, escapes=${wsEscapesRows}`
   )
 
   // Foot StatusPulse WAAPI transition check ('running' -> 'idle' -> 'running')
@@ -1876,8 +1876,8 @@ try {
   const statusRing = statusBurst.samples.some(s => s.ringCount > 0)
   const statusWaapi = statusBurst.samples.some(s => s.valAnimCount > 0)
   assertCheck(
-    'Footer StatusPulse updates cleanly on run_status transition with zero portal overlay',
-    statusChanged && !statusRing && (statusBurst.samples[statusBurst.samples.length - 1]?.layerChildren || 0) === 0,
+    'Footer StatusPulse fires WAAPI glow + ring on run_status transition & settles with zero leaked overlay nodes',
+    statusChanged && statusRing && statusWaapi && (statusBurst.samples[statusBurst.samples.length - 1]?.layerChildren || 0) === 0,
     `changed=${statusChanged}, ring=${statusRing}, valAnim=${statusWaapi}`
   )
   // Restore active status and let Band odometer + impact settle cleanly before collapsed Band test
@@ -1947,9 +1947,9 @@ try {
     s.chipRects.some(c => c.inFxLayer && s.fadeTop !== null && s.bandTop !== null && c.top < s.fadeTop && c.top < s.bandTop)
   )
   assertCheck(
-    'Collapsed Band updates live telemetry with zero flying portal chips',
-    bandM.spawned.length === 0 && Boolean(bandM.settled?.valText.includes('82.284M')) && (bandM.settled?.layerChildren || 0) === 0,
-    `flyingChips=${bandM.spawned.length}, text=${bandM.settled?.valText}, layerEnd=${bandM.settled?.layerChildren}`
+    'Collapsed Band spawns gamified flying delta chips escaping band/fade & settles cleanly',
+    bandM.spawned.length > 0 && bandAboveFade && Boolean(bandM.settled?.valText.includes('82.284M')) && (bandM.settled?.layerChildren || 0) === 0,
+    `flyingChips=${bandM.spawned.length}, aboveFade=${bandAboveFade}, text=${bandM.settled?.valText}, layerEnd=${bandM.settled?.layerChildren}`
   )
 
   // Capture crisp visual frame screenshots when HSW_SHOT_DIR or --screenshots is set
@@ -2180,10 +2180,10 @@ try {
     JSON.stringify(persistedPanel)
   )
 
-  // Toggle back to Full FX & verify instant updates continue cleanly
+  // Toggle back to Full FX & verify gamified flying delta chips + odometer roll resume cleanly
   await clickHeadMotion()
   await page.waitForTimeout(60)
-  const restoredFull = await sampleWaapiBurst({ targetSelector: tokSelector, fxKeySubstr: 'foot-tok', durationMs: 350 }, () =>
+  const restoredFull = await sampleWaapiBurst({ targetSelector: tokSelector, fxKeySubstr: 'foot-tok', durationMs: 1150 }, () =>
     page.evaluate(
       ({ st, tel }) => window.__HSW_TEST.pushWs({ type: 'patch', rev: 13, slice_revs: st.slice_revs, data: st, telemetry: tel }),
       {
@@ -2194,9 +2194,9 @@ try {
   )
   const restoredM = analyzeBurst(restoredFull)
   assertCheck(
-    'Toggling back to Full FX updates live counter with zero flying portal chips',
-    Boolean(restoredM.settled?.valText.includes('83.790M')) && restoredM.spawned.length === 0,
-    `text=${restoredM.settled?.valText}, flyingChips=${restoredM.spawned.length}`
+    'Toggling back to Full FX restores gamified flying delta chips & updates live counter',
+    Boolean(restoredM.settled?.valText.includes('83.790M')) && restoredM.spawned.length > 0 && (restoredM.settled?.layerChildren || 0) === 0,
+    `text=${restoredM.settled?.valText}, flyingChips=${restoredM.spawned.length}, layerEnd=${restoredM.settled?.layerChildren}`
   )
 
   // ── SUITE 3: Real Volt Cascade Graph Progression (Unclustered Members -> Explicit Clusters) ──
@@ -3371,8 +3371,8 @@ try {
   })()
   const chipToneColorSet = new Set(v11ChipProbe.tones.map(t => t[1]))
   assertCheck(
-    'Wave 4 AbsorbMetric eliminates flying delta chip portal overlays in Members view',
-    v11ChipProbe.totalSeen === 0,
+    'v35.1 AbsorbMetric spawns gamified multi-color flying delta chips in Members view',
+    v11ChipProbe.totalSeen > 0 && chipToneColorSet.size >= 2,
     JSON.stringify(v11ChipProbe)
   )
   await page.waitForTimeout(350)

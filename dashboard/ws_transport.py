@@ -200,6 +200,7 @@ def _tele_signature(tele: dict[str, Any] | None) -> Any:
             (
                 m.get("session"),
                 mt.get("calls"),
+                mt.get("steps"),
                 mt.get("tool_calls"),
                 mt.get("proc"),
                 mt.get("pure"),
@@ -212,6 +213,7 @@ def _tele_signature(tele: dict[str, Any] | None) -> Any:
         )
     return (
         t.get("calls"),
+        t.get("steps"),
         t.get("tool_calls"),
         t.get("proc"),
         t.get("pure"),

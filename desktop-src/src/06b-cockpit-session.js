@@ -115,9 +115,8 @@ function useCockpitSessionData({ ctx, viewer, storedSessionId = '', uiKey = '', 
         if (msg.telemetry && msg.telemetry.ok) {
           if (SdkQueryClient && typeof SdkQueryClient.setQueryData === 'function') {
             SdkQueryClient.setQueryData(teleKey, msg.telemetry)
-          } else {
-            setPushedTele({ key: scopeKey, data: msg.telemetry })
           }
+          setPushedTele({ key: scopeKey, data: msg.telemetry })
         }
         return
       }
@@ -139,9 +138,8 @@ function useCockpitSessionData({ ctx, viewer, storedSessionId = '', uiKey = '', 
         if (msg.telemetry && msg.telemetry.ok) {
           if (SdkQueryClient && typeof SdkQueryClient.setQueryData === 'function') {
             SdkQueryClient.setQueryData(teleKey, msg.telemetry)
-          } else {
-            setPushedTele({ key: scopeKey, data: msg.telemetry })
           }
+          setPushedTele({ key: scopeKey, data: msg.telemetry })
         }
       }
     },

@@ -325,3 +325,15 @@ const stateWord = (t, m) => {
 
 const label = m => String((m && (m.name || m.role || m.child || m.session)) || '').trim()
 
+const memberStepsCount = tel => {
+  if (!tel || typeof tel !== 'object') return 0
+  const steps = Number(tel.steps ?? tel.calls ?? tel.api_calls) || 0
+  if (steps > 0) return steps
+  return Number(tel.tool_calls) || 0
+}
+
+const memberToolCallsCount = tel => {
+  if (!tel || typeof tel !== 'object') return 0
+  return Number(tel.tool_calls) || 0
+}
+

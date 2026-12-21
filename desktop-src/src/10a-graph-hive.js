@@ -351,7 +351,7 @@ const GraphHoverInspector = memo(function GraphHoverInspector({ node, liveMeta, 
   const parked = dotKind === 'parked'
   const liveAct = working && liveMeta && liveMeta.live_activity && liveMeta.live_activity.label ? liveMeta.live_activity : null
   const tel = (liveMeta && liveMeta.telemetry) || {}
-  const tools = tel.tool_calls !== undefined && tel.tool_calls !== null ? Number(tel.tool_calls) || 0 : Number(tel.calls) || 0
+  const tools = memberStepsCount(tel)
   const statusTxt = node.waiting_on
     ? t('overview.waitingOn', cleanHandle(node.waiting_on))
     : stateWord(t, { state: node.replayState, display_state: node.replayState })

@@ -572,12 +572,12 @@ const WorkstreamCard = memo(function WorkstreamCard({
     for (const mm of wsMembers) {
       const mt = (mm.session && telFor[mm.session]) || null
       if (!mt) continue
-      memCalls += Number(mt.tool_calls || mt.calls) || 0
+      memCalls += memberStepsCount(mt)
       memTok += Number(mt.tokens || mt.proc) || 0
     }
   }
   const tele = ws.telemetry || {}
-  const calls = Math.max(Number(tele.tool_calls || tele.calls) || 0, memCalls)
+  const calls = Math.max(memberStepsCount(tele), memCalls)
   const tok = Math.max(Number(tele.tokens || tele.proc) || 0, memTok)
   const callsOrigin = useZeroOrigin(calls)
   const tokOrigin = useZeroOrigin(tok)
@@ -917,7 +917,8 @@ const TeamCard = memo(function TeamCard({ t, tm, tel, compact = false, isPaused 
   const preview = String(tm.last_message_preview || tm.objective || '').trim()
   const waitClean = cleanHandle(tm.waiting_on_label)
   const mTel = tel || tm.telemetry || {}
-  const callsCount = Number(mTel.tool_calls || mTel.calls) || 0
+  const callsCount = memberStepsCount(mTel)
+  const toolCallsCount = memberToolCallsCount(mTel)
   const tokCount = Number(mTel.tokens || mTel.proc) || 0
   const lastSeq = Number(tm.last_seq) || 0
   const callsOrigin = useZeroOrigin(callsCount)
@@ -1015,6 +1016,7 @@ const TeamCard = memo(function TeamCard({ t, tm, tel, compact = false, isPaused 
                           placement: 'compact',
                           animateFrom: callsOrigin,
                           metricKey: `tm:${tm.session || name}:calls`,
+                          title: toolCallsCount > 0 && toolCallsCount !== callsCount ? `${t('panel.callsTitle')} · ${num(toolCallsCount)} tools` : t('panel.callsTitle'),
                           className: 'hsw-mono hsw-dim'
                         },
                         'calls'

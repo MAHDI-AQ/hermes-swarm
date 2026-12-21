@@ -2124,6 +2124,7 @@ def _on_post_api_request_inner(
             entry["reasoning_tokens"] += rs_tok
             entry["api_calls"] += 1
             entry["calls"] = entry["api_calls"]
+            entry["steps"] = entry["api_calls"]
             entry["reported_cost_usd"] = round(float(entry.get("reported_cost_usd") or 0.0) + float(rep_delta or 0.0), 6)
             entry["estimated_api_equiv_usd"] = round(
                 float(entry.get("estimated_api_equiv_usd") or 0.0) + float(est_delta or 0.0), 6

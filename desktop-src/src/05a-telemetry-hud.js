@@ -543,7 +543,7 @@ const MascotStudioModal = memo(function MascotStudioModal({ t, data, telemetry, 
       ? telemetry.members.find(e => e && e.session === memberObj.session)
       : null
   const mTel = (telEntry && telEntry.telemetry) || memberObj.telemetry || item.tel || {}
-  const callsCount = mTel.tool_calls !== undefined && mTel.tool_calls !== null ? Number(mTel.tool_calls) || 0 : Number(mTel.calls) || 0
+  const callsCount = memberStepsCount(mTel)
   const tokCount = Number(mTel.tokens || mTel.proc) || 0
   const lastSeq = Number(memberObj.last_seq || item.last_seq) || 0
   const modelName = shortModel(memberObj.model || item.model)

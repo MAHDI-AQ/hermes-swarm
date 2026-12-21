@@ -735,7 +735,12 @@ const Overview = memo(function Overview({
   const claims = (overview.claims_summary && overview.claims_summary.active) || data.claims || []
   const telFor = useMemo(() => {
     const map = {}
-    for (const entry of (telemetry || {}).members || []) if (entry && entry.session) map[entry.session] = entry.telemetry || {}
+    for (const entry of (telemetry || {}).members || []) {
+      if (!entry) continue
+      const tObj = entry.telemetry || {}
+      if (entry.session) map[entry.session] = tObj
+      if (entry.tip_session_id) map[entry.tip_session_id] = tObj
+    }
     return map
   }, [telemetry])
 

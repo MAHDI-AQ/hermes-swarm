@@ -920,7 +920,7 @@ check('v8.0 WorkstreamCard renders status-colored .hsw-ws-members + .hsw-ws-tele
   expandedOverview.includes('hsw-ws-chip is-working') &&
   expandedOverview.includes('hsw-ws-chip is-warn') &&
   expandedOverview.includes('hsw-ws-tele') &&
-  expandedOverview.includes('12 calls') &&
+  expandedOverview.includes('12 steps') &&
   expandedOverview.includes('hsw-ws-whisper')
 )
 check('v7.2 LiveActivityPill + .hsw-eq-bars on active member and .hsw-parked-chip on parked member',
@@ -1741,10 +1741,12 @@ const v11ToneColors = new Set(
     return m ? m[1] : ''
   }).filter(Boolean)
 )
-check('Wave 4 AbsorbMetric retires flying chip portal in favor of instant CSS pulse tones (zero #hex)',
-  !source.includes('hsw-absorb-chip is-fx-overlay') &&
+check('v35.1 AbsorbMetric restores gamified flying chip portal + semantic pulse tones (zero #hex)',
+  source.includes('hsw-absorb-chip is-fx-overlay') &&
+  source.includes('spawnAbsorbFlight') &&
   v11ToneColors.size === v11Tones.length &&
-  css.includes('hsw-impact-pop-a'),
+  css.includes('hsw-impact-pop-a') &&
+  css.includes('.hsw-fx-ring'),
   `tones=${v11ToneColors.size}/${v11Tones.length}`
 )
 

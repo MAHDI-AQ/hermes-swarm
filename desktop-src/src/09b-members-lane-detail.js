@@ -62,7 +62,7 @@ export function LaneDetail({
   const taskHistory = Array.isArray(member.task_history) ? member.task_history : []
   const tasksTotal = Number(member.tasks_total ?? taskHistory.length) || 0
   const tasksDone = Number(member.tasks_done ?? taskHistory.filter(x => x.status === 'done').length) || 0
-  const laneCalls = tel.tool_calls !== undefined && tel.tool_calls !== null ? Number(tel.tool_calls) || 0 : Number(tel.calls) || 0
+  const laneCalls = memberStepsCount(tel)
   const memberBadges =
     typeof filterEarnedBadges === 'function'
       ? filterEarnedBadges(rawBadges, {

@@ -2,7 +2,7 @@
 
 const CSS = `
 /* ── Semantic theme tokens (Dark default + Light AA; zero extra #hex) ────── */
-.hsw-root,.hsw-lightbox,.hsw-past-overlay,.hsw-palette-backdrop{
+.hsw-root,.hsw-fx-layer,.hsw-lightbox,.hsw-past-overlay,.hsw-palette-backdrop{
   color-scheme:dark;
   --hsw-sink-1:rgba(11,11,12,.35);
   --hsw-sink-2:rgba(11,11,12,.52);
@@ -21,7 +21,7 @@ const CSS = `
   --hsw-tone-bg-mix:14%;
   --hsw-tone-bd-mix:42%
 }
-:is([data-theme="light"],.light,.theme-light) :is(.hsw-root,.hsw-lightbox,.hsw-past-overlay,.hsw-palette-backdrop){
+:is([data-theme="light"],.light,.theme-light) :is(.hsw-root,.hsw-fx-layer,.hsw-lightbox,.hsw-past-overlay,.hsw-palette-backdrop){
   color-scheme:light;
   --hsw-sink-1:color-mix(in srgb,var(--ui-bg-secondary) 82%,var(--ui-bg-base));
   --hsw-sink-2:color-mix(in srgb,var(--ui-bg-tertiary) 86%,var(--ui-bg-base));
@@ -41,7 +41,7 @@ const CSS = `
   --hsw-tone-bd-mix:36%
 }
 @media (prefers-color-scheme: light){
-  :root:not([data-theme="dark"]):not(.dark):not(.theme-dark) :is(.hsw-root,.hsw-lightbox,.hsw-past-overlay,.hsw-palette-backdrop){
+  :root:not([data-theme="dark"]):not(.dark):not(.theme-dark) :is(.hsw-root,.hsw-fx-layer,.hsw-lightbox,.hsw-past-overlay,.hsw-palette-backdrop){
     color-scheme:light;
     --hsw-sink-1:color-mix(in srgb,var(--ui-bg-secondary) 82%,var(--ui-bg-base));
     --hsw-sink-2:color-mix(in srgb,var(--ui-bg-tertiary) 86%,var(--ui-bg-base));
@@ -123,8 +123,8 @@ const CSS = `
 .hsw-head-btn{display:inline-flex;align-items:center;justify-content:center;flex:none;min-height:24px;padding:0 6px;border-radius:999px;border:1px solid var(--ui-stroke-tertiary);background:var(--ui-bg-tertiary);color:var(--ui-text-tertiary);font-size:.6rem;font-weight:650;letter-spacing:.02em;cursor:pointer;transition:background-color .12s ease,color .12s ease,border-color .12s ease}
 .hsw-head-btn:hover{background:var(--ui-row-hover-background);color:var(--ui-text-primary)}
 .hsw-head-btn:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
-.hsw-fx-layer{display:none}
-.hsw-fx-layer:popover-open{display:none}
+.hsw-fx-layer{position:fixed;inset:0;width:100vw;height:100vh;margin:0;padding:0;border:0;background:transparent;pointer-events:none;overflow:visible;z-index:2147483000}
+.hsw-fx-layer:popover-open{position:fixed;inset:0;width:100vw;height:100vh;margin:0;padding:0;border:0;background:transparent;overflow:visible}
 .hsw-pill{display:inline-flex;align-items:center;justify-content:center;min-width:1.1rem;height:1.1rem;padding:0 .35rem;border-radius:999px;background:var(--ui-accent);color:var(--hsw-fg-on-accent);font-size:.625rem;font-weight:700;line-height:1}
 .hsw-pill-wait{background:var(--ui-yellow,#d9a441);color:var(--hsw-fg-on-warn);font-weight:700}
 
@@ -916,7 +916,8 @@ const CSS = `
 .hsw-absorb.is-imp-warn .hsw-absorb-val{color:var(--ui-yellow,#d9a441);text-shadow:0 0 10px color-mix(in srgb,var(--ui-yellow,#d9a441) 55%,transparent)}
 .hsw-absorb.is-imp-bad .hsw-absorb-val{color:var(--ui-red,rgb(207,45,86));text-shadow:0 0 10px color-mix(in srgb,var(--ui-red,rgb(207,45,86)) 55%,transparent)}
 .hsw-stat-delta,.hsw-absorb-chip{position:absolute;left:50%;top:0;pointer-events:none;z-index:30;padding:1px 6px;border-radius:999px;font-size:.63rem;font-weight:750;line-height:1.35;white-space:nowrap;border:1px solid transparent;box-shadow:0 3px 10px rgba(0,0,0,.45);will-change:transform,opacity;--hsw-spawn-y:-26px;animation:hsw-absorb-dive .68s ease-out both}
-.hsw-absorb-chip.is-fx-overlay{display:none}
+.hsw-absorb-chip.is-fx-overlay{position:fixed;left:0;top:0;z-index:2147483001;font-size:10px;font-weight:750;line-height:1.18;letter-spacing:.015em;font-variant-numeric:tabular-nums;padding:1px 6px;border-radius:999px;border:1px solid transparent;background:color-mix(in srgb,var(--hsw-chip-bg-mix) 88%,transparent);backdrop-filter:blur(6px) saturate(1.35);-webkit-backdrop-filter:blur(6px) saturate(1.35);box-shadow:inset 0 .5px 0 rgba(255,255,255,.16),0 2px 8px rgba(0,0,0,.28);animation:none!important}
+.hsw-fx-ring{position:fixed;left:0;top:0;border-radius:999px;border:1px solid transparent;background:transparent;pointer-events:none;z-index:2147483000;will-change:transform,opacity}
 .hsw-foot-now-wrap{display:inline-flex;align-items:center;gap:4px}
 .hsw-absorb.is-place-compact .hsw-absorb-chip{--hsw-spawn-y:-20px;font-size:.59rem}
 .hsw-absorb.is-place-below .hsw-absorb-chip{--hsw-spawn-y:20px}

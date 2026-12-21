@@ -216,6 +216,7 @@ def _new_tele_entry(sid: str) -> dict[str, Any]:
         "out": 0,
         "reasoning": 0,
         "calls": 0,
+        "steps": 0,
         "tool_calls": 0,
         "cost": 0.0,
         "cost_usd": 0.0,
@@ -239,6 +240,9 @@ def _finalize_tele_entry(entry: dict[str, Any]) -> dict[str, Any]:
     proc = max(int(entry.get("proc") or 0), pure + cached + cwrite + out_t)
     entry["proc"] = proc
     entry["tokens"] = proc
+    steps_n = max(int(entry.get("steps") or 0), int(entry.get("calls") or 0))
+    entry["steps"] = steps_n
+    entry["calls"] = steps_n
     cost = round(float(entry.get("cost") or 0.0), 6)
     entry["cost"] = cost
     entry["cost_usd"] = cost
@@ -337,6 +341,7 @@ def _empty_tele_totals() -> dict[str, Any]:
         "reasoning": 0,
         "proc": 0,
         "calls": 0,
+        "steps": 0,
         "tool_calls": 0,
         "cost": 0.0,
         "cost_usd": 0.0,
@@ -349,7 +354,7 @@ def _empty_tele_totals() -> dict[str, Any]:
 
 
 def _add_tele_totals(dst: dict[str, Any], src: dict[str, Any]) -> None:
-    for key in ("pure", "cached", "cacheWrite", "out", "reasoning", "proc", "calls", "tool_calls", "rateLimitErrors", "prefill_tokens_saved"):
+    for key in ("pure", "cached", "cacheWrite", "out", "reasoning", "proc", "calls", "steps", "tool_calls", "rateLimitErrors", "prefill_tokens_saved"):
         dst[key] = int(dst.get(key, 0) or 0) + int(src.get(key, 0) or 0)
     src_cost = src.get("cost")
     if src_cost is None:
@@ -370,13 +375,16 @@ def _merge_live_entry_into(target: dict[str, Any], live_entry: dict[str, Any]) -
         ("out", "output_tokens"),
         ("reasoning", "reasoning_tokens"),
         ("calls", "calls"),
+        ("steps", "steps"),
         ("tool_calls", "tool_calls"),
         ("cost", "cost_usd"),
         ("rateLimitErrors", "rate_limit_errors"),
     ):
         val = live_entry.get(k_src, live_entry.get(k_dst, 0))
-        if val is None and k_dst == "calls":
-            val = live_entry.get("api_call_count", 0)
+        if val is None and k_dst in ("calls", "steps"):
+            val = live_entry.get("api_calls", live_entry.get("api_call_count", 0))
+        if k_dst == "steps" and not val:
+            val = live_entry.get("calls") or live_entry.get("api_calls") or live_entry.get("api_call_count") or 0
         if val is None and k_dst == "cost":
             val = live_entry.get("estimated_cost_usd", 0.0)
         val = val or 0
@@ -516,6 +524,22 @@ def collect_room_telemetry(
                 ):
                     if k_col in row:
                         entry[k_dst] = max(int(entry.get(k_dst) or 0), int(row.get(k_col) or 0))
+            # Trajectory step count floor: every assistant response turn in state.db is an agent step
+            # even if session_model_usage has not flushed yet for the current turn.
+            if state_conn is not None and s_list:
+                try:
+                    ph = ",".join("?" for _ in s_list)
+                    for sid_row, asst_n in state_conn.execute(
+                        f"SELECT session_id, COUNT(*) FROM messages WHERE session_id IN ({ph}) AND role = 'assistant' GROUP BY session_id",
+                        tuple(s_list),
+                    ).fetchall():
+                        asst_i = int(asst_n or 0)
+                        if sid_row and asst_i > 0:
+                            ent = db_by_raw.setdefault(str(sid_row), _new_tele_entry(str(sid_row)))
+                            ent["calls"] = max(int(ent.get("calls") or 0), asst_i)
+                            ent["steps"] = max(int(ent.get("steps") or 0), ent["calls"])
+                except Exception:
+                    pass
             for entry in db_by_raw.values():
                 _finalize_tele_entry(entry)
         finally:
@@ -562,7 +586,7 @@ def collect_room_telemetry(
             if db_t:
                 if merged is None:
                     merged = _new_tele_entry(canon)
-                for k in ("pure", "cached", "cacheWrite", "out", "reasoning", "calls", "tool_calls"):
+                for k in ("pure", "cached", "cacheWrite", "out", "reasoning", "calls", "steps", "tool_calls"):
                     merged[k] = int(merged[k]) + int(db_t.get(k) or 0)
                 merged["cost"] = float(merged["cost"]) + float(db_t.get("cost") or 0.0)
                 for md in db_t.get("models") or []:
@@ -582,6 +606,7 @@ def collect_room_telemetry(
             by_canonical[canon] = merged
             simple_by_session[canon] = {
                 "calls": int(merged["calls"]),
+                "steps": int(merged["steps"]),
                 "tool_calls": int(merged["tool_calls"]),
                 "tokens": int(merged["proc"]),
                 "cost_usd": round(float(merged["cost"]), 4),

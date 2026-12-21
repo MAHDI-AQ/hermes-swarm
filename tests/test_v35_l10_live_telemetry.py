@@ -261,3 +261,49 @@ def test_team_preview_returns_all_members_no_silent_5_cap() -> None:
     assert preview[0]["name"] == "m-0"  # coordinator stays first
     names = {p["name"] for p in preview}
     assert names == {f"m-{i}" for i in range(8)}
+
+
+def test_trajectory_steps_floor_from_assistant_messages_and_ws_signature() -> None:
+    """Every assistant response turn in state.db counts as an agent step even before
+    session_model_usage flushes, and ws_transport._tele_signature reacts to steps changes.
+    """
+    from _board import telemetry_shared as _ts
+    from dashboard import ws_transport as _ws
+
+    state_conn = sqlite3.connect(":memory:")
+    state_conn.execute(
+        "CREATE TABLE sessions (id TEXT PRIMARY KEY, model TEXT, tool_call_count INTEGER, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER, reasoning_tokens INTEGER, estimated_cost_usd REAL)"
+    )
+    state_conn.execute(
+        "CREATE TABLE session_model_usage (session_id TEXT, model TEXT, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER, reasoning_tokens INTEGER, api_call_count INTEGER, estimated_cost_usd REAL, first_seen REAL, last_seen REAL)"
+    )
+    state_conn.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT)")
+    state_conn.execute("INSERT INTO sessions VALUES ('w-steps', 'm1', 19, 100, 50, 200, 0, 0, 0.0)")
+    state_conn.execute("INSERT INTO session_model_usage VALUES ('w-steps', 'm1', 100, 50, 200, 0, 0, 7, 0.0, 1.0, 2.0)")
+    for _ in range(11):
+        state_conn.execute("INSERT INTO messages (session_id, role) VALUES ('w-steps', 'assistant')")
+    state_conn.commit()
+
+    bus_conn = sqlite3.connect(":memory:")
+    bus_conn.execute("CREATE TABLE scopes (scope_id TEXT PRIMARY KEY, root_swarm_id TEXT)")
+    bus_conn.execute("INSERT INTO scopes VALUES ('sw-st', 'sw-st')")
+    bus_conn.commit()
+
+    res = _ts.collect_room_telemetry(
+        bus_conn,
+        state_conn,
+        "sw-st",
+        ["sw-st"],
+        roster_rows=[{"scope_id": "sw-st", "child_session": "w-steps", "tip_session_id": "w-steps"}],
+    )
+    state_conn.close()
+    bus_conn.close()
+
+    ent = res["by_canonical"]["w-steps"]
+    assert ent["steps"] == 11
+    assert ent["calls"] == 11
+    assert ent["tool_calls"] == 19
+
+    sig1 = _ws._tele_signature({"ok": True, "totals": {"calls": 11, "steps": 11, "tool_calls": 19}, "members": [{"session": "w-steps", "telemetry": {"calls": 11, "steps": 11, "tool_calls": 19}}]})
+    sig2 = _ws._tele_signature({"ok": True, "totals": {"calls": 12, "steps": 12, "tool_calls": 19}, "members": [{"session": "w-steps", "telemetry": {"calls": 12, "steps": 12, "tool_calls": 19}}]})
+    assert sig1 != sig2
