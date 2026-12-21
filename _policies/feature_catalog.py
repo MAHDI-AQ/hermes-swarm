@@ -246,13 +246,13 @@ _WORKFLOWS: tuple[tuple[str, str, str, str, str], ...] = (
     ("map-reduce", "research_synthesis", "stable", "Parallel shards, one synthesis", "Parallel shards reconciled into one coherent result and verified."),
     ("race-best-of-3", "code_ssh_architecture", "stable", "Best-of-three race", "Three independent candidates, one blinded critic picks the winner."),
     ("research-brief", "research_synthesis", "stable", "Research then brief", "Gather sources, analyse, then write a decision-ready brief."),
-    ("ssh-devbox-loop", "code_ssh_architecture", "planned", "SSH devbox loop", "Direct-SSH remote devbox edit, run, verify loop with remote claims."),
-    ("debug-bisect", "code_ssh_architecture", "planned", "Debug & bisect", "Reproduce, bisect and isolate a defect before patching."),
-    ("perf-bench", "code_ssh_architecture", "planned", "Performance benchmark", "Measure baseline, optimize and verify a numeric performance target."),
-    ("codemod", "code_ssh_architecture", "planned", "Codemod", "Mechanical repository-wide refactor with independent verification."),
-    ("db-migration", "devops_incidents", "planned", "Database migration", "Plan, stage and verify a reversible database migration."),
-    ("fix-ci", "devops_incidents", "planned", "Fix CI", "Reproduce a failing CI job, fix it and prove the pipeline passes."),
-    ("sre-incident", "devops_incidents", "planned", "SRE incident response", "Triage a live incident, mitigate and record the post-incident actions."),
+    ("ssh-devbox-loop", "code_ssh_architecture", "stable", "SSH devbox loop", "Direct-SSH remote devbox edit, run, verify loop with remote claims."),
+    ("debug-bisect", "code_ssh_architecture", "stable", "Debug & bisect", "Reproduce, bisect and isolate a defect before patching."),
+    ("perf-bench", "code_ssh_architecture", "stable", "Performance benchmark", "Measure baseline, optimize and verify a numeric performance target."),
+    ("codemod", "code_ssh_architecture", "stable", "Codemod", "Mechanical repository-wide refactor with independent verification."),
+    ("db-migration", "devops_incidents", "stable", "Database migration", "Plan, stage and verify a reversible database migration."),
+    ("fix-ci", "devops_incidents", "stable", "Fix CI", "Reproduce a failing CI job, fix it and prove the pipeline passes."),
+    ("sre-incident", "devops_incidents", "stable", "SRE incident response", "Triage a live incident, mitigate and record the post-incident actions."),
     ("council", "decide_debate", "planned", "Council", "Multi-perspective council deliberation with a synthesized verdict."),
     ("delphi", "decide_debate", "planned", "Blind Delphi", "Anonymous multi-round expert elicitation converging on a decision."),
     ("premortem", "decide_debate", "planned", "Pre-mortem", "Assume failure and enumerate the risks and preventions before starting."),
@@ -268,7 +268,11 @@ for _wf, _intent, _status, _title, _summary in _WORKFLOWS:
         _feature(
             f"workflow:{_wf}", "workflow", _intent, f"Workflow: {_title}", _summary,
             ("workflow", _wf, _title, "yaml", "recipe"),
-            f".swarm/workflows/{_wf}.yaml | hive_scope(action='launch', workflow='{_wf}')",
+            (
+                f"skills/swarm/workflows/{_wf}.yaml | .swarm/workflows/{_wf}.yaml | hive_scope(action='launch', workflow='{_wf}')"
+                if _status == "stable" and _wf in ("ssh-devbox-loop", "debug-bisect", "perf-bench", "codemod", "db-migration", "fix-ci", "sre-incident")
+                else f".swarm/workflows/{_wf}.yaml | hive_scope(action='launch', workflow='{_wf}')"
+            ),
             status=_status,
         )
     )
@@ -340,9 +344,15 @@ _COMMANDS: tuple[tuple[str, str, str, str, str], ...] = (
     ("pin", "organize_customize", "stable", "/swarm pin", "Keep a swarm in history so pruning never removes it."),
     ("pod", "organize_customize", "stable", "/swarm pod pause|resume|steer|list", "Hold or re-aim one pod."),
     ("space", "organize_customize", "stable", "/swarm space", "List, save, attach or detach Topic Spaces and Named Spaces."),
-    ("say", "organize_customize", "planned", "/swarm say @<agent|all> <msg>", "Room-mode direct group steering to one agent or all."),
-    ("suggest", "organize_customize", "planned", "/swarm suggest", "Five tailored commands for the current chat and folder."),
-    ("init", "organize_customize", "planned", "/swarm init", "Interactive .swarm/ setup via ask_choice."),
+    ("say", "organize_customize", "stable", "/swarm say @<agent|all> <msg>", "Room-mode direct group steering to one agent or all."),
+    ("suggest", "organize_customize", "stable", "/swarm suggest", "Five tailored commands for the current chat and folder."),
+    ("init", "organize_customize", "stable", "/swarm init", "Interactive .swarm/ setup via ask_choice."),
+    ("save-workflow", "organize_customize", "stable", "/swarm save-workflow <name>", "Export the current run to .swarm/workflows/<name>.yaml."),
+    ("learn-voice", "write_document_craft", "stable", "/swarm learn-voice <paths>", "Distill a voice/style guide from sample documents into .swarm/."),
+    ("split", "code_ssh_architecture", "stable", "/swarm split <goal>", "Partition a goal into disjoint parallel workstream lanes."),
+    ("watch-pr", "code_ssh_architecture", "stable", "/swarm watch-pr", "Read-only PR CI/conflict/review triage report via gh CLI."),
+    ("onboard", "organize_customize", "stable", "/swarm onboard", "Probe the workspace and scaffold initial .swarm/ map and context."),
+    ("import-memory", "organize_customize", "stable", "/swarm import-memory", "Import durable facts and notes into the active Space or .swarm/ store."),
     ("budget", "organize_customize", "stable", "/swarm budget | hive_scope(action='budget')", "Inspect scope token, uncached, cost, and limit status (0 = unlimited)."),
     ("set-limits", "organize_customize", "stable", "/swarm limits | hive_scope(action='set_limits')", "Raise, set, or clear scope limits live (clear_all=true for unlimited)."),
     ("unfreeze", "organize_customize", "stable", "/swarm unfreeze | hive_scope(action='unfreeze')", "Clear a budget freeze, raise/remove caps, and optionally resume workers."),
@@ -425,6 +435,31 @@ for _pack, _intent, _label, _keywords in _DOMAIN_PACKS:
             f"Domain pack: {_label}", f"{_label} domain pack with roles, artifact schemas, oracles and workstreams.",
             ("domain", "pack", "domain_pack", _pack, _label.lower(), *_keywords),
             f"domain_pack: {_pack}",
+        )
+    )
+
+# ── shipped .swarmpack bundles (packs/*.swarmpack) ───────────────────────────
+_SHIPPED_SWARMPACKS: tuple[tuple[str, str, str, str], ...] = (
+    ("academic-lit-review", "research_synthesis", "Academic literature review pack", "Bundled .swarmpack for structured literature review and synthesis."),
+    ("bilingual-ar-en-studio", "write_document_craft", "Bilingual AR/EN studio pack", "Bundled .swarmpack for Arabic/English translation, RTL and localization."),
+    ("contract-redliner", "decide_debate", "Contract redliner pack", "Bundled .swarmpack for legal clause review, redlining and compliance checks."),
+    ("council-advisor", "decide_debate", "Council advisor pack", "Bundled .swarmpack for multi-perspective executive council deliberation."),
+    ("delphi-forecaster", "decide_debate", "Delphi forecaster pack", "Bundled .swarmpack for blinded multi-round forecasting and consensus."),
+    ("folder-declutterer", "organize_customize", "Folder declutterer pack", "Bundled .swarmpack for safe file organization and workspace cleanup."),
+    ("longform-writers-room", "write_document_craft", "Longform writers room pack", "Bundled .swarmpack for editorial planning, drafting and copy editing."),
+    ("market-competitor-dossier", "research_synthesis", "Market & competitor dossier pack", "Bundled .swarmpack for competitive intelligence and market dossiers."),
+    ("spreadsheet-document-studio", "write_document_craft", "Spreadsheet & document studio pack", "Bundled .swarmpack for Office docs, spreadsheets and slide decks."),
+    ("sre-incident-warroom", "devops_incidents", "SRE incident war room pack", "Bundled .swarmpack for incident triage, mitigation and postmortems."),
+    ("ssh-gpu-perf-lab", "code_ssh_architecture", "SSH GPU perf lab pack", "Bundled .swarmpack for remote SSH GPU benchmarking and optimization."),
+    ("strict-tdd-engineering", "code_ssh_architecture", "Strict TDD engineering pack", "Bundled .swarmpack for red-first TDD engineering and verification."),
+)
+for _sp_slug, _sp_intent, _sp_title, _sp_summary in _SHIPPED_SWARMPACKS:
+    _add(
+        _feature(
+            f"swarmpack:{_sp_slug}", "swarmpack", _sp_intent, _sp_title, _sp_summary,
+            ("swarmpack", "pack", _sp_slug, "bundle"),
+            f"packs/{_sp_slug}.swarmpack",
+            status="stable",
         )
     )
 

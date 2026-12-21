@@ -683,8 +683,7 @@ function DiagnosticsBanner({ t, data }) {
 // ── panel chrome & scope selector ──────────────────────────────────────────
 const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = null, onExportBundle = null, onOpenPast = null, dir = 'ltr', locale = 'en', onToggleLocale = null, onSetPlacement = null }) {
   void onOpenPast
-  void locale
-  void onToggleLocale
+  const isRtlLocale = String(locale || '').toLowerCase().startsWith('ar')
   const counts = data.counts || {}
   const headerCounts = data.tree_counts || counts
   const closed = Boolean((data.status || {}).closed)
@@ -937,6 +936,35 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
                               },
                               'fx'
                             ),
+                            typeof onToggleLocale === 'function'
+                              ? jsxs(
+                                  'button',
+                                  {
+                                    type: 'button',
+                                    role: 'menuitem',
+                                    className: 'hsw-head-menu-item',
+                                    'data-hsw-menu-locale': '1',
+                                    onClick: () => {
+                                      closeMenu(true)
+                                      onToggleLocale()
+                                    },
+                                    children: [
+                                      jsx('span', { className: 'hsw-head-menu-check', 'aria-hidden': 'true', children: isRtlLocale ? 'AR' : 'EN' }, 'chk'),
+                                      jsx(
+                                        'span',
+                                        {
+                                          children: (() => {
+                                            const lbl = t('head.switchLanguage')
+                                            return lbl && lbl !== 'head.switchLanguage' ? lbl : 'Switch language'
+                                          })()
+                                        },
+                                        'txt'
+                                      )
+                                    ]
+                                  },
+                                  'locale'
+                                )
+                              : null,
                             onOpenPalette
                               ? jsxs(
                                   'button',

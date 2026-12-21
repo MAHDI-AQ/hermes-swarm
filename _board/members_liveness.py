@@ -769,6 +769,12 @@ def _build_members_slice(
             coarse_status = "error"
             m_group = "team"
             disp_state = "error"
+        elif raw_state == "paused":
+            # Explicitly paused teammate: surface display_state='paused' while keeping waiting bucket.
+            eff_state = "waiting"
+            coarse_status = "waiting"
+            m_group = "team"
+            disp_state = "paused"
         else:
             # Persistent parked teammate ('waiting', legacy 'idle'/'sleeping')
             eff_state = "waiting"

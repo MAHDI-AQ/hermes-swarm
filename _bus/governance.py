@@ -532,6 +532,23 @@ def write_epoch_receipt(receipt_path: str | os.PathLike[str], payload: dict[str,
 _NON_SECURITY_SPIKE_EVENT_TYPES = frozenset({"budget_freeze", "outbox_staged", "scope_paused"})
 
 
+def _publish_governance_event(event_type: str, root_id: str, scope_id: str, payload: dict[str, Any] | None = None) -> None:
+    """Best-effort EVENT_HUB publish for governance/outbox/approval mutations."""
+    try:
+        import event_hub as _eh
+
+        pub = getattr(getattr(_eh, "EVENT_HUB", None), "publish", None)
+        if callable(pub):
+            pub(
+                str(event_type),
+                root_swarm_id=str(root_id or scope_id or ""),
+                scope_id=str(scope_id or root_id or ""),
+                payload=dict(payload or {}),
+            )
+    except Exception:
+        pass
+
+
 def audit_append(
     conn: sqlite3.Connection,
     scope_id: str = "",
@@ -553,7 +570,15 @@ def audit_append(
     sc = str(scope_id or "")
     ep = int(epoch_num or 0)
     actor = str(actor_session or "")[:128]
-    rl = str(role or "")[:64]
+    rl = str(role or "").strip()[:64]
+    if not rl:
+        low_actor = actor.lower()
+        if not low_actor or low_actor in ("system", "watchdog", "cron"):
+            rl = "system"
+        elif low_actor in ("host", "primary", "owner", "human", "user"):
+            rl = "human"
+        else:
+            rl = "agent"
     ev_t = str(event_type or "")[:128]
     tname = str(tool_name or "")[:128]
     asha = str(args_sha256 or "")[:64]
@@ -1453,24 +1478,33 @@ def outbox_batch_approve(
             card = {**card, "status": "approved", "approved_ts": _b._now(), "selected": False}
             approved.append(card)
             if execute:
-                exec_res: dict[str, Any] = {"ok": True, "dry_run": True}
                 if callable(executor):
                     try:
                         exec_res = executor(card) or {"ok": True}
                     except Exception as exc:
                         exec_res = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-                if exec_res.get("ok", True):
-                    with contextlib_suppress_sqlite():
-                        def _mark_exec() -> None:
-                            conn.execute(
-                                "UPDATE pending_external_actions SET status='consumed', resolved_ts=? WHERE id=? AND status='approved'",
-                                (_b._now(), aid),
-                            )
-                        _b._run_immediate(conn, _mark_exec)
-                    card = {**card, "status": "executed", "executed_ts": _b._now(), "execution": exec_res}
-                    executed.append(card)
+                    if exec_res.get("ok", True):
+                        with contextlib_suppress_sqlite():
+                            def _mark_exec() -> None:
+                                conn.execute(
+                                    "UPDATE pending_external_actions SET status='consumed', resolved_ts=? WHERE id=? AND status='approved'",
+                                    (_b._now(), aid),
+                                )
+                            _b._run_immediate(conn, _mark_exec)
+                        card = {**card, "status": "executed", "executed_ts": _b._now(), "execution": exec_res, "dry_run": False, "execution_mode": "live"}
+                        executed.append(card)
+                    else:
+                        card["execution_error"] = str(exec_res.get("error") or "executor failed")
                 else:
-                    card["execution_error"] = str(exec_res.get("error") or "executor failed")
+                    # Honest dry-run: NEVER claim executed / consumed when no executor ran!
+                    card = {
+                        **card,
+                        "status": "approved_dry_run",
+                        "dry_run": True,
+                        "execution_mode": "dry_run",
+                        "execution": {"ok": True, "dry_run": True, "execution_mode": "dry_run"},
+                    }
+                    approved[-1] = card
         else:
             # File-backed IaC card: apply editable overrides and flip status atomically.
             path = None
@@ -1496,15 +1530,22 @@ def outbox_batch_approve(
                     record[key] = override[key]
             if override.get("args_json"):
                 record.update(_outbox_parse_args(override["args_json"]))
-            record["status"] = "executed" if execute else "approved"
+            is_live_exec = bool(execute and callable(executor))
+            record["status"] = "executed" if is_live_exec else ("approved_dry_run" if execute else "approved")
             record["approved_ts"] = _b._now()
-            if execute:
+            if is_live_exec:
                 record["executed_ts"] = _b._now()
+            elif execute:
+                record["dry_run"] = True
+                record["execution_mode"] = "dry_run"
             _atomic_write_utf8(path, json.dumps(record, indent=2, sort_keys=True, ensure_ascii=False))
             refreshed = _outbox_card_from_file(record, path, proj) if proj is not None else card
             refreshed["status"] = str(record["status"])
+            if execute and not is_live_exec:
+                refreshed["dry_run"] = True
+                refreshed["execution_mode"] = "dry_run"
             approved.append(refreshed)
-            if execute:
+            if is_live_exec:
                 executed.append(refreshed)
             card = refreshed
 
@@ -1530,6 +1571,13 @@ def outbox_batch_approve(
                 reason=reason,
             )
 
+    is_dry_run = bool(execute and not callable(executor))
+    _publish_governance_event(
+        "governance.outbox_approved",
+        root,
+        root,
+        {"count": len(approved), "executed_count": len(executed), "dry_run": is_dry_run},
+    )
     return {
         "ok": True,
         "scope_id": root,
@@ -1539,6 +1587,8 @@ def outbox_batch_approve(
         "compensation_descriptors": comps,
         "count": len(approved),
         "executed_count": len(executed),
+        "dry_run": is_dry_run,
+        "execution_mode": "dry_run" if is_dry_run else ("live" if (execute and callable(executor)) else "approve_only"),
         "all_selected": bool(want_all),
         "execute": bool(execute),
     }

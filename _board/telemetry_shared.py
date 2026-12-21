@@ -528,12 +528,13 @@ def collect_room_telemetry(
             # even if session_model_usage has not flushed yet for the current turn.
             if state_conn is not None and s_list:
                 try:
-                    ph = ",".join("?" for _ in s_list)
-                    for sid_row, asst_n in state_conn.execute(
-                        f"SELECT session_id, COUNT(*) FROM messages WHERE session_id IN ({ph}) AND role = 'assistant' GROUP BY session_id",
-                        tuple(s_list),
-                    ).fetchall():
-                        asst_i = int(asst_n or 0)
+                    sdk_m = _sdk_module()
+                    asst_counts = (
+                        sdk_m.count_assistant_messages_by_session(state_conn, s_list)
+                        if sdk_m is not None and callable(getattr(sdk_m, "count_assistant_messages_by_session", None))
+                        else {}
+                    )
+                    for sid_row, asst_i in asst_counts.items():
                         if sid_row and asst_i > 0:
                             ent = db_by_raw.setdefault(str(sid_row), _new_tele_entry(str(sid_row)))
                             ent["calls"] = max(int(ent.get("calls") or 0), asst_i)

@@ -15,7 +15,7 @@ from . import auth as _auth
 from . import routes_read as _routes_read
 from .auth import WebSocket, WebSocketDisconnect
 
-_LANE_STREAM_EVENTS = frozenset({"reasoning.delta", "thinking.delta", "stream.delta", "tool.start", "tool.complete", "stream.settled", "stream.clear"})
+_LANE_STREAM_EVENTS = frozenset({"reasoning.delta", "thinking.delta", "stream.delta", "tool.start", "tool.generating", "tool.complete", "stream.settled", "stream.clear"})
 _WS_IGNORED_HUB_EVENTS = frozenset({"stream.delta", "reasoning.delta", "thinking.delta"})
 _WS_RESYNC_DEBOUNCE_S = 0.5
 
@@ -822,7 +822,7 @@ async def ws_events(
                         continue
                     if ev.get("resync") is True:
                         saw_resync_ev = True
-                    if ev_type.startswith(("scope.", "lifecycle.", "escalation.")):
+                    if ev_type.startswith(("scope.", "lifecycle.", "escalation.", "watchdog.", "board.")):
                         saw_critical_ev = True
                     relevant_any = True
                     if (

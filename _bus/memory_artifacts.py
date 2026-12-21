@@ -7,6 +7,25 @@ from typing import Any
 
 from ._ref import bus_ref as _b
 
+
+def _publish_mem_event(
+    event_type: str,
+    conn: sqlite3.Connection,
+    scope_id: str,
+    session_id: str = "",
+    payload: dict[str, Any] | None = None,
+) -> None:
+    hub = getattr(_b, "EVENT_HUB", None)
+    publish = getattr(hub, "publish", None)
+    if not callable(publish) or not scope_id:
+        return
+    try:
+        row = conn.execute("SELECT root_swarm_id FROM scopes WHERE scope_id=? LIMIT 1", (scope_id,)).fetchone()
+        root_id = str(row[0] or scope_id) if row else str(scope_id)
+        publish(event_type, root_swarm_id=root_id, scope_id=str(scope_id), session_id=str(session_id or ""), payload=dict(payload or {}))
+    except Exception:
+        pass
+
 _SHA_SUFFIX_RE = re.compile(r"#[0-9a-f]{6,16}$", re.IGNORECASE)
 
 # ── Wave 28.14 (ASI06): memory provenance / trust-origin triage ───────────────
@@ -431,11 +450,13 @@ def artifact_add(
                 " mime_type=?, byte_size=?, sha256=?, uri=?, message_id=?, version=? WHERE id=?",
                 (tv, body or "", meta_s, tree_s, now, mime_s, bsize, sha_s, uri_s, msg_int, next_ver, art_id),
             )
-        return {
+        out = {
             "id": art_id, "name": clean_name, "type": tv, "step_id": sid, "attempt": att,
             "version": next_ver, "replaced": replaced, "mime_type": mime_s, "byte_size": bsize,
             "sha256": sha_s, "uri": uri_s, "message_id": msg_int,
         }
+        _publish_mem_event("artifact.added", conn, scope_id, producer_session, {"artifact_id": art_id, "type": tv, "name": clean_name})
+        return out
     return _b._run_immediate(conn, _op)
 
 def artifact_list(conn: sqlite3.Connection, scope_id: str, *, step_id: int | None = None,
@@ -509,6 +530,7 @@ def artifact_annotate(
         assert row is not None
         out = _format_annotation(row)
         out["ok"] = True
+        _publish_mem_event("artifact.annotated", conn, scope_id, canon, {"artifact_id": int(artifact_id), "annotation_id": ann_id, "severity": sev})
         return out
     return _b._run_immediate(conn, _op)
 
@@ -756,6 +778,7 @@ def fact_verify(
         assert updated is not None
         out = _format_fact(updated)
         out["ok"] = True
+        _publish_mem_event("fact.verified", conn, scope_id, author_session, {"fact_id": int(fact_id), "status": new_status})
         return out
     return _b._run_immediate(conn, _op)
 
@@ -774,6 +797,7 @@ def fact_retract(conn: sqlite3.Connection, scope_id: str, fact_id: int, *, reaso
         assert updated is not None
         out = _format_fact(updated)
         out["ok"] = True
+        _publish_mem_event("fact.retracted", conn, scope_id, author_session, {"fact_id": int(fact_id), "status": "retracted"})
         return out
     return _b._run_immediate(conn, _op)
 

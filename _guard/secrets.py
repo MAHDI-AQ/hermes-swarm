@@ -41,6 +41,7 @@ _SENSITIVE_BASENAMES: frozenset[str] = frozenset(
         "id_dsa",
         "config.yaml",
         "config.yml",
+        "runtime_config_overrides.json",
         "audit.log",
         "auth.json",
         "credentials",
@@ -59,7 +60,7 @@ SENSITIVE_FILE_RE: re.Pattern[str] = re.compile(
     r"(?:"
     r"swarm[-_]bus|session_lineage|playbooks\.db|audit\.log|swarm\.db|state\.db|"
     r"swarm-blob://|credentials(?:\.json)?|auth\.json|"
-    r"config\.ya?ml|id_(?:rsa|ed25519|ecdsa|dsa)|"
+    r"config\.ya?ml|runtime_config_overrides\.json|id_(?:rsa|ed25519|ecdsa|dsa)|"
     r"\.(?:pem|key|p12|pfx)(?=$|[/\s'\"`.;&|)>\]\},])|"
     r"(?:^|[/\s'\"`])\.env(?!\.(?:example|sample|template)\b)(?:\.[A-Za-z0-9_-]+)?(?=$|[/\s'\"`.;&|)>\]\},])"
     r")",

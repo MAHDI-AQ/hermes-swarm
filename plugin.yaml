@@ -1,5 +1,5 @@
 name: hermes-swarm
-version: "0.35.1"
+version: "0.35.2"
 # Manifest v2 (Wave 28.1A). ``manifest_version`` versions this file's format; ``api_version`` is
 # the runtime plugin-API generation the code targets. Both are additive: a v1 host ignores them.
 manifest_version: 2
@@ -283,8 +283,8 @@ config_schema:
     default: auto
   auto_model_routing:
     type: boolean
-    label: "Auto Model Routing"
-    description: "Automatically route roles by default_model_tier (reasoning, coding, fast, vision) when configured."
+    label: "Auto Model Routing (Reserved)"
+    description: "Reserved/experimental: not yet wired to runtime auto-routing (use delegation_provider_opt_in or advanced-delegation routes for live role routing)."
     default: false
   swarm_model_tiers:
     type: object
@@ -340,8 +340,8 @@ config_schema:
     default: ""
   sandbox_backend:
     type: string
-    label: "Sandbox Burst Backend"
-    description: "Which backend isolated burst sandboxes use. auto picks the first available in local > docker > ssh > modal > daytona > vercel order; an explicit unavailable backend fails loudly."
+    label: "Sandbox Burst Backend (Reserved)"
+    description: "Reserved/experimental: preserved manifest key, not yet wired to runtime sandbox burst dispatch."
     choices: [auto, local, docker, ssh, modal, daytona, vercel]
     default: auto
   cross_profile_repo_lock:
@@ -368,3 +368,8 @@ config_schema:
     default: 0.03
     min: 0.0
     max: 1.0
+  auto_janitor_on_close:
+    type: boolean
+    label: "Auto Repo Janitor on Close"
+    description: "When enabled, automatically run safe non-destructive repo hygiene cleanup when a scope closes."
+    default: false

@@ -7,6 +7,23 @@ from typing import Any
 
 from ._ref import bus_ref as _b
 
+
+def _publish_camp_event(
+    event_type: str, root_swarm_id: str, scope_id: str, payload: dict[str, Any] | None = None
+) -> None:
+    hub = getattr(_b, "EVENT_HUB", None)
+    publish = getattr(hub, "publish", None)
+    if not callable(publish):
+        return
+    r_id = str(root_swarm_id or scope_id or "")
+    s_id = str(scope_id or r_id)
+    if not (r_id or s_id):
+        return
+    try:
+        publish(event_type, root_swarm_id=r_id, scope_id=s_id, payload=dict(payload or {}))
+    except Exception:
+        pass
+
 def _budget_snapshot(conn: sqlite3.Connection, root_swarm_id: str, scope_id: str, max_members_override: int | None = None) -> dict[str, Any]:
     root, scope = _b.scope_get(conn, root_swarm_id), _b.scope_get(conn, scope_id)
     tree_live = int(conn.execute("SELECT COUNT(*) AS n FROM roster r JOIN scopes s ON r.scope_id=s.scope_id WHERE s.root_swarm_id=? AND r.state NOT IN ('retired', 'dormant')", (root_swarm_id,)).fetchone()["n"])
@@ -104,6 +121,7 @@ def campaign_open(
         assert row is not None
         out = _format_campaign(row)
         out["ok"] = True
+        _publish_camp_event("campaign.opened", str(root_swarm_id or scope_id or ""), str(scope_id or ""), {"campaign_id": cid, "state": "active"})
         return out
 
     return _b._run_immediate(conn, _op)
@@ -179,6 +197,7 @@ def campaign_update(conn: sqlite3.Connection, campaign_id: str, **fields: Any) -
         out = campaign_get(conn, campaign_id)
         assert out is not None
         out["ok"] = True
+        _publish_camp_event("campaign.updated", str(out.get("root_swarm_id") or out.get("scope_id") or ""), str(out.get("scope_id") or ""), {"campaign_id": campaign_id, "state": str(out.get("state") or "")})
         return out
 
     return _b._run_immediate(conn, _op)
@@ -211,6 +230,7 @@ def epoch_start(
         )
         ep_row = conn.execute("SELECT * FROM epochs WHERE campaign_id=? AND epoch_num=?", (campaign_id, ep_num)).fetchone()
         assert ep_row is not None
+        _publish_camp_event("campaign.epoch_started", str(camp.get("root_swarm_id") or eff_scope), eff_scope, {"campaign_id": campaign_id, "epoch_num": ep_num})
         return {"ok": True, "campaign_id": campaign_id, "epoch_num": ep_num, "epoch": _format_epoch(ep_row)}
 
     return _b._run_immediate(conn, _op)
@@ -872,6 +892,7 @@ def budget_update_scope_limits(
         )
         updated = _b.scope_get(conn, sid)
         summary = build_budget_summary(updated)
+        _publish_camp_event("budget.updated", str((updated or {}).get("root_swarm_id") or sid), sid, {"status": str(bud.get("status") or "ok"), "frozen": bool(bud.get("frozen"))})
         return {
             "ok": True,
             "scope_id": sid,

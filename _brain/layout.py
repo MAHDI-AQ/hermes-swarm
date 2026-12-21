@@ -60,6 +60,7 @@ SWARM_DIRNAME = ".swarm"
 BRAIN_DIRNAME = "brain"
 NORTH_STAR_FILENAME = "NORTH_STAR.md"
 LEDGER_FILENAME = "ledger.json"
+OUTCOMES_FILENAME = "outcomes.json"
 HANDOVER_FILENAME = "HANDOVER.md"
 ARCHIVE_DIRNAME = "archive"
 DOMAINS_DIRNAME = "domains"
@@ -717,31 +718,36 @@ def append_ledger_outcome(
     *,
     max_entries: int = 200,
 ) -> dict[str, Any]:
-    """Idempotently append/update a scope outcome record in ``ledger.json`` (atomic, zero LLM)."""
+    """Idempotently append/update a scope outcome record in ``outcomes.json`` (atomic, zero LLM).
+
+    Kept strictly separate from ``ledger.json`` (requirement items owned by ``_brain/ledger.py``)
+    so the two schemas never clobber or silently drop each other.
+    """
     scope_id = str(entry.get("scope_id") or "").strip()
     if not scope_id:
         return {"ok": False, "error": "missing_scope_id"}
     bd = resolve_brain_dir(brain_dir_or_root)
     if bd is None:
         return {"ok": False, "error": "invalid_brain_dir"}
-    ledger_path = bd / LEDGER_FILENAME
+    outcomes_path = bd / OUTCOMES_FILENAME
     try:
-        ledger_path.parent.mkdir(parents=True, exist_ok=True)
-        rows: list[dict[str, Any]] = []
-        if ledger_path.exists():
-            with contextlib.suppress(Exception):
-                loaded = json.loads(ledger_path.read_text(encoding="utf-8", errors="replace"))
-                if isinstance(loaded, list):
-                    rows = [dict(r) for r in loaded if isinstance(r, Mapping)]
-        rec = dict(entry)
-        rec["scope_id"] = scope_id
-        rows = [r for r in rows if str(r.get("scope_id") or "") != scope_id]
-        rows.append(rec)
-        cap = max(1, int(max_entries or 200))
-        if len(rows) > cap:
-            rows = rows[-cap:]
-        ok = atomic_write_text(ledger_path, json.dumps(rows, indent=2, sort_keys=True, default=str) + "\n")
-        return {"ok": bool(ok), "path": str(ledger_path), "count": len(rows)}
+        outcomes_path.parent.mkdir(parents=True, exist_ok=True)
+        with file_lock(outcomes_path):
+            rows: list[dict[str, Any]] = []
+            if outcomes_path.exists():
+                with contextlib.suppress(Exception):
+                    loaded = json.loads(outcomes_path.read_text(encoding="utf-8", errors="replace"))
+                    if isinstance(loaded, list):
+                        rows = [dict(r) for r in loaded if isinstance(r, Mapping)]
+            rec = dict(entry)
+            rec["scope_id"] = scope_id
+            rows = [r for r in rows if str(r.get("scope_id") or "") != scope_id]
+            rows.append(rec)
+            cap = max(1, int(max_entries or 200))
+            if len(rows) > cap:
+                rows = rows[-cap:]
+            ok = atomic_write_text(outcomes_path, json.dumps(rows, indent=2, sort_keys=True, default=str) + "\n")
+        return {"ok": bool(ok), "path": str(outcomes_path), "count": len(rows)}
     except Exception as exc:
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 

@@ -299,26 +299,30 @@ function createTransportLeaseEntry(ctx, key, { viewer, scopeId, storedSessionId 
         }
         wsOpened = true
         wsFrameSeen = true
-        closeFallbackSse()
-
         if (msg.type === 'ready') {
           roomReady = msg.ok !== false
+          if (roomReady) closeFallbackSse()
           setStatus(roomReady, 'ws')
           return
         }
         if (msg.type === 'heartbeat' || msg.type === 'ping') {
-          if (roomReady) setStatus(true, 'ws')
+          if (roomReady) {
+            closeFallbackSse()
+            setStatus(true, 'ws')
+          }
           return
         }
         if (msg.type === 'hello' || msg.type === 'patch') {
           const stOk = msg.state ? msg.state.ok !== false : true
           roomReady = stOk
+          if (roomReady) closeFallbackSse()
           if (msg.type === 'hello') lastHello = msg
           else lastHello = null // Never replay stale hello after a patch has landed.
           setStatus(stOk, 'ws')
           emitMsg(msg)
           return
         }
+        if (roomReady) closeFallbackSse()
         setStatus(true, 'ws')
         emitMsg(msg)
       })
@@ -367,6 +371,17 @@ function createTransportLeaseEntry(ctx, key, { viewer, scopeId, storedSessionId 
     isStreamLive: () => Boolean(stream),
     isWsFrameSeen: () => wsFrameSeen,
     isRoomReady: () => roomReady,
+    retry: () => {
+      if (closed) return
+      terminalError = false
+      wsFailCount = 0
+      wsRetryDelay = 2000
+      if (wsRetryTimer) {
+        clearTimeout(wsRetryTimer)
+        wsRetryTimer = null
+      }
+      if (!disposeSocket) openWs()
+    },
     teardown
   }
 
@@ -394,6 +409,12 @@ function releaseTransportLease(keyOrOpts, listener = null) {
   const key = typeof keyOrOpts === 'string' ? keyOrOpts : makeTransportLeaseKey(keyOrOpts || {})
   const entry = _wsLeases.get(key)
   if (entry) entry.removeListener(listener)
+}
+
+function retryTransportLease(keyOrOpts) {
+  const key = typeof keyOrOpts === 'string' ? keyOrOpts : makeTransportLeaseKey(keyOrOpts || {})
+  const entry = _wsLeases.get(key)
+  if (entry && typeof entry.retry === 'function') entry.retry()
 }
 
 function getTransportLeaseStats() {
@@ -617,12 +638,12 @@ function useLane(ctx, viewer, member, effectiveScopeId, tipSessionId, enabled, s
         if (refetchRef.current) refetchRef.current()
       }, 120)
     }
-    laneSyncListeners.set(member, trigger)
-    if (tipSessionId && tipSessionId !== member) laneSyncListeners.set(tipSessionId, trigger)
+    addLaneSyncListener(member, trigger)
+    if (tipSessionId && tipSessionId !== member) addLaneSyncListener(tipSessionId, trigger)
     return () => {
       if (timer) clearTimeout(timer)
-      if (laneSyncListeners.get(member) === trigger) laneSyncListeners.delete(member)
-      if (tipSessionId && laneSyncListeners.get(tipSessionId) === trigger) laneSyncListeners.delete(tipSessionId)
+      removeLaneSyncListener(member, trigger)
+      if (tipSessionId && tipSessionId !== member) removeLaneSyncListener(tipSessionId, trigger)
     }
   }, [enabled, member, tipSessionId])
 
@@ -656,7 +677,7 @@ function useLane(ctx, viewer, member, effectiveScopeId, tipSessionId, enabled, s
     } finally {
       if (activeKeyRef.current === reqKey) setLoadingOlder(false)
     }
-  }, [loadingOlder, viewer, member, cacheKey, effData, ctx, scopeParam, qKey])
+  }, [loadingOlder, viewer, member, cacheKey, effData, ctx, scopeParam, storedParam, qKey])
 
   const effQuery = useMemo(
     () => (effData !== query.data ? { ...query, data: effData } : query),

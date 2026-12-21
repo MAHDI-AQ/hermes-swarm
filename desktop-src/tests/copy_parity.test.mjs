@@ -289,6 +289,80 @@ for (const file of srcFiles) {
 }
 check('R7-16 every component/function calling t(...) declares or receives t in scope', unboundTCells.length === 0, unboundTCells.join(', '))
 
+// ── 8. No Hardcoded English in SeatOverheadHud & Members Triage Pills ───────
+const telemetryHudSrc = stripComments(readFileSync(join(SRC, '05a-telemetry-hud.js'), 'utf8'))
+const seatHudStart = telemetryHudSrc.indexOf('const SeatOverheadHud =')
+const seatHudBlock = seatHudStart >= 0 ? telemetryHudSrc.slice(seatHudStart) : ''
+const seatHudIssues = []
+const seatHudMasked = seatHudBlock.replace(
+  /\btl\(\s*'([a-zA-Z0-9_]+\.[a-zA-Z0-9_.]+)'\s*,\s*(['"`])[^'"`]*\2/g,
+  (_, key) => {
+    if (!(key in enFlat) || !(key in arFlat)) seatHudIssues.push(`missing i18n key ${key}`)
+    return `tl('${key}', ''`
+  }
+)
+if (!seatHudBlock) {
+  seatHudIssues.push('SeatOverheadHud not found')
+} else {
+  const requiredSeatKeys = [
+    'finops.seatOverheadTitle',
+    'finops.domainLabel',
+    'finops.protocolLabel',
+    'finops.rejectedLabel',
+    'finops.activeLabel',
+    'finops.idleLabel',
+    'finops.reportedUsd',
+    'finops.apiEquivUsd',
+    'finops.overheadLabel'
+  ]
+  for (const k of requiredSeatKeys) {
+    if (!seatHudBlock.includes(`'${k}'`)) seatHudIssues.push(`unused key ${k}`)
+    else if (!(k in enFlat) || !(k in arFlat)) seatHudIssues.push(`missing EN/AR ${k}`)
+  }
+  const seatPatterns = [
+    ['title', /['"`]Seat\s*&\s*Protocol-Overhead['"`]/i],
+    ['domain', /`domain\s+\$\{/i],
+    ['protocol', /protocol\s+\$\{/i],
+    ['rejected', /`rejected\s+\$\{/i],
+    ['active', /`active\s+\$\{/i],
+    ['idle', /`idle\s+\$\{/i],
+    ['reported', /`reported\s+\$\{/i],
+    ['api-equiv', /`api-equiv\s+est\s+\$\{/i],
+    ['overhead-pct', /% overhead`/i],
+    ['overhead-title', /['"`](?:orchestration overhead ratio|Overhead ratio appears)/i]
+  ]
+  for (const [label, re] of seatPatterns) {
+    if (re.test(seatHudMasked)) seatHudIssues.push(`hardcoded ${label}`)
+  }
+}
+check(
+  'R7-17 SeatOverheadHud localizes all labels via EN/AR finops.* keys (zero unguarded hardcoded English)',
+  seatHudIssues.length === 0,
+  [...new Set(seatHudIssues)].join(', ')
+)
+
+const membersGridSrc = stripComments(readFileSync(join(SRC, '09c-members-grid.js'), 'utf8'))
+const triageIdx = membersGridSrc.indexOf('hsw-triage-bar')
+const triageBlock = triageIdx >= 0 ? membersGridSrc.slice(triageIdx, triageIdx + 2400) : ''
+const triageHardcoded = []
+if (!triageBlock) {
+  triageHardcoded.push('hsw-triage-bar not found')
+} else {
+  for (const m of triageBlock.matchAll(/label\s*:\s*(['"`])([^'"`]+)\1/g)) {
+    triageHardcoded.push(m[2])
+  }
+}
+check(
+  'R7-18 Members triage pills localize All/Done/Cancelled via t(...) (zero hardcoded label strings)',
+  triageHardcoded.length === 0 &&
+    triageBlock.includes("t('members.triageAll'") &&
+    triageBlock.includes("t('members.triageDone'") &&
+    triageBlock.includes("t('members.triageCancelled'"),
+  triageHardcoded.length
+    ? `hardcoded: ${triageHardcoded.join(', ')}`
+    : 'missing t("members.triageAll|triageDone|triageCancelled")'
+)
+
 const elapsedMs = Date.now() - t0
 console.log(
   failures === 0

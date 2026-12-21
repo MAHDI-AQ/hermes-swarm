@@ -145,6 +145,7 @@ def _build_artifacts_slice(
         artifact_rows: list[Any] = []
         seen_check_keys: set[tuple[str, str, str]] = set()
         dedup_art_idx: dict[tuple[Any, ...], tuple[int, tuple[int, int, int, int, int]]] = {}
+        dedup_desc_by_idx: dict[int, dict[str, Any] | None] = {}
         ev_included = 0
     else:
         art_mime_col = "mime_type" if "mime_type" in art_cols else "'' AS mime_type"
@@ -193,6 +194,7 @@ def _build_artifacts_slice(
         failed_verdicts_total = 0
         seen_check_keys = set()
         dedup_art_idx = {}
+        dedup_desc_by_idx = {}
         ev_included = 0
     for ar in artifact_rows:
         ad = dict(ar)
@@ -346,32 +348,48 @@ def _build_artifacts_slice(
                 entry["annotations_count"] = max(ann_cnt, int(prev_entry.get("annotations_count") or 0))
                 artifacts[prev_idx] = entry
                 dedup_art_idx[dkey] = (prev_idx, rank_score)
-                dedup_desc = entry.get("attachment")
+                dedup_desc = desc
+                dedup_desc_by_idx[prev_idx] = desc
             else:
                 for keep_fld in ("path", "uri", "caption", "lock_holder"):
                     if not prev_entry.get(keep_fld) and entry.get(keep_fld):
                         prev_entry[keep_fld] = entry[keep_fld]
                 prev_entry["annotations_count"] = max(ann_cnt, int(prev_entry.get("annotations_count") or 0))
-                dedup_desc = prev_entry.get("attachment")
+                dedup_desc = dedup_desc_by_idx.get(prev_idx) or desc
             if msg_id_val > 0 and dedup_desc is not None and stype != "evidence":
                 artifacts_by_message_id.setdefault(msg_id_val, []).append(dedup_desc)
             continue
         dedup_art_idx[dkey] = (len(artifacts), rank_score)
+        dedup_desc_by_idx[len(artifacts)] = desc
 
         if stype in ("evidence", "verdict"):
             exit_c = meta_dict.get("exit_code") if meta_dict.get("exit_code") is not None else meta_dict.get("returncode")
             vrd_s = str(meta_dict.get("verdict") or "").strip().upper()
+            vd_meta_pre = meta_dict.get("verdict_data") if isinstance(meta_dict.get("verdict_data"), dict) else {}
+            if not vrd_s and vd_meta_pre:
+                vrd_s = str(vd_meta_pre.get("verdict") or vd_meta_pre.get("outcome") or "").strip().upper()
             if stype == "evidence":
                 chk_status = "passed" if str(exit_c) == "0" else ("failed" if exit_c is not None else "unknown")
+            elif vrd_s:
+                # EL-12: trust exact canonical verdict enum strictly; never let body prose override FAIL.
+                chk_status = "passed" if vrd_s == "PASS" else "failed"
             else:
-                chk_status = "passed" if (vrd_s == "PASS" or body_prefix.lstrip().upper().startswith("PASS")) else "failed"
+                body_up = body_prefix.strip().upper()
+                first_line_up = body_up.splitlines()[0].strip() if body_up else ""
+                m_vrd = re.match(r"^(?:VERDICT\s*:\s*)?(PASS|FAIL)(?:\s|$|[:.,;—–-])", first_line_up)
+                chk_status = (
+                    "passed"
+                    if (m_vrd and m_vrd.group(1) == "PASS" and not re.search(r"\bFAIL(?:ED|S|URE)?\b", first_line_up))
+                    else "failed"
+                )
             chk_cmd = chk_cmd_pre
             chk_cmd_display = (_SHELL_CD_PREFIX_RE.sub("", chk_cmd).strip() or chk_cmd)[:140]
             chk_label = _humanize_check_name(art_name, chk_cmd, stype)
+            norm_chk_key = re.sub(r"\s+", " ", (chk_cmd or chk_label).strip().lower())
             chk_dedup_key = (
-                ad_scope_id,
-                stype,
-                re.sub(r"\s+", " ", (chk_cmd or chk_label).strip().lower()),
+                (ad_scope_id, stype, st_id, norm_chk_key)
+                if stype == "verdict"
+                else (ad_scope_id, stype, norm_chk_key)
             )
             if chk_dedup_key not in seen_check_keys:
                 seen_check_keys.add(chk_dedup_key)

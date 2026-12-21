@@ -322,12 +322,66 @@ def record_topology_telemetry(conn: Any, scope: dict, steps: list[dict] | None =
     if not scope_id:
         return {}
     steps = list(steps or [])
-    selection = select_scope_topology(conn, scope, steps, ctx=ctx)
-    mode = str(selection.get("mode") or selection.get("topology") or "solo")
-    plan = build_scope_topology_plan(conn, scope, steps, ctx=ctx, mode=mode)
-    tele = scope_critical_telemetry(conn, scope, steps, mode=mode)
+    fresh_sc = None
+    with contextlib.suppress(Exception):
+        fresh_sc = _bus.scope_get(conn, scope_id)
+    lp = _json_loads((fresh_sc or scope).get("loop_spec_json"), {})
+    lp = dict(lp) if isinstance(lp, dict) else {}
+    adm = lp.get("admission") if isinstance(lp.get("admission"), dict) else None
+    if adm:
+        # Phase B: when topology_gate's admission decision is present, record the real admitted
+        # tier/steps/roots — never overwrite runtime_kv with a fictional 7-node pyramid.
+        adm_mode = str(
+            adm.get("launch_mode")
+            or adm.get("mode")
+            or lp.get("launch_mode")
+            or lp.get("selected_topology")
+            or lp.get("topology")
+            or "primary_direct"
+        ).strip()
+        mode = adm_mode or "primary_direct"
+        requested = str(lp.get("topology_requested") or mode)
+        tele = scope_critical_telemetry(conn, scope, steps, mode=mode)
+        real_nodes: list[dict[str, Any]] = []
+        for s in steps:
+            if not isinstance(s, dict):
+                continue
+            sid_n = int(s.get("step_id") or s.get("id") or 0)
+            if sid_n <= 0:
+                continue
+            real_nodes.append(
+                {
+                    "id": str(sid_n),
+                    "label": str(s.get("lane_key") or s.get("name") or f"step-{sid_n}"),
+                    "role": str(s.get("role_profile") or s.get("role") or "worker"),
+                    "depends_on": [str(d) for d in _step_dep_ids(s)],
+                }
+            )
+        plan = {
+            "mode": mode,
+            "tier": str(adm.get("tier") or adm.get("admitted_tier") or ""),
+            "admitted": True,
+            "synthetic": False,
+            "launch_mode": mode,
+            "disjoint_write_roots": list(adm.get("disjoint_write_roots") or []),
+            "nodes": real_nodes,
+        }
+        adm_reason = str(adm.get("reason") or f"admitted:{mode}")
+        selection = {
+            "mode": mode,
+            "topology": mode,
+            "requested": requested,
+            "reason": adm_reason,
+            "explicit": True,
+            "admitted": True,
+        }
+    else:
+        selection = select_scope_topology(conn, scope, steps, ctx=ctx)
+        mode = str(selection.get("mode") or selection.get("topology") or "solo")
+        plan = build_scope_topology_plan(conn, scope, steps, ctx=ctx, mode=mode)
+        tele = scope_critical_telemetry(conn, scope, steps, mode=mode)
+        requested = str(selection.get("requested") or mode)
     now = time.time()
-    requested = str(selection.get("requested") or mode)
     state = {
         "topology": mode,
         "mode": mode,
@@ -377,12 +431,7 @@ def record_topology_telemetry(conn: Any, scope: dict, steps: list[dict] | None =
     # 2. Persist the effective topology on loop_spec so status/why/desktop read it directly.
     # Phase B: never clobber topology_gate's admission decision when loop_spec_json["admission"] is present;
     # CriticalSteps telemetry above is still recorded in runtime_kv.
-    fresh_sc = None
-    with contextlib.suppress(Exception):
-        fresh_sc = _bus.scope_get(conn, scope_id)
-    lp = _json_loads((fresh_sc or scope).get("loop_spec_json"), {})
-    lp = dict(lp) if isinstance(lp, dict) else {}
-    if not lp.get("admission"):
+    if not adm:
         patch_lp: dict[str, Any] = {}
         for key, val in (
             ("topology", mode),
@@ -399,13 +448,9 @@ def record_topology_telemetry(conn: Any, scope: dict, steps: list[dict] | None =
                 if callable(patch_fn):
                     patch_fn(conn, scope_id, patch_lp)
                 else:
-                    lp.update(patch_lp)
-                    _db_write(
-                        conn,
-                        lambda: conn.execute(
-                            "UPDATE scopes SET loop_spec_json = ? WHERE scope_id = ?",
-                            (json.dumps(lp, ensure_ascii=False), scope_id),
-                        ),
+                    logger.warning(
+                        "record_topology_telemetry skipped loop_spec patch (scope_patch_loop_spec unavailable) scope=%s",
+                        scope_id,
                     )
             except Exception as exc:
                 logger.warning("record_topology_telemetry loop_spec patch failed for scope=%s: %s", scope_id, exc)
@@ -949,6 +994,22 @@ def _scope_brain_dir(project_root: str, scope_id: str = "") -> str:
     return os.path.join(root, ".swarm", "brain")
 
 
+def _scope_coordinator_dir(scope_id: str, bdir: str = "") -> str:
+    """Resolve the Tier-2 coordinator desk via ``_brain.layout.coordinator_dir``."""
+    sid = str(scope_id or "").strip()
+    if sid:
+        pkg = (__package__ or "").rpartition(".")[0]
+        for dotted in ([f"{pkg}._brain.layout"] if pkg else []) + ["hermes_swarm._brain.layout", "plugin._brain.layout", "_brain.layout"]:
+            try:
+                layout_mod = importlib.import_module(dotted)
+                fn = getattr(layout_mod, "coordinator_dir", None)
+                if callable(fn):
+                    return str(fn(None, sid))
+            except Exception:
+                continue
+    return os.path.join(bdir, "missions", sid, "coordinator") if (bdir and sid) else ""
+
+
 def _promotion_notes(
     conn: Any,
     scope: dict,
@@ -997,7 +1058,8 @@ def _promotion_notes(
     if not project_root or not os.path.isdir(project_root):
         return ""
     bdir = _scope_brain_dir(project_root, scope_id)
-    mission_path = os.path.join(bdir, "missions", scope_id, "coordinator", "NOTES.md")
+    coord_dir = _scope_coordinator_dir(scope_id, bdir)
+    mission_path = os.path.join(coord_dir, "NOTES.md") if coord_dir else os.path.join(bdir, "NOTES.md")
     try:
         os.makedirs(os.path.dirname(mission_path), exist_ok=True)
         with open(mission_path, "w", encoding="utf-8") as fh:
@@ -2020,8 +2082,9 @@ def _baton_required_items_status(scope: dict, scope_id: str, steps: list[dict]) 
                     if not bool(raw.get("passes")):
                         pending.append(f"ledger:{lid}")
     # PLAN.json: required workstreams / items must be done/passed.
+    coord_dir = _scope_coordinator_dir(scope_id, bdir)
     plan_candidates = (
-        os.path.join(bdir, "missions", scope_id, "coordinator", "PLAN.json"),
+        os.path.join(coord_dir, "PLAN.json") if coord_dir else "",
         os.path.join(bdir, "coordinator", "PLAN.json"),
         os.path.join(bdir, "PLAN.json"),
     )

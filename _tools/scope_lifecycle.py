@@ -1196,7 +1196,8 @@ def _scope_action_close(tctx: _ToolCtx, scope_id: str, *, session_id: str = "", 
     if skipped_w:
         is_verified = False
     receipt_info: dict[str, Any] = {}
-    with contextlib.suppress(Exception):
+    receipt_error = ""
+    try:
         promote_pb = False
         flag_fn = getattr(_t._driver, "_runtime_cfg_flag", None)
         if callable(flag_fn):
@@ -1210,6 +1211,9 @@ def _scope_action_close(tctx: _ToolCtx, scope_id: str, *, session_id: str = "", 
             verified=is_verified,
             promote_toolchain=promote_pb,
         )
+    except Exception as _rec_exc:
+        receipt_error = f"{type(_rec_exc).__name__}: {_rec_exc}"[:240]
+        _t.logger.warning("record_scope_git_landing failed for scope=%s: %s", scope_id, _rec_exc)
     out_res: dict[str, Any] = {
         "ok": True,
         "scope_id": scope_id,
@@ -1217,6 +1221,8 @@ def _scope_action_close(tctx: _ToolCtx, scope_id: str, *, session_id: str = "", 
         "verified": is_verified,
         "summary": summary or str((res or {}).get("digest") or "")[:600],
     }
+    if receipt_error:
+        out_res["receipt_error"] = receipt_error
     if isinstance(receipt_info, dict) and receipt_info.get("ok"):
         receipt_art_id = int(receipt_info.get("receipt_artifact_id") or 0)
         out_res["receipt_artifact_id"] = receipt_art_id
@@ -1231,10 +1237,12 @@ def _scope_action_close(tctx: _ToolCtx, scope_id: str, *, session_id: str = "", 
             if compact_rec.get("run_cmd"):
                 out_res["run_cmd"] = compact_rec["run_cmd"]
             # UX-09: one human close summary the CLI can render (paths, checks, cost, undo/export).
-            with contextlib.suppress(Exception):
+            try:
                 out_res["close_summary"] = summarize_completion(
                     receipt_doc, verified=is_verified, forced=eff_force
                 )
+            except Exception as _sum_exc:
+                _t.logger.warning("summarize_completion failed for scope=%s: %s", scope_id, _sum_exc)
         if receipt_info.get("playbook"):
             out_res["playbook"] = receipt_info["playbook"]
     # Reporting integrity: a forced/partial close must name what it skipped, so an agent never
@@ -1305,9 +1313,21 @@ def _scope_action_close(tctx: _ToolCtx, scope_id: str, *, session_id: str = "", 
         out_res["attachments"] = list(out_res["attachments"] or [])[:2]
         encoded = json.dumps(out_res)
     if len(encoded) > 4096 and "proof_artifacts" in out_res:
-        out_res["proof_artifacts"] = []
+        # Never wipe proof_artifacts completely: keep up to 4 compact {id, name, kind} refs + receipt_artifact_id.
+        _slim_proofs = [
+            {
+                k: p[k]
+                for k in ("id", "artifact_id", "name", "kind", "type")
+                if k in p
+            }
+            for p in (out_res.get("proof_artifacts") or [])[:4]
+            if isinstance(p, dict)
+        ]
+        out_res["proof_artifacts"] = _slim_proofs
         if isinstance(out_res.get("completion_receipt"), dict):
-            out_res["completion_receipt"]["proof_artifacts"] = []
+            out_res["completion_receipt"]["proof_artifacts"] = _slim_proofs
+            if "receipt_artifact_id" in out_res:
+                out_res["completion_receipt"]["receipt_artifact_id"] = out_res["receipt_artifact_id"]
         encoded = json.dumps(out_res)
     return encoded
 
@@ -2456,7 +2476,7 @@ def _undo_shadow_git(
         with contextlib.suppress(OSError):
             if fp.is_file() and not fp.is_symlink() and fp.stat().st_size <= 4_000_000:
                 keep_blobs[path] = fp.read_bytes()
-    undone = sg.undo(git_dir, proj, sha=target)
+    undone = sg.undo(git_dir, proj, sha=target, keep_paths=kept_paths)
     if not undone.get("ok"):
         return {
             **result,
@@ -2467,8 +2487,9 @@ def _undo_shadow_git(
     for path, blob in keep_blobs.items():
         fp = Path(proj) / path
         with contextlib.suppress(OSError):
-            fp.parent.mkdir(parents=True, exist_ok=True)
-            fp.write_bytes(blob)
+            if not fp.exists():
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                fp.write_bytes(blob)
             restored_kept.append(path)
     removed = [str(p) for p in (undone.get("removed") or [])]
     head_after = target
@@ -2502,6 +2523,22 @@ def _undo_shadow_git(
         meta={"method": "shadow-restore", "base_sha": target, "landed_sha": head},
     )
     _kv_set(conn, root_id, "last_undo", receipt)
+    try:
+        _t._driver._db_write(
+            conn,
+            lambda: conn.execute(
+                "INSERT INTO events(scope_id, event_type, actor, payload_json, ts) VALUES(?, ?, ?, ?, ?)",
+                (
+                    scope_id,
+                    "scope.undo",
+                    "swarm-undo",
+                    json.dumps({"method": "shadow-restore", "base_sha": target, "landed_sha": head, "reverted_count": len(revert_paths)}),
+                    time.time(),
+                ),
+            ),
+        )
+    except Exception as _ev_exc:
+        _t.logger.warning("scope.undo event insert failed (shadow, %s): %s", scope_id, _ev_exc)
     _t._driver.signal_board_event()
     return {
         **result,
@@ -2581,13 +2618,21 @@ def undo_scope_git(
     }
     if not proj:
         return {**result, "error": "project root is not a git repository", "error_code": "not_a_repo"}
-    if not _git_is_repo_root(proj):
+    unborn_repo = bool(_git_is_repo(proj) and not _git_rev(proj, "HEAD"))
+    if not _git_is_repo_root(proj) or unborn_repo:
         # Inside a real repository (a scope rooted in one of its subdirectories) the recorded
-        # base..landed range still governs, exactly as before.
-        range_usable = bool(_git_is_repo(proj) and base and landed and _git_rev(proj, base) and _git_rev(proj, landed))
+        # base..landed range still governs, unless the repo is unborn (no HEAD commit yet).
+        range_usable = bool(
+            (not unborn_repo)
+            and _git_is_repo(proj)
+            and base
+            and landed
+            and _git_rev(proj, base)
+            and _git_rev(proj, landed)
+        )
         if not range_usable:
-            # A plain folder has no commits and no HEAD: route it to its shadow repository so
-            # ``/swarm undo`` restores it exactly instead of answering ``not_a_repo``.
+            # A plain folder or unborn git repo has no HEAD commit: route it to its shadow
+            # repository so ``/swarm undo`` restores it cleanly instead of failing.
             shadow = _undo_shadow_git(
                 conn,
                 scope_id,
@@ -2727,6 +2772,22 @@ def undo_scope_git(
         meta={"method": method, "base_sha": base, "landed_sha": landed},
     )
     _kv_set(conn, facts["root_swarm_id"], "last_undo", receipt)
+    try:
+        _t._driver._db_write(
+            conn,
+            lambda: conn.execute(
+                "INSERT INTO events(scope_id, event_type, actor, payload_json, ts) VALUES(?, ?, ?, ?, ?)",
+                (
+                    scope_id,
+                    "scope.undo",
+                    "swarm-undo",
+                    json.dumps({"method": method, "base_sha": base, "landed_sha": landed, "reverted_count": len(revert_paths)}),
+                    time.time(),
+                ),
+            ),
+        )
+    except Exception as _ev_exc:
+        _t.logger.warning("scope.undo event insert failed (git, %s): %s", scope_id, _ev_exc)
     # Wave 3A: atomically revert any active RSI canary mutations on /swarm undo.
     with contextlib.suppress(Exception):
         try:
@@ -3192,9 +3253,31 @@ def build_proof_capsule(conn: Any, scope_id: str, *, project_root: str = "") -> 
     """
     receipt = build_completion_receipt(conn, scope_id, project_root=project_root)
     scope = _t._bus.scope_get(conn, scope_id) or {}
-    files = (receipt.get("git") or {}).get("files") or []
-    diffs = _per_file_diffs(receipt["project_root"], (receipt.get("git") or {}).get("base_sha", ""),
-                            (receipt.get("git") or {}).get("landed_sha", ""), files)
+    git_section = dict(receipt.get("git") or {})
+    files = list(git_section.get("files") or [])
+    diffs = _per_file_diffs(receipt["project_root"], git_section.get("base_sha", ""),
+                            git_section.get("landed_sha", ""), files)
+    if (not files or not any(str(d.get("patch") or "") for d in diffs)) and receipt.get("project_root"):
+        sg = _shadow_git_module()
+        if sg is not None:
+            try:
+                _s_info = _shadow_repo_for(conn, receipt["project_root"]) or {}
+                _sg_dir = str(_s_info.get("git_dir") or "") if isinstance(_s_info, dict) else ""
+                if _sg_dir and os.path.isdir(_sg_dir):
+                    _sg_chg = sg.changed_paths(_sg_dir, receipt["project_root"]) or {}
+                    _sg_paths = _sg_chg.get("paths") or {}
+                    if not files and isinstance(_sg_paths, dict) and _sg_paths:
+                        files = [{"path": str(p), "status": str(st)} for p, st in sorted(_sg_paths.items())]
+                        git_section["files"] = files
+                        git_section["shadow"] = True
+                        git_section.setdefault("head", str(_sg_chg.get("head") or ""))
+                    _sg_diff = sg.diff(_sg_dir, receipt["project_root"], max_chars=24_000) or {}
+                    _sg_patch = _redact_secrets(str(_sg_diff.get("diff") or ""), 24_000) if _sg_diff.get("ok") else ""
+                    if _sg_patch:
+                        diffs = [{"path": "(shadow_git)", "status": "M", "patch": _sg_patch}]
+            except Exception as _sg_exc:
+                _t.logger.warning("build_proof_capsule shadow_git fallback failed (%s): %s", scope_id, _sg_exc)
+    receipt["git"] = git_section
     replay_cmd = _replay_command(conn, scope_id)
     capsule = {
         "schema": "hermes-swarm/proof-capsule@1",

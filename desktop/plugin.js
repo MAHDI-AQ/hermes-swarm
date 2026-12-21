@@ -86,12 +86,24 @@ function deriveNotifySnapshot(data) {
       ''
   ).toLowerCase()
   const closed = Boolean(status.closed)
+  const campState = camp ? String(camp.state || '').toLowerCase() : ''
+  const statusPaused = Boolean(
+    status.suspended ||
+      status.budget_frozen ||
+      String(status.run_status || '').toLowerCase() === 'paused' ||
+      (activeScope.loop_spec && activeScope.loop_spec.suspended) ||
+      (budgetSummary && budgetSummary.frozen)
+  )
+  const isBudgetFrozen = budgetSt === 'freeze_100' || Boolean(status.budget_frozen || (budgetSummary && budgetSummary.frozen))
+  const isPaused = !closed && (campState === 'paused' || statusPaused)
   return {
     budgetSt,
-    campState: camp ? String(camp.state || '').toLowerCase() : '',
+    campState,
     closed,
     done: Number(prog.done_only ?? prog.done) || 0,
     epoch: camp ? Number(camp.current_epoch) || 0 : 0,
+    isBudgetFrozen,
+    isPaused,
     needsYou: !closed && Boolean(awaiting.needs_you ?? overview.needs_you),
     notifyAllowed: prefs.notify_on_complete !== false,
     seq: Number(data.board_head_seq ?? data.head_seq ?? 0) || 0,
@@ -126,13 +138,17 @@ function deriveRootSwarmTransitions(prev, next) {
   const seq = next.seq
   const out = []
   if (!prev) return out
+  const prevFrozen = prev.isBudgetFrozen ?? prev.budgetSt === 'freeze_100'
+  const nextFrozen = next.isBudgetFrozen ?? next.budgetSt === 'freeze_100'
+  const prevPaused = prev.isPaused ?? prev.campState === 'paused'
+  const nextPaused = next.isPaused ?? next.campState === 'paused'
   if (!prev.closed && next.closed) out.push({ transition: NOTIFY_TRANSITIONS.closed, seq })
   else if (prev.campState !== next.campState && (next.campState === 'converged' || next.campState === 'completed')) {
     out.push({ transition: NOTIFY_TRANSITIONS.converged, seq })
   } else if (!prev.needsYou && next.needsYou) out.push({ transition: NOTIFY_TRANSITIONS.needs_you, seq })
-  else if (prev.budgetSt !== 'freeze_100' && next.budgetSt === 'freeze_100') {
+  else if (!prevFrozen && nextFrozen) {
     out.push({ transition: NOTIFY_TRANSITIONS.budget_freeze, seq })
-  } else if (prev.campState !== 'paused' && next.campState === 'paused') {
+  } else if (!prevPaused && nextPaused) {
     out.push({ transition: NOTIFY_TRANSITIONS.paused, seq })
   } else if (next.epoch > prev.epoch && prev.epoch > 0) {
     out.push({ transition: NOTIFY_TRANSITIONS.epoch, seq, fromEpoch: prev.epoch })
@@ -147,9 +163,11 @@ function activeRootSwarmTransitions(snapshot) {
   if (snapshot.closed) out.push({ transition: NOTIFY_TRANSITIONS.closed, seq: snapshot.seq })
   if (!snapshot.closed && snapshot.campState === 'converged') out.push({ transition: NOTIFY_TRANSITIONS.converged, seq: snapshot.seq })
   if (snapshot.needsYou) out.push({ transition: NOTIFY_TRANSITIONS.needs_you, seq: snapshot.seq })
-  if (snapshot.budgetSt === 'freeze_100') {
+  const isFrozen = snapshot.isBudgetFrozen ?? snapshot.budgetSt === 'freeze_100'
+  const isPaused = snapshot.isPaused ?? snapshot.campState === 'paused'
+  if (isFrozen) {
     out.push({ transition: NOTIFY_TRANSITIONS.budget_freeze, seq: snapshot.seq })
-  } else if (snapshot.campState === 'paused') {
+  } else if (isPaused) {
     out.push({ transition: NOTIFY_TRANSITIONS.paused, seq: snapshot.seq })
   }
   return out
@@ -479,7 +497,7 @@ const STATE_API_VERSION = 3
 const MD_CACHE_MAX = 600
 const STREAM_MAX_CHARS = 64000
 const STREAM_BASE_CAP = 256
-const PLUGIN_VERSION_FALLBACK = '0.35.1'
+const PLUGIN_VERSION_FALLBACK = '0.35.2'
 const UI_KEY = 'ui.v3'
 const UI_CAP = 40
 const MIN_H = 300
@@ -797,6 +815,34 @@ const useLocaleOverride = () => useSyncExternalStore($localeOverride.subscribe, 
 const startedAtByKey = new Map()
 const txCacheByKey = new Map()
 const laneSyncListeners = new Map()
+const addLaneSyncListener = (key, fn) => {
+  if (!key || typeof fn !== 'function') return
+  let set = laneSyncListeners.get(key)
+  if (!set) {
+    set = new Set()
+    laneSyncListeners.set(key, set)
+  }
+  set.add(fn)
+}
+const removeLaneSyncListener = (key, fn) => {
+  if (!key || typeof fn !== 'function') return
+  const set = laneSyncListeners.get(key)
+  if (!set) return
+  set.delete(fn)
+  if (set.size === 0) laneSyncListeners.delete(key)
+}
+const notifyLaneSync = key => {
+  if (!key) return
+  const set = laneSyncListeners.get(key)
+  if (!set) return
+  for (const fn of set) {
+    try {
+      fn()
+    } catch (err) {
+      console.warn('[hermes-swarm] lane sync listener failed:', err)
+    }
+  }
+}
 const boardFallbackListeners = new Set()
 const mountedSessions = new Map()
 _mountSeq = 0
@@ -1073,14 +1119,41 @@ const reconcileStateData = (prev, next) => {
   const out = { ...next }
   const prevRevs = prev.slice_revs || {}
   const nextRevs = next.slice_revs || {}
-  if (prevRevs.overview && prevRevs.overview === nextRevs.overview) {
+  const revEq = k => Boolean(prevRevs[k] && nextRevs[k] && prevRevs[k] === nextRevs[k])
+  const sameIfAbsentOrEq = k => (!prevRevs[k] && !nextRevs[k]) || revEq(k)
+  const overviewStable =
+    revEq('overview') &&
+    sameIfAbsentOrEq('budget') &&
+    sameIfAbsentOrEq('waiting_reason') &&
+    sameIfAbsentOrEq('reversibility') &&
+    sameIfAbsentOrEq('scope_metrics') &&
+    sameIfAbsentOrEq('capacity') &&
+    sameIfAbsentOrEq('brain') &&
+    sameIfAbsentOrEq('workstreams') &&
+    sameIfAbsentOrEq('interaction_mode')
+  if (overviewStable) {
     if (prev.overview) out.overview = prev.overview
     if (prev.awaiting) out.awaiting = prev.awaiting
-    if (prev.steps) out.steps = prev.steps
-    if (prev.claims) out.claims = prev.claims
-    if (prev.artifacts) out.artifacts = prev.artifacts
-    if (prev.scopes_tree) out.scopes_tree = prev.scopes_tree
-    if (prev.active_scope) out.active_scope = prev.active_scope
+  }
+  if ((revEq('steps') || (!nextRevs.steps && !prevRevs.steps && overviewStable)) && prev.steps) {
+    out.steps = prev.steps
+  }
+  if ((revEq('claims') || (!nextRevs.claims && !prevRevs.claims && overviewStable)) && prev.claims) {
+    out.claims = prev.claims
+  }
+  if ((revEq('artifacts') || (!nextRevs.artifacts && !prevRevs.artifacts && overviewStable)) && prev.artifacts) {
+    out.artifacts = prev.artifacts
+  }
+  if ((revEq('scopes') || (!nextRevs.scopes && !prevRevs.scopes && overviewStable)) && prev.scopes_tree) {
+    out.scopes_tree = prev.scopes_tree
+  }
+  if (
+    overviewStable &&
+    sameIfAbsentOrEq('steps') &&
+    sameIfAbsentOrEq('scopes') &&
+    prev.active_scope
+  ) {
+    out.active_scope = prev.active_scope
   }
   if (
     prevRevs.board &&
@@ -1520,7 +1593,7 @@ const pruneActivityMapObj = (obj, maxEntries) => {
 }
 
 const applyLiveStreamEvent = (evtName, payload) => {
-  const sid = String((payload && payload.session_id) || '').trim()
+  const sid = String((payload && (payload.session_id || payload.member_session || payload.tip_session_id)) || '').trim()
   if (!sid) return
   const payloadTs = Number(payload && payload.ts) || 0
   const nowSec = payloadTs || Date.now() / 1000
@@ -1528,8 +1601,7 @@ const applyLiveStreamEvent = (evtName, payload) => {
   const inSeq = Number(payload && (payload.seq ?? payload.stream_seq)) || 0
   const cur = $liveStreams.get()
   const notifyLane = () => {
-    const notify = laneSyncListeners.get(sid)
-    if (notify) notify()
+    notifyLaneSync(sid)
   }
 
   if (evtName === 'stream.clear') {
@@ -2214,9 +2286,9 @@ const setScopeId = (key, scopeId) => patchUi(key, { scopeId: { ...($ui.get().sco
 const setPastSwarm = (key, swarmId) =>
   patchUi(key, { pastSwarm: { ...($ui.get().pastSwarm || {}), [key]: String(swarmId || '') } })
 
-return { useIsomorphicLayoutEffect, useSnapOnExpand, snapContainerBottom, handleStickySentinel, PanelEmpty, PALETTE_AREA, KEYBINDS_AREA, SearchField, StatusDot, cn, host, useComposerSession, usePluginI18n, useQuery, useValue, SdkQueryClient, SdkMessageTextContent, SdkGlyphSpinner, SdkDisclosureCaret, SdkCopyButton, prefersReducedMotion, ID, WS_PATH, EVENTS_PATH, STATE_MS, STATE_SLOW_MS, STREAM_FALLBACK_MS, TELEMETRY_STREAM_MS, WS_FALLBACK_PROBE_MS, LANE_MS, LANE_LIVE_MS, FEED_LIMIT, MEMBERS_PAGE_CARDS, MEMBERS_PAGE_MATRIX, STATE_API_VERSION, MD_CACHE_MAX, PLUGIN_VERSION_FALLBACK, UI_KEY, MIN_H, DEFAULT_H, MAX_FRACTION, resolvePluginVersion, normalizeTransport, stateVersionSkew, isSkeletalState, pluginVersionSkew, isNoRoomState, isNoRoomError, stateErrorMessage, TABS, $ui, $swarmStatus, $statusBarSummary, $transport, UI_PLACEMENTS, UI_PLACEMENT_KEY, normalizeUiPlacement, $placement, setUiPlacement, seedUiPlacement, useUiPlacement, $sidecarOpen, setSidecarOpen, useSidecarOpen, PaneContext, _mountedPanes, $lightbox, getLightboxFor, openLightbox, closeLightbox, $mascotInspector, getMascotInspectorFor, openMascotInspector, closeMascotInspector, $fxMode, setFxMode, useFxMode, setLocaleOverride, useLocaleOverride, txCacheByKey, laneSyncListeners, boardFallbackListeners, mountedSessions, storedSessionQueryParam, getRootSwarmId, resolveStoredSessionForViewer, withStoredSessionBody, collectBindingScopeAndMembers, isScopeReopenEvent, isScopeLifecycleEvent, payloadMatchesBinding, isStreamEventForMountedSurface, pruneLiveStreamsToMounted, useSafeAtomValue, rememberStartedAt, reconcileStateData, compareStatePatchOrder, mergeStatePatch, applyOptimisticReopenState, syncLiveStreamsFromMembers, applyLiveStreamEvent, setLiveStreamSnapshot, mergeTranscriptData, useMemberLiveStream, applyLiveActivityEvent, useMemberLiveActivity, uiAt, getComposerDraft, setComposerDraft, clearComposerDraft, useModalFocusTrap, prune, setExpanded, setTab, setHeight, setScopeId, setPastSwarm }
+return { useIsomorphicLayoutEffect, useSnapOnExpand, snapContainerBottom, handleStickySentinel, atom, PanelEmpty, PALETTE_AREA, KEYBINDS_AREA, SearchField, StatusDot, cn, host, useComposerSession, usePluginI18n, useQuery, useValue, SdkQueryClient, SdkMessageTextContent, SdkGlyphSpinner, SdkDisclosureCaret, SdkCopyButton, prefersReducedMotion, ID, WS_PATH, EVENTS_PATH, STATE_MS, STATE_SLOW_MS, STREAM_FALLBACK_MS, TELEMETRY_STREAM_MS, WS_FALLBACK_PROBE_MS, LANE_MS, LANE_LIVE_MS, FEED_LIMIT, MEMBERS_PAGE_CARDS, MEMBERS_PAGE_MATRIX, STATE_API_VERSION, MD_CACHE_MAX, PLUGIN_VERSION_FALLBACK, UI_KEY, MIN_H, DEFAULT_H, MAX_FRACTION, resolvePluginVersion, normalizeTransport, stateVersionSkew, isSkeletalState, pluginVersionSkew, isNoRoomState, isNoRoomError, stateErrorMessage, TABS, $ui, $swarmStatus, $statusBarSummary, $transport, UI_PLACEMENTS, UI_PLACEMENT_KEY, normalizeUiPlacement, $placement, setUiPlacement, seedUiPlacement, useUiPlacement, $sidecarOpen, setSidecarOpen, useSidecarOpen, PaneContext, _mountedPanes, $lightbox, getLightboxFor, openLightbox, closeLightbox, $mascotInspector, getMascotInspectorFor, openMascotInspector, closeMascotInspector, $fxMode, setFxMode, useFxMode, setLocaleOverride, useLocaleOverride, txCacheByKey, addLaneSyncListener, removeLaneSyncListener, notifyLaneSync, boardFallbackListeners, mountedSessions, storedSessionQueryParam, getRootSwarmId, resolveStoredSessionForViewer, withStoredSessionBody, collectBindingScopeAndMembers, isScopeReopenEvent, isScopeLifecycleEvent, payloadMatchesBinding, isStreamEventForMountedSurface, pruneLiveStreamsToMounted, useSafeAtomValue, rememberStartedAt, reconcileStateData, compareStatePatchOrder, mergeStatePatch, applyOptimisticReopenState, syncLiveStreamsFromMembers, applyLiveStreamEvent, setLiveStreamSnapshot, mergeTranscriptData, useMemberLiveStream, applyLiveActivityEvent, useMemberLiveActivity, uiAt, getComposerDraft, setComposerDraft, clearComposerDraft, useModalFocusTrap, prune, setExpanded, setTab, setHeight, setScopeId, setPastSwarm }
 })()
-const { useIsomorphicLayoutEffect, useSnapOnExpand, snapContainerBottom, handleStickySentinel, PanelEmpty, PALETTE_AREA, KEYBINDS_AREA, SearchField, StatusDot, cn, host, useComposerSession, usePluginI18n, useQuery, useValue, SdkQueryClient, SdkMessageTextContent, SdkGlyphSpinner, SdkDisclosureCaret, SdkCopyButton, prefersReducedMotion, ID, WS_PATH, EVENTS_PATH, STATE_MS, STATE_SLOW_MS, STREAM_FALLBACK_MS, TELEMETRY_STREAM_MS, WS_FALLBACK_PROBE_MS, LANE_MS, LANE_LIVE_MS, FEED_LIMIT, MEMBERS_PAGE_CARDS, MEMBERS_PAGE_MATRIX, STATE_API_VERSION, MD_CACHE_MAX, PLUGIN_VERSION_FALLBACK, UI_KEY, MIN_H, DEFAULT_H, MAX_FRACTION, resolvePluginVersion, normalizeTransport, stateVersionSkew, isSkeletalState, pluginVersionSkew, isNoRoomState, isNoRoomError, stateErrorMessage, TABS, $ui, $swarmStatus, $statusBarSummary, $transport, UI_PLACEMENTS, UI_PLACEMENT_KEY, normalizeUiPlacement, $placement, setUiPlacement, seedUiPlacement, useUiPlacement, $sidecarOpen, setSidecarOpen, useSidecarOpen, PaneContext, _mountedPanes, $lightbox, getLightboxFor, openLightbox, closeLightbox, $mascotInspector, getMascotInspectorFor, openMascotInspector, closeMascotInspector, $fxMode, setFxMode, useFxMode, setLocaleOverride, useLocaleOverride, txCacheByKey, laneSyncListeners, boardFallbackListeners, mountedSessions, storedSessionQueryParam, getRootSwarmId, resolveStoredSessionForViewer, withStoredSessionBody, collectBindingScopeAndMembers, isScopeReopenEvent, isScopeLifecycleEvent, payloadMatchesBinding, isStreamEventForMountedSurface, pruneLiveStreamsToMounted, useSafeAtomValue, rememberStartedAt, reconcileStateData, compareStatePatchOrder, mergeStatePatch, applyOptimisticReopenState, syncLiveStreamsFromMembers, applyLiveStreamEvent, setLiveStreamSnapshot, mergeTranscriptData, useMemberLiveStream, applyLiveActivityEvent, useMemberLiveActivity, uiAt, getComposerDraft, setComposerDraft, clearComposerDraft, useModalFocusTrap, prune, setExpanded, setTab, setHeight, setScopeId, setPastSwarm } = __HSW_MODULE_03
+const { useIsomorphicLayoutEffect, useSnapOnExpand, snapContainerBottom, handleStickySentinel, atom, PanelEmpty, PALETTE_AREA, KEYBINDS_AREA, SearchField, StatusDot, cn, host, useComposerSession, usePluginI18n, useQuery, useValue, SdkQueryClient, SdkMessageTextContent, SdkGlyphSpinner, SdkDisclosureCaret, SdkCopyButton, prefersReducedMotion, ID, WS_PATH, EVENTS_PATH, STATE_MS, STATE_SLOW_MS, STREAM_FALLBACK_MS, TELEMETRY_STREAM_MS, WS_FALLBACK_PROBE_MS, LANE_MS, LANE_LIVE_MS, FEED_LIMIT, MEMBERS_PAGE_CARDS, MEMBERS_PAGE_MATRIX, STATE_API_VERSION, MD_CACHE_MAX, PLUGIN_VERSION_FALLBACK, UI_KEY, MIN_H, DEFAULT_H, MAX_FRACTION, resolvePluginVersion, normalizeTransport, stateVersionSkew, isSkeletalState, pluginVersionSkew, isNoRoomState, isNoRoomError, stateErrorMessage, TABS, $ui, $swarmStatus, $statusBarSummary, $transport, UI_PLACEMENTS, UI_PLACEMENT_KEY, normalizeUiPlacement, $placement, setUiPlacement, seedUiPlacement, useUiPlacement, $sidecarOpen, setSidecarOpen, useSidecarOpen, PaneContext, _mountedPanes, $lightbox, getLightboxFor, openLightbox, closeLightbox, $mascotInspector, getMascotInspectorFor, openMascotInspector, closeMascotInspector, $fxMode, setFxMode, useFxMode, setLocaleOverride, useLocaleOverride, txCacheByKey, addLaneSyncListener, removeLaneSyncListener, notifyLaneSync, boardFallbackListeners, mountedSessions, storedSessionQueryParam, getRootSwarmId, resolveStoredSessionForViewer, withStoredSessionBody, collectBindingScopeAndMembers, isScopeReopenEvent, isScopeLifecycleEvent, payloadMatchesBinding, isStreamEventForMountedSurface, pruneLiveStreamsToMounted, useSafeAtomValue, rememberStartedAt, reconcileStateData, compareStatePatchOrder, mergeStatePatch, applyOptimisticReopenState, syncLiveStreamsFromMembers, applyLiveStreamEvent, setLiveStreamSnapshot, mergeTranscriptData, useMemberLiveStream, applyLiveActivityEvent, useMemberLiveActivity, uiAt, getComposerDraft, setComposerDraft, clearComposerDraft, useModalFocusTrap, prune, setExpanded, setTab, setHeight, setScopeId, setPastSwarm } = __HSW_MODULE_03
 
 // ── module 02-formatters.js ──────────────────────────────────────────────────────
 const __HSW_MODULE_04 = (() => {
@@ -5179,7 +5251,9 @@ function createReactPixelMascot({ jsx, jsxs, memo }) {
                             {
                               'data-ms-layer': 'eyes-open',
                               style:
-                                st === 'done' || st === 'reviewing' || st === 'blocked'
+                                (ch.eyeMode
+                                  ? ch.eyeMode === 'happy' || ch.eyeMode === 'squint' || ch.eyeMode === 'wide'
+                                  : st === 'done' || st === 'reviewing' || st === 'blocked')
                                   ? { opacity: 0 }
                                   : undefined,
                               children: [
@@ -5190,9 +5264,9 @@ function createReactPixelMascot({ jsx, jsxs, memo }) {
                             'eyes-open'
                           ),
                           gWrap('eyes-blink', 'pose-blink', ch.eyesBlink, { style: { opacity: 0 } }),
-                          gWrap('eyes-happy', null, ch.eyesHappy, { style: { opacity: st === 'done' ? 1 : 0 } }),
-                          gWrap('eyes-squint', null, ch.eyesSquint, { style: { opacity: st === 'reviewing' ? 1 : 0 } }),
-                          gWrap('eyes-wide', null, ch.eyesWide, { style: { opacity: st === 'blocked' ? 1 : 0 } })
+                          gWrap('eyes-happy', null, ch.eyesHappy, { style: { opacity: (ch.eyeMode ? ch.eyeMode === 'happy' : st === 'done') ? 1 : 0 } }),
+                          gWrap('eyes-squint', null, ch.eyesSquint, { style: { opacity: (ch.eyeMode ? ch.eyeMode === 'squint' : st === 'reviewing') ? 1 : 0 } }),
+                          gWrap('eyes-wide', null, ch.eyesWide, { style: { opacity: (ch.eyeMode ? ch.eyeMode === 'wide' : st === 'blocked') ? 1 : 0 } })
                         ]
                       },
                       'eyes-rig'
@@ -6361,11 +6435,13 @@ const InlineDiffBlock = memo(function InlineDiffBlock({
         if (typeof onMutate === 'function') onMutate()
       } else {
         setFailedSubmit(true)
-        setNote((out && out.error) || `${labelFor(comments.length)} failed — retry`)
+        const failLabel = typeof t === 'function' ? t('files.changesFailed', labelFor(comments.length)) : `${labelFor(comments.length)} failed — retry`
+        setNote((out && out.error) || failLabel)
       }
     } catch {
       setFailedSubmit(true)
-      setNote(`${labelFor(comments.length)} failed — retry`)
+      const failLabel = typeof t === 'function' ? t('files.changesFailed', labelFor(comments.length)) : `${labelFor(comments.length)} failed — retry`
+      setNote(failLabel)
     } finally {
       setBusy('')
     }
@@ -6408,15 +6484,15 @@ const InlineDiffBlock = memo(function InlineDiffBlock({
         })
       }
       if (out && out.ok) {
-        setNote('Quick edit landed')
+        setNote(typeof t === 'function' ? t('files.quickEditLanded') : 'Quick edit landed')
         setEditing(null)
         setEditDraft('')
         if (typeof onMutate === 'function') onMutate()
       } else {
-        setNote((out && out.error) || 'Quick edit failed')
+        setNote((out && out.error) || (typeof t === 'function' ? t('files.quickEditFailed') : 'Quick edit failed'))
       }
     } catch {
-      setNote('Quick edit failed')
+      setNote(typeof t === 'function' ? t('files.quickEditFailed') : 'Quick edit failed')
     } finally {
       setBusy('')
     }
@@ -7133,20 +7209,23 @@ const FilePreviewDrawer = memo(function FilePreviewDrawer({ t, ctx, viewer = '',
               className: 'hsw-annotations',
               children: [
                 jsx('span', { className: 'hsw-section-label-inline', children: t('files.annotations') }, 'lbl'),
-                ...content.annotations.map((ann, idx) =>
-                  jsxs(
+                ...content.annotations.map((ann, idx) => {
+                  const annLine = ann && typeof ann === 'object' ? (ann.anchor && ann.anchor.line != null ? ann.anchor.line : ann.line) : null
+                  const annAuthor = ann && typeof ann === 'object' ? (ann.author_name || ann.author_session || ann.author || '') : ''
+                  const annText = typeof ann === 'string' ? ann : (ann && (ann.body ?? ann.note ?? ann.text ?? ann.message)) || ''
+                  return jsxs(
                     'div',
                     {
                       className: 'hsw-ann-row',
                       children: [
-                        ann && ann.line != null ? jsx('span', { className: 'hsw-chip hsw-mono', children: `L${ann.line}` }, 'ln') : null,
-                        ann && ann.author ? jsx('span', { className: 'hsw-muted hsw-mono', children: `@${cleanHandle(ann.author)}` }, 'au') : null,
-                        jsx('span', { children: cleanUiText(typeof ann === 'string' ? ann : (ann && (ann.note || ann.text || ann.message)) || '') }, 'tx')
+                        annLine != null && Number(annLine) > 0 ? jsx('span', { className: 'hsw-chip hsw-mono', children: `L${annLine}` }, 'ln') : null,
+                        annAuthor ? jsx('span', { className: 'hsw-muted hsw-mono', children: `@${cleanHandle(annAuthor)}` }, 'au') : null,
+                        jsx('span', { children: cleanUiText(annText) }, 'tx')
                       ]
                     },
-                    `ann-${idx}`
+                    `ann-${(ann && ann.id) || idx}`
                   )
-                )
+                })
               ]
             },
             'ann'
@@ -7461,9 +7540,9 @@ const MediaLightbox = memo(function MediaLightbox({ t, ctx, viewer = '', fxMode 
   })
 })
 
-return { InlineDiffBlock, MdText, isRasterImageAttachment, isDiffAttachment, splitUnifiedDiff, windowDiffHunks, formatBytesShort, AttachmentThumb, FileChip, FilePreviewDrawer, AttachmentStrip, MediaLightbox }
+return { InlineDiffBlock, MdText, isRasterImageAttachment, isDiffAttachment, splitUnifiedDiff, windowDiffHunks, formatBytesShort, resolveFallbackViewer, AttachmentThumb, FileChip, FilePreviewDrawer, AttachmentStrip, MediaLightbox }
 })()
-const { InlineDiffBlock, MdText, isRasterImageAttachment, isDiffAttachment, splitUnifiedDiff, windowDiffHunks, formatBytesShort, AttachmentThumb, FileChip, FilePreviewDrawer, AttachmentStrip, MediaLightbox } = __HSW_MODULE_08
+const { InlineDiffBlock, MdText, isRasterImageAttachment, isDiffAttachment, splitUnifiedDiff, windowDiffHunks, formatBytesShort, resolveFallbackViewer, AttachmentThumb, FileChip, FilePreviewDrawer, AttachmentStrip, MediaLightbox } = __HSW_MODULE_08
 
 // ── module 05a-telemetry-hud.js ──────────────────────────────────────────────────────
 const __HSW_MODULE_09 = (() => {
@@ -7696,7 +7775,7 @@ const filterEarnedBadges = (badges, { doneTasks = 0, memberDone = 0, role = '', 
     const bid = String(b.id || '').toLowerCase()
     if (bid === 'zero_error') return completed >= 1
     if (bid === 'bug_hunter') {
-      const hasRealProof = Boolean(b.proof && /\b[1-9]\d*\s+issue/i.test(String(b.proof)))
+      const hasRealProof = Boolean(b.proof && /\b[1-9]\d*\s+(?:issue|defect)/i.test(String(b.proof)))
       return isSwarm ? (completed >= 1 || hasRealProof) : (isBugRole && (completed >= 1 || hasRealProof))
     }
     if (bid === 'architect') return isSwarm ? completed >= 2 : (completed >= 2 && isArchitectRole)
@@ -8440,15 +8519,21 @@ const SeatOverheadHud = memo(function SeatOverheadHud({ t, telemetry }) {
   const estimated = Number(totals.estimated_api_equiv_usd) || 0
   const active = Number(totals.wall_active_s) || 0
   const idle = Number(totals.resumption_idle_gap_s) || 0
+  const tl = (key, fallback, ...args) => {
+    if (typeof t !== 'function') return fallback
+    const out = t(key, ...args)
+    return typeof out === 'string' && out && out !== key ? out : fallback
+  }
   const meta = []
   if (Number(totals.domain_tool_calls) > 0 || Number(totals.protocol_tool_calls) > 0) {
-    meta.push(`domain ${num(totals.domain_tool_calls)} · protocol ${num(totals.protocol_tool_calls)}`)
+    meta.push(`${tl('finops.domainLabel', 'domain')} ${num(totals.domain_tool_calls)} · ${tl('finops.protocolLabel', 'protocol')} ${num(totals.protocol_tool_calls)}`)
   }
-  if (Number(totals.protocol_rejections_count) > 0) meta.push(`rejected ${num(totals.protocol_rejections_count)}`)
-  if (active > 0 || idle > 0) meta.push(`active ${formatElapsed(active)} · idle ${formatElapsed(idle)}`)
-  if (reported > 0) meta.push(`reported ${reported.toFixed(4)} USD`)
-  if (estimated > 0) meta.push(`api-equiv est ${estimated.toFixed(4)} USD`)
-  const title = 'Seat & Protocol-Overhead'
+  if (Number(totals.protocol_rejections_count) > 0) meta.push(`${tl('finops.rejectedLabel', 'rejected')} ${num(totals.protocol_rejections_count)}`)
+  if (active > 0 || idle > 0) meta.push(`${tl('finops.activeLabel', 'active')} ${formatElapsed(active)} · ${tl('finops.idleLabel', 'idle')} ${formatElapsed(idle)}`)
+  if (reported > 0) meta.push(`${tl('finops.reportedUsd', 'reported')} ${reported.toFixed(4)} USD`)
+  if (estimated > 0) meta.push(`${tl('finops.apiEquivUsd', 'api-equiv est')} ${estimated.toFixed(4)} USD`)
+  const title = tl('finops.seatOverheadTitle', 'Seat & Protocol-Overhead')
+  const overheadLbl = tl('finops.overheadLabel', 'overhead')
   return jsxs('section', {
     className: 'hsw-finops-hud',
     'data-finops-hud': '1',
@@ -8462,8 +8547,8 @@ const SeatOverheadHud = memo(function SeatOverheadHud({ t, telemetry }) {
             jsx('span', { className: 'hsw-section-label-inline', children: title }, 'lbl'),
             jsx('span', {
               className: 'hsw-chip hsw-mono',
-              title: showRatio ? 'orchestration overhead ratio' : 'Overhead ratio appears once workers run domain tools',
-              children: showRatio ? `${ratioPct}% overhead` : '—'
+              title: showRatio ? overheadLbl : undefined,
+              children: showRatio ? `${ratioPct}% ${overheadLbl}` : '—'
             }, 'ratio'),
             jsx('span', { className: 'hsw-mono hsw-dim', children: `${num(totals.total_tokens)} tok` }, 'toks')
           ]
@@ -8489,7 +8574,7 @@ const SeatOverheadHud = memo(function SeatOverheadHud({ t, telemetry }) {
                       jsx('span', { className: 'hsw-finops-seat-role', children: `${seat.is_orchestrator ? '★ ' : ''}@${role}` }, 'role'),
                       jsx('span', { className: 'hsw-mono hsw-dim', children: `${num(seat.total_tokens)} tok` }, 'tok'),
                       jsx('span', { className: 'hsw-mono hsw-dim', children: `D ${num(seat.domain_tool_calls)} · P ${num(seat.protocol_tool_calls)}` }, 'tools'),
-                      jsx('span', { className: 'hsw-mono hsw-dim', children: `idle ${formatElapsed(Number(seat.resumption_idle_gap_s) || 0)}` }, 'idle')
+                      jsx('span', { className: 'hsw-mono hsw-dim', children: `${tl('finops.idleLabel', 'idle')} ${formatElapsed(Number(seat.resumption_idle_gap_s) || 0)}` }, 'idle')
                     ]
                   },
                   sid
@@ -8621,8 +8706,17 @@ const TONE_PALETTE = {
 fxLayerEl = null
 let fxMountRefs = 0
 
+const isAnyModalOpen = () => {
+  if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return false
+  try {
+    return Boolean(document.querySelector('[aria-modal="true"]'))
+  } catch {
+    return false
+  }
+}
+
 const getFxLayer = () => {
-  if (typeof document === 'undefined' || !document.body) return null
+  if (typeof document === 'undefined' || !document.body || isAnyModalOpen()) return null
   if (fxLayerEl && fxLayerEl.isConnected) {
     if (typeof fxLayerEl.showPopover === 'function') {
       try {
@@ -8710,6 +8804,7 @@ const measureAnchor = el => {
 }
 
 const spawnAbsorbFlight = ({ targetEl, text, tone, dx = 0, metricKey = '', ownedNodes, ownedTimers }) => {
+  if (isAnyModalOpen()) return
   const layer = getFxLayer()
   const pt = measureAnchor(targetEl)
   if (!layer || !pt || typeof document === 'undefined') return
@@ -9988,26 +10083,30 @@ function createTransportLeaseEntry(ctx, key, { viewer, scopeId, storedSessionId 
         }
         wsOpened = true
         wsFrameSeen = true
-        closeFallbackSse()
-
         if (msg.type === 'ready') {
           roomReady = msg.ok !== false
+          if (roomReady) closeFallbackSse()
           setStatus(roomReady, 'ws')
           return
         }
         if (msg.type === 'heartbeat' || msg.type === 'ping') {
-          if (roomReady) setStatus(true, 'ws')
+          if (roomReady) {
+            closeFallbackSse()
+            setStatus(true, 'ws')
+          }
           return
         }
         if (msg.type === 'hello' || msg.type === 'patch') {
           const stOk = msg.state ? msg.state.ok !== false : true
           roomReady = stOk
+          if (roomReady) closeFallbackSse()
           if (msg.type === 'hello') lastHello = msg
           else lastHello = null // Never replay stale hello after a patch has landed.
           setStatus(stOk, 'ws')
           emitMsg(msg)
           return
         }
+        if (roomReady) closeFallbackSse()
         setStatus(true, 'ws')
         emitMsg(msg)
       })
@@ -10056,6 +10155,17 @@ function createTransportLeaseEntry(ctx, key, { viewer, scopeId, storedSessionId 
     isStreamLive: () => Boolean(stream),
     isWsFrameSeen: () => wsFrameSeen,
     isRoomReady: () => roomReady,
+    retry: () => {
+      if (closed) return
+      terminalError = false
+      wsFailCount = 0
+      wsRetryDelay = 2000
+      if (wsRetryTimer) {
+        clearTimeout(wsRetryTimer)
+        wsRetryTimer = null
+      }
+      if (!disposeSocket) openWs()
+    },
     teardown
   }
 
@@ -10083,6 +10193,12 @@ function releaseTransportLease(keyOrOpts, listener = null) {
   const key = typeof keyOrOpts === 'string' ? keyOrOpts : makeTransportLeaseKey(keyOrOpts || {})
   const entry = _wsLeases.get(key)
   if (entry) entry.removeListener(listener)
+}
+
+function retryTransportLease(keyOrOpts) {
+  const key = typeof keyOrOpts === 'string' ? keyOrOpts : makeTransportLeaseKey(keyOrOpts || {})
+  const entry = _wsLeases.get(key)
+  if (entry && typeof entry.retry === 'function') entry.retry()
 }
 
 function getTransportLeaseStats() {
@@ -10306,12 +10422,12 @@ function useLane(ctx, viewer, member, effectiveScopeId, tipSessionId, enabled, s
         if (refetchRef.current) refetchRef.current()
       }, 120)
     }
-    laneSyncListeners.set(member, trigger)
-    if (tipSessionId && tipSessionId !== member) laneSyncListeners.set(tipSessionId, trigger)
+    addLaneSyncListener(member, trigger)
+    if (tipSessionId && tipSessionId !== member) addLaneSyncListener(tipSessionId, trigger)
     return () => {
       if (timer) clearTimeout(timer)
-      if (laneSyncListeners.get(member) === trigger) laneSyncListeners.delete(member)
-      if (tipSessionId && laneSyncListeners.get(tipSessionId) === trigger) laneSyncListeners.delete(tipSessionId)
+      removeLaneSyncListener(member, trigger)
+      if (tipSessionId && tipSessionId !== member) removeLaneSyncListener(tipSessionId, trigger)
     }
   }, [enabled, member, tipSessionId])
 
@@ -10345,7 +10461,7 @@ function useLane(ctx, viewer, member, effectiveScopeId, tipSessionId, enabled, s
     } finally {
       if (activeKeyRef.current === reqKey) setLoadingOlder(false)
     }
-  }, [loadingOlder, viewer, member, cacheKey, effData, ctx, scopeParam, qKey])
+  }, [loadingOlder, viewer, member, cacheKey, effData, ctx, scopeParam, storedParam, qKey])
 
   const effQuery = useMemo(
     () => (effData !== query.data ? { ...query, data: effData } : query),
@@ -10355,9 +10471,9 @@ function useLane(ctx, viewer, member, effectiveScopeId, tipSessionId, enabled, s
   return { query: effQuery, cacheKey, qKey, loadOlder, loadingOlder }
 }
 
-return { WS_LEASE_GRACE_MS, useSwarmEvents, stateQueryKey, telemetryQueryKey, useSwarm, useTelemetry, laneCacheKey, laneQueryKey, useLane }
+return { WS_LEASE_GRACE_MS, retryTransportLease, useSwarmEvents, stateQueryKey, telemetryQueryKey, useSwarm, useTelemetry, laneCacheKey, laneQueryKey, useLane }
 })()
-const { WS_LEASE_GRACE_MS, useSwarmEvents, stateQueryKey, telemetryQueryKey, useSwarm, useTelemetry, laneCacheKey, laneQueryKey, useLane } = __HSW_MODULE_11
+const { WS_LEASE_GRACE_MS, retryTransportLease, useSwarmEvents, stateQueryKey, telemetryQueryKey, useSwarm, useTelemetry, laneCacheKey, laneQueryKey, useLane } = __HSW_MODULE_11
 
 // ── module 06b-cockpit-session.js ──────────────────────────────────────────────────────
 const __HSW_MODULE_12 = (() => {
@@ -10472,14 +10588,14 @@ function useCockpitSessionData({ ctx, viewer, storedSessionId = '', uiKey = '', 
           if (SdkQueryClient && typeof SdkQueryClient.setQueryData === 'function') {
             SdkQueryClient.setQueryData(stateKey, prev => reconcileStateData(prev, nextSt))
           } else {
-            setPushedState(prev => ({ key: scopeKey, data: reconcileStateData(prev && prev.key === scopeKey ? prev.data : null, nextSt) }))
+            setPushedState(prev => ({ key: scopeKey, data: reconcileStateData(prev && prev.key === scopeKey ? prev.data : null, nextSt), ts: Date.now() }))
           }
         }
         if (msg.telemetry && msg.telemetry.ok) {
           if (SdkQueryClient && typeof SdkQueryClient.setQueryData === 'function') {
             SdkQueryClient.setQueryData(teleKey, msg.telemetry)
           }
-          setPushedTele({ key: scopeKey, data: msg.telemetry })
+          setPushedTele({ key: scopeKey, data: msg.telemetry, ts: Date.now() })
         }
         return
       }
@@ -10493,7 +10609,7 @@ function useCockpitSessionData({ ctx, viewer, storedSessionId = '', uiKey = '', 
           if (SdkQueryClient && typeof SdkQueryClient.setQueryData === 'function') {
             SdkQueryClient.setQueryData(stateKey, merged)
           } else {
-            setPushedState({ key: scopeKey, data: merged })
+            setPushedState({ key: scopeKey, data: merged, ts: Date.now() })
           }
         } else if (typeof refetchRef.current === 'function') {
           refetchRef.current()
@@ -10502,7 +10618,7 @@ function useCockpitSessionData({ ctx, viewer, storedSessionId = '', uiKey = '', 
           if (SdkQueryClient && typeof SdkQueryClient.setQueryData === 'function') {
             SdkQueryClient.setQueryData(teleKey, msg.telemetry)
           }
-          setPushedTele({ key: scopeKey, data: msg.telemetry })
+          setPushedTele({ key: scopeKey, data: msg.telemetry, ts: Date.now() })
         }
       }
     },
@@ -10536,8 +10652,8 @@ function useCockpitSessionData({ ctx, viewer, storedSessionId = '', uiKey = '', 
       const hasHiddenToolRow = newHead > lastTailId && tail.some(it => Array.isArray(it.tool_calls) && it.tool_calls.length > 0)
       const needsToolSync = !mergedOk ? newHead > prevHead : hasHiddenToolRow
       if (needsToolSync) {
-        const notify = laneSyncListeners.get(memberSid) || laneSyncListeners.get(sid)
-        if (notify) notify()
+        notifyLaneSync(memberSid)
+        if (sid !== memberSid) notifyLaneSync(sid)
       }
     },
     [viewer, scopeId, storedSessionId]
@@ -10559,7 +10675,14 @@ function useCockpitSessionData({ ctx, viewer, storedSessionId = '', uiKey = '', 
   })
   const query = useSwarm(ctx, viewer, scopeId, expanded, events.live, storedSessionId)
   const rawQueryData = query.data && query.data.ok === true ? query.data : null
-  const rawData = pushedState && pushedState.key === scopeKey && pushedState.data && pushedState.data.ok === true ? pushedState.data : rawQueryData
+  const queryUpdatedAt = Number(query.dataUpdatedAt) || 0
+  const usePushedState =
+    pushedState &&
+    pushedState.key === scopeKey &&
+    pushedState.data &&
+    pushedState.data.ok === true &&
+    (!rawQueryData || (events.live && (Number(pushedState.ts) || 0) >= queryUpdatedAt))
+  const rawData = usePushedState ? pushedState.data : rawQueryData
 
   const [olderBoard, setOlderBoard] = useState({ key: '', items: [], hasOlder: undefined, loading: false })
   const olderBoardKeyRef = useRef(scopeKey)
@@ -10636,7 +10759,7 @@ function useCockpitSessionData({ ctx, viewer, storedSessionId = '', uiKey = '', 
     )
     if (prev.key === scopeKey && prev.data && sameSwarm && !reopenedTransition) {
       if (headSeq < prev.headSeq || (headSeq === prev.headSeq && liveRev < prev.liveRev)) return prev.data
-      if (rev && prev.rev && rev === prev.rev) return prev.data
+      if (rev && prev.rev && rev === prev.rev && liveRev <= prev.liveRev) return prev.data
     }
     const reconciled = reconcileStateData(prev.key === scopeKey && sameSwarm && !reopenedTransition ? prev.data : null, rawData)
     committedRef.current = { key: scopeKey, rootId: nextRootId, headSeq, liveRev, rev, data: reconciled }
@@ -10710,14 +10833,16 @@ function useCockpitSessionData({ ctx, viewer, storedSessionId = '', uiKey = '', 
     const resolvedKnown = ok || Boolean(query.data && query.data.ok === false)
     if (!resolvedKnown) return
     const open = Boolean(ok && !(data.status || {}).closed)
+    const closed = Boolean(ok && (data.status || {}).closed)
+    const hasRoom = Boolean(ok)
     const cur = $swarmStatus.get()
     const keys = [viewer, storedSessionId].filter(Boolean)
     let changed = false
     const next = { ...cur }
     for (const k of keys) {
       const prev = cur[k]
-      if (!prev || prev.known !== true || prev.open !== open) {
-        next[k] = { known: true, open }
+      if (!prev || prev.known !== true || prev.open !== open || prev.hasRoom !== hasRoom || prev.closed !== closed) {
+        next[k] = { known: true, open, hasRoom, closed }
         changed = true
       }
     }
@@ -10725,14 +10850,18 @@ function useCockpitSessionData({ ctx, viewer, storedSessionId = '', uiKey = '', 
   }, [viewer, storedSessionId, data, query.data])
 
   const telemetry = useTelemetry(ctx, viewer, scopeId, Boolean(data), events.live, storedSessionId)
-  const tele =
-    pushedTele && pushedTele.key === scopeKey && pushedTele.data && pushedTele.data.ok === true
-      ? pushedTele.data
-      : telemetry.data && telemetry.data.ok === true
-        ? telemetry.data
-        : null
+  const teleQueryData = telemetry.data && telemetry.data.ok === true ? telemetry.data : null
+  const teleUpdatedAt = Number(telemetry.dataUpdatedAt) || 0
+  const usePushedTele =
+    pushedTele &&
+    pushedTele.key === scopeKey &&
+    pushedTele.data &&
+    pushedTele.data.ok === true &&
+    (!teleQueryData || (events.live && (Number(pushedTele.ts) || 0) >= teleUpdatedAt))
+  const tele = usePushedTele ? pushedTele.data : teleQueryData
 
   refetchRef.current = () => {
+    if (!events.live && typeof retryTransportLease === 'function') retryTransportLease({ viewer, scopeId, storedSessionId })
     if (typeof query.refetch === 'function') query.refetch()
     if (typeof telemetry.refetch === 'function') telemetry.refetch()
   }
@@ -10745,17 +10874,21 @@ function useCockpitSessionData({ ctx, viewer, storedSessionId = '', uiKey = '', 
     const ov = (data && data.overview) || {}
     const tTotals = (tele && (tele.totals || tele.total)) || {}
     const rawCache =
-      ov.cache_hit_pct !== undefined
+      ov.cache_hit_pct !== undefined && ov.cache_hit_pct !== null
         ? Number(ov.cache_hit_pct)
-        : tTotals.cacheHitRate !== undefined
+        : tTotals.cacheHitRate !== undefined && tTotals.cacheHitRate !== null
           ? Number(tTotals.cacheHitRate) * 100
           : Number(tTotals.cache_pct || 0)
     const cachePct = Number.isFinite(rawCache) ? Math.round(rawCache) : 0
-    const open = Boolean(data && data.ok === true && !(data.status || {}).closed)
+    const hasRoom = Boolean(data && data.ok === true)
+    const closed = Boolean(hasRoom && (data.status || {}).closed)
+    const open = Boolean(hasRoom && !closed)
     const { paused, runStatus } = deriveStatusBarPauseState(data, open)
     const cur = $statusBarSummary.get() || {}
     const nextEntry = {
       open,
+      hasRoom,
+      closed,
       active: Number(counts.active) || 0,
       total: Number(counts.members) || 0,
       epoch: camp ? Number(camp.current_epoch) || 0 : 0,
@@ -10771,6 +10904,8 @@ function useCockpitSessionData({ ctx, viewer, storedSessionId = '', uiKey = '', 
       if (
         !prev ||
         prev.open !== nextEntry.open ||
+        prev.hasRoom !== nextEntry.hasRoom ||
+        prev.closed !== nextEntry.closed ||
         prev.active !== nextEntry.active ||
         prev.total !== nextEntry.total ||
         prev.epoch !== nextEntry.epoch ||
@@ -11585,8 +11720,7 @@ function DiagnosticsBanner({ t, data }) {
 // ── panel chrome & scope selector ──────────────────────────────────────────
 const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = null, onExportBundle = null, onOpenPast = null, dir = 'ltr', locale = 'en', onToggleLocale = null, onSetPlacement = null }) {
   void onOpenPast
-  void locale
-  void onToggleLocale
+  const isRtlLocale = String(locale || '').toLowerCase().startsWith('ar')
   const counts = data.counts || {}
   const headerCounts = data.tree_counts || counts
   const closed = Boolean((data.status || {}).closed)
@@ -11839,6 +11973,35 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
                               },
                               'fx'
                             ),
+                            typeof onToggleLocale === 'function'
+                              ? jsxs(
+                                  'button',
+                                  {
+                                    type: 'button',
+                                    role: 'menuitem',
+                                    className: 'hsw-head-menu-item',
+                                    'data-hsw-menu-locale': '1',
+                                    onClick: () => {
+                                      closeMenu(true)
+                                      onToggleLocale()
+                                    },
+                                    children: [
+                                      jsx('span', { className: 'hsw-head-menu-check', 'aria-hidden': 'true', children: isRtlLocale ? 'AR' : 'EN' }, 'chk'),
+                                      jsx(
+                                        'span',
+                                        {
+                                          children: (() => {
+                                            const lbl = t('head.switchLanguage')
+                                            return lbl && lbl !== 'head.switchLanguage' ? lbl : 'Switch language'
+                                          })()
+                                        },
+                                        'txt'
+                                      )
+                                    ]
+                                  },
+                                  'locale'
+                                )
+                              : null,
                             onOpenPalette
                               ? jsxs(
                                   'button',
@@ -14528,8 +14691,9 @@ const ShippedSummaryCard = memo(function ShippedSummaryCard({
   const cancelled = isSwarmCancelled(data)
   if (!closed || cancelled) return null
   const capsule =
-    (data && data.proof_capsule && typeof data.proof_capsule === 'object' ? data.proof_capsule : null) ||
     (data && data.completion_receipt && typeof data.completion_receipt === 'object' ? data.completion_receipt : null) ||
+    (data && data.review_receipt && typeof data.review_receipt === 'object' ? data.review_receipt : null) ||
+    (data && data.proof_capsule && typeof data.proof_capsule === 'object' ? data.proof_capsule : null) ||
     (data && data.overview && data.overview.completion_receipt && typeof data.overview.completion_receipt === 'object'
       ? data.overview.completion_receipt
       : null) ||
@@ -14541,7 +14705,13 @@ const ShippedSummaryCard = memo(function ShippedSummaryCard({
     capsule.summary || (data && data.status && data.status.summary) || (data && data.overview && data.overview.summary) || ''
   )
   const verified = Boolean(capsule.verified ?? (data && data.status && data.status.verified))
-  const runCmd = String(capsule.run_cmd || (capsule.launch && capsule.launch.cmd) || '').trim()
+  const runCmd = String(
+    capsule.run_cmd ||
+      capsule.how_to_run ||
+      (capsule.launch && capsule.launch.cmd) ||
+      (data && data.overview && data.overview.run_cmd) ||
+      ''
+  ).trim()
   const budget =
     (data &&
       ((data.active_scope && data.active_scope.budget_summary) ||
@@ -14582,6 +14752,25 @@ const ShippedSummaryCard = memo(function ShippedSummaryCard({
       /* clipboard unavailable */
     }
   }
+
+  const handleContinueIterate = () => {
+    if (!viewer || typeof host === 'undefined' || !host || !host.composer || typeof host.composer.insertText !== 'function') return
+    const goalText = cleanUiText(
+      (data && data.overview && (data.overview.goal_title || data.overview.goal)) || summary || ''
+    ).slice(0, 120)
+    const promptText = goalText ? `/swarm continue "${goalText}": ` : '/swarm continue: '
+    try {
+      host.composer.insertText(viewer, promptText, { mode: 'prefix' })
+      if (typeof host.composer.focus === 'function') host.composer.focus(viewer)
+    } catch {
+      /* composer unavailable */
+    }
+  }
+  const canContinue = Boolean(viewer && typeof host !== 'undefined' && host && host.composer && typeof host.composer.insertText === 'function')
+  const continueLbl = (() => {
+    const lbl = t('overview.continueIterate')
+    return lbl && lbl !== 'overview.continueIterate' ? lbl : 'Continue / Iterate'
+  })()
 
   return jsxs('section', {
     className: cn('hsw-shipped-card', verified && 'is-verified'),
@@ -14635,15 +14824,28 @@ const ShippedSummaryCard = memo(function ShippedSummaryCard({
             ]
           }, 'run')
         : null,
-      typeof onOpenFiles === 'function' && (delivCount > 0 || proofCount > 0)
-        ? jsx('div', {
+      (typeof onOpenFiles === 'function' && (delivCount > 0 || proofCount > 0)) || canContinue
+        ? jsxs('div', {
             className: 'hsw-shipped-foot',
-            children: jsx('button', {
-              type: 'button',
-              className: 'hsw-link',
-              onClick: onOpenFiles,
-              children: t('overview.shippedOpenFiles')
-            }, 'open')
+            children: [
+              typeof onOpenFiles === 'function' && (delivCount > 0 || proofCount > 0)
+                ? jsx('button', {
+                    type: 'button',
+                    className: 'hsw-link',
+                    onClick: onOpenFiles,
+                    children: t('overview.shippedOpenFiles')
+                  }, 'open')
+                : null,
+              canContinue
+                ? jsx('button', {
+                    type: 'button',
+                    className: 'hsw-shipped-copy',
+                    'data-hsw-continue-iterate': '1',
+                    onClick: handleContinueIterate,
+                    children: continueLbl
+                  }, 'cont')
+                : null
+            ]
           }, 'ft')
         : null
     ]
@@ -14972,6 +15174,7 @@ const GovernanceAndDomainStrip = memo(function GovernanceAndDomainStrip({
 }) {
   const [auditLive, setAuditLive] = useState(null)
   const [auditBusy, setAuditBusy] = useState(false)
+  const [auditErr, setAuditErr] = useState('')
   const [resolvedMap, setResolvedMap] = useState({})
   const [approvalErrMap, setApprovalErrMap] = useState({})
   const [resolvingId, setResolvingId] = useState(null)
@@ -14990,6 +15193,12 @@ const GovernanceAndDomainStrip = memo(function GovernanceAndDomainStrip({
   const verifyAuditNow = async () => {
     if (!ctx || typeof ctx.rest !== 'function' || auditBusy) return
     setAuditBusy(true)
+    setAuditErr('')
+    const errLabel = detail => {
+      const lbl = t('overview.auditVerifyFailed')
+      const base = lbl && lbl !== 'overview.auditVerifyFailed' ? lbl : 'Audit verification failed'
+      return detail ? `${base}: ${detail}` : base
+    }
     try {
       const qs = new URLSearchParams()
       if (viewer) qs.set('viewer', viewer)
@@ -15001,9 +15210,11 @@ const GovernanceAndDomainStrip = memo(function GovernanceAndDomainStrip({
           entries: Number(res.entries ?? res.count ?? 0) || 0,
           anomalies: Number(Array.isArray(res.anomalies) ? res.anomalies.length : res.anomalies || 0) || 0
         })
+      } else {
+        setAuditErr(errLabel(String((res && res.error) || '')))
       }
-    } catch {
-      /* isolate transient error */
+    } catch (err) {
+      setAuditErr(errLabel(String((err && err.message) || '')))
     } finally {
       setAuditBusy(false)
     }
@@ -15077,6 +15288,9 @@ const GovernanceAndDomainStrip = memo(function GovernanceAndDomainStrip({
                       },
                       'audit'
                     )
+                  : null,
+                auditErr
+                  ? jsx('span', { className: 'hsw-inline-err hsw-mono', role: 'alert', 'data-audit-err': '1', children: auditErr }, 'audit-err')
                   : null,
                 mergeQ.length > 0
                   ? jsx(
@@ -15515,7 +15729,7 @@ const Overview = memo(function Overview({
         method: 'POST',
         body: withStoredSessionBody(viewer, {
           viewer,
-          scope_id: esc.scope_id || (data.active_scope && data.active_scope.id) || (scopeId === 'all' ? '' : scopeId) || '',
+          scope_id: esc.scope_id || (data.active_scope && (data.active_scope.scope_id || data.active_scope.id)) || (scopeId === 'all' ? '' : scopeId) || '',
           action,
           reply_to_seq: esc.seq
         })
@@ -15548,7 +15762,7 @@ const Overview = memo(function Overview({
         method: 'POST',
         body: withStoredSessionBody(viewer, {
           viewer,
-          scope_id: esc.scope_id || (data.active_scope && data.active_scope.id) || (scopeId === 'all' ? '' : scopeId) || '',
+          scope_id: esc.scope_id || (data.active_scope && (data.active_scope.scope_id || data.active_scope.id)) || (scopeId === 'all' ? '' : scopeId) || '',
           to: esc.sender_session || esc.sender_label || 'coordinator',
           action: 'say',
           wake: true,
@@ -15643,7 +15857,7 @@ const Overview = memo(function Overview({
     className: 'hsw-rows hsw-overview',
     children: [
       jsx(PausedScopeCard, { t, ctx, viewer, scopeId, data, onMutate }, 'paused-scope'),
-      isClosed && !scopeCancelled && typeof ShippedSummaryCard === 'function'
+      isClosed && !scopeCancelled && ShippedSummaryCard
         ? jsx(ShippedSummaryCard, { t, ctx, viewer, scopeId, data, onOpenFiles }, 'shipped-summary')
         : null,
       (() => {
@@ -16240,7 +16454,14 @@ const Overview = memo(function Overview({
                         scopeId,
                         podPaused:
                           Array.isArray(data.paused_pods) &&
-                          data.paused_pods.includes(String(ws.title || ws.id || '').trim()),
+                          (() => {
+                            const wsId = String(ws.id || '').trim()
+                            const wsTitle = String(ws.title || '').trim()
+                            return data.paused_pods.some(p => {
+                              const s = String(p || '').trim()
+                              return Boolean(s && ((wsId && s === wsId) || (wsTitle && s === wsTitle)))
+                            })
+                          })(),
                         onMutate
                       },
                       String(ws.id)
@@ -18130,7 +18351,7 @@ const AttentionZoneReceipt = memo(function AttentionZoneReceipt({
         const wsSlug = String(chip.workstream || chip.slug || '').trim()
         bodyPayload = wsSlug
           ? { action: 'land_workstream', workstream: wsSlug }
-          : { action: 'say', kind: 'steer', body: String(chip.body || chip.label || t('overview.rev.approveAll')) }
+          : { action: 'approve_all', body: String(chip.body || chip.label || t('overview.rev.approveAll')) }
       } else if (action === 'request_changes') {
         const redItems = revZoneList(zones, 'red')
         const comments = Array.isArray(chip.comments) && chip.comments.length
@@ -18151,7 +18372,16 @@ const AttentionZoneReceipt = memo(function AttentionZoneReceipt({
       }
       const out = await revPost(ctx, viewer, target, bodyPayload)
       if (out && out.ok) {
-        setChipNote(t('overview.rev.chipDone', String(chip.label || action)))
+        const label = String(chip.label || action)
+        const noteText =
+          action === 'approve_all'
+            ? out.landed
+              ? t('overview.rev.chipLanded')
+              : out.woke
+                ? t('overview.rev.chipWoke')
+                : t('overview.rev.chipQueued')
+            : t('overview.rev.chipDone', label)
+        setChipNote(noteText)
         if (typeof onMutate === 'function') onMutate()
       } else {
         setChipNote(String((out && out.error) || t('overview.rev.chipFailed')))
@@ -18363,7 +18593,7 @@ const ReversibilityStrip = memo(function ReversibilityStrip({ t, ctx, viewer, sc
     className: 'hsw-rev-strip',
     'data-rev-strip': '1',
     children: [
-      jsx(ProofCapsuleButton, { t, ctx, viewer, scopeId: target, data }, 'capsule'),
+      jsx(ProofCapsuleButton, { t, ctx, viewer, scopeId: target, data, onMutate }, 'capsule'),
       jsx(UndoMergeButton, { t, ctx, viewer, scopeId: target, data, onMutate }, 'undo'),
       jsx(UndoExternalButton, { t, ctx, viewer, scopeId: target, data, onMutate }, 'undo-external'),
       jsx(AttentionZoneReceipt, { t, ctx, viewer, scopeId: target, data, onMutate }, 'attention-zones')
@@ -18438,14 +18668,19 @@ const OutboxTray = memo(function OutboxTray({
   const canAct = Boolean(ctx && typeof ctx.rest === 'function' && viewer)
   const targetScope = String(scopeId && scopeId !== 'all' ? scopeId : (data && data.active_scope && data.active_scope.scope_id) || '')
 
-  const applyLoaded = list => {
+  const applyLoaded = (list, { preserveEdits = false } = {}) => {
     const clean = Array.isArray(list) ? list.filter(Boolean) : []
     setCards(clean)
-    setSelected(clean.filter(outboxIsPending).map(outboxCardKey))
-    setEdits({})
+    setSelected(prev => {
+      const pending = clean.filter(outboxIsPending).map(outboxCardKey)
+      if (!preserveEdits) return pending
+      const keep = prev.filter(k => pending.includes(k))
+      return keep.length ? keep : pending
+    })
+    if (!preserveEdits) setEdits({})
   }
 
-  const loadCards = async () => {
+  const loadCards = async ({ preserveEdits = false } = {}) => {
     if (!canAct) return
     const scopeParam = targetScope ? `&scope_id=${encodeURIComponent(targetScope)}` : ''
     const storedParam = storedSessionQueryParam(viewer, resolveStoredSessionForViewer(viewer))
@@ -18468,7 +18703,7 @@ const OutboxTray = memo(function OutboxTray({
         })
       }
       if (out && out.ok) {
-        applyLoaded(out.cards || [])
+        applyLoaded(out.cards || [], { preserveEdits })
         setLoaded(true)
         if (out.error) setNote(String(out.error))
       } else {
@@ -18481,10 +18716,23 @@ const OutboxTray = memo(function OutboxTray({
     }
   }
 
+  const incomingPendingCount = Number(
+    (data && (data.outbox_pending_count ?? (data.active_scope && data.active_scope.outbox_pending_count) ?? (data.counts && data.counts.outbox_pending))) ?? -1
+  )
+  const prevPendingCountRef = useRef(incomingPendingCount)
+
   useEffect(() => {
     if (!canAct) return
     loadCards()
   }, [viewer, targetScope, canAct])
+
+  useEffect(() => {
+    if (!canAct || incomingPendingCount < 0) return
+    if (prevPendingCountRef.current !== incomingPendingCount) {
+      prevPendingCountRef.current = incomingPendingCount
+      loadCards({ preserveEdits: true })
+    }
+  }, [incomingPendingCount, canAct])
 
   useEffect(() => {
     const incoming = outboxCardsFromData(data)
@@ -18552,7 +18800,8 @@ const OutboxTray = memo(function OutboxTray({
       if (out && out.ok) {
         const count = Number(out.count || (out.approved && out.approved.length) || selected.length)
         const compCount = Number((out.compensation_descriptors && out.compensation_descriptors.length) || 0)
-        setNote(t('outbox.approvedNote', count, compCount))
+        const isDryRun = Boolean(out.dry_run || out.execution_mode === 'dry_run')
+        setNote(isDryRun ? t('outbox.approvedDryRunNote', count, compCount) : t('outbox.approvedNote', count, compCount))
         setEdits({})
         if (typeof onMutate === 'function') onMutate()
         await loadCards()
@@ -19165,6 +19414,7 @@ function boardChannelTabsFor(messages, data, copy) {
   const extra = [
     data && data.active_scope && data.active_scope.channels,
     data && data.board_channels,
+    data && data.board_channel_counts ? Object.keys(data.board_channel_counts) : null,
     data && data.channel_counts ? Object.keys(data.channel_counts) : null,
     data && data.active_scope && data.active_scope.channel_counts ? Object.keys(data.active_scope.channel_counts) : null,
     data && data.tree_counts && Array.isArray(data.tree_counts.channels) ? data.tree_counts.channels : null
@@ -21683,6 +21933,7 @@ function LaneDetail({
   artifacts = [],
   wsLive = false,
   offline = false,
+  storedSession = '',
   showBack = true,
   onSelectScope = null,
   onBack,
@@ -21716,7 +21967,8 @@ function LaneDetail({
 
   const effectiveScopeId = member.scope_id || (scopeId === 'all' ? '' : scopeId || '')
   const tipSessionId = member.tip_session_id || ''
-  const { query: q, loadOlder, loadingOlder } = useLane(ctx, viewer, member.session, effectiveScopeId, tipSessionId, true, wsLive)
+  const effStoredSession = storedSession || resolveStoredSessionForViewer(viewer)
+  const { query: q, loadOlder, loadingOlder } = useLane(ctx, viewer, member.session, effectiveScopeId, tipSessionId, true, wsLive, effStoredSession)
   const hasMoreOlder = Boolean(q.data && q.data.has_more_older)
   const name = (q.data || {}).name || label(member)
   const tel = telemetry || member.telemetry || {}
@@ -21728,7 +21980,10 @@ function LaneDetail({
   const actInfo = useMemberLiveActivity(member, liveStream)
   const working = actInfo.working
   const liveAct = actInfo.liveAct
-  const isCancelledMem = isCancelledState(member.display_state || member.state || '') || actInfo.animState === 'cancelled'
+  const isCancelledMem =
+    (typeof resolveMemberIsCancelled === 'function'
+      ? resolveMemberIsCancelled(member)
+      : isCancelledState(member.display_state || member.state || '')) || actInfo.animState === 'cancelled'
   const rawBadges = Array.isArray(member.badges) ? member.badges : []
   const taskHistory = Array.isArray(member.task_history) ? member.task_history : []
   const tasksTotal = Number(member.tasks_total ?? taskHistory.length) || 0
@@ -21977,7 +22232,7 @@ function LaneDetail({
 
   const handleUnitAction = useCallback(
     async action => {
-      if (unitBusy || retired || closed || isRootOwner || !viewer) return
+      if (unitBusy || retired || closed || offline || isRootOwner || !viewer) return
       setUnitBusy(action)
       setUnitHint('')
       try {
@@ -21995,7 +22250,9 @@ function LaneDetail({
                   ? t('lane.nudgedAck')
                   : action === 'wake'
                     ? t('members.recoveredAck')
-                    : ''
+                    : action === 'retire'
+                      ? t('lane.retiredAck')
+                      : ''
           )
           if (typeof q.refetch === 'function') q.refetch()
           if (onMutate) onMutate()
@@ -22184,7 +22441,7 @@ function LaneDetail({
                               {
                                 type: 'button',
                                 className: 'hsw-unit-btn',
-                                disabled: Boolean(unitBusy),
+                                disabled: Boolean(unitBusy) || offline,
                                 onClick: () => handleUnitAction('nudge'),
                                 title: t('lane.nudgeHint'),
                                 children: t('lane.nudge')
@@ -22196,7 +22453,7 @@ function LaneDetail({
                               {
                                 type: 'button',
                                 className: cn('hsw-unit-btn', paused && 'is-resume'),
-                                disabled: Boolean(unitBusy),
+                                disabled: Boolean(unitBusy) || offline,
                                 onClick: () => handleUnitAction(paused ? 'resume' : 'pause'),
                                 title: paused ? t('lane.resumeHint') : t('lane.pauseHint'),
                                 children: paused ? t('lane.resume') : t('lane.pause')
@@ -22208,7 +22465,7 @@ function LaneDetail({
                               {
                                 type: 'button',
                                 className: 'hsw-retire-btn',
-                                disabled: Boolean(unitBusy),
+                                disabled: Boolean(unitBusy) || offline,
                                 onClick: () => handleUnitAction('retire'),
                                 title: t('lane.retireHint'),
                                 children: t('lane.retire')
@@ -22857,7 +23114,8 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, comp
       ? activeTaskName
       : t('members.noPostsYet'))
   const activeClaims = m.active_claims || []
-  const stateTone = toneOf(m)
+  const isCancelled = resolveMemberIsCancelled(m) || actInfo.animState === 'cancelled'
+  const stateTone = isCancelled ? 'cancelled' : toneOf(m)
   const working = actInfo.working
   const isStandby = actInfo.isStandby
   const parked = !retired && !settled && !working && isParkedState(m.display_state || m.state)
@@ -22871,7 +23129,6 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, comp
   const tokCount = Number(mTel.tokens || mTel.proc) || 0
   const unreadCnt = Number(m.unread) || 0
   const waitClean = cleanHandle(m.waiting_on_label)
-  const isCancelled = resolveMemberIsCancelled(m) || actInfo.animState === 'cancelled'
   const rawBadges = Array.isArray(m.badges) ? m.badges : []
   const badges =
     typeof filterEarnedBadges === 'function'
@@ -23675,7 +23932,7 @@ const Members = memo(function Members({
                 role: 'group',
                 'aria-label': t('members.triageLabel'),
                 children: [
-                  { id: 'all', label: 'All', count: triageCounts.all, cls: 'is-all', gainTone: 'info', dropTone: 'standby' },
+                  { id: 'all', label: t('members.triageAll'), count: triageCounts.all, cls: 'is-all', gainTone: 'info', dropTone: 'standby' },
                   {
                     id: 'attention',
                     label: t('members.triageAttention'),
@@ -23702,7 +23959,7 @@ const Members = memo(function Members({
                   },
                   {
                     id: 'done',
-                    label: 'Done',
+                    label: t('members.triageDone'),
                     count: triageCounts.done,
                     cls: 'is-done',
                     gainTone: 'good',
@@ -23710,7 +23967,7 @@ const Members = memo(function Members({
                   },
                   {
                     id: 'cancelled',
-                    label: '⊘ Cancelled',
+                    label: t('members.triageCancelled'),
                     count: triageCounts.cancelled,
                     cls: 'is-cancelled',
                     gainTone: 'standby',
@@ -24081,9 +24338,9 @@ const Members = memo(function Members({
   })
 })
 
-return { resolveMemberTriageTier, TRIAGE_ORDER, resolveAdaptiveDensity, MemberMatrixCell, Members }
+return { resolveMemberTriageTier, TRIAGE_ORDER, resolveMemberIsCancelled, resolveAdaptiveDensity, MemberMatrixCell, Members }
 })()
-const { resolveMemberTriageTier, TRIAGE_ORDER, resolveAdaptiveDensity, MemberMatrixCell, Members } = __HSW_MODULE_23
+const { resolveMemberTriageTier, TRIAGE_ORDER, resolveMemberIsCancelled, resolveAdaptiveDensity, MemberMatrixCell, Members } = __HSW_MODULE_23
 
 // ── module 10a-graph-hive.js ──────────────────────────────────────────────────────
 const __HSW_MODULE_24 = (() => {
@@ -26368,7 +26625,7 @@ const TimelineCanvas = memo(function TimelineCanvas({
               className: 'hsw-more-bar',
               'data-tl-more': '1',
               children: [
-                jsx('span', { className: 'hsw-dim hsw-mono', children: `${visibleLanes.length}/${sortedLanes.length} lanes` }, 'cnt'),
+                jsx('span', { className: 'hsw-dim hsw-mono', children: t('timeline.lanesCount', visibleLanes.length, sortedLanes.length) }, 'cnt'),
                 hiddenLanes > 0
                   ? jsx(
                       'button',
@@ -26376,7 +26633,7 @@ const TimelineCanvas = memo(function TimelineCanvas({
                         type: 'button',
                         className: 'hsw-btn hsw-more-btn',
                         onClick: () => setLaneCap(c => c + TIMELINE_LANE_PAGE),
-                        children: `Show ${Math.min(TIMELINE_LANE_PAGE, hiddenLanes)} more lanes`
+                        children: t('timeline.showMoreLanes', Math.min(TIMELINE_LANE_PAGE, hiddenLanes))
                       },
                       'more'
                     )
@@ -26401,6 +26658,8 @@ const TimelineCanvas = memo(function TimelineCanvas({
 
 const FlamegraphCanvas = memo(function FlamegraphCanvas({
   flameData,
+  flameError = null,
+  onRetryFlame = null,
   state,
   criticalOnly = false,
   onSelectMember,
@@ -26555,13 +26814,49 @@ const FlamegraphCanvas = memo(function FlamegraphCanvas({
   }, [rawRows, criticalOnly, metric, flameData])
 
   if (!ordered.length) {
-    return jsx('div', { className: 'hsw-flame-empty hsw-dim', children: t('v20.flameEmpty') })
+    return jsxs('div', {
+      className: 'hsw-flame-empty hsw-dim',
+      children: [
+        flameError
+          ? jsxs('div', {
+              className: 'hsw-flame-error',
+              role: 'alert',
+              children: [
+                jsx('span', { children: flameError.message || t('timeline.flameLoadFailed') }, 'msg'),
+                flameError.retryable && typeof onRetryFlame === 'function'
+                  ? jsx('button', { type: 'button', className: 'hsw-link', onClick: onRetryFlame, children: t('band.retry') }, 'ret')
+                  : null
+              ]
+            }, 'err')
+          : null,
+        jsx('div', { children: t('v20.flameEmpty') }, 'emp')
+      ]
+    })
   }
+
+  const retrySpansCount = Array.isArray(flameData && flameData.retry_spans)
+    ? flameData.retry_spans.length
+    : Number((flameData && flameData.edge_counts && flameData.edge_counts.retry) || 0)
+  const totalEdgesCount = flameData && flameData.edge_counts && typeof flameData.edge_counts === 'object'
+    ? Object.values(flameData.edge_counts).reduce((s, n) => s + (Number(n) || 0), 0)
+    : Array.isArray(flameData && flameData.edges) ? flameData.edges.length : 0
 
   return jsxs('div', {
     className: 'hsw-flame-wrap',
     'data-flame-metric': metric,
     children: [
+      flameError
+        ? jsxs('div', {
+            className: 'hsw-flame-error',
+            role: 'alert',
+            children: [
+              jsx('span', { children: flameError.message || t('timeline.flameLoadFailed') }, 'msg'),
+              flameError.retryable && typeof onRetryFlame === 'function'
+                ? jsx('button', { type: 'button', className: 'hsw-link', onClick: onRetryFlame, children: t('band.retry') }, 'ret')
+                : null
+            ]
+          }, 'err')
+        : null,
       jsxs(
         'div',
         {
@@ -26602,14 +26897,26 @@ const FlamegraphCanvas = memo(function FlamegraphCanvas({
               },
               'toggle'
             ),
+            retrySpansCount > 0 || totalEdgesCount > 0
+              ? jsxs('span', {
+                  className: 'hsw-flame-badge hsw-chip hsw-mono',
+                  'data-flame-retries': String(retrySpansCount),
+                  'data-flame-edges': String(totalEdgesCount),
+                  children: [
+                    retrySpansCount > 0 ? t('timeline.retrySpans', retrySpansCount) : null,
+                    retrySpansCount > 0 && totalEdgesCount > 0 ? ' · ' : null,
+                    totalEdgesCount > 0 ? t('timeline.edgesCount', totalEdgesCount) : null
+                  ]
+                }, 'obs07')
+              : null,
             jsx(
               'span',
               {
                 className: 'hsw-dim hsw-mono hsw-tabular hsw-flame-summary',
                 children:
                   metric === 'time'
-                    ? `${totalDurMs >= 1000 ? `${(totalDurMs / 1000).toFixed(1)}s` : `${Math.round(totalDurMs)}ms`} · ${ordered.length} spans`
-                    : `${num(Number(flameData && flameData.total_tokens) || ordered.reduce((s, r) => s + r.tokens, 0))} tok · ${ordered.length} spans`
+                    ? `${totalDurMs >= 1000 ? `${(totalDurMs / 1000).toFixed(1)}s` : `${Math.round(totalDurMs)}ms`} · ${t('timeline.flameSpans', ordered.length)}`
+                    : `${num(Number(flameData && flameData.total_tokens) || ordered.reduce((s, r) => s + r.tokens, 0))} tok · ${t('timeline.flameSpans', ordered.length)}`
               },
               'sum'
             )
@@ -26770,12 +27077,15 @@ const GraphTab = memo(function GraphTab({
   const [hoverId, setHoverId] = useState(null)
   const [zoom, setZoom] = useState(1)
   const [replaySnap, setReplaySnap] = useState(null)
+  const [replayError, setReplayError] = useState('')
   const [forkOpen, setForkOpen] = useState(false)
   const [forkNote, setForkNote] = useState('')
   const [forkBusy, setForkBusy] = useState(false)
   const [forkStatus, setForkStatus] = useState('')
   const [forkError, setForkError] = useState(false)
   const [flameData, setFlameData] = useState(null)
+  const [flameError, setFlameError] = useState(null)
+  const [flameTick, setFlameTick] = useState(0)
   const prevGraphClosedRef = useRef(graphClosed)
 
   useEffect(() => {
@@ -26810,9 +27120,11 @@ const GraphTab = memo(function GraphTab({
   useEffect(() => {
     if (isLive || !activeReplaySeq || !ctx || typeof ctx.rest !== 'function') {
       setReplaySnap(null)
+      setReplayError('')
       return undefined
     }
     let alive = true
+    setReplayError('')
     const qs = new URLSearchParams()
     if (viewer) qs.set('viewer', viewer)
     if (scopeId) qs.set('scope_id', scopeId)
@@ -26822,19 +27134,29 @@ const GraphTab = memo(function GraphTab({
     ctx
       .rest(`/replay?${qs.toString()}`)
       .then(res => {
-        if (alive && res && typeof res === 'object') setReplaySnap(res)
+        if (!alive) return
+        if (res && typeof res === 'object' && res.ok !== false) {
+          setReplaySnap(res)
+          setReplayError('')
+        } else {
+          setReplaySnap(null)
+          setReplayError(String((res && res.error) || t('timeline.replayLoadFailed')))
+        }
       })
-      .catch(() => {
-        if (alive) setReplaySnap(null)
+      .catch(err => {
+        if (!alive) return
+        setReplaySnap(null)
+        setReplayError(String((err && err.message) || t('timeline.replayLoadFailed')))
       })
     return () => {
       alive = false
     }
-  }, [isLive, activeReplaySeq, ctx, viewer, scopeId])
+  }, [isLive, activeReplaySeq, ctx, viewer, scopeId, t])
 
   useEffect(() => {
     if (mode !== 'flamegraph' || !ctx || typeof ctx.rest !== 'function') return undefined
     let alive = true
+    setFlameError(null)
     const qs = new URLSearchParams()
     if (viewer) qs.set('viewer', viewer)
     if (scopeId) qs.set('scope_id', scopeId)
@@ -26843,13 +27165,25 @@ const GraphTab = memo(function GraphTab({
     ctx
       .rest(`/flamegraph?${qs.toString()}`)
       .then(res => {
-        if (alive && res && typeof res === 'object') setFlameData(res)
+        if (!alive) return
+        if (res && typeof res === 'object' && res.ok !== false) {
+          setFlameData(res)
+          setFlameError(null)
+        } else {
+          const code = String((res && (res.error_code || res.status || res.http_status)) || '')
+          const retryable = code !== 'forbidden' && code !== '403' && Number(res && res.http_status) !== 403
+          setFlameError({ message: String((res && res.error) || t('timeline.flameLoadFailed')), retryable })
+        }
       })
-      .catch(() => {})
+      .catch(err => {
+        if (!alive) return
+        const status = Number((err && (err.status || err.http_status)) || 0)
+        setFlameError({ message: String((err && err.message) || t('timeline.flameLoadFailed')), retryable: status !== 403 })
+      })
     return () => {
       alive = false
     }
-  }, [mode, ctx, viewer, scopeId])
+  }, [mode, ctx, viewer, scopeId, flameTick, t])
 
   const handleForkFromSeq = async e => {
     if (e) e.preventDefault()
@@ -27307,12 +27641,15 @@ const GraphTab = memo(function GraphTab({
         },
         'scrubber'
       ),
-      !isLive && (forkOpen || forkStatus || replaySnap)
+      !isLive && (forkOpen || forkStatus || replaySnap || replayError)
         ? jsxs(
             'div',
             {
               className: 'hsw-replay-strip',
               children: [
+                replayError
+                  ? jsx('span', { className: 'hsw-inline-err hsw-mono', role: 'alert', children: replayError }, 'rerr')
+                  : null,
                 replaySnap
                   ? jsx(
                       'span',
@@ -27519,26 +27856,30 @@ const GraphTab = memo(function GraphTab({
                         'zoom'
                       )
                     : null,
-                  jsx(
-                    'button',
-                    {
-                      type: 'button',
-                      className: 'hsw-graph-pill',
-                      onClick: () => setPacing(p => (p === 'even' ? 'realtime' : 'even')),
-                      children: t(pacing === 'even' ? 'graph.evenPacing' : 'graph.realTime')
-                    },
-                    'pace'
-                  ),
-                  jsx(
-                    'button',
-                    {
-                      type: 'button',
-                      className: 'hsw-graph-pill hsw-mono',
-                      onClick: () => setSpeed(s => (s === 1 ? 2 : s === 2 ? 4 : 1)),
-                      children: `${speed}x`
-                    },
-                    'spd'
-                  )
+                  mode !== 'flamegraph'
+                    ? jsx(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'hsw-graph-pill',
+                          onClick: () => setPacing(p => (p === 'even' ? 'realtime' : 'even')),
+                          children: t(pacing === 'even' ? 'graph.evenPacing' : 'graph.realTime')
+                        },
+                        'pace'
+                      )
+                    : null,
+                  mode !== 'flamegraph'
+                    ? jsx(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'hsw-graph-pill hsw-mono',
+                          onClick: () => setSpeed(s => (s === 1 ? 2 : s === 2 ? 4 : 1)),
+                          children: `${speed}x`
+                        },
+                        'spd'
+                      )
+                    : null
                 ]
               },
               'ctrls'
@@ -27647,6 +27988,8 @@ const GraphTab = memo(function GraphTab({
                   FlamegraphCanvas,
                   {
                     flameData,
+                    flameError,
+                    onRetryFlame: () => setFlameTick(x => x + 1),
                     state,
                     criticalOnly: criticalPath,
                     onSelectMember,
@@ -31817,6 +32160,13 @@ const CSS = `
 
 /* ── Iteration 2B: Mascot Matrix LOD thumbnails (pixel-crisp <img>) ──────── */
 .hsw-av-thumb{display:block;width:100%;height:100%;object-fit:contain;image-rendering:pixelated;image-rendering:crisp-edges;pointer-events:none;user-select:none}
+/* ── v0.35.2 Lane F13: neutral cancelled state & flamegraph diagnostics ──── */
+.hsw-member-card.is-cancelled{border-color:color-mix(in srgb,var(--ui-stroke-secondary) 80%,transparent);opacity:.86}
+.hsw-member-state.is-cancelled{background:var(--hsw-sink-2);border-color:var(--ui-stroke-secondary);color:var(--ui-text-secondary)}
+.hsw-triage-pill.is-cancelled.is-on{border-color:var(--ui-stroke-primary);color:var(--ui-text-primary);background:var(--hsw-sink-2)}
+.hsw-matrix-av-ring.is-cancelled{border-color:var(--ui-stroke-secondary);opacity:.78;filter:saturate(.4)}
+.hsw-flame-badge{font-size:.66rem;padding:1px 6px;border-radius:999px;border:1px solid var(--ui-stroke-tertiary);color:var(--ui-text-secondary)}
+.hsw-flame-error{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:6px 8px;margin-bottom:6px;border-radius:7px;border:1px solid color-mix(in srgb,var(--hsw-bad-fg) 42%,var(--ui-stroke-tertiary));background:color-mix(in srgb,var(--hsw-bad-fg) 8%,var(--ui-bg-secondary));color:var(--hsw-bad-fg);font-size:.72rem}
 
 /* ── Iteration 2B: Full CSS coverage for all emitted .hsw-* classes ──────── */
 .hsw-diff-review{display:flex;flex-direction:column;gap:6px;margin-top:6px;padding:7px 9px;border:1px solid var(--ui-stroke-tertiary);border-radius:8px;background:color-mix(in srgb,var(--ui-bg-secondary) 84%,var(--hsw-chip-bg-mix));min-width:0}
@@ -31914,6 +32264,20 @@ const __HSW_MODULE_30 = (() => {
 // ── strings ───────────────────────────────────────────────────────────────
 
 const EN = {
+  head: {
+    switchLanguage: 'Switch language'
+  },
+  finops: {
+    seatOverheadTitle: 'Seat & Protocol Overhead',
+    domainLabel: 'Domain',
+    protocolLabel: 'Protocol',
+    rejectedLabel: 'Rejected',
+    activeLabel: 'Active',
+    idleLabel: 'Idle',
+    reportedUsd: 'Reported cost',
+    apiEquivUsd: 'API equivalent',
+    overheadLabel: 'Overhead'
+  },
   band: {
     title: 'Swarm',
     label: (room, active, total) => `Swarm ${room}: ${active} of ${total} agents active. Open the swarm panel.`,
@@ -32219,6 +32583,9 @@ const EN = {
       chipNext: 'Next',
       chipSending: 'Sending…',
       chipDone: label => `Sent: ${label}`,
+      chipLanded: 'Approved & landed',
+      chipWoke: 'Approved — coordinator notified',
+      chipQueued: 'Approval recorded',
       chipFocusedRed: 'Focused Red Zone',
       chipFailed: 'Action failed',
       undoExternal: 'Undo external',
@@ -32226,7 +32593,9 @@ const EN = {
       undoExternalDone: n => `Compensated ${n} external mutation(s)`,
       undoExternalNoop: 'No external mutations to compensate',
       undoExternalFailed: 'External undo failed'
-    }
+    },
+    auditVerifyFailed: 'Audit chain verification failed',
+    continueIterate: 'Continue / Iterate'
   },
   await: n => `${n} waiting on you`,
   steps: {
@@ -32268,9 +32637,12 @@ const EN = {
     wakeCount: n => `Woke ${n}×`,
     tasksLabel: (done, total) => `Tasks (${done}/${total})`,
     triageLabel: 'Filter by status',
+    triageAll: 'All',
     triageAttention: 'Attention',
     triageActive: 'Active',
     triageStandby: 'Standby',
+    triageDone: 'Done',
+    triageCancelled: '⊘ Cancelled',
     densityLabel: 'Layout density',
     densityAuto: 'Auto',
     densityCards: 'Cards',
@@ -32311,6 +32683,7 @@ const EN = {
     open: 'Open this member as its own session',
     retire: 'Retire',
     retireHint: 'Retire this teammate (stops future wakes)',
+    retiredAck: 'Retired',
     nudge: 'Nudge',
     nudgeHint: 'Nudge this teammate to advance its active turn',
     nudgedAck: 'Nudged',
@@ -32458,6 +32831,9 @@ const EN = {
     quickEditAria: 'Quick edit line',
     applyQuickEdit: 'Apply quick edit',
     savingEdit: 'Saving…',
+    quickEditLanded: 'Quick edit landed',
+    quickEditFailed: 'Quick edit failed',
+    changesFailed: lbl => `${lbl} failed — retry`,
     cancel: 'Cancel',
     commentPlaceholder: 'Line-anchored review comment…',
     commentAria: 'Review comment',
@@ -32528,6 +32904,7 @@ const EN = {
     validationJsonObject: 'expected a JSON object or list',
     validationJsonInvalid: 'invalid JSON',
     validationUnknown: 'unknown field',
+    limitsLoadFailed: err => `Could not load runtime limits: ${err}`,
     fields: {
       activation_mode: {
         label: 'Activation Mode',
@@ -32645,8 +33022,14 @@ const EN = {
     statusWaiting: 'Standby',
     statusDone: 'Done',
     showMoreLanes: n => (n === 1 ? 'Show 1 more lane' : `Show ${n} more lanes`),
+    lanesCount: (shown, total) => `${shown}/${total} lanes`,
     flameTime: 'Time',
-    flameTokens: 'Tokens'
+    flameTokens: 'Tokens',
+    flameSpans: n => (n === 1 ? '1 span' : `${n} spans`),
+    flameLoadFailed: 'Could not load flamegraph',
+    replayLoadFailed: 'Could not load replay snapshot',
+    retrySpans: n => (n === 1 ? '1 retry' : `${n} retries`),
+    edgesCount: n => (n === 1 ? '1 edge' : `${n} edges`)
   },
   palette: {
     placeholder: 'Jump to view, teammate, workstream, or action…',
@@ -32847,6 +33230,7 @@ const EN = {
     compensating: 'Compensating…',
     unavailable: 'Outbox unavailable',
     approvedNote: (count, compCount) => `Approved & executed ${count} card(s) · ${compCount} compensation descriptor(s)`,
+    approvedDryRunNote: (count, compCount) => `Approved (dry-run — not executed) ${count} card(s) · ${compCount} compensation descriptor(s)`,
     approveFailed: 'Batch approval failed — selection kept for retry',
     rejectedNote: n => `Rejected ${n} card(s)`,
     rejectFailed: 'Reject failed',
@@ -32948,7 +33332,9 @@ const EN = {
     }
   },
   statusBar: {
-    cachePct: pct => `${pct}% cache`
+    cachePct: pct => `${pct}% cache`,
+    closed: 'Closed',
+    cancelled: 'Cancelled'
   },
   placement: {
     label: 'Cockpit placement',
@@ -32977,6 +33363,20 @@ const EN = {
 }
 
 const AR = {
+  head: {
+    switchLanguage: 'تغيير اللغة'
+  },
+  finops: {
+    seatOverheadTitle: 'عبء المقاعد والبروتوكول',
+    domainLabel: 'العمل',
+    protocolLabel: 'البروتوكول',
+    rejectedLabel: 'المرفوض',
+    activeLabel: 'نشط',
+    idleLabel: 'خامل',
+    reportedUsd: 'التكلفة المعلنة',
+    apiEquivUsd: 'المعادل عبر واجهة برمجة',
+    overheadLabel: 'العبء'
+  },
   band: {
     title: 'السرب',
     label: (room, active, total) => `السرب ${room}: ${active} من ${total} وكلاء نشطون. افتح لوحة السرب.`,
@@ -33281,6 +33681,9 @@ const AR = {
       chipNext: 'التالي',
       chipSending: 'جارٍ الإرسال…',
       chipDone: label => `تم الإرسال: ${label}`,
+      chipLanded: 'تم الاعتماد والدمج',
+      chipWoke: 'تم الاعتماد — أُبلغ المنسّق',
+      chipQueued: 'تم تسجيل الاعتماد',
       chipFocusedRed: 'تم التركيز على المنطقة الحمراء',
       chipFailed: 'تعذّر تنفيذ الإجراء',
       undoExternal: 'تراجع خارجي',
@@ -33288,7 +33691,9 @@ const AR = {
       undoExternalDone: n => `تم تعويض ${n} تعديل خارجي`,
       undoExternalNoop: 'لا توجد تعديلات خارجية للتعويض',
       undoExternalFailed: 'فشل التراجع الخارجي'
-    }
+    },
+    auditVerifyFailed: 'تعذّر التحقق من سلسلة التدقيق',
+    continueIterate: 'متابعة / تطوير'
   },
   await: n => `${n} بانتظارك`,
   steps: {
@@ -33330,9 +33735,12 @@ const AR = {
     wakeCount: n => `إيقاظ ${n}×`,
     tasksLabel: (done, total) => `المهام (${done}/${total})`,
     triageLabel: 'تصفية حسب الحالة',
+    triageAll: 'الكل',
     triageAttention: 'انتباه',
     triageActive: 'نشط',
     triageStandby: 'استعداد',
+    triageDone: 'مكتمل',
+    triageCancelled: '⊘ ملغى',
     densityLabel: 'كثافة العرض',
     densityAuto: 'تلقائي',
     densityCards: 'بطاقات',
@@ -33373,6 +33781,7 @@ const AR = {
     open: 'فتح هذا العضو كجلسة مستقلة',
     retire: 'تقاعد',
     retireHint: 'تقاعد هذا العضو (إيقاف الإيقاظات القادمة)',
+    retiredAck: 'تم التقاعد',
     nudge: 'تنبيه',
     nudgeHint: 'تنبيه هذا العضو لمواصلة خطوته',
     nudgedAck: 'تم التنبيه',
@@ -33520,6 +33929,9 @@ const AR = {
     quickEditAria: 'تعديل السطر سريعاً',
     applyQuickEdit: 'تطبيق التعديل السريع',
     savingEdit: 'جارٍ الحفظ…',
+    quickEditLanded: 'تم تطبيق التعديل السريع',
+    quickEditFailed: 'تعذّر التعديل السريع',
+    changesFailed: lbl => `فشل ${lbl} — أعد المحاولة`,
     cancel: 'إلغاء',
     commentPlaceholder: 'تعليق مراجعة مرتبط بالسطر…',
     commentAria: 'تعليق مراجعة',
@@ -33590,6 +34002,7 @@ const AR = {
     validationJsonObject: 'يُتوقع كائن أو قائمة JSON',
     validationJsonInvalid: 'صيغة JSON غير صالحة',
     validationUnknown: 'حقل غير معروف',
+    limitsLoadFailed: err => `تعذّر تحميل حدود التشغيل: ${err}`,
     fields: {
       activation_mode: {
         label: 'وضع التفعيل',
@@ -33707,8 +34120,14 @@ const AR = {
     statusWaiting: 'استعداد',
     statusDone: 'انتهى',
     showMoreLanes: n => (n === 1 ? 'عرض مسار إضافي واحد' : `عرض ${n} مسارات إضافية`),
+    lanesCount: (shown, total) => `${shown}/${total} مسارات`,
     flameTime: 'الوقت',
-    flameTokens: 'الرموز'
+    flameTokens: 'الرموز',
+    flameSpans: n => (n === 1 ? 'نطاق واحد' : `${n} نطاقات`),
+    flameLoadFailed: 'تعذّر تحميل مخطط اللهب',
+    replayLoadFailed: 'تعذّر تحميل لقطة الإعادة',
+    retrySpans: n => (n === 1 ? 'محاولة واحدة' : `${n} محاولات`),
+    edgesCount: n => (n === 1 ? 'رابط واحد' : `${n} روابط`)
   },
   palette: {
     placeholder: 'انتقل إلى عرض، عضو، مسار عمل، أو إجراء…',
@@ -33909,6 +34328,7 @@ const AR = {
     compensating: 'جارٍ التعويض…',
     unavailable: 'صندوق الصادر غير متاح',
     approvedNote: (count, compCount) => `تم اعتماد وتنفيذ ${count} بطاقة · ${compCount} وصف تعويض`,
+    approvedDryRunNote: (count, compCount) => `تم الاعتماد (تشغيل تجريبي — غير منفّذ) ${count} بطاقة · ${compCount} وصف تعويض`,
     approveFailed: 'فشل الاعتماد الجماعي — تم الاحتفاظ بالتحديد لإعادة المحاولة',
     rejectedNote: n => `تم رفض ${n} بطاقة`,
     rejectFailed: 'فشل الرفض',
@@ -34010,7 +34430,9 @@ const AR = {
     }
   },
   statusBar: {
-    cachePct: pct => `${pct}% مخبّأ`
+    cachePct: pct => `${pct}% مخبّأ`,
+    closed: 'مغلق',
+    cancelled: 'ملغى'
   },
   placement: {
     label: 'موضع لوحة السرب',
@@ -34298,7 +34720,7 @@ function SwarmCompanionPill({ ctx, controller = null }) {
         const payload = msg.state
         if (payload && payload.ok === true) {
           setLiveRoomData(prev => reconcileStateData(prev, payload))
-          if (!(payload.status || {}).closed && controller && typeof controller.notifyRoomAvailable === 'function') {
+          if (controller && typeof controller.notifyRoomAvailable === 'function') {
             controller.notifyRoomAvailable()
           }
           return
@@ -34310,14 +34732,14 @@ function SwarmCompanionPill({ ctx, controller = null }) {
         setLiveRoomData(prev => {
           const merged = mergeStatePatch(prev, msg)
           if (merged && merged.ok === true) {
-            if (!(merged.status || {}).closed && controller && typeof controller.notifyRoomAvailable === 'function') {
+            if (controller && typeof controller.notifyRoomAvailable === 'function') {
               controller.notifyRoomAvailable()
             }
             return merged
           }
           const raw = msg.data || msg.patch
           if (raw && raw.ok === true && !prev) {
-            if (!(raw.status || {}).closed && controller && typeof controller.notifyRoomAvailable === 'function') {
+            if (controller && typeof controller.notifyRoomAvailable === 'function') {
               controller.notifyRoomAvailable()
             }
             return raw
@@ -34351,14 +34773,23 @@ function SwarmCompanionPill({ ctx, controller = null }) {
   const pCounts = (pData && (pData.tree_counts || pData.counts)) || {}
   const active = knownSummary ? Number(knownSummary.active) || 0 : Number(pCounts.active) || 0
   const total = knownSummary ? Number(knownSummary.total) || 0 : Number(pCounts.members) || 0
+  const isClosedRoom = Boolean(
+    (knownSummary && knownSummary.closed) ||
+      (knownStatus && knownStatus.closed) ||
+      (pData && (pData.status || {}).closed)
+  )
+  const isCancelledRoom = Boolean(
+    (knownSummary && String(knownSummary.runStatus || '').toLowerCase() === 'cancelled') ||
+      (pData && isSwarmCancelled(pData))
+  )
   const hasRoom = Boolean(
     viewer &&
-      ((knownSummary && knownSummary.open) ||
-        (knownStatus && knownStatus.open) ||
-        (pData && !(pData.status || {}).closed))
+      ((knownSummary && (knownSummary.open || knownSummary.hasRoom)) ||
+        (knownStatus && (knownStatus.open || knownStatus.hasRoom)) ||
+        (pData && pData.ok === true))
   )
 
-  // INV-B4: auto-open sidecar once an active room actually appears (unless user explicitly closed it).
+  // INV-B4: auto-open sidecar once any real room (open or closed) appears (unless user explicitly closed it).
   useEffect(() => {
     if (!hasRoom || !controller) return
     if (typeof controller.notifyRoomAvailable === 'function') controller.notifyRoomAvailable()
@@ -34371,6 +34802,14 @@ function SwarmCompanionPill({ ctx, controller = null }) {
     else writeSidecarOpen(true)
   }
 
+  const countLabel = isCancelledRoom
+    ? t('statusBar.cancelled')
+    : isClosedRoom
+      ? t('statusBar.closed')
+      : total > 0
+        ? t('band.active', active, total)
+        : t('band.open')
+
   return jsxs('button', {
     type: 'button',
     className: 'hsw-band hsw-companion-pill',
@@ -34378,12 +34817,13 @@ function SwarmCompanionPill({ ctx, controller = null }) {
     lang: locale,
     'data-hsw-companion': 'sidecar',
     'data-hsw-placement': 'sidecar',
-    'aria-label': `${t('band.title')} · ${t('band.active', active, total)} · ${t('placement.openInSidecar')}`,
+    'data-hsw-room-state': isCancelledRoom ? 'cancelled' : isClosedRoom ? 'closed' : 'open',
+    'aria-label': `${t('band.title')} · ${countLabel} · ${t('placement.openInSidecar')}`,
     onClick: reopen,
     children: [
-      jsx(StatusDot, { tone: active > 0 ? 'good' : 'muted', className: 'hsw-band-dot', 'aria-hidden': 'true' }, 'dot'),
+      jsx(StatusDot, { tone: !isClosedRoom && !isCancelledRoom && active > 0 ? 'good' : 'muted', className: 'hsw-band-dot', 'aria-hidden': 'true' }, 'dot'),
       jsx('span', { className: 'hsw-band-title', children: t('band.title') }, 'ti'),
-      jsx('span', { className: 'hsw-mono hsw-band-count', children: total > 0 ? t('band.active', active, total) : t('band.open') }, 'cnt'),
+      jsx('span', { className: 'hsw-mono hsw-band-count', children: countLabel }, 'cnt'),
       jsx('span', { className: 'hsw-spacer' }, 'sp'),
       jsx('span', { className: 'hsw-companion-cta', children: t('placement.openInSidecar') }, 'cta')
     ]
@@ -34696,7 +35136,12 @@ function SwarmChatOverlaySurface({ ctx }) {
 
 // ── 4. StatusBar right-slot pill (adapts click to active placement) ─────────
 function SwarmStatusBarControl({ ctx, controller = null }) {
-  const t = usePluginI18n(ID)
+  const localeState = useCockpitLocale(ctx)
+  const hostT = usePluginI18n(ID)
+  const t = useMemo(
+    () => makeCockpitTranslator(hostT, localeState.locale || 'en', localeState.override),
+    [hostT, localeState.locale, localeState.override]
+  )
   const placement = useActivePlacement()
   const focusedSid = useSafeAtomValue(host && host.state ? host.state.focusedSessionId : null)
   const focusedStored = useSafeAtomValue(host && host.state ? host.state.focusedStoredSessionId : null)
@@ -34705,21 +35150,27 @@ function SwarmStatusBarControl({ ctx, controller = null }) {
     (focusedStored && summaries && summaries[focusedStored]) ||
     (focusedSid && summaries && summaries[focusedSid]) ||
     null
-  if (!entry || !entry.open) return null
+  if (!entry || (!entry.open && !entry.hasRoom)) return null
   const key = focusedStored || focusedSid
-  const parts = [`${entry.active}/${entry.total}`]
-  if (entry.epoch > 0) parts.push(`E${entry.epoch}`)
+  const entryRunStatus = String(entry.runStatus || '').toLowerCase()
+  const isEntryCancelled = entryRunStatus === 'cancelled' || entryRunStatus === 'canceled'
+  const isEntryClosed = Boolean(entry.closed || entryRunStatus === 'closed' || (!entry.open && entry.hasRoom && !isEntryCancelled))
+  const parts = isEntryCancelled
+    ? [t('statusBar.cancelled')]
+    : isEntryClosed
+      ? [t('statusBar.closed')]
+      : [`${entry.active}/${entry.total}`]
+  if (!isEntryClosed && !isEntryCancelled && entry.epoch > 0) parts.push(`E${entry.epoch}`)
   if (entry.cachePct > 0) {
     const cLbl = t('statusBar.cachePct', entry.cachePct)
     parts.push(cLbl && cLbl !== 'statusBar.cachePct' ? cLbl : `${entry.cachePct}% cache`)
   }
-  const entryRunStatus = String(entry.runStatus || '').toLowerCase()
   const isEntryPaused = Boolean(
     entry.paused ||
       entryRunStatus === 'paused' ||
       entryRunStatus === 'stopped' ||
-      entryRunStatus === 'cancelled' ||
-      entryRunStatus === 'closed'
+      isEntryCancelled ||
+      isEntryClosed
   )
   const titleLabel = t('band.title')
   const swarmLabel = titleLabel && titleLabel !== 'band.title' ? titleLabel : 'Swarm'
@@ -34838,7 +35289,7 @@ function createPlacementController({ ctx, getTitle = () => 'Swarm' }) {
       openSidecar()
       return
     }
-    if (paneDisposer || getCurrentSidecarOpen()) closeSidecar()
+    if (paneDisposer || getCurrentSidecarOpen()) closeSidecar({ userInitiated: true })
     else openSidecar()
   }
 
@@ -35304,10 +35755,43 @@ const SWARM_CONTROL_LIMIT_FALLBACK = [
   }
 ]
 
-async function fetchPluginConfigSnapshot(ctx) {
+function resolveSettingsViewer(explicitViewer = '', explicitStored = '') {
+  let viewer = String(explicitViewer || '').trim()
+  let stored = String(explicitStored || '').trim()
+  if (!viewer) {
+    try {
+      const atom = host && host.state ? host.state.focusedSessionId : null
+      if (atom && typeof atom.get === 'function') viewer = String(atom.get() || '').trim()
+    } catch {
+      viewer = ''
+    }
+  }
+  if (!viewer && typeof resolveFallbackViewer === 'function') {
+    viewer = resolveFallbackViewer('')
+  }
+  if (!stored) {
+    try {
+      const atom = host && host.state ? host.state.focusedStoredSessionId : null
+      if (atom && typeof atom.get === 'function') stored = String(atom.get() || '').trim()
+    } catch {
+      stored = ''
+    }
+  }
+  if (!stored && viewer && typeof resolveStoredSessionForViewer === 'function') {
+    stored = resolveStoredSessionForViewer(viewer)
+  }
+  return { viewer, stored }
+}
+
+async function fetchPluginConfigSnapshot(ctx, explicitViewer = '', explicitStored = '') {
   if (!ctx || typeof ctx.rest !== 'function') return { ok: false, error: 'gateway_unavailable' }
   try {
-    const res = await ctx.rest('/plugin-config')
+    const { viewer, stored } = resolveSettingsViewer(explicitViewer, explicitStored)
+    const qs = new URLSearchParams()
+    if (viewer) qs.set('viewer', viewer)
+    if (stored && stored !== viewer) qs.set('stored_session', stored)
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    const res = await ctx.rest(`/plugin-config${suffix}`)
     if (!res || res.ok === false) return { ok: false, error: String((res && res.error) || 'plugin_config_unavailable') }
     return {
       ok: true,
@@ -35319,12 +35803,17 @@ async function fetchPluginConfigSnapshot(ctx) {
   }
 }
 
-async function savePluginConfigOverride(ctx, key, value, { reset = false } = {}) {
+async function savePluginConfigOverride(ctx, key, value, { reset = false, viewer: explicitViewer = '', storedSession: explicitStored = '' } = {}) {
   if (ctx && typeof ctx.rest === 'function') {
     try {
+      const { viewer, stored } = resolveSettingsViewer(explicitViewer, explicitStored)
+      const baseBody = reset ? { op: 'reset', key } : { op: 'set', key, value }
+      if (viewer) baseBody.viewer = viewer
+      if (stored && stored !== viewer) baseBody.stored_session = stored
+      const body = viewer && typeof withStoredSessionBody === 'function' ? withStoredSessionBody(viewer, baseBody) : baseBody
       const res = await ctx.rest('/plugin-config', {
         method: 'POST',
-        body: reset ? { op: 'reset', key } : { op: 'set', key, value }
+        body
       })
       if (res && res.ok !== false) {
         return {
@@ -35564,18 +36053,25 @@ function SwarmSettingsPage({ ctx }) {
     [ctx, t]
   )
 
+  const focusedSid = typeof useSafeAtomValue === 'function' ? useSafeAtomValue(host && host.state ? host.state.focusedSessionId : null) : ''
+  const focusedStored = typeof useSafeAtomValue === 'function' ? useSafeAtomValue(host && host.state ? host.state.focusedStoredSessionId : null) : ''
+
   useEffect(() => {
     let live = true
     ;(async () => {
-      const res = await fetchPluginConfigSnapshot(ctx)
-      if (!live || !res.ok) return
+      const res = await fetchPluginConfigSnapshot(ctx, focusedSid, focusedStored)
+      if (!live) return
+      if (!res.ok) {
+        setLimitStatus({ kind: 'error', text: t('settings.limitsLoadFailed', res.error || 'gateway_unavailable') })
+        return
+      }
       setLimitValues(res.values || {})
       setLimitSources(res.sources || {})
     })()
     return () => {
       live = false
     }
-  }, [ctx, reloadTick])
+  }, [ctx, reloadTick, focusedSid, focusedStored, t])
 
   const controlFields = useMemo(
     () =>
@@ -35610,7 +36106,7 @@ function SwarmSettingsPage({ ctx }) {
     let latestValues = { ...limitValues }
     let latestSources = { ...limitSources }
     for (const k of keys) {
-      const out = await savePluginConfigOverride(ctx, k, values[k])
+      const out = await savePluginConfigOverride(ctx, k, values[k], { viewer: focusedSid, storedSession: focusedStored })
       if (!out.ok) {
         setLimitStatus({ kind: 'error', text: t('settings.saveFailed', out.error || 'gateway_unavailable') })
         return
@@ -35626,7 +36122,7 @@ function SwarmSettingsPage({ ctx }) {
 
   const onResetLimits = useCallback(async () => {
     setLimitStatus({ kind: 'saving', text: t('settings.limitsSaving') })
-    const out = await savePluginConfigOverride(ctx, null, null, { reset: true })
+    const out = await savePluginConfigOverride(ctx, null, null, { reset: true, viewer: focusedSid, storedSession: focusedStored })
     if (!out.ok) {
       setLimitStatus({ kind: 'error', text: t('settings.saveFailed', out.error || 'gateway_unavailable') })
       return

@@ -357,10 +357,43 @@ export const SWARM_CONTROL_LIMIT_FALLBACK = [
   }
 ]
 
-async function fetchPluginConfigSnapshot(ctx) {
+function resolveSettingsViewer(explicitViewer = '', explicitStored = '') {
+  let viewer = String(explicitViewer || '').trim()
+  let stored = String(explicitStored || '').trim()
+  if (!viewer) {
+    try {
+      const atom = host && host.state ? host.state.focusedSessionId : null
+      if (atom && typeof atom.get === 'function') viewer = String(atom.get() || '').trim()
+    } catch {
+      viewer = ''
+    }
+  }
+  if (!viewer && typeof resolveFallbackViewer === 'function') {
+    viewer = resolveFallbackViewer('')
+  }
+  if (!stored) {
+    try {
+      const atom = host && host.state ? host.state.focusedStoredSessionId : null
+      if (atom && typeof atom.get === 'function') stored = String(atom.get() || '').trim()
+    } catch {
+      stored = ''
+    }
+  }
+  if (!stored && viewer && typeof resolveStoredSessionForViewer === 'function') {
+    stored = resolveStoredSessionForViewer(viewer)
+  }
+  return { viewer, stored }
+}
+
+async function fetchPluginConfigSnapshot(ctx, explicitViewer = '', explicitStored = '') {
   if (!ctx || typeof ctx.rest !== 'function') return { ok: false, error: 'gateway_unavailable' }
   try {
-    const res = await ctx.rest('/plugin-config')
+    const { viewer, stored } = resolveSettingsViewer(explicitViewer, explicitStored)
+    const qs = new URLSearchParams()
+    if (viewer) qs.set('viewer', viewer)
+    if (stored && stored !== viewer) qs.set('stored_session', stored)
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    const res = await ctx.rest(`/plugin-config${suffix}`)
     if (!res || res.ok === false) return { ok: false, error: String((res && res.error) || 'plugin_config_unavailable') }
     return {
       ok: true,
@@ -372,12 +405,17 @@ async function fetchPluginConfigSnapshot(ctx) {
   }
 }
 
-async function savePluginConfigOverride(ctx, key, value, { reset = false } = {}) {
+async function savePluginConfigOverride(ctx, key, value, { reset = false, viewer: explicitViewer = '', storedSession: explicitStored = '' } = {}) {
   if (ctx && typeof ctx.rest === 'function') {
     try {
+      const { viewer, stored } = resolveSettingsViewer(explicitViewer, explicitStored)
+      const baseBody = reset ? { op: 'reset', key } : { op: 'set', key, value }
+      if (viewer) baseBody.viewer = viewer
+      if (stored && stored !== viewer) baseBody.stored_session = stored
+      const body = viewer && typeof withStoredSessionBody === 'function' ? withStoredSessionBody(viewer, baseBody) : baseBody
       const res = await ctx.rest('/plugin-config', {
         method: 'POST',
-        body: reset ? { op: 'reset', key } : { op: 'set', key, value }
+        body
       })
       if (res && res.ok !== false) {
         return {
@@ -617,18 +655,25 @@ export function SwarmSettingsPage({ ctx }) {
     [ctx, t]
   )
 
+  const focusedSid = typeof useSafeAtomValue === 'function' ? useSafeAtomValue(host && host.state ? host.state.focusedSessionId : null) : ''
+  const focusedStored = typeof useSafeAtomValue === 'function' ? useSafeAtomValue(host && host.state ? host.state.focusedStoredSessionId : null) : ''
+
   useEffect(() => {
     let live = true
     ;(async () => {
-      const res = await fetchPluginConfigSnapshot(ctx)
-      if (!live || !res.ok) return
+      const res = await fetchPluginConfigSnapshot(ctx, focusedSid, focusedStored)
+      if (!live) return
+      if (!res.ok) {
+        setLimitStatus({ kind: 'error', text: t('settings.limitsLoadFailed', res.error || 'gateway_unavailable') })
+        return
+      }
       setLimitValues(res.values || {})
       setLimitSources(res.sources || {})
     })()
     return () => {
       live = false
     }
-  }, [ctx, reloadTick])
+  }, [ctx, reloadTick, focusedSid, focusedStored, t])
 
   const controlFields = useMemo(
     () =>
@@ -663,7 +708,7 @@ export function SwarmSettingsPage({ ctx }) {
     let latestValues = { ...limitValues }
     let latestSources = { ...limitSources }
     for (const k of keys) {
-      const out = await savePluginConfigOverride(ctx, k, values[k])
+      const out = await savePluginConfigOverride(ctx, k, values[k], { viewer: focusedSid, storedSession: focusedStored })
       if (!out.ok) {
         setLimitStatus({ kind: 'error', text: t('settings.saveFailed', out.error || 'gateway_unavailable') })
         return
@@ -679,7 +724,7 @@ export function SwarmSettingsPage({ ctx }) {
 
   const onResetLimits = useCallback(async () => {
     setLimitStatus({ kind: 'saving', text: t('settings.limitsSaving') })
-    const out = await savePluginConfigOverride(ctx, null, null, { reset: true })
+    const out = await savePluginConfigOverride(ctx, null, null, { reset: true, viewer: focusedSid, storedSession: focusedStored })
     if (!out.ok) {
       setLimitStatus({ kind: 'error', text: t('settings.saveFailed', out.error || 'gateway_unavailable') })
       return

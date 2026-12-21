@@ -110,7 +110,6 @@ def _git_sha(cwd: str = "") -> str:
             "text": True,
             "encoding": "utf-8",
             "errors": "replace",
-            "timeout": 10,
             "env": env,
         }
         cmd = ["git", "-c", "core.quotepath=false"]
@@ -119,7 +118,7 @@ def _git_sha(cwd: str = "") -> str:
             if hasattr(subprocess, "CREATE_NO_WINDOW"):
                 kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
         cmd.extend(["rev-parse", "HEAD"])
-        res = subprocess.run(cmd, cwd=work, **kwargs)
+        res = subprocess.run(cmd, cwd=work, timeout=10, **kwargs)
         if int(res.returncode or 0) == 0:
             return str(res.stdout or "").strip()
     except Exception:

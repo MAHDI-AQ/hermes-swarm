@@ -142,6 +142,33 @@ def _criterion(cid: str, key: str, criterion: str, falsifier: str, *, source: st
     }
 
 
+def _load_voice_rules(project_root: Any) -> list[str]:
+    """Load distilled ``voice.md`` rules when present (fail-safe, zero hard dep)."""
+    if not str(project_root or "").strip():
+        return []
+    import importlib
+    import sys as _sys
+
+    mod = None
+    pkg_root = (__package__ or "").rsplit(".", 1)[0]
+    for name in ([f"{pkg_root}._spaces.voice_distiller"] if pkg_root else []) + ["_spaces.voice_distiller"]:
+        try:
+            mod = importlib.import_module(name)
+            break
+        except Exception:
+            continue
+    if mod is None:
+        mod = _sys.modules.get("swarm_spaces_voice_distiller")
+    fn = getattr(mod, "voice_rules", None) if mod is not None else None
+    if not callable(fn):
+        return []
+    try:
+        raw = fn(project_root)
+    except Exception:
+        return []
+    return [str(r).strip() for r in (raw or ()) if str(r or "").strip()]
+
+
 def generate_rubric(
     task: Any = "",
     posture: Any = "dynamic_rubric",
@@ -150,6 +177,7 @@ def generate_rubric(
     constraints: Iterable[Any] = (),
     max_polish_rounds: Any = None,
     round: int = 0,
+    project_root: Any = "",
 ) -> dict[str, Any]:
     """Write four concrete, falsifier-backed criteria at Turn 0 (deterministic).
 
@@ -166,6 +194,10 @@ def generate_rubric(
         hint = _POSTURE_HINTS[posture_key]
         combined = f"{task_text} {deliverable_text}"
         constraint_list = [str(c).strip() for c in (constraints or ()) if str(c or "").strip()]
+        voice_rule_list = _load_voice_rules(project_root)
+        for vr in voice_rule_list[:6]:
+            if vr not in constraint_list:
+                constraint_list.append(vr)
 
         criteria: list[dict[str, Any]] = [
             _criterion(
@@ -233,6 +265,7 @@ def generate_rubric(
             "max_polish_rounds": normalize_polish_rounds(max_polish_rounds),
             "criteria": criteria,
             "history": [{"version": 1, "event": "created", "added": [c["id"] for c in criteria]}],
+            **({"voice_rules": voice_rule_list[:6]} if voice_rule_list else {}),
         }
     except Exception as exc:  # pragma: no cover - defensive
         return {

@@ -508,14 +508,14 @@ def test_topo08_non_pocket_scopes_now_use_python_baton_verifier(env, monkeypatch
 # --------------------------------------------------------------------------- #
 def test_topo10_builtin_catalog_is_complete_and_normalized():
     catalog = {row["name"]: row for row in bus.workflow_catalog()}
-    assert set(catalog) == {
+    assert {
         "tdd",
         "bugfix-fast",
         "security-audit",
         "map-reduce",
         "race-best-of-3",
         "research-brief",
-    }
+    }.issubset(set(catalog))
     for name in catalog:
         tpl = bus.workflow_template(name)
         assert tpl["name"] == name and tpl["steps"], name

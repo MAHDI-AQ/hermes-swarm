@@ -28,6 +28,8 @@ MANIFEST = REPO_ROOT / "plugin.yaml"
 PYPROJECT = REPO_ROOT / "pyproject.toml"
 DESKTOP_BUILD = REPO_ROOT / "desktop-src" / "build.mjs"
 DESKTOP_BUNDLE = REPO_ROOT / "desktop" / "plugin.js"
+README_MD = REPO_ROOT / "README.md"
+SUPPORT_MATRIX_MD = REPO_ROOT / "docs" / "SUPPORT-MATRIX.md"
 VERIFY_DOC_TRUTH = REPO_ROOT / "scripts" / "verify_doc_truth.py"
 SKILLS = (
     REPO_ROOT / "skills" / "swarm" / "SKILL.md",
@@ -38,7 +40,10 @@ PRE1_SEMVER_RE = re.compile(r"^0\.(\d+)\.(\d+)$")
 ANY_SEMVER_LITERAL_RE = re.compile(r"^\d+\.\d+\.\d+$")
 YAML_VERSION_RE = re.compile(r'^(version:\s*)["\']?([^"\'\r\n#]+)["\']?', re.MULTILINE)
 TOML_VERSION_RE = re.compile(r'^(version\s*=\s*)["\']([^"\']+)["\']', re.MULTILINE)
-BUNDLE_VERSION_RE = re.compile(r"PLUGIN_VERSION_FALLBACK\s*=\s*'([^']+)'")
+BUNDLE_VERSION_RE = re.compile(r"PLUGIN_VERSION_FALLBACK\s*=\s*['\"]([^'\"]+)['\"]")
+README_VERSION_RE = re.compile(r"(`plugin\.yaml` at the repository root is canonical \(`)([0-9]+\.[0-9]+\.[0-9]+)(`\)\.)")
+SUPPORT_MATRIX_TREE_RE = re.compile(r"(\*\*Current tree:\s*`)([0-9]+\.[0-9]+\.[0-9]+)(`\s+in development\*\*)")
+SUPPORT_MATRIX_BUILD_RE = re.compile(r"(`node desktop-src/build\.mjs` → `v)([0-9]+\.[0-9]+\.[0-9]+)(`)")
 
 _SKIP_DIRS = frozenset(
     {
@@ -109,8 +114,23 @@ def _runtime_py_files(root: Path = REPO_ROOT) -> list[Path]:
     return files
 
 
+def _set_doc_pattern(path: Path, pattern: re.Pattern[str], version: str) -> bool:
+    if not path.is_file():
+        return False
+    text = path.read_text(encoding="utf-8")
+    new_text, count = pattern.subn(rf"\g<1>{version}\g<3>", text, count=1)
+    if count and new_text != text:
+        path.write_text(new_text, encoding="utf-8")
+        return True
+    return False
+
+
+def _is_version_target_name(name: str) -> bool:
+    return bool(re.search(r"version", name, re.IGNORECASE))
+
+
 def _ast_hardcoded_semver_violations(root: Path = REPO_ROOT) -> list[str]:
-    """Flag hardcoded X.Y.Z string literals assigned to VERSION/fallback or passed to version readers."""
+    """Flag hardcoded X.Y.Z string literals assigned to *version* targets, dicts, or readers."""
     violations: list[str] = []
     for path in _runtime_py_files(root):
         try:
@@ -122,11 +142,29 @@ def _ast_hardcoded_semver_violations(root: Path = REPO_ROOT) -> list[str]:
         for node in ast.walk(tree):
             if isinstance(node, ast.Assign):
                 targets = {t.id for t in node.targets if isinstance(t, ast.Name)}
-                if targets & {"VERSION", "version", "MANIFEST_VERSION_FALLBACK"}:
+                if any(_is_version_target_name(t) for t in targets):
                     if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
                         val = node.value.value.strip()
                         if ANY_SEMVER_LITERAL_RE.match(val):
                             violations.append(f"{rel}:{node.lineno}: hardcoded version literal {val!r}")
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                if _is_version_target_name(node.target.id):
+                    if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                        val = node.value.value.strip()
+                        if ANY_SEMVER_LITERAL_RE.match(val):
+                            violations.append(f"{rel}:{node.lineno}: hardcoded annotated version literal {val!r}")
+            elif isinstance(node, ast.Dict):
+                for key, val_node in zip(node.keys, node.values):
+                    if (
+                        isinstance(key, ast.Constant)
+                        and isinstance(key.value, str)
+                        and key.value.lower() == "version"
+                        and isinstance(val_node, ast.Constant)
+                        and isinstance(val_node.value, str)
+                    ):
+                        val = val_node.value.strip()
+                        if ANY_SEMVER_LITERAL_RE.match(val):
+                            violations.append(f"{rel}:{node.lineno}: hardcoded dict version literal {val!r}")
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and "version" in node.name.lower():
                 for default in (*node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)):
                     if isinstance(default, ast.Constant) and isinstance(default.value, str):
@@ -141,6 +179,18 @@ def _ast_hardcoded_semver_violations(root: Path = REPO_ROOT) -> list[str]:
                             val = arg.value.strip()
                             if ANY_SEMVER_LITERAL_RE.match(val):
                                 violations.append(f"{rel}:{node.lineno}: hardcoded version fallback {val!r} in {fn}()")
+                elif fn == "get" and len(node.args) >= 2:
+                    key_arg, default_arg = node.args[0], node.args[1]
+                    if (
+                        isinstance(key_arg, ast.Constant)
+                        and isinstance(key_arg.value, str)
+                        and key_arg.value.lower() == "version"
+                        and isinstance(default_arg, ast.Constant)
+                        and isinstance(default_arg.value, str)
+                    ):
+                        val = default_arg.value.strip()
+                        if ANY_SEMVER_LITERAL_RE.match(val):
+                            violations.append(f"{rel}:{node.lineno}: hardcoded .get('version', {val!r}) fallback")
     return violations
 
 
@@ -183,6 +233,21 @@ def _check_all(root: Path = REPO_ROOT) -> list[str]:
         if actual != ver:
             problems.append(f"{catalog.relative_to(root).as_posix()}: {actual!r} != plugin.yaml {ver!r}")
 
+    for doc_rel, patterns in (
+        ("README.md", (README_VERSION_RE,)),
+        ("docs/SUPPORT-MATRIX.md", (SUPPORT_MATRIX_TREE_RE, SUPPORT_MATRIX_BUILD_RE)),
+    ):
+        doc_path = root / doc_rel
+        if not doc_path.is_file():
+            continue
+        doc_text = doc_path.read_text(encoding="utf-8")
+        if ver not in doc_text:
+            problems.append(f"{doc_rel}: does not mention canonical version {ver!r}")
+        for pat in patterns:
+            dm = pat.search(doc_text)
+            if dm and dm.group(2).strip() != ver:
+                problems.append(f"{doc_rel}: version marker {dm.group(2)!r} != plugin.yaml {ver!r}")
+
     for stray in (
         root / "desktop" / ".hermes-package.json",
         root / "desktop-src" / ".hermes-package.json",
@@ -204,6 +269,9 @@ def _sync_all(version: str, *, rebuild: bool = True, write_docs: bool = True) ->
     catalog = _catalog_draft(version)
     if catalog.is_file():
         _set_yaml_version(catalog, version)
+    _set_doc_pattern(README_MD, README_VERSION_RE, version)
+    _set_doc_pattern(SUPPORT_MATRIX_MD, SUPPORT_MATRIX_TREE_RE, version)
+    _set_doc_pattern(SUPPORT_MATRIX_MD, SUPPORT_MATRIX_BUILD_RE, version)
 
     nt_kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if (os.name == "nt" and getattr(subprocess, "CREATE_NO_WINDOW", 0)) else {}
     if rebuild and DESKTOP_BUILD.is_file():

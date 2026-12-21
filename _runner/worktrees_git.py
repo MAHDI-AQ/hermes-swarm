@@ -256,29 +256,23 @@ def _git_identity_fallback_args(cwd: str | os.PathLike[str]) -> list[str]:
 
 
 def _pid_is_alive(pid: int) -> bool:
-    if pid <= 0:
+    """Cross-OS PID liveness probe delegating to lock-guarded ``path_utils.pid_is_alive``."""
+    try:
+        p = int(pid)
+    except (TypeError, ValueError):
         return False
-    if pid == os.getpid():
+    if p <= 0:
+        return False
+    fn = getattr(_path_utils, "pid_is_alive", None)
+    if callable(fn):
+        return bool(fn(p))
+    if p == os.getpid():
         return True
     if os.name == "nt":
         # Never fall through to os.kill(pid, 0) on Windows (CTRL_C_EVENT kills the console group).
-        try:
-            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            k32.OpenProcess.restype = ctypes.c_void_p
-            handle = k32.OpenProcess(0x1000, False, int(pid))
-            if not handle:
-                return ctypes.get_last_error() == 5
-            try:
-                exit_code = ctypes.c_ulong(0)
-                if k32.GetExitCodeProcess(ctypes.c_void_p(handle), ctypes.byref(exit_code)):
-                    return int(exit_code.value) == 259  # STILL_ACTIVE
-                return True
-            finally:
-                k32.CloseHandle(ctypes.c_void_p(handle))
-        except Exception:
-            return False
+        return False
     try:
-        os.kill(pid, 0)
+        os.kill(p, 0)
         return True
     except ProcessLookupError:
         return False
@@ -727,13 +721,9 @@ def _activate_unborn_shadow(project_root: str, bus_root: str, scope_id: str) -> 
 
 
 def _link_dir(src: str, dst: str) -> bool:
-    """Expose *src* at *dst* with an NTFS junction or a POSIX symlink (never a copy)."""
+    """Expose *src* at *dst* via hardened ``path_utils.mklink_junction`` (never a copy)."""
     try:
-        if os.name == "nt":
-            proc = subprocess.run(["cmd", "/c", "mklink", "/J", dst, src], capture_output=True, check=False)
-            return proc.returncode == 0 and os.path.isdir(dst)
-        os.symlink(src, dst)
-        return True
+        return bool(_path_utils.mklink_junction(dst, src, timeout=15.0))
     except (OSError, ValueError):
         return False
 

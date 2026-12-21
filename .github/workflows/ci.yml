@@ -94,6 +94,9 @@ jobs:
       - name: Single-source version lockstep & AST literal gate
         run: python scripts/bump_version.py --check
 
+      - name: Anti-archaeology naming lint gate
+        run: python scripts/check_naming_slop.py --check
+
       - name: Build the desktop bundle
         run: node desktop-src/build.mjs
 
@@ -111,6 +114,9 @@ jobs:
           export HERMES_DESKTOP_NODE_MODULES="$RUNNER_TEMP/desktop-deps/node_modules"
           cd "$GITHUB_WORKSPACE"
           node desktop-src/tests/surface.test.mjs
+          node desktop-src/tests/copy_parity.test.mjs
+          node desktop-src/tests/wave4c.test.mjs
+          node desktop-src/tests/css_visibility_gate.mjs
 
       - name: Dev-link into a throwaway HERMES_HOME and verify
         env:
@@ -127,7 +133,7 @@ jobs:
         run: python -m pytest tests -q --tb=short 2>&1 | tee "$RUNNER_TEMP/pytest.txt"
 
       # SwarmBench writes one finding-shaped record per scenario (docs/SWARMBENCH.md).
-      # The suite above already ran the ten rows; this keeps their evidence as an artifact.
+      # The suite above already ran the scenarios; this keeps their evidence as an artifact.
       - name: SwarmBench records
         if: always()
         uses: actions/upload-artifact@v4
@@ -168,13 +174,24 @@ jobs:
           if manifest["name"] != "hermes-swarm":
               problems.append(f"plugin.yaml name: {manifest['name']}")
           bundle = (plugin / "desktop" / "plugin.js").read_text(encoding="utf-8")
-          if f"PLUGIN_VERSION_FALLBACK = '{version}'" not in bundle:
+          bm = re.search(r"PLUGIN_VERSION_FALLBACK\s*=\s*['\"]([^'\"]+)['\"]", bundle)
+          if not bm or bm.group(1).strip() != version:
               problems.append(f"version lockstep: plugin.yaml={version} vs desktop/plugin.js")
           if len(tools) != 9 or any(not tool.startswith("hive_") for tool in tools):
               problems.append(f"provides_tools: {tools}")
-          for hook in ("pre_tool_call", "post_llm_call", "post_compaction", "on_session_end"):
-              if hook not in (manifest.get("provides_hooks") or []):
-                  problems.append(f"hook missing from manifest: {hook}")
+          init_src = (plugin / "__init__.py").read_text(encoding="utf-8")
+          hook_src = init_src
+          cards_path = plugin / "_host" / "messaging_cards.py"
+          if cards_path.is_file() and (
+              "register_gateway_event_hook" in init_src or "register_messaging_surfaces" in init_src
+          ):
+              hook_src += "\n" + cards_path.read_text(encoding="utf-8")
+          declared_hooks = list(manifest.get("provides_hooks") or [])
+          if not declared_hooks:
+              problems.append("provides_hooks is empty in plugin.yaml")
+          for hook in declared_hooks:
+              if f'"{hook}"' not in hook_src and f"'{hook}'" not in hook_src:
+                  problems.append(f"hook declared in manifest but not referenced in __init__.py/_host/messaging_cards.py: {hook}")
 
           for skill in ("swarm", "swarm-cooperation"):
               text = (plugin / "skills" / skill / "SKILL.md").read_text(encoding="utf-8")
@@ -191,6 +208,8 @@ jobs:
               ],
               capture_output=True,
               text=True,
+              encoding="utf-8",
+              errors="replace",
           )
           if probe.returncode != 0 or probe.stdout.strip() != "3":
               problems.append(f"board_state import probe: {((probe.stdout or '') + (probe.stderr or '')).strip()}")
@@ -223,14 +242,16 @@ jobs:
           print(f"registration smoke: OK (version={version}, tools={len(tools)})")
           PY
 
-      - name: Show install receipt
+      - name: Verify dev-link unlink hygiene
         if: always()
         env:
           HOME_DIR: ${{ runner.temp }}/ci-hermes-home
         run: |
-          if [ -f "$HOME_DIR/plugins/hermes-swarm/.install-manifest.json" ]; then
-            python -c "import json,sys; d=json.load(open(sys.argv[1])); print('installed version:', d['version'], '| files:', len(d['files']), '| partial_locked:', d.get('partial_locked'))" "$HOME_DIR/plugins/hermes-swarm/.install-manifest.json"
+          if [ -L "$HOME_DIR/plugins/hermes-swarm" ]; then
+            echo "::error::dev-link symlink survived --unlink"
+            exit 1
           fi
+          echo "dev-link unlink: clean"
 
       # Evidence is retained. The audit found the earlier green run published no
       # artifacts, so a reader could not check what that SHA actually produced.
@@ -242,7 +263,7 @@ jobs:
             echo "ref=${{ github.ref }}"
             echo "os=${{ matrix.os }}"
             echo "python=${{ matrix.python }}"
-            echo "plugin_version=$(python -c "import yaml; print(yaml.safe_load(open('plugin.yaml', encoding='utf-8'))['version'])" 2>/dev/null || echo unknown)"
+            echo "plugin_version=$(python -c "import yaml; f=open('plugin.yaml', encoding='utf-8'); print(yaml.safe_load(f)['version']); f.close()" 2>/dev/null || echo unknown)"
             echo "summary=$(grep -E '^[0-9]+ (passed|failed)' "$RUNNER_TEMP/pytest.txt" 2>/dev/null | tail -1 || echo 'suite did not finish')"
           } > "$RUNNER_TEMP/ci-receipt.txt"
           cat "$RUNNER_TEMP/ci-receipt.txt"
@@ -535,7 +556,7 @@ jobs:
           manifest = yaml.safe_load((root / "plugin.yaml").read_text(encoding="utf-8"))
           version = str(manifest["version"]).strip()
           bundle_text = (root / "desktop/plugin.js").read_text(encoding="utf-8")
-          bm = re.search(r"PLUGIN_VERSION_FALLBACK\s*=\s*'([^']+)'", bundle_text)
+          bm = re.search(r"PLUGIN_VERSION_FALLBACK\s*=\s*['\"]([^'\"]+)['\"]", bundle_text)
           desktop_version = bm.group(1).strip() if bm else ""
 
           print(f"canonical version: {version} (desktop: {desktop_version})")

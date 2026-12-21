@@ -1526,7 +1526,51 @@ def _wake_teammate_impl(
     if ctx is not None and hasattr(ctx, "dispatch_tool") and subagent_id:
         try:
             with _suppress_post_tool_call_hook(False):
-                ctx.dispatch_tool("delegate_task", {"action": "continue", "subagent_id": subagent_id, "message": full_wake_msg})
+                disp_res = ctx.dispatch_tool("delegate_task", {"action": "continue", "subagent_id": subagent_id, "message": full_wake_msg})
+            disp_failed = False
+            disp_err = ""
+            if disp_res is False:
+                disp_failed = True
+                disp_err = "delegate_task.continue returned False"
+            elif isinstance(disp_res, dict) and disp_res.get("ok") is False:
+                disp_failed = True
+                disp_err = str(disp_res.get("error") or disp_res.get("error_code") or "delegate_task.continue failed")[:240]
+            elif isinstance(disp_res, str) and disp_res.strip().startswith("{"):
+                parsed_disp = _json_loads(disp_res, None)
+                if isinstance(parsed_disp, dict) and parsed_disp.get("ok") is False:
+                    disp_failed = True
+                    disp_err = str(parsed_disp.get("error") or parsed_disp.get("error_code") or "delegate_task.continue failed")[:240]
+            if disp_failed:
+                logger.warning("delegate_task.continue rejected (%s / %s): %s", m_scope_id, canon_sid, disp_err)
+                try:
+                    _db_write(
+                        c,
+                        lambda: c.execute(
+                            "UPDATE roster SET pending_wake = 1 WHERE scope_id = ? AND child_session = ? AND state != 'retired'",
+                            (m_scope_id, canon_sid),
+                        ),
+                    )
+                    _persist_pending_wake_payload(
+                        c,
+                        m_scope_id,
+                        canon_sid,
+                        wakeup_text=wakeup_text,
+                        kind="continue_failed",
+                        reason=disp_err or "delegate_task_continue_failed",
+                    )
+                except Exception as pw_exc:
+                    logger.debug("pending_wake persist after failed continue skipped (%s / %s): %s", m_scope_id, canon_sid, pw_exc)
+                signal_board_event()
+                return {
+                    "ok": False,
+                    "woke": False,
+                    "queued_durable": True,
+                    "mode": "delegate_task.continue",
+                    "error": disp_err or "delegate_task_continue_failed",
+                    "scope_id": m_scope_id,
+                    "child_session": canon_sid,
+                    "wake_count": int(claimed.get("wake_count") or 1),
+                }
             _record_recent_wake(
                 m_scope_id, canon_sid, ticket=int(ticket or 0), wakeup_text=wakeup_text, reason=reason
             )
@@ -2201,22 +2245,33 @@ def resume_coordinator_after_seat(
     seat_lbl = str(seat_name or "").strip()
     status_txt = str(status or "").strip() or ("finished" if reason == "seat_stop" else "update")
     summary_txt = _clip(str(summary or "").strip(), 500)
-    # v0.35 L2: coalesce per (scope_id, seat_session) across 15s regardless of step_id/status/reason
-    # so the stop hook (seat_stop) always supersedes the runner's finally turn_end fallback.
+    # v0.35 L2: coalesce duplicate resumes per (scope_id, seat_session) across 15s and let the
+    # authoritative stop hook (seat_stop) supersede turn_end/seat_progress without ever letting
+    # an earlier seat_progress suppress the final seat_stop notification.
+    rsn_norm = str(reason or "").strip().lower()
     sig = (sc, seat_sid)
     now_m = time.monotonic()
     with _SEAT_RESUME_LOCK:
-        stale = [k for k, ts in _RECENT_SEAT_RESUMES.items() if now_m - ts > SEAT_RESUME_COALESCE_S * 4]
+        stale = [
+            k for k, v in _RECENT_SEAT_RESUMES.items()
+            if now_m - (float(v[0]) if isinstance(v, tuple) else float(v)) > SEAT_RESUME_COALESCE_S * 4
+        ]
         for k_old in stale:
             _RECENT_SEAT_RESUMES.pop(k_old, None)
         if len(_RECENT_SEAT_RESUMES) > 512:
             for k_old in list(_RECENT_SEAT_RESUMES)[:128]:
                 _RECENT_SEAT_RESUMES.pop(k_old, None)
         prev = _RECENT_SEAT_RESUMES.get(sig)
-        if prev is not None and (now_m - prev) < SEAT_RESUME_COALESCE_S:
-            return {"ok": True, "woke": False, "coalesced": True, "reason": "coalesced_seat_resume", "scope_id": sc}
-        _RECENT_SEAT_RESUMES[sig] = now_m
-        if reason == "seat_stop":
+        if prev is not None:
+            prev_ts = float(prev[0]) if isinstance(prev, tuple) else float(prev)
+            prev_rsn = str(prev[1]) if isinstance(prev, tuple) and len(prev) > 1 else ""
+            if (now_m - prev_ts) < SEAT_RESUME_COALESCE_S:
+                # Allow an authoritative seat_stop to break through an earlier seat_progress/turn_end,
+                # while still coalescing duplicate seat_stop or turn_end after seat_stop.
+                if not (rsn_norm == "seat_stop" and prev_rsn != "seat_stop"):
+                    return {"ok": True, "woke": False, "coalesced": True, "reason": "coalesced_seat_resume", "scope_id": sc}
+        _RECENT_SEAT_RESUMES[sig] = (now_m, rsn_norm)
+        if rsn_norm == "seat_stop":
             _SEAT_STOP_NOTIFIED[(sc, seat_sid)] = now_m
 
     coord = None

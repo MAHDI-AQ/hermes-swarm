@@ -8,7 +8,7 @@ The on-disk brain keeps work recoverable across compaction and session restarts.
 - Worker/Judge lease (`$SWARM_LEASE_DIR`): `COMPASS.md`, `CHECKLIST.json`, `NOTES.md`, `raw_logs/`.
 
 Practical loop:
-1. Read `COMPASS.md` and `CHECKLIST.json` at the start of every attempt. Record ruled-out dead ends in `NOTES.md` under `Ruled-Out Dead Ends` so a retry does not repeat a failed hypothesis.
+1. In long-horizon lease mode (especially when resuming), read `COMPASS.md` and `CHECKLIST.json`; in RAM-ephemeral mode skip lease/scratchpad files (objective and dead ends are injected in memory). Record ruled-out dead ends in `NOTES.md` under `Ruled-Out Dead Ends` when using disk leases so a retry does not repeat a failed hypothesis.
 2. Put commands and acceptance checks in `CHECKLIST.json`; mark an item done only with proof (`exit 0`, artifact path, hash).
 3. When context compacts, the active seat capsule restores `$SWARM_LEASE_DIR`, objective and `COMPASS.md` pointer. Re-read desk files instead of relying on chat memory.
 4. Long runs write a shift handover entry per session (`HANDOVER.md`) and a ledger record per verified milestone. Start a new session with the handover packet instead of replaying old turns.

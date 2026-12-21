@@ -227,7 +227,7 @@ const filterEarnedBadges = (badges, { doneTasks = 0, memberDone = 0, role = '', 
     const bid = String(b.id || '').toLowerCase()
     if (bid === 'zero_error') return completed >= 1
     if (bid === 'bug_hunter') {
-      const hasRealProof = Boolean(b.proof && /\b[1-9]\d*\s+issue/i.test(String(b.proof)))
+      const hasRealProof = Boolean(b.proof && /\b[1-9]\d*\s+(?:issue|defect)/i.test(String(b.proof)))
       return isSwarm ? (completed >= 1 || hasRealProof) : (isBugRole && (completed >= 1 || hasRealProof))
     }
     if (bid === 'architect') return isSwarm ? completed >= 2 : (completed >= 2 && isArchitectRole)
@@ -971,15 +971,21 @@ const SeatOverheadHud = memo(function SeatOverheadHud({ t, telemetry }) {
   const estimated = Number(totals.estimated_api_equiv_usd) || 0
   const active = Number(totals.wall_active_s) || 0
   const idle = Number(totals.resumption_idle_gap_s) || 0
+  const tl = (key, fallback, ...args) => {
+    if (typeof t !== 'function') return fallback
+    const out = t(key, ...args)
+    return typeof out === 'string' && out && out !== key ? out : fallback
+  }
   const meta = []
   if (Number(totals.domain_tool_calls) > 0 || Number(totals.protocol_tool_calls) > 0) {
-    meta.push(`domain ${num(totals.domain_tool_calls)} · protocol ${num(totals.protocol_tool_calls)}`)
+    meta.push(`${tl('finops.domainLabel', 'domain')} ${num(totals.domain_tool_calls)} · ${tl('finops.protocolLabel', 'protocol')} ${num(totals.protocol_tool_calls)}`)
   }
-  if (Number(totals.protocol_rejections_count) > 0) meta.push(`rejected ${num(totals.protocol_rejections_count)}`)
-  if (active > 0 || idle > 0) meta.push(`active ${formatElapsed(active)} · idle ${formatElapsed(idle)}`)
-  if (reported > 0) meta.push(`reported ${reported.toFixed(4)} USD`)
-  if (estimated > 0) meta.push(`api-equiv est ${estimated.toFixed(4)} USD`)
-  const title = 'Seat & Protocol-Overhead'
+  if (Number(totals.protocol_rejections_count) > 0) meta.push(`${tl('finops.rejectedLabel', 'rejected')} ${num(totals.protocol_rejections_count)}`)
+  if (active > 0 || idle > 0) meta.push(`${tl('finops.activeLabel', 'active')} ${formatElapsed(active)} · ${tl('finops.idleLabel', 'idle')} ${formatElapsed(idle)}`)
+  if (reported > 0) meta.push(`${tl('finops.reportedUsd', 'reported')} ${reported.toFixed(4)} USD`)
+  if (estimated > 0) meta.push(`${tl('finops.apiEquivUsd', 'api-equiv est')} ${estimated.toFixed(4)} USD`)
+  const title = tl('finops.seatOverheadTitle', 'Seat & Protocol-Overhead')
+  const overheadLbl = tl('finops.overheadLabel', 'overhead')
   return jsxs('section', {
     className: 'hsw-finops-hud',
     'data-finops-hud': '1',
@@ -993,8 +999,8 @@ const SeatOverheadHud = memo(function SeatOverheadHud({ t, telemetry }) {
             jsx('span', { className: 'hsw-section-label-inline', children: title }, 'lbl'),
             jsx('span', {
               className: 'hsw-chip hsw-mono',
-              title: showRatio ? 'orchestration overhead ratio' : 'Overhead ratio appears once workers run domain tools',
-              children: showRatio ? `${ratioPct}% overhead` : '—'
+              title: showRatio ? overheadLbl : undefined,
+              children: showRatio ? `${ratioPct}% ${overheadLbl}` : '—'
             }, 'ratio'),
             jsx('span', { className: 'hsw-mono hsw-dim', children: `${num(totals.total_tokens)} tok` }, 'toks')
           ]
@@ -1020,7 +1026,7 @@ const SeatOverheadHud = memo(function SeatOverheadHud({ t, telemetry }) {
                       jsx('span', { className: 'hsw-finops-seat-role', children: `${seat.is_orchestrator ? '★ ' : ''}@${role}` }, 'role'),
                       jsx('span', { className: 'hsw-mono hsw-dim', children: `${num(seat.total_tokens)} tok` }, 'tok'),
                       jsx('span', { className: 'hsw-mono hsw-dim', children: `D ${num(seat.domain_tool_calls)} · P ${num(seat.protocol_tool_calls)}` }, 'tools'),
-                      jsx('span', { className: 'hsw-mono hsw-dim', children: `idle ${formatElapsed(Number(seat.resumption_idle_gap_s) || 0)}` }, 'idle')
+                      jsx('span', { className: 'hsw-mono hsw-dim', children: `${tl('finops.idleLabel', 'idle')} ${formatElapsed(Number(seat.resumption_idle_gap_s) || 0)}` }, 'idle')
                     ]
                   },
                   sid

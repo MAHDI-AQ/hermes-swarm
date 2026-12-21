@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import time
+import weakref
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -105,7 +106,7 @@ _UX_VERBS = ("reply", "approve", "reject", "fork", "retire", "nudge", "pin", "po
 #: Deferred Wave 28 surface verbs (see `_surface_dispatch`). Kept above the repair vocab.
 _SURFACE_VERBS = (
     "save-workflow", "learn-voice", "split", "watch-pr", "onboard",
-    "import-memory", "hygiene", "evolution", "eval", "crystallize",
+    "import-memory", "hygiene", "evolution", "eval", "crystallize", "doctor",
 )
 
 _POD_ACTIONS = frozenset({"pause", "resume", "hold", "unhold", "steer", "list"})
@@ -249,13 +250,22 @@ def _ensure_v28_services(ctx: Any) -> dict[str, Any]:
             out["delegation"] = dc_mod.install_spawn_bridge(ctx)
         register_rpc = getattr(ctx, "register_rpc", None)
         if callable(register_rpc) and dc_mod is not None and callable(getattr(dc_mod, "active_routes_snapshot", None)):
-            if id(ctx) not in _V28_RPC_REGISTERED:
+            already_registered = False
+            try:
+                already_registered = ctx in _V28_RPC_REGISTERED
+            except TypeError:
+                already_registered = bool(getattr(ctx, "_hsw_v28_rpc_registered", False))
+            if not already_registered:
                 def _delegation_routes_rpc(params: Any = None, *, session_id: str = "", **kwargs: Any) -> dict[str, Any]:
                     return dc_mod.active_routes_snapshot(ctx)
 
                 try:
                     register_rpc("delegation_routes", _delegation_routes_rpc)
-                    _V28_RPC_REGISTERED.add(id(ctx))
+                    try:
+                        _V28_RPC_REGISTERED.add(ctx)
+                    except TypeError:
+                        with contextlib.suppress(Exception):
+                            setattr(ctx, "_hsw_v28_rpc_registered", True)
                     out["delegation_routes_rpc"] = True
                 except Exception as exc:
                     _log = getattr(_rs, "logger", None)
@@ -268,7 +278,7 @@ def _ensure_v28_services(ctx: Any) -> dict[str, Any]:
     return out
 
 
-_V28_RPC_REGISTERED: set[int] = set()
+_V28_RPC_REGISTERED: weakref.WeakSet[Any] = weakref.WeakSet()
 
 
 def _delegation_routes_text(ctx: Any) -> str:
@@ -1461,16 +1471,16 @@ def _init_text(ctx: Any, session: str, rest: str) -> str:
 
 
 def _pack_text(ctx: Any, session: str, rest: str) -> str:
-    """`/swarm pack export|import <file.swarm.yaml>` — portable ``.swarm`` bundles."""
+    """`/swarm pack export|import <file.swarm.yaml> | tools | approve <rel>` — portable ``.swarm`` bundles."""
     resolver = _spaces_submodule("resolver")
     packs = _spaces_submodule("packs")
     if resolver is None or packs is None:
         return "hermes-swarm: /swarm pack is unavailable in this build (packs not loaded)."
     words = (rest or "").split()
-    if len(words) < 2 or words[0].lower() not in ("export", "import"):
-        return "Usage: /swarm pack export|import <file.swarm.yaml>"
-    op = words[0].lower()
-    raw_path = " ".join(words[1:]).strip()
+    op = words[0].lower() if words else ""
+    if op not in ("export", "import", "tools", "approve") or (op in ("export", "import", "approve") and len(words) < 2):
+        return "Usage: /swarm pack export|import <file.swarm.yaml> | tools | approve <rel>"
+    raw_arg = " ".join(words[1:]).strip()
     conv = _command_conversation_key(session)
     cwd = _command_cwd(ctx)
     try:
@@ -1479,7 +1489,7 @@ def _pack_text(ctx: Any, session: str, rest: str) -> str:
                 cwd=cwd,
                 session_id=session,
                 conversation_id=conv,
-                create=True,
+                create=(op in ("export", "import")),
                 ctx=ctx,
             )
             or {}
@@ -1488,12 +1498,37 @@ def _pack_text(ctx: Any, session: str, rest: str) -> str:
             return f"hermes-swarm: pack failed — {_rs._flat(rec.get('error') or 'no workspace', 140)}."
         kind = str(rec.get("kind") or "project")
         space_path = Path(str(rec.get("space_path") or cwd))
-        target = Path(raw_path).expanduser()
+        swarm_dir = str(rec.get("swarm_dir") or (space_path / ".swarm"))
+        if op == "tools":
+            list_fn = getattr(packs, "list_quarantined_tools", None)
+            if not callable(list_fn):
+                return "hermes-swarm: pack tools listing is unavailable in this build."
+            entries = list(list_fn(swarm_dir) or [])
+            if not entries:
+                return f"Swarm pack tools · none quarantined in {swarm_dir}"
+            lines = [f"Swarm pack tools · {len(entries)} entry(ies) in {swarm_dir}"]
+            for entry in entries:
+                if not isinstance(entry, Mapping):
+                    continue
+                status = "quarantined" if entry.get("quarantined", True) else "approved"
+                lines.append(f"  - {entry.get('path') or '<unknown>'} · {status}")
+            if any(isinstance(e, Mapping) and e.get("quarantined", True) for e in entries):
+                lines.append("  approve   /swarm pack approve <rel>")
+            return "\n".join(lines)
+        if op == "approve":
+            approve_fn = getattr(packs, "approve_pack_tool", None)
+            if not callable(approve_fn):
+                return "hermes-swarm: pack tool approval is unavailable in this build."
+            res = dict(approve_fn(swarm_dir, raw_arg, owner_approved=True, approved_by=_CLI_APPROVER) or {})
+            if not res.get("ok"):
+                return f"hermes-swarm: pack approve failed — {_rs._flat(res.get('error') or 'refused', 160)}."
+            return f"Swarm pack tool approved · {res.get('path')}\n  by          {_CLI_APPROVER}\n  quarantined false"
+        target = Path(raw_arg).expanduser()
         if not target.is_absolute():
             base = cwd if kind == "project" else space_path
             target = base / target
         kwargs: dict[str, Any] = {
-            "swarm_dir": str(rec.get("swarm_dir") or (space_path / ".swarm")),
+            "swarm_dir": swarm_dir,
         }
         if kind == "project":
             kwargs["project_root"] = str(space_path)
@@ -4613,7 +4648,36 @@ def _wrap_text(ctx: Any, session: str, rest: str = "") -> str:
 
 # ── Wave 28 surface wiring: deferred CLI verbs (28.10–28.17, 28.20) ──────────
 
-_SURFACE_BARE_VERBS = frozenset({"onboard", "hygiene", "evolution"})
+_SURFACE_BARE_VERBS = frozenset({"onboard", "hygiene", "evolution", "doctor"})
+
+
+def _resolve_state_root() -> Path:
+    """Canonical external state root (``EL-13``): never falls back inside a clean repo."""
+    fn = getattr(_path_utils, "hermes_swarm_state_root", None) if _path_utils is not None else None
+    if callable(fn):
+        with contextlib.suppress(Exception):
+            return Path(fn())
+    raw_home = str(os.environ.get("HERMES_HOME") or "").strip()
+    base = Path(raw_home).expanduser() if raw_home else (Path.home() / ".hermes")
+    return base / "plugin-data" / "hermes-swarm" / "state"
+
+
+def _resolve_space_for_command(ctx: Any, session: str, *, create: bool = False) -> dict[str, Any]:
+    """Resolve the active Topic Space or project storage without creating repo ``.swarm/`` debris."""
+    resolver = _spaces_submodule("resolver")
+    if resolver is None or not callable(getattr(resolver, "resolve_space", None)):
+        return {}
+    try:
+        rec = resolver.resolve_space(
+            cwd=_command_cwd(ctx),
+            session_id=session,
+            conversation_id=_command_conversation_key(session),
+            create=create,
+            ctx=ctx,
+        )
+        return dict(rec) if isinstance(rec, Mapping) and rec.get("ok") else {}
+    except Exception:
+        return {}
 
 
 def _pkg_submodule(pkg: str, name: str) -> Any:
@@ -5024,15 +5088,17 @@ def _split_text(ctx: Any, session: str, rest: str) -> str:
 
 def _pr_github_api_call(method: str, path: str) -> Any:
     """Minimal ``gh api`` transport for the PR autopilot fetcher (never used without gh)."""
-    proc = subprocess.run(
-        ["gh", "api", str(path), "--method", str(method or "GET")],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=20,
-        check=False,
-    )
+    run_kwargs: dict[str, Any] = {
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": 20,
+        "check": False,
+    }
+    if os.name == "nt":
+        run_kwargs["creationflags"] = int(getattr(subprocess, "CREATE_NO_WINDOW", 0) or 0)
+    proc = subprocess.run(["gh", "api", str(path), "--method", str(method or "GET")], **run_kwargs)
     if proc.returncode != 0:
         raise RuntimeError(proc.stderr.strip()[:200] or f"gh exited {proc.returncode}")
     out = proc.stdout.strip()
@@ -5058,16 +5124,18 @@ def _git_origin_slug(cwd: Path) -> str:
             "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_PREFIX",
         ):
             git_env.pop(_k, None)
-        proc = subprocess.run(
-            ["git", "-C", str(cwd), "remote", "get-url", "origin"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=5,
-            check=False,
-            env=git_env,
-        )
+        run_kwargs: dict[str, Any] = {
+            "capture_output": True,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "timeout": 5,
+            "check": False,
+            "env": git_env,
+        }
+        if os.name == "nt":
+            run_kwargs["creationflags"] = int(getattr(subprocess, "CREATE_NO_WINDOW", 0) or 0)
+        proc = subprocess.run(["git", "-C", str(cwd), "remote", "get-url", "origin"], **run_kwargs)
     except Exception:
         return ""
     if proc.returncode != 0:
@@ -5146,9 +5214,17 @@ def _onboard_text(ctx: Any, session: str, rest: str) -> str:
     if not callable(fn):
         return "hermes-swarm: wiki onboard brief is unavailable in this build."
     cwd = _command_cwd(ctx)
+    space_rec = _resolve_space_for_command(ctx, session, create=False)
     max_chars = _surface_int(flags.get("max_chars"), 6000, low=200, high=20000)
+    brief_kwargs: dict[str, Any] = {"max_chars": max_chars}
+    if space_rec.get("swarm_dir"):
+        brief_kwargs["swarm_dir"] = str(space_rec["swarm_dir"])
+        if str(space_rec.get("kind") or "project") == "project":
+            brief_kwargs["project_root"] = str(space_rec.get("space_path") or cwd)
+    else:
+        brief_kwargs["project_root"] = str(cwd)
     try:
-        res = fn(project_root=str(cwd), max_chars=max_chars)
+        res = fn(**brief_kwargs)
     except Exception as exc:
         return f"hermes-swarm: onboard brief failed ({_rs._flat(str(exc), 120)})."
     if not isinstance(res, Mapping) or not res.get("ok"):
@@ -5175,6 +5251,7 @@ def _import_memory_text(ctx: Any, session: str, rest: str) -> str:
     if not callable(fn):
         return "hermes-swarm: wiki memory import is unavailable in this build."
     cwd = _command_cwd(ctx)
+    space_rec = _resolve_space_for_command(ctx, session, create=False)
     ttl_raw = flags.get("ttl_days")
     ttl_days: float | None = None
     if ttl_raw not in (None, ""):
@@ -5184,14 +5261,19 @@ def _import_memory_text(ctx: Any, session: str, rest: str) -> str:
             ttl_days = None
     candidate = _surface_path(cwd, source)
     source_arg: Any = str(candidate) if candidate.exists() else source
+    imp_kwargs: dict[str, Any] = {
+        "ttl_days": ttl_days,
+        "trust_origin": str(flags.get("trust") or ""),
+        "human_diff_signoff": bool(flags.get("signoff") or flags.get("human_diff_signoff")),
+    }
+    if space_rec.get("swarm_dir"):
+        imp_kwargs["swarm_dir"] = str(space_rec["swarm_dir"])
+        if str(space_rec.get("kind") or "project") == "project":
+            imp_kwargs["project_root"] = str(space_rec.get("space_path") or cwd)
+    else:
+        imp_kwargs["project_root"] = str(cwd)
     try:
-        res = fn(
-            source_arg,
-            project_root=str(cwd),
-            ttl_days=ttl_days,
-            trust_origin=str(flags.get("trust") or ""),
-            human_diff_signoff=bool(flags.get("signoff") or flags.get("human_diff_signoff")),
-        )
+        res = fn(source_arg, **imp_kwargs)
     except Exception as exc:
         return f"hermes-swarm: import-memory failed ({_rs._flat(str(exc), 120)})."
     if not isinstance(res, Mapping) or not res.get("ok"):
@@ -5418,7 +5500,14 @@ def _crystallize_text(ctx: Any, session: str, rest: str) -> str:
     if mod is None or not callable(getattr(mod, "crystallize", None)):
         return "hermes-swarm: skill crystallizer is unavailable in this build."
     cwd = _command_cwd(ctx)
-    out_root = _surface_path(cwd, flags.get("out") or ".swarm/skills")
+    if flags.get("out"):
+        out_root = _surface_path(cwd, str(flags["out"]))
+    else:
+        space_rec = _resolve_space_for_command(ctx, session, create=False)
+        if space_rec.get("swarm_dir"):
+            out_root = Path(str(space_rec["swarm_dir"])) / "skills"
+        else:
+            out_root = _resolve_state_root() / "skills"
     from_dir = flags.get("from")
     name = " ".join(positional).strip() or (Path(str(from_dir)).name if from_dir else "")
     if not name and not from_dir:
@@ -5502,7 +5591,10 @@ def _eval_text(ctx: Any, session: str, rest: str) -> str:
     if mod is None or not callable(getattr(mod, "compare_skill", None)):
         return "hermes-swarm: paired eval is unavailable in this build."
     cwd = _command_cwd(ctx)
-    receipts_dir = _surface_path(cwd, flags.get("receipts_dir") or ".swarm/eval-receipts")
+    if flags.get("receipts_dir"):
+        receipts_dir = _surface_path(cwd, str(flags["receipts_dir"]))
+    else:
+        receipts_dir = _resolve_state_root() / "eval-receipts"
     if flags.get("list"):
         limit = _surface_int(flags.get("limit"), 10, low=1, high=100)
         receipts = mod.list_receipts(str(receipts_dir), limit=limit)
@@ -5567,6 +5659,54 @@ def _eval_text(ctx: Any, session: str, rest: str) -> str:
     return text
 
 
+def _doctor_text(ctx: Any, session: str, rest: str) -> str:
+    """`/swarm doctor [--refresh] [--json]` — host-internals compatibility & abandoned-thread check."""
+    _pos, flags = _surface_args(rest, bool_flags=("--refresh", "--json"))
+    force = bool(flags.get("refresh"))
+    bridge = _pkg_submodule("_runner", "hermes_bridge")
+    cancel_mod = _pkg_submodule("_runner", "cancel_steer")
+    internals: dict[str, Any] = {"ok": False, "compat": "unavailable", "missing": [], "optional_missing": []}
+    if bridge is not None and callable(getattr(bridge, "verify_host_internals", None)):
+        try:
+            raw_hi = bridge.verify_host_internals(force=force)
+            if isinstance(raw_hi, Mapping):
+                internals = dict(raw_hi)
+        except Exception as exc:
+            internals = {"ok": False, "compat": "error", "error": str(exc)[:160], "missing": [], "optional_missing": []}
+    abandoned: dict[str, Any] = {}
+    if cancel_mod is not None and callable(getattr(cancel_mod, "abandoned_threads", None)):
+        with contextlib.suppress(Exception):
+            raw_ab = cancel_mod.abandoned_threads()
+            if isinstance(raw_ab, Mapping):
+                abandoned = dict(raw_ab)
+    payload = {
+        "ok": bool(internals.get("ok")) and not abandoned,
+        "host_internals": internals,
+        "abandoned_threads": abandoned,
+        "abandoned_count": len(abandoned),
+    }
+    if flags.get("json"):
+        return json.dumps(payload, ensure_ascii=False, default=str)
+    lines = [
+        f"Swarm doctor · host_internals={internals.get('compat') or ('ok' if internals.get('ok') else 'drift')}"
+        f" · abandoned_threads={len(abandoned)}"
+    ]
+    missing = list(internals.get("missing") or [])
+    if missing:
+        lines.append("  missing     " + ", ".join(str(m) for m in missing[:8]))
+    opt_missing = list(internals.get("optional_missing") or [])
+    if opt_missing:
+        lines.append("  optional    " + ", ".join(str(m) for m in opt_missing[:8]))
+    if internals.get("error"):
+        lines.append(f"  error       {_rs._flat(str(internals['error']), 120)}")
+    if abandoned:
+        for key in list(abandoned.keys())[:6]:
+            lines.append(f"  abandoned   {key}")
+        if len(abandoned) > 6:
+            lines.append(f"  … {len(abandoned) - 6} more abandoned thread(s)")
+    return "\n".join(lines)
+
+
 _SURFACE_RENDERERS: dict[str, Any] = {
     "save-workflow": _save_workflow_text,
     "learn-voice": _learn_voice_text,
@@ -5578,6 +5718,7 @@ _SURFACE_RENDERERS: dict[str, Any] = {
     "evolution": _evolution_text,
     "eval": _eval_text,
     "crystallize": _crystallize_text,
+    "doctor": _doctor_text,
 }
 
 

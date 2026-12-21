@@ -838,9 +838,9 @@ check('expanded draws the panel', expandedOverview.includes('hsw-panel'))
 check(
   'v29.0 Seat & Protocol-Overhead HUD renders per-seat forensics, overhead ratio & split USD',
   expandedOverview.includes('data-finops-hud="1"') &&
-    expandedOverview.includes('32.7% overhead') &&
-    expandedOverview.includes('reported 0.1200 USD') &&
-    expandedOverview.includes('api-equiv est 0.5100 USD') &&
+    expandedOverview.includes('32.7% Overhead') &&
+    expandedOverview.includes('Reported cost 0.1200 USD') &&
+    expandedOverview.includes('API equivalent 0.5100 USD') &&
     expandedOverview.includes('@coder-1')
 )
 check('panel has ALL 6 cockpit tabs (5 Antigravity views + Past)', ['Overview', 'Board', 'Members', 'Files', 'Graph', 'Past'].every(x => expandedOverview.includes(x)))
@@ -3761,6 +3761,46 @@ check('INV-S18: required dark-theme .hsw-* classes exist in 12-styles.js (zero u
     absorbSrc9.includes('const useLiveAgeSeconds =') &&
       revSrc9.includes('useLiveAgeSeconds(pauseAnchorSec > 0 ? pauseAnchorSec * 1000 : 0, pauseFallbackSec)'),
     'missing shared useLiveAgeSeconds hook'
+  )
+
+  // v0.35.2: Closed-swarm UI persistence + Continue / Iterate (never vanish on completion; blank chat stays empty)
+  const cockpitSessSrc = readFileSync(join(HERE, '..', 'src', '06b-cockpit-session.js'), 'utf8')
+  const shippedSrc = readFileSync(join(HERE, '..', 'src', '07b-overview-workstreams.js'), 'utf8')
+  check('v0.35.2: $swarmStatus & $statusBarSummary track hasRoom + closed so closed swarms stay accessible',
+    cockpitSessSrc.includes('const hasRoom = Boolean(ok)') &&
+      cockpitSessSrc.includes('const closed = Boolean(hasRoom && (data.status || {}).closed)') &&
+      placementSrc9.includes('if (!entry || (!entry.open && !entry.hasRoom)) return null'),
+    'missing hasRoom/closed persistence wiring'
+  )
+  const closedShippedState = makeState('all')
+  closedShippedState.status = { ...closedShippedState.status, run_status: 'closed', closed: true, verified: true }
+  closedShippedState.overview = {
+    ...closedShippedState.overview,
+    summary_progress: { done: 3, done_only: 3, total: 3 },
+    run_cmd: 'node scripts/serve.mjs'
+  }
+  closedShippedState.completion_receipt = {
+    ok: true,
+    verified: true,
+    summary: 'Shipped and verified.',
+    how_to_run: 'node scripts/serve.mjs'
+  }
+  const prevComposer = sdk.host.composer
+  const prevAtom = globalThis.__HSW_ATOM.current
+  sdk.host.composer = { insertText: () => {}, focus: () => {} }
+  globalThis.__HSW_ATOM.current = { expanded: { 'stored-1': true }, tab: { 'stored-1': 'overview' }, scopeId: {}, openSteps: {}, pastSwarm: {} }
+  queryHandler = ({ queryKey }) => {
+    if (queryKey[1] === 'telemetry') return { data: telemetryFixture, isError: false }
+    return { data: closedShippedState, isError: false }
+  }
+  const closedShippedHtml = renderToStaticMarkup(h(surface, { ctx }))
+  sdk.host.composer = prevComposer
+  globalThis.__HSW_ATOM.current = prevAtom
+  check('v0.35.2: Closed swarm Overview renders ShippedSummaryCard with How to run + Continue / Iterate CTA',
+    closedShippedHtml.includes('data-hsw-continue-iterate="1"') &&
+      closedShippedHtml.includes('node scripts/serve.mjs') &&
+      shippedSrc.includes('data-hsw-continue-iterate'),
+    `hasBtn=${closedShippedHtml.includes('data-hsw-continue-iterate="1"')}, hasCmd=${closedShippedHtml.includes('node scripts/serve.mjs')}, hasShipped=${closedShippedHtml.includes('data-hsw-shipped')}, hasOv=${closedShippedHtml.includes('hsw-overview')}, hasErr=${closedShippedHtml.includes('hsw-error-boundary')}, snip=${closedShippedHtml.slice(0, 220)}`
   )
 }
 

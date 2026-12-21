@@ -419,6 +419,34 @@ const useLocaleOverride = () => useSyncExternalStore($localeOverride.subscribe, 
 const startedAtByKey = new Map()
 const txCacheByKey = new Map()
 const laneSyncListeners = new Map()
+const addLaneSyncListener = (key, fn) => {
+  if (!key || typeof fn !== 'function') return
+  let set = laneSyncListeners.get(key)
+  if (!set) {
+    set = new Set()
+    laneSyncListeners.set(key, set)
+  }
+  set.add(fn)
+}
+const removeLaneSyncListener = (key, fn) => {
+  if (!key || typeof fn !== 'function') return
+  const set = laneSyncListeners.get(key)
+  if (!set) return
+  set.delete(fn)
+  if (set.size === 0) laneSyncListeners.delete(key)
+}
+const notifyLaneSync = key => {
+  if (!key) return
+  const set = laneSyncListeners.get(key)
+  if (!set) return
+  for (const fn of set) {
+    try {
+      fn()
+    } catch (err) {
+      console.warn('[hermes-swarm] lane sync listener failed:', err)
+    }
+  }
+}
 const boardFallbackListeners = new Set()
 const mountedSessions = new Map()
 let _mountSeq = 0
@@ -695,14 +723,41 @@ const reconcileStateData = (prev, next) => {
   const out = { ...next }
   const prevRevs = prev.slice_revs || {}
   const nextRevs = next.slice_revs || {}
-  if (prevRevs.overview && prevRevs.overview === nextRevs.overview) {
+  const revEq = k => Boolean(prevRevs[k] && nextRevs[k] && prevRevs[k] === nextRevs[k])
+  const sameIfAbsentOrEq = k => (!prevRevs[k] && !nextRevs[k]) || revEq(k)
+  const overviewStable =
+    revEq('overview') &&
+    sameIfAbsentOrEq('budget') &&
+    sameIfAbsentOrEq('waiting_reason') &&
+    sameIfAbsentOrEq('reversibility') &&
+    sameIfAbsentOrEq('scope_metrics') &&
+    sameIfAbsentOrEq('capacity') &&
+    sameIfAbsentOrEq('brain') &&
+    sameIfAbsentOrEq('workstreams') &&
+    sameIfAbsentOrEq('interaction_mode')
+  if (overviewStable) {
     if (prev.overview) out.overview = prev.overview
     if (prev.awaiting) out.awaiting = prev.awaiting
-    if (prev.steps) out.steps = prev.steps
-    if (prev.claims) out.claims = prev.claims
-    if (prev.artifacts) out.artifacts = prev.artifacts
-    if (prev.scopes_tree) out.scopes_tree = prev.scopes_tree
-    if (prev.active_scope) out.active_scope = prev.active_scope
+  }
+  if ((revEq('steps') || (!nextRevs.steps && !prevRevs.steps && overviewStable)) && prev.steps) {
+    out.steps = prev.steps
+  }
+  if ((revEq('claims') || (!nextRevs.claims && !prevRevs.claims && overviewStable)) && prev.claims) {
+    out.claims = prev.claims
+  }
+  if ((revEq('artifacts') || (!nextRevs.artifacts && !prevRevs.artifacts && overviewStable)) && prev.artifacts) {
+    out.artifacts = prev.artifacts
+  }
+  if ((revEq('scopes') || (!nextRevs.scopes && !prevRevs.scopes && overviewStable)) && prev.scopes_tree) {
+    out.scopes_tree = prev.scopes_tree
+  }
+  if (
+    overviewStable &&
+    sameIfAbsentOrEq('steps') &&
+    sameIfAbsentOrEq('scopes') &&
+    prev.active_scope
+  ) {
+    out.active_scope = prev.active_scope
   }
   if (
     prevRevs.board &&
@@ -1142,7 +1197,7 @@ const pruneActivityMapObj = (obj, maxEntries) => {
 }
 
 const applyLiveStreamEvent = (evtName, payload) => {
-  const sid = String((payload && payload.session_id) || '').trim()
+  const sid = String((payload && (payload.session_id || payload.member_session || payload.tip_session_id)) || '').trim()
   if (!sid) return
   const payloadTs = Number(payload && payload.ts) || 0
   const nowSec = payloadTs || Date.now() / 1000
@@ -1150,8 +1205,7 @@ const applyLiveStreamEvent = (evtName, payload) => {
   const inSeq = Number(payload && (payload.seq ?? payload.stream_seq)) || 0
   const cur = $liveStreams.get()
   const notifyLane = () => {
-    const notify = laneSyncListeners.get(sid)
-    if (notify) notify()
+    notifyLaneSync(sid)
   }
 
   if (evtName === 'stream.clear') {

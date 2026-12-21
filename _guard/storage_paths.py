@@ -46,6 +46,7 @@ _COLD_GUARD_SIGNALS: tuple[str, ...] = (
     "swarm-blob://",
     "swarm.db",
     "audit.log",
+    "runtime_config_overrides",
     "hermes-swarm",
     "skills/swarm",
     "plugins/hermes",
@@ -431,6 +432,13 @@ def _guarded_storage_roots() -> tuple[tuple[Path, ...], tuple[Path, ...], bool, 
         ):
             exact_list.append(bv / sub)
     anc_list: list[Path] = list(bus_vars) if full_bus else []
+    for hv in hh_vars:
+        state_vars = _realpath_variants(_path_utils.hermes_swarm_state_root(hv))
+        for sv in state_vars:
+            exact_list.append(sv / "runtime_config_overrides.json")
+            exact_list.append(sv / "missions")
+        exact_list.append(hv / "plugin-data" / "hermes-swarm" / "runtime_config_overrides.json")
+        exact_list.append(hv / "plugin-data" / "hermes-swarm" / "missions")
     return (
         hh_vars,
         bus_vars,
@@ -696,6 +704,8 @@ def _session_own_space_dirs(
         for sub_parts in (
             ("plugin-data", "hermes-swarm"),
             ("plugin-data", "hermes-swarm", "spaces"),
+            ("plugin-data", "hermes-swarm", "state"),
+            ("plugin-data", "hermes-swarm", "state", "spaces"),
         ):
             p_sub = hv.joinpath(*sub_parts)
             for sv in _realpath_variants(p_sub):
@@ -924,7 +934,7 @@ try:
 except Exception:  # pragma: no cover - standalone fallback
     _SHARED_SENSITIVE_FILE_RE = re.compile(
         r"(?:swarm[-_]bus|session_lineage|playbooks\.db|audit\.log|swarm\.db|state\.db|"
-        r"swarm-blob://|credentials(?:\.json)?|auth\.json|config\.ya?ml|id_(?:rsa|ed25519|ecdsa|dsa)|"
+        r"swarm-blob://|credentials(?:\.json)?|auth\.json|config\.ya?ml|runtime_config_overrides\.json|id_(?:rsa|ed25519|ecdsa|dsa)|"
         r"\.(?:pem|key|p12|pfx)(?=$|[/\s'\"`.;&|)>\]\},])|"
         r"(?:^|[/\s'\"`])\.env(?!\.(?:example|sample|template)\b)(?:\.[A-Za-z0-9_-]+)?(?=$|[/\s'\"`.;&|)>\]\},]))",
         re.IGNORECASE,
@@ -1027,12 +1037,15 @@ def _session_own_lease_dirs(
                         prefix = f"{step_id}_"
                         for hv in hh_vars:
                             for sc_tok in allowed_scopes:
-                                leases_root = hv / "plugin-data" / "hermes-swarm" / "missions" / sc_tok / "leases"
-                                if leases_root.is_dir():
-                                    with os.scandir(leases_root) as it:
-                                        for ent in it:
-                                            if ent.is_dir(follow_symlinks=False) and ent.name.lower().startswith(prefix):
-                                                _add(Path(ent.path))
+                                for leases_root in (
+                                    _path_utils.hermes_swarm_state_root(hv) / "missions" / sc_tok / "leases",
+                                    hv / "plugin-data" / "hermes-swarm" / "missions" / sc_tok / "leases",
+                                ):
+                                    if leases_root.is_dir():
+                                        with os.scandir(leases_root) as it:
+                                            for ent in it:
+                                                if ent.is_dir(follow_symlinks=False) and ent.name.lower().startswith(prefix):
+                                                    _add(Path(ent.path))
                 finally:
                     _rs._close_conn(conn, force_close=mc)
         except Exception:
@@ -1333,6 +1346,9 @@ def _swarm_storage_access_block_reason(
             or "swarm-bus" in low_rc
             or "swarm-blob://" in low_rc
             or "audit.log" in low_rc
+            or "runtime_config_overrides" in low_rc
+            or "hermes-swarm/state/missions" in low_rc
+            or "hermes-swarm/missions" in low_rc
         ):
             has_store_hint = True
             break
@@ -1344,6 +1360,9 @@ def _swarm_storage_access_block_reason(
             or "swarm-bus/" in combined_norm
             or "swarm-bus" in combined_norm
             or "swarm-blob://" in combined_norm
+            or "runtime_config_overrides" in combined_norm
+            or "hermes-swarm/state/missions" in combined_norm
+            or "hermes-swarm/missions" in combined_norm
             or ("swarm.db" in combined_norm and ("sessions/" in combined_norm or "sqlite" in combined_norm))
         )
 
@@ -1632,6 +1651,11 @@ def _swarm_storage_access_block_reason(
             if raw.lower().startswith("swarm-blob://"):
                 return "[swarm] Access to swarm blob URIs outside an active session is blocked."
             name_low = rp.name.lower()
+            if name_low == "runtime_config_overrides.json":
+                return (
+                    "[swarm] Direct access to runtime_config_overrides.json is blocked for all sessions. "
+                    "Use plugin settings instead."
+                )
             if name_low.endswith((".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite3")) or name_low == "audit.log":
                 return (
                     "[swarm] Direct access to swarm_bus.db, session_lineage.db, or internal store files is "
@@ -1652,6 +1676,10 @@ def _swarm_storage_access_block_reason(
                     "session_lineage.db",
                     "playbooks.db",
                     "plugin-data/swarm-bus",
+                    "runtime_config_overrides.json",
+                    "hermes-swarm/state/runtime_config_overrides",
+                    "hermes-swarm/state/missions",
+                    "hermes-swarm/missions",
                 )
             )
             if has_explicit_bus_store:
@@ -1664,6 +1692,11 @@ def _swarm_storage_access_block_reason(
                 return "[swarm] Access to swarm blob URIs outside your own active session is blocked."
             continue
         name_low = rp.name.lower()
+        if name_low == "runtime_config_overrides.json":
+            return (
+                "[swarm] Direct access to runtime_config_overrides.json is blocked for all sessions. "
+                "Use plugin settings instead."
+            )
         if name_low.endswith((".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite3")) or name_low == "audit.log":
             return (
                 "[swarm] Direct access to swarm_bus.db, session_lineage.db, or internal store files is "
@@ -1680,26 +1713,39 @@ def _swarm_storage_access_block_reason(
         in_own_blob = any(rp == d or rp.is_relative_to(d) for d in allowed_blobs)
         in_own_scratch = any(rp == d or rp.is_relative_to(d) for d in own_scratch_dirs)
         in_own_worktree = any(rp == d or rp.is_relative_to(d) for d in own_wt_dirs)
+        in_own_lease = any(rp == d or rp.is_relative_to(d) for d in own_lease_dirs)
         is_rp_mut = is_mut and (
             mut_unresolved
             or not mut_rps
             or any(rp == mrp or rp.is_relative_to(mrp) or mrp.is_relative_to(rp) for mrp in mut_rps)
         )
         if is_rp_mut:
-            if not (in_own_scratch or in_own_worktree):
-                return "[swarm] Modifying internal swarm-bus, blob, or other sessions' scratch paths is blocked."
+            if not (in_own_scratch or in_own_worktree or in_own_lease):
+                return "[swarm] Modifying internal swarm-bus, blob, mission, or other sessions' scratch paths is blocked."
         else:
-            if (eff_tool in ("execute_code",) and mut_unresolved) or not (in_own_blob or in_own_scratch or in_own_worktree):
-                return "[swarm] Reading internal swarm-bus, other sessions' blobs, or other sessions' scratch directories is blocked."
+            if (eff_tool in ("execute_code",) and mut_unresolved) or not (in_own_blob or in_own_scratch or in_own_worktree or in_own_lease):
+                return "[swarm] Reading internal swarm-bus, foreign mission, other sessions' blobs, or other sessions' scratch directories is blocked."
 
     if has_store_hint and not touched_guarded and combined_check:
         raw_lows = {rc.replace("\\", "/").lower() for rc in raw_cands}
-        owns_scratch_ref = bool((own_scratch_dirs or own_wt_dirs) and _cmd_mentions_own_scratch(combined_check, [*own_scratch_dirs, *own_wt_dirs]))
+        owns_scratch_ref = bool((own_scratch_dirs or own_wt_dirs or own_lease_dirs) and _cmd_mentions_own_scratch(combined_check, [*own_scratch_dirs, *own_wt_dirs, *own_lease_dirs]))
         has_explicit_bus_store = any(
             tok in combined_check
-            for tok in ("swarm-bus/sessions", "swarm-bus/blobs", "swarm-bus/audit.log", "swarm_bus.db", "session_lineage.db", "playbooks.db")
+            for tok in (
+                "swarm-bus/sessions",
+                "swarm-bus/blobs",
+                "swarm-bus/audit.log",
+                "swarm_bus.db",
+                "session_lineage.db",
+                "playbooks.db",
+                "runtime_config_overrides.json",
+                "hermes-swarm/state/runtime_config_overrides",
+            )
         )
-        if (has_explicit_bus_store and not owns_scratch_ref) or ("plugin-data/swarm-bus" in combined_check and not owns_scratch_ref):
+        if (has_explicit_bus_store and not owns_scratch_ref) or (
+            any(tok in combined_check for tok in ("plugin-data/swarm-bus", "hermes-swarm/state/missions", "hermes-swarm/missions"))
+            and not owns_scratch_ref
+        ):
             return "[swarm] Direct access to internal swarm-bus storage is blocked for all sessions."
         if ("swarm-bus" in raw_lows or "swarm_bus" in raw_lows or "session_lineage" in raw_lows) and not owns_scratch_ref and any(
             ind in combined_check for ind in ("plugin-data", "sessions", "blobs", "sqlite", "listdir", "iterdir", "glob", "iglob", "rglob", "walk", "open(", "joinpath", "join-path", "scandir", "swarm")

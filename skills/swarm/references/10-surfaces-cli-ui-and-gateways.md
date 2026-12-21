@@ -3,7 +3,7 @@
 ## Slash commands and CLI
 - `/swarm <goal>` opens or drives a swarm; `/swarm status`, `/swarm pause`, `/swarm resume`, `/swarm stop` control it. `/swarm-goal` starts a long-running campaign; `/swarm-replay` inspects prior state.
 - `/swarm` commands are handled by the command layer; do not duplicate their response from a hook in the same turn.
-- CLI aliases (`hermes swarm <status|history|hygiene|packs|evolution|open-ui>`) mirror the cockpit for headless hosts.
+- CLI aliases (`hermes swarm <status|eval|history|hygiene|packs|evolution|open-ui>`) mirror the cockpit for headless hosts.
 
 ## Desktop Cockpit and Board API
 - The gateway exposes `/api/plugins/hermes-swarm/` endpoints: `/state` (Board API v3 payload), SSE `/events`, WebSocket `/ws`, `/flamegraph` and `/say`.

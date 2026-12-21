@@ -1586,34 +1586,26 @@ def _current_pid() -> int:
 
 
 def _pid_alive(pid: int) -> bool:
-    """True when *pid* is a live process on this host (best effort, never raises or signals)."""
+    """True when *pid* is a live process on this host (delegates to lock-guarded ``path_utils.pid_is_alive``)."""
     try:
         p = int(pid)
     except (TypeError, ValueError):
         return False
     if p <= 0:
         return False
+    try:
+        import path_utils as _pu  # noqa: PLC0415
+
+        fn = getattr(_pu, "pid_is_alive", None)
+        if callable(fn):
+            return bool(fn(p))
+    except Exception:
+        pass
     if p == os.getpid():
         return True
     if os.name == "nt":
-        # Never call os.kill(p, 0) on Windows: signal 0 is CTRL_C_EVENT and kills the console group.
-        try:
-            import ctypes
-            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            k32.OpenProcess.restype = ctypes.c_void_p
-            handle = k32.OpenProcess(0x1000, False, p)  # PROCESS_QUERY_LIMITED_INFORMATION
-            if not handle:
-                return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED => alive
-            try:
-                code = ctypes.c_ulong(0)
-                return bool(
-                    k32.GetExitCodeProcess(ctypes.c_void_p(handle), ctypes.byref(code))
-                    and int(code.value) == 259  # STILL_ACTIVE
-                )
-            finally:
-                k32.CloseHandle(ctypes.c_void_p(handle))
-        except Exception:
-            return False
+        # Never call os.kill(p, 0) on Windows: signal 0 is CTRL_C_EVENT.
+        return False
     try:
         os.kill(p, 0)
         return True

@@ -45,8 +45,36 @@ _NON_EVIDENCE_SHELL_FALLBACK_VERBS = frozenset(
 _POST_TOOL_TLS = threading.local()
 _POST_TOOL_LIVE_LOCK = threading.Lock()
 _POST_TOOL_DELTA_LAST_MONO: dict[tuple[str, str, str], float] = {}
+_POST_TOOL_DELTA_TIMERS: dict[tuple[str, str, str], threading.Timer] = {}
 _POST_TOOL_DELTA_MIN_INTERVAL_S = 1.5
 _POST_TOOL_DELTA_MAP_CAP = 1024
+
+
+def _emit_telemetry_delta_now(root_id: str, scope_id: str, canon_sid: str) -> None:
+    bump_rev_fn = getattr(_rs, "_bump_live_rev", None)
+    pub_fn = getattr(_rs, "_publish_telemetry_delta", None)
+    rev = int(bump_rev_fn()) if callable(bump_rev_fn) else 0
+    if callable(pub_fn):
+        pub_fn(root_id, scope_id, 0, canon_sid, rev)
+
+
+def _flush_trailing_delta(tkey: tuple[str, str, str]) -> None:
+    with _POST_TOOL_LIVE_LOCK:
+        _POST_TOOL_DELTA_TIMERS.pop(tkey, None)
+        _POST_TOOL_DELTA_LAST_MONO[tkey] = time.monotonic()
+    root_id, scope_id, canon_sid = tkey
+    with contextlib.suppress(Exception):
+        _emit_telemetry_delta_now(root_id, scope_id, canon_sid)
+
+
+def _cancel_trailing_delta_timers() -> None:
+    """Cancel all pending trailing-edge delta timers (cleanup/tests)."""
+    with _POST_TOOL_LIVE_LOCK:
+        timers = list(_POST_TOOL_DELTA_TIMERS.values())
+        _POST_TOOL_DELTA_TIMERS.clear()
+    for t in timers:
+        with contextlib.suppress(Exception):
+            t.cancel()
 
 
 def _record_live_tool_call_after_tool(
@@ -100,10 +128,12 @@ def _record_live_tool_call_after_tool(
     now_mono = time.monotonic()
     tkey = (root_id, scope_id, canon_sid)
     emit_delta = False
+    stale_timer: threading.Timer | None = None
     with _POST_TOOL_LIVE_LOCK:
         prev_mono = _POST_TOOL_DELTA_LAST_MONO.get(tkey)
         if prev_mono is None or (now_mono - prev_mono) >= _POST_TOOL_DELTA_MIN_INTERVAL_S:
             _POST_TOOL_DELTA_LAST_MONO[tkey] = now_mono
+            stale_timer = _POST_TOOL_DELTA_TIMERS.pop(tkey, None)
             emit_delta = True
             if len(_POST_TOOL_DELTA_LAST_MONO) > _POST_TOOL_DELTA_MAP_CAP:
                 cutoff = now_mono - 300.0
@@ -112,12 +142,17 @@ def _record_live_tool_call_after_tool(
                 if len(_POST_TOOL_DELTA_LAST_MONO) > _POST_TOOL_DELTA_MAP_CAP:
                     oldest_k = min(_POST_TOOL_DELTA_LAST_MONO.items(), key=lambda kv: kv[1])[0]
                     _POST_TOOL_DELTA_LAST_MONO.pop(oldest_k, None)
+        elif tkey not in _POST_TOOL_DELTA_TIMERS and len(_POST_TOOL_DELTA_TIMERS) < _POST_TOOL_DELTA_MAP_CAP:
+            delay = max(0.05, _POST_TOOL_DELTA_MIN_INTERVAL_S - (now_mono - prev_mono))
+            timer = threading.Timer(delay, _flush_trailing_delta, args=(tkey,))
+            timer.daemon = True
+            _POST_TOOL_DELTA_TIMERS[tkey] = timer
+            timer.start()
+    if stale_timer is not None:
+        with contextlib.suppress(Exception):
+            stale_timer.cancel()
     if emit_delta:
-        bump_rev_fn = getattr(_rs, "_bump_live_rev", None)
-        pub_fn = getattr(_rs, "_publish_telemetry_delta", None)
-        rev = int(bump_rev_fn()) if callable(bump_rev_fn) else 0
-        if callable(pub_fn):
-            pub_fn(root_id, scope_id, 0, canon_sid, rev)
+        _emit_telemetry_delta_now(root_id, scope_id, canon_sid)
 
 
 @contextlib.contextmanager
@@ -399,7 +434,6 @@ def _compute_git_tree_sha(cwd: str = "") -> str:
         "text": True,
         "encoding": "utf-8",
         "errors": "replace",
-        "timeout": 2.0,
     }
     if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
         kw["creationflags"] = subprocess.CREATE_NO_WINDOW
@@ -411,12 +445,12 @@ def _compute_git_tree_sha(cwd: str = "") -> str:
             with _rs._GIT_CACHE_LOCK:
                 _rs._GIT_SHA_CACHE[work] = (now, index_mtime, digest)
             return digest
-        head_res = subprocess.run(["git", "rev-parse", "HEAD"], **kw)
+        head_res = subprocess.run(["git", "rev-parse", "HEAD"], timeout=2.0, **kw)
         if head_res.returncode != 0:
             digest = f"nogit:{hashlib.sha256(work.encode('utf-8', errors='replace')).hexdigest()[:12]}"
         else:
-            status_res = subprocess.run(["git", "status", "--porcelain"], **kw)
-            diff_res = subprocess.run(["git", "diff", "HEAD"], **kw)
+            status_res = subprocess.run(["git", "status", "--porcelain"], timeout=2.0, **kw)
+            diff_res = subprocess.run(["git", "diff", "HEAD"], timeout=2.0, **kw)
             stat_lines: list[str] = []
             for raw_line in (status_res.stdout or "").splitlines():
                 rel = raw_line[3:].strip() if len(raw_line) > 3 else ""

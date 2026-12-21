@@ -850,7 +850,7 @@ const AttentionZoneReceipt = memo(function AttentionZoneReceipt({
         const wsSlug = String(chip.workstream || chip.slug || '').trim()
         bodyPayload = wsSlug
           ? { action: 'land_workstream', workstream: wsSlug }
-          : { action: 'say', kind: 'steer', body: String(chip.body || chip.label || t('overview.rev.approveAll')) }
+          : { action: 'approve_all', body: String(chip.body || chip.label || t('overview.rev.approveAll')) }
       } else if (action === 'request_changes') {
         const redItems = revZoneList(zones, 'red')
         const comments = Array.isArray(chip.comments) && chip.comments.length
@@ -871,7 +871,16 @@ const AttentionZoneReceipt = memo(function AttentionZoneReceipt({
       }
       const out = await revPost(ctx, viewer, target, bodyPayload)
       if (out && out.ok) {
-        setChipNote(t('overview.rev.chipDone', String(chip.label || action)))
+        const label = String(chip.label || action)
+        const noteText =
+          action === 'approve_all'
+            ? out.landed
+              ? t('overview.rev.chipLanded')
+              : out.woke
+                ? t('overview.rev.chipWoke')
+                : t('overview.rev.chipQueued')
+            : t('overview.rev.chipDone', label)
+        setChipNote(noteText)
         if (typeof onMutate === 'function') onMutate()
       } else {
         setChipNote(String((out && out.error) || t('overview.rev.chipFailed')))
@@ -1083,7 +1092,7 @@ const ReversibilityStrip = memo(function ReversibilityStrip({ t, ctx, viewer, sc
     className: 'hsw-rev-strip',
     'data-rev-strip': '1',
     children: [
-      jsx(ProofCapsuleButton, { t, ctx, viewer, scopeId: target, data }, 'capsule'),
+      jsx(ProofCapsuleButton, { t, ctx, viewer, scopeId: target, data, onMutate }, 'capsule'),
       jsx(UndoMergeButton, { t, ctx, viewer, scopeId: target, data, onMutate }, 'undo'),
       jsx(UndoExternalButton, { t, ctx, viewer, scopeId: target, data, onMutate }, 'undo-external'),
       jsx(AttentionZoneReceipt, { t, ctx, viewer, scopeId: target, data, onMutate }, 'attention-zones')

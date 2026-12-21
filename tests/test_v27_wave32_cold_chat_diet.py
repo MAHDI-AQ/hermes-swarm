@@ -32,14 +32,14 @@ EXPECTED_HIVE_TOOLS = {
 
 # Property counts before the diet: the trim removes prose, never a property.
 EXPECTED_PROP_COUNTS = {
-    "hive_submit": 15,
+    "hive_submit": 19,
     "hive_post": 12,
     "hive_inbox": 11,
     "hive_memory": 16,
     "hive_artifact": 19,
-    "hive_task": 23,
+    "hive_task": 25,
     "hive_review": 18,
-    "hive_scope": 24,  # v32.0: 9 core launch props + Sovereign Primary Control Plane props (Loose-In)
+    "hive_scope": 25,  # v35.2: 25 core props (strict MICRO <= FULL within cold-chat diet)
     "hive_spawn": 20,  # v33.0: +review_paths
 }
 

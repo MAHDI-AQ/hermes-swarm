@@ -50,11 +50,26 @@ ID = "hermes-swarm"
 DB_REL = Path("plugin-data") / "swarm-bus" / "swarm_bus.db"
 MANIFEST_NAME = ".install-manifest.json"
 DEFAULT_LOG = Path("logs") / "gateway.log"
-COUNTED_TABLES = ("scopes", "members", "steps", "messages", "notes", "claims", "verdicts", "artifacts", "cursors", "events")
+COUNTED_TABLES = (
+    "scopes",
+    "roster",
+    "steps",
+    "messages",
+    "facts",
+    "claims",
+    "claim_history",
+    "artifacts",
+    "cursors",
+    "events",
+    "reviews",
+    "workstreams",
+    "worktrees",
+    "audit_chain",
+)
 
 _KEY_RE = re.compile(
     r"(?i)(\b(?:api[_-]?key|apikey|token|secret|password|passwd|authorization|session[_-]?key|"
-    r"access[_-]?token|refresh[_-]?token|client[_-]?secret)\b\s*[:=]\s*)"
+    r"access[_-]?token|refresh[_-]?token|client[_-]?secret)\b[\"']?\s*[:=]\s*)"
     r"(\"[^\"]*\"|'[^']*'|\S+)"
 )
 _BEARER_RE = re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._\-]+")
@@ -163,7 +178,7 @@ def _meta(home: Path) -> dict:
         "hermes_home": "$HERMES_HOME",
         "installed_version": _read_yaml_version(plugin_dir / "plugin.yaml"),
         "checkout_version": _read_yaml_version(REPO_ROOT / "plugin.yaml"),
-        "desktop_installed": desktop_dir.is_dir(),
+        "desktop_installed": desktop_dir.is_dir() or (plugin_dir / "desktop" / "plugin.js").is_file(),
         "plugin_installed": plugin_dir.is_dir(),
         "installed_skills": skills,
         "manifest": _manifest_summary(plugin_dir),
@@ -233,16 +248,19 @@ def _doctor(home: Path, *, enabled: bool) -> str:
     if not exe:
         return "doctor: skipped (hermes CLI not on PATH)\n"
     try:
-        proc = subprocess.run(
-            [exe, "plugins", "doctor", ID, "--ci"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env={**os.environ, "HERMES_HOME": str(home)},
-            timeout=120,
-            check=False,
-        )
+        kw: dict[str, object] = {
+            "capture_output": True,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "env": {**os.environ, "HERMES_HOME": str(home)},
+            "timeout": 120,
+            "check": False,
+        }
+        cf = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if os.name == "nt" and cf:
+            kw["creationflags"] = cf
+        proc = subprocess.run([exe, "plugins", "doctor", ID, "--ci"], **kw)  # type: ignore[arg-type]
     except Exception as exc:
         return f"doctor: failed to run ({type(exc).__name__}: {exc})\n"
     return f"doctor: exit {proc.returncode}\n\n{proc.stdout or ''}\n{proc.stderr or ''}"
@@ -271,15 +289,21 @@ def _verify(home: Path) -> str:
     if not script.is_file():
         return "verify: skipped (scripts/dev-link.py missing)\n"
     try:
+        kw: dict[str, object] = {
+            "capture_output": True,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "env": {**os.environ, "PYTHONUTF8": "1"},
+            "timeout": 300,
+            "check": False,
+        }
+        cf = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if os.name == "nt" and cf:
+            kw["creationflags"] = cf
         proc = subprocess.run(
             [sys.executable, str(script), "--verify", "--hermes-home", str(home)],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env={**os.environ, "PYTHONUTF8": "1"},
-            timeout=300,
-            check=False,
+            **kw,  # type: ignore[arg-type]
         )
     except Exception as exc:
         return f"verify: failed to run ({type(exc).__name__}: {exc})\n"
@@ -326,6 +350,13 @@ def build(home: Path, *, out: Path, log_lines: int, doctor: bool, verify: bool) 
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        rec = getattr(stream, "reconfigure", None)
+        if callable(rec):
+            try:
+                rec(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     parser = argparse.ArgumentParser(description="Write a redacted hermes-swarm support bundle.")
     parser.add_argument("--hermes-home", default="", help="Override target $HERMES_HOME directory")
     parser.add_argument("--out", default="", help="Output zip path (default: ./hermes-swarm-support-<utc>.zip)")

@@ -1353,22 +1353,30 @@ def _git_tree_sha(cwd: str = "") -> str:
             logger.debug("bus.compute_git_tree_sha fallback: %s", exc)
     try:
         git_env = _clean_git_env()
+        _run_kw: dict[str, Any] = {
+            "capture_output": True,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "timeout": 2,
+            "check": False,
+            "env": git_env,
+        }
+        if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+            _run_kw["creationflags"] = subprocess.CREATE_NO_WINDOW
         head = subprocess.run(
             ["git", "--no-optional-locks", "-C", work, "rev-parse", "HEAD"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=2, check=False, env=git_env,
+            **_run_kw,
         )
         if head.returncode != 0:
             return ""
         status = subprocess.run(
             ["git", "--no-optional-locks", "-c", "core.quotepath=false", "-C", work, "status", "--porcelain"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=2, check=False, env=git_env,
+            **_run_kw,
         )
         diff = subprocess.run(
             ["git", "--no-optional-locks", "-c", "core.quotepath=false", "-C", work, "diff", "HEAD"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=2, check=False, env=git_env,
+            **_run_kw,
         )
         payload = (head.stdout or "").strip() + "\n" + (status.stdout or "") + "\n" + (diff.stdout or "")
         return hashlib.sha256(payload.encode("utf-8", errors="replace")).hexdigest()[:16]

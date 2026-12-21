@@ -577,17 +577,19 @@ def post_turn_verifier_check(
             "deferred_to_verifier": True,
         }
     try:
-        proc = subprocess.run(
-            cmd,
-            shell=True,
-            cwd=confined,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=max(1.0, float(timeout or 120.0)),
-            check=False,
-        )
+        run_kwargs: dict[str, Any] = {
+            "shell": True,
+            "cwd": confined,
+            "capture_output": True,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "timeout": max(1.0, float(timeout or 120.0)),
+            "check": False,
+        }
+        if os.name == "nt":
+            run_kwargs["creationflags"] = int(getattr(subprocess, "CREATE_NO_WINDOW", 0) or 0)
+        proc = subprocess.run(cmd, **run_kwargs)
         output = ((proc.stdout or "") + (proc.stderr or ""))[-4000:]
         return {
             "ok": int(proc.returncode) == 0,

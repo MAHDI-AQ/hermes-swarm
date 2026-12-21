@@ -76,12 +76,24 @@ export function deriveNotifySnapshot(data) {
       ''
   ).toLowerCase()
   const closed = Boolean(status.closed)
+  const campState = camp ? String(camp.state || '').toLowerCase() : ''
+  const statusPaused = Boolean(
+    status.suspended ||
+      status.budget_frozen ||
+      String(status.run_status || '').toLowerCase() === 'paused' ||
+      (activeScope.loop_spec && activeScope.loop_spec.suspended) ||
+      (budgetSummary && budgetSummary.frozen)
+  )
+  const isBudgetFrozen = budgetSt === 'freeze_100' || Boolean(status.budget_frozen || (budgetSummary && budgetSummary.frozen))
+  const isPaused = !closed && (campState === 'paused' || statusPaused)
   return {
     budgetSt,
-    campState: camp ? String(camp.state || '').toLowerCase() : '',
+    campState,
     closed,
     done: Number(prog.done_only ?? prog.done) || 0,
     epoch: camp ? Number(camp.current_epoch) || 0 : 0,
+    isBudgetFrozen,
+    isPaused,
     needsYou: !closed && Boolean(awaiting.needs_you ?? overview.needs_you),
     notifyAllowed: prefs.notify_on_complete !== false,
     seq: Number(data.board_head_seq ?? data.head_seq ?? 0) || 0,
@@ -116,13 +128,17 @@ export function deriveRootSwarmTransitions(prev, next) {
   const seq = next.seq
   const out = []
   if (!prev) return out
+  const prevFrozen = prev.isBudgetFrozen ?? prev.budgetSt === 'freeze_100'
+  const nextFrozen = next.isBudgetFrozen ?? next.budgetSt === 'freeze_100'
+  const prevPaused = prev.isPaused ?? prev.campState === 'paused'
+  const nextPaused = next.isPaused ?? next.campState === 'paused'
   if (!prev.closed && next.closed) out.push({ transition: NOTIFY_TRANSITIONS.closed, seq })
   else if (prev.campState !== next.campState && (next.campState === 'converged' || next.campState === 'completed')) {
     out.push({ transition: NOTIFY_TRANSITIONS.converged, seq })
   } else if (!prev.needsYou && next.needsYou) out.push({ transition: NOTIFY_TRANSITIONS.needs_you, seq })
-  else if (prev.budgetSt !== 'freeze_100' && next.budgetSt === 'freeze_100') {
+  else if (!prevFrozen && nextFrozen) {
     out.push({ transition: NOTIFY_TRANSITIONS.budget_freeze, seq })
-  } else if (prev.campState !== 'paused' && next.campState === 'paused') {
+  } else if (!prevPaused && nextPaused) {
     out.push({ transition: NOTIFY_TRANSITIONS.paused, seq })
   } else if (next.epoch > prev.epoch && prev.epoch > 0) {
     out.push({ transition: NOTIFY_TRANSITIONS.epoch, seq, fromEpoch: prev.epoch })
@@ -137,9 +153,11 @@ function activeRootSwarmTransitions(snapshot) {
   if (snapshot.closed) out.push({ transition: NOTIFY_TRANSITIONS.closed, seq: snapshot.seq })
   if (!snapshot.closed && snapshot.campState === 'converged') out.push({ transition: NOTIFY_TRANSITIONS.converged, seq: snapshot.seq })
   if (snapshot.needsYou) out.push({ transition: NOTIFY_TRANSITIONS.needs_you, seq: snapshot.seq })
-  if (snapshot.budgetSt === 'freeze_100') {
+  const isFrozen = snapshot.isBudgetFrozen ?? snapshot.budgetSt === 'freeze_100'
+  const isPaused = snapshot.isPaused ?? snapshot.campState === 'paused'
+  if (isFrozen) {
     out.push({ transition: NOTIFY_TRANSITIONS.budget_freeze, seq: snapshot.seq })
-  } else if (snapshot.campState === 'paused') {
+  } else if (isPaused) {
     out.push({ transition: NOTIFY_TRANSITIONS.paused, seq: snapshot.seq })
   }
   return out

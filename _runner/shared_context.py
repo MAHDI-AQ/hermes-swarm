@@ -331,20 +331,63 @@ def _detect_toolchain(project_root: str, tree: list[str]) -> dict[str, Any]:
     }
 
 
+def _resolve_brain_layout_module() -> Any:
+    """Resolve ``_brain.layout`` lazily for package or flat-module imports."""
+    import importlib
+
+    pkg_root = (__package__ or "").rpartition(".")[0]
+    candidates = ([f"{pkg_root}._brain.layout"] if pkg_root else []) + [
+        "hermes_swarm._brain.layout",
+        "plugin._brain.layout",
+        "_brain.layout",
+    ]
+    for name in candidates:
+        try:
+            mod = importlib.import_module(name)
+            if callable(getattr(mod, "resolve_brain_dir", None)):
+                return mod
+        except Exception:
+            continue
+    return None
+
+
 def _brain_domain_briefs(project_root: str, *, max_briefs: int = 6, per_brief_chars: int = 400) -> list[dict[str, str]]:
     root = str(project_root or "").strip()
     if not root or _is_homeless_root(root):
         return []
+    layout = _resolve_brain_layout_module()
+    domains_dirname = str(getattr(layout, "DOMAINS_DIRNAME", "domains"))
+    brief_filename = str(getattr(layout, "BRIEF_FILENAME", "BRIEF.md"))
+    brain_dir_str = ""
+    if layout is not None and callable(getattr(layout, "resolve_brain_dir", None)):
+        with contextlib.suppress(Exception):
+            resolved = layout.resolve_brain_dir(root)
+            if resolved is not None:
+                brain_dir_str = str(resolved)
+    if not brain_dir_str:
+        brain_dir_str = os.path.join(root, ".swarm", "brain")
+    domains_root = os.path.join(brain_dir_str, domains_dirname)
+    if not os.path.isdir(domains_root):
+        return []
+    allowed_roots = (root, brain_dir_str)
+    max_bytes = max(256, int(per_brief_chars) * 4)
     out: list[dict[str, str]] = []
-    for sub in (os.path.join(root, ".swarm", "brain", "domains"),):
-        if not os.path.isdir(sub):
-            continue
-        try:
-            names = sorted(n for n in os.listdir(sub) if n.lower().endswith((".md", ".mdx", ".txt")))
-        except OSError:
-            continue
-        for name in names[:max_briefs]:
-            text = _safe_read_confined_text(os.path.join(sub, name), (root,), max_bytes=max(256, per_brief_chars * 4))
+    try:
+        entries = sorted(os.listdir(domains_root))
+    except OSError:
+        return []
+    for name in entries:
+        if len(out) >= max_briefs:
+            break
+        full = os.path.join(domains_root, name)
+        if os.path.isdir(full):
+            brief_path = os.path.join(full, brief_filename)
+            if os.path.isfile(brief_path):
+                text = _safe_read_confined_text(brief_path, allowed_roots, max_bytes=max_bytes)
+                if text:
+                    out.append({"name": f"{name}/{brief_filename}", "excerpt": text[:per_brief_chars].strip()})
+        elif name.lower().endswith((".md", ".mdx", ".txt")):
+            text = _safe_read_confined_text(full, allowed_roots, max_bytes=max_bytes)
             if text:
                 out.append({"name": name, "excerpt": text[:per_brief_chars].strip()})
     return out

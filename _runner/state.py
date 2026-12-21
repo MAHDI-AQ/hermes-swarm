@@ -715,11 +715,28 @@ def _publish_lifecycle_event(
         _event_hub.EVENT_HUB.publish(event_type, **pub_kw)
 
 
+_BOARD_EVENT_PUB_LOCK = threading.Lock()
+_BOARD_EVENT_PUB_LAST_MONO = 0.0
+_BOARD_EVENT_PUB_MIN_INTERVAL_S = 0.1
+
+
 def signal_board_event() -> None:
-    """Wake any hive_wake(action='wait') callers immediately."""
+    """Wake any hive_wake(action='wait') callers and publish a coalesced ``board.mutated`` event."""
+    global _BOARD_EVENT_PUB_LAST_MONO
     with _BOARD_EVENT_COND:
         set_scalar("_BOARD_EVENT_GEN", _BOARD_EVENT_GEN + 1)
         _BOARD_EVENT_COND.notify_all()
+    now_mono = time.monotonic()
+    should_pub = False
+    with _BOARD_EVENT_PUB_LOCK:
+        if (now_mono - _BOARD_EVENT_PUB_LAST_MONO) >= _BOARD_EVENT_PUB_MIN_INTERVAL_S:
+            _BOARD_EVENT_PUB_LAST_MONO = now_mono
+            should_pub = True
+    if should_pub and _event_hub is not None:
+        with contextlib.suppress(Exception):
+            pub = getattr(getattr(_event_hub, "EVENT_HUB", None), "publish", None)
+            if callable(pub):
+                pub("board.mutated", payload={"gen": int(_BOARD_EVENT_GEN)})
 
 
 _SCOPE_SEMAPHORES_MAX = 256

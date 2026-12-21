@@ -238,7 +238,7 @@ export function SwarmCompanionPill({ ctx, controller = null }) {
         const payload = msg.state
         if (payload && payload.ok === true) {
           setLiveRoomData(prev => reconcileStateData(prev, payload))
-          if (!(payload.status || {}).closed && controller && typeof controller.notifyRoomAvailable === 'function') {
+          if (controller && typeof controller.notifyRoomAvailable === 'function') {
             controller.notifyRoomAvailable()
           }
           return
@@ -250,14 +250,14 @@ export function SwarmCompanionPill({ ctx, controller = null }) {
         setLiveRoomData(prev => {
           const merged = mergeStatePatch(prev, msg)
           if (merged && merged.ok === true) {
-            if (!(merged.status || {}).closed && controller && typeof controller.notifyRoomAvailable === 'function') {
+            if (controller && typeof controller.notifyRoomAvailable === 'function') {
               controller.notifyRoomAvailable()
             }
             return merged
           }
           const raw = msg.data || msg.patch
           if (raw && raw.ok === true && !prev) {
-            if (!(raw.status || {}).closed && controller && typeof controller.notifyRoomAvailable === 'function') {
+            if (controller && typeof controller.notifyRoomAvailable === 'function') {
               controller.notifyRoomAvailable()
             }
             return raw
@@ -291,14 +291,23 @@ export function SwarmCompanionPill({ ctx, controller = null }) {
   const pCounts = (pData && (pData.tree_counts || pData.counts)) || {}
   const active = knownSummary ? Number(knownSummary.active) || 0 : Number(pCounts.active) || 0
   const total = knownSummary ? Number(knownSummary.total) || 0 : Number(pCounts.members) || 0
+  const isClosedRoom = Boolean(
+    (knownSummary && knownSummary.closed) ||
+      (knownStatus && knownStatus.closed) ||
+      (pData && (pData.status || {}).closed)
+  )
+  const isCancelledRoom = Boolean(
+    (knownSummary && String(knownSummary.runStatus || '').toLowerCase() === 'cancelled') ||
+      (pData && isSwarmCancelled(pData))
+  )
   const hasRoom = Boolean(
     viewer &&
-      ((knownSummary && knownSummary.open) ||
-        (knownStatus && knownStatus.open) ||
-        (pData && !(pData.status || {}).closed))
+      ((knownSummary && (knownSummary.open || knownSummary.hasRoom)) ||
+        (knownStatus && (knownStatus.open || knownStatus.hasRoom)) ||
+        (pData && pData.ok === true))
   )
 
-  // INV-B4: auto-open sidecar once an active room actually appears (unless user explicitly closed it).
+  // INV-B4: auto-open sidecar once any real room (open or closed) appears (unless user explicitly closed it).
   useEffect(() => {
     if (!hasRoom || !controller) return
     if (typeof controller.notifyRoomAvailable === 'function') controller.notifyRoomAvailable()
@@ -311,6 +320,14 @@ export function SwarmCompanionPill({ ctx, controller = null }) {
     else writeSidecarOpen(true)
   }
 
+  const countLabel = isCancelledRoom
+    ? t('statusBar.cancelled')
+    : isClosedRoom
+      ? t('statusBar.closed')
+      : total > 0
+        ? t('band.active', active, total)
+        : t('band.open')
+
   return jsxs('button', {
     type: 'button',
     className: 'hsw-band hsw-companion-pill',
@@ -318,12 +335,13 @@ export function SwarmCompanionPill({ ctx, controller = null }) {
     lang: locale,
     'data-hsw-companion': 'sidecar',
     'data-hsw-placement': 'sidecar',
-    'aria-label': `${t('band.title')} · ${t('band.active', active, total)} · ${t('placement.openInSidecar')}`,
+    'data-hsw-room-state': isCancelledRoom ? 'cancelled' : isClosedRoom ? 'closed' : 'open',
+    'aria-label': `${t('band.title')} · ${countLabel} · ${t('placement.openInSidecar')}`,
     onClick: reopen,
     children: [
-      jsx(StatusDot, { tone: active > 0 ? 'good' : 'muted', className: 'hsw-band-dot', 'aria-hidden': 'true' }, 'dot'),
+      jsx(StatusDot, { tone: !isClosedRoom && !isCancelledRoom && active > 0 ? 'good' : 'muted', className: 'hsw-band-dot', 'aria-hidden': 'true' }, 'dot'),
       jsx('span', { className: 'hsw-band-title', children: t('band.title') }, 'ti'),
-      jsx('span', { className: 'hsw-mono hsw-band-count', children: total > 0 ? t('band.active', active, total) : t('band.open') }, 'cnt'),
+      jsx('span', { className: 'hsw-mono hsw-band-count', children: countLabel }, 'cnt'),
       jsx('span', { className: 'hsw-spacer' }, 'sp'),
       jsx('span', { className: 'hsw-companion-cta', children: t('placement.openInSidecar') }, 'cta')
     ]
@@ -636,7 +654,12 @@ export function SwarmChatOverlaySurface({ ctx }) {
 
 // ── 4. StatusBar right-slot pill (adapts click to active placement) ─────────
 export function SwarmStatusBarControl({ ctx, controller = null }) {
-  const t = usePluginI18n(ID)
+  const localeState = useCockpitLocale(ctx)
+  const hostT = usePluginI18n(ID)
+  const t = useMemo(
+    () => makeCockpitTranslator(hostT, localeState.locale || 'en', localeState.override),
+    [hostT, localeState.locale, localeState.override]
+  )
   const placement = useActivePlacement()
   const focusedSid = useSafeAtomValue(host && host.state ? host.state.focusedSessionId : null)
   const focusedStored = useSafeAtomValue(host && host.state ? host.state.focusedStoredSessionId : null)
@@ -645,21 +668,27 @@ export function SwarmStatusBarControl({ ctx, controller = null }) {
     (focusedStored && summaries && summaries[focusedStored]) ||
     (focusedSid && summaries && summaries[focusedSid]) ||
     null
-  if (!entry || !entry.open) return null
+  if (!entry || (!entry.open && !entry.hasRoom)) return null
   const key = focusedStored || focusedSid
-  const parts = [`${entry.active}/${entry.total}`]
-  if (entry.epoch > 0) parts.push(`E${entry.epoch}`)
+  const entryRunStatus = String(entry.runStatus || '').toLowerCase()
+  const isEntryCancelled = entryRunStatus === 'cancelled' || entryRunStatus === 'canceled'
+  const isEntryClosed = Boolean(entry.closed || entryRunStatus === 'closed' || (!entry.open && entry.hasRoom && !isEntryCancelled))
+  const parts = isEntryCancelled
+    ? [t('statusBar.cancelled')]
+    : isEntryClosed
+      ? [t('statusBar.closed')]
+      : [`${entry.active}/${entry.total}`]
+  if (!isEntryClosed && !isEntryCancelled && entry.epoch > 0) parts.push(`E${entry.epoch}`)
   if (entry.cachePct > 0) {
     const cLbl = t('statusBar.cachePct', entry.cachePct)
     parts.push(cLbl && cLbl !== 'statusBar.cachePct' ? cLbl : `${entry.cachePct}% cache`)
   }
-  const entryRunStatus = String(entry.runStatus || '').toLowerCase()
   const isEntryPaused = Boolean(
     entry.paused ||
       entryRunStatus === 'paused' ||
       entryRunStatus === 'stopped' ||
-      entryRunStatus === 'cancelled' ||
-      entryRunStatus === 'closed'
+      isEntryCancelled ||
+      isEntryClosed
   )
   const titleLabel = t('band.title')
   const swarmLabel = titleLabel && titleLabel !== 'band.title' ? titleLabel : 'Swarm'
@@ -778,7 +807,7 @@ export function createPlacementController({ ctx, getTitle = () => 'Swarm' }) {
       openSidecar()
       return
     }
-    if (paneDisposer || getCurrentSidecarOpen()) closeSidecar()
+    if (paneDisposer || getCurrentSidecarOpen()) closeSidecar({ userInitiated: true })
     else openSidecar()
   }
 

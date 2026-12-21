@@ -324,6 +324,17 @@ def _rearm_suspended_scope(
                 scope_id=scope_id, reason="the scope update did not persist"
             ), False
         _rs.set_scope_suspended(scope_id, False)
+        hub = getattr(_event_hub, "EVENT_HUB", None) if _event_hub is not None else None
+        pub_fn = getattr(hub, "publish", None) if hub is not None else None
+        if callable(pub_fn):
+            with contextlib.suppress(Exception):
+                pub_fn(
+                    "scope.updated",
+                    root_swarm_id=str(stored.get("root_swarm_id") or scope_id),
+                    scope_id=scope_id,
+                    session_id=sid,
+                    payload={"suspended": False, "reason": "rearm"},
+                )
         mute_fn = getattr(_rs._bus_mod(), "scope_set_watchdog_muted", None)
         if callable(mute_fn):
             with contextlib.suppress(Exception):
@@ -1429,10 +1440,12 @@ def _on_post_compaction(
                     )
                     parts.append(f"claims: {c_txt}")
 
-                digest = f"{_rs.DATA_PREFIX} Context summary after compaction: " + " · ".join(parts)
-                _rearm_put(sid, _rs._flat(digest, _rs.REARM_MAX_CHARS))
+                digest = f"{_rs.DATA_PREFIX} Context summary after compaction:\n" + "\n".join(parts)
+                # Preserve section newlines while scrubbing non-printable control chars.
+                digest_clean = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", digest)[: _rs.REARM_MAX_CHARS]
+                _rearm_put(sid, digest_clean)
                 if scope_id not in handover_written:
-                    with contextlib.suppress(Exception):
+                    try:
                         _shift_comp = _brain_focus_module("shift_ritual")
                         if _shift_comp is not None:
                             _proj_comp = _shift_comp.resolve_project_root(conn, scope_id, scope)
@@ -1441,7 +1454,7 @@ def _on_post_compaction(
                                     project_root=_proj_comp,
                                     event="post_compaction",
                                     scope_id=scope_id,
-                                    summary=str(digest)[:1200],
+                                    summary=str(digest_clean)[:1200],
                                     state=(
                                         f"session={sid} kind={kind or ''} reason={reason or ''} "
                                         f"messages_removed={messages_removed or 0}"
@@ -1449,6 +1462,8 @@ def _on_post_compaction(
                                     next_priority="Continue the active lane from the post-compaction digest.",
                                 )
                                 handover_written.add(scope_id)
+                    except Exception as exc:
+                        logger.warning("post_compaction handover write failed (%s): %s", scope_id, exc)
         finally:
             _rs._close_conn(conn, force_close=must_close)
     except Exception as exc:

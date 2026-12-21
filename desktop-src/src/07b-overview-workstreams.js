@@ -2064,8 +2064,9 @@ export const ShippedSummaryCard = memo(function ShippedSummaryCard({
   const cancelled = isSwarmCancelled(data)
   if (!closed || cancelled) return null
   const capsule =
-    (data && data.proof_capsule && typeof data.proof_capsule === 'object' ? data.proof_capsule : null) ||
     (data && data.completion_receipt && typeof data.completion_receipt === 'object' ? data.completion_receipt : null) ||
+    (data && data.review_receipt && typeof data.review_receipt === 'object' ? data.review_receipt : null) ||
+    (data && data.proof_capsule && typeof data.proof_capsule === 'object' ? data.proof_capsule : null) ||
     (data && data.overview && data.overview.completion_receipt && typeof data.overview.completion_receipt === 'object'
       ? data.overview.completion_receipt
       : null) ||
@@ -2077,7 +2078,13 @@ export const ShippedSummaryCard = memo(function ShippedSummaryCard({
     capsule.summary || (data && data.status && data.status.summary) || (data && data.overview && data.overview.summary) || ''
   )
   const verified = Boolean(capsule.verified ?? (data && data.status && data.status.verified))
-  const runCmd = String(capsule.run_cmd || (capsule.launch && capsule.launch.cmd) || '').trim()
+  const runCmd = String(
+    capsule.run_cmd ||
+      capsule.how_to_run ||
+      (capsule.launch && capsule.launch.cmd) ||
+      (data && data.overview && data.overview.run_cmd) ||
+      ''
+  ).trim()
   const budget =
     (data &&
       ((data.active_scope && data.active_scope.budget_summary) ||
@@ -2118,6 +2125,25 @@ export const ShippedSummaryCard = memo(function ShippedSummaryCard({
       /* clipboard unavailable */
     }
   }
+
+  const handleContinueIterate = () => {
+    if (!viewer || typeof host === 'undefined' || !host || !host.composer || typeof host.composer.insertText !== 'function') return
+    const goalText = cleanUiText(
+      (data && data.overview && (data.overview.goal_title || data.overview.goal)) || summary || ''
+    ).slice(0, 120)
+    const promptText = goalText ? `/swarm continue "${goalText}": ` : '/swarm continue: '
+    try {
+      host.composer.insertText(viewer, promptText, { mode: 'prefix' })
+      if (typeof host.composer.focus === 'function') host.composer.focus(viewer)
+    } catch {
+      /* composer unavailable */
+    }
+  }
+  const canContinue = Boolean(viewer && typeof host !== 'undefined' && host && host.composer && typeof host.composer.insertText === 'function')
+  const continueLbl = (() => {
+    const lbl = t('overview.continueIterate')
+    return lbl && lbl !== 'overview.continueIterate' ? lbl : 'Continue / Iterate'
+  })()
 
   return jsxs('section', {
     className: cn('hsw-shipped-card', verified && 'is-verified'),
@@ -2171,15 +2197,28 @@ export const ShippedSummaryCard = memo(function ShippedSummaryCard({
             ]
           }, 'run')
         : null,
-      typeof onOpenFiles === 'function' && (delivCount > 0 || proofCount > 0)
-        ? jsx('div', {
+      (typeof onOpenFiles === 'function' && (delivCount > 0 || proofCount > 0)) || canContinue
+        ? jsxs('div', {
             className: 'hsw-shipped-foot',
-            children: jsx('button', {
-              type: 'button',
-              className: 'hsw-link',
-              onClick: onOpenFiles,
-              children: t('overview.shippedOpenFiles')
-            }, 'open')
+            children: [
+              typeof onOpenFiles === 'function' && (delivCount > 0 || proofCount > 0)
+                ? jsx('button', {
+                    type: 'button',
+                    className: 'hsw-link',
+                    onClick: onOpenFiles,
+                    children: t('overview.shippedOpenFiles')
+                  }, 'open')
+                : null,
+              canContinue
+                ? jsx('button', {
+                    type: 'button',
+                    className: 'hsw-shipped-copy',
+                    'data-hsw-continue-iterate': '1',
+                    onClick: handleContinueIterate,
+                    children: continueLbl
+                  }, 'cont')
+                : null
+            ]
           }, 'ft')
         : null
     ]

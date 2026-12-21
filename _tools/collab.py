@@ -40,9 +40,11 @@ def hive_claim(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
             if action == "claim":
                 ttl = _t._int(args.get("ttl"), 600, low=10, high=3600)
                 res = _t._bus.claim_upsert(conn, scope_id, item, holder, ttl=ttl)
+                _t._driver.signal_board_event()
                 return json.dumps({**res, "scope_id": scope_id}) if isinstance(res, dict) else _t._ok(scope_id=scope_id, item=item, claimed=True)
             if action == "release":
                 res = _t._bus.claim_release(conn, scope_id, item, holder)
+                _t._driver.signal_board_event()
                 return json.dumps({**res, "scope_id": scope_id}) if isinstance(res, dict) else _t._ok(scope_id=scope_id, item=item, released=True)
             return _t._fail("action must be one of: claim, release, list")
         except ValueError as exc:
@@ -420,7 +422,7 @@ def hive_artifact(args: dict, session_id: str = "", task_id: str = "", **kwargs:
             labels = _t._driver._scope_session_labels(conn, scope_id, scope_row)
 
             if action == "publish":
-                kind = _t._text(args.get("kind"), "kind", limit=32).strip().lower() or "file"
+                kind = _t._text(args.get("kind") or args.get("type"), "kind", limit=32).strip().lower() or "file"
                 name = _t._text(args.get("name"), "name", limit=128).strip()
                 path_s = _t._text(args.get("path"), "path", limit=1024).strip()
                 content = _t._text(args.get("content"), "content", limit=262144)
@@ -466,7 +468,7 @@ def hive_artifact(args: dict, session_id: str = "", task_id: str = "", **kwargs:
                 )
 
             if action == "list":
-                kind_filter = _t._text(args.get("kind"), "kind", limit=32).strip().lower()
+                kind_filter = _t._text(args.get("kind") or args.get("type"), "kind", limit=32).strip().lower()
                 limit = _t._int(args.get("limit"), 30, low=1, high=100)
                 rows = _t._bus.artifact_list(conn, scope_id, limit=min(200, limit * 3 if kind_filter else limit))
                 ann_counts: dict[int, int] = {}

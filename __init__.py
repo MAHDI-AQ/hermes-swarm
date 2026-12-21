@@ -571,7 +571,8 @@ def register(ctx: Any) -> None:
                 if callable(active_fn):
                     try:
                         has_open = bool(active_fn(state="open", base_db_path=_rs._db_path()))
-                    except Exception:
+                    except Exception as exc:
+                        _rs.logger.warning("hermes-swarm boot active-roots check failed: %s", exc)
                         has_open = False
             if has_open:
                 ensure_fn = getattr(wd, "ensure_started", None)
@@ -684,6 +685,8 @@ def register(ctx: Any) -> None:
         ("pre_approval_request", _hooks._on_pre_approval_request), ("post_approval_response", _hooks._on_post_approval_response),
     ):
         ctx.register_hook(hook_name, fn)
+    # Note: the 21st declared hook (`gateway_platform_event`) is registered via
+    # `_register_native_surfaces(ctx)` -> `_host/messaging_cards.py:register_gateway_event_hook(ctx)`.
 
     # v28 Wave 28.1B: conversation-room and lane-env bindings must not outlive the session that
     # owns them. Reset iterates the host's handler first, then the cleanup; delete and finalize

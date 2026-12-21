@@ -109,14 +109,14 @@ function useCockpitSessionData({ ctx, viewer, storedSessionId = '', uiKey = '', 
           if (SdkQueryClient && typeof SdkQueryClient.setQueryData === 'function') {
             SdkQueryClient.setQueryData(stateKey, prev => reconcileStateData(prev, nextSt))
           } else {
-            setPushedState(prev => ({ key: scopeKey, data: reconcileStateData(prev && prev.key === scopeKey ? prev.data : null, nextSt) }))
+            setPushedState(prev => ({ key: scopeKey, data: reconcileStateData(prev && prev.key === scopeKey ? prev.data : null, nextSt), ts: Date.now() }))
           }
         }
         if (msg.telemetry && msg.telemetry.ok) {
           if (SdkQueryClient && typeof SdkQueryClient.setQueryData === 'function') {
             SdkQueryClient.setQueryData(teleKey, msg.telemetry)
           }
-          setPushedTele({ key: scopeKey, data: msg.telemetry })
+          setPushedTele({ key: scopeKey, data: msg.telemetry, ts: Date.now() })
         }
         return
       }
@@ -130,7 +130,7 @@ function useCockpitSessionData({ ctx, viewer, storedSessionId = '', uiKey = '', 
           if (SdkQueryClient && typeof SdkQueryClient.setQueryData === 'function') {
             SdkQueryClient.setQueryData(stateKey, merged)
           } else {
-            setPushedState({ key: scopeKey, data: merged })
+            setPushedState({ key: scopeKey, data: merged, ts: Date.now() })
           }
         } else if (typeof refetchRef.current === 'function') {
           refetchRef.current()
@@ -139,7 +139,7 @@ function useCockpitSessionData({ ctx, viewer, storedSessionId = '', uiKey = '', 
           if (SdkQueryClient && typeof SdkQueryClient.setQueryData === 'function') {
             SdkQueryClient.setQueryData(teleKey, msg.telemetry)
           }
-          setPushedTele({ key: scopeKey, data: msg.telemetry })
+          setPushedTele({ key: scopeKey, data: msg.telemetry, ts: Date.now() })
         }
       }
     },
@@ -173,8 +173,8 @@ function useCockpitSessionData({ ctx, viewer, storedSessionId = '', uiKey = '', 
       const hasHiddenToolRow = newHead > lastTailId && tail.some(it => Array.isArray(it.tool_calls) && it.tool_calls.length > 0)
       const needsToolSync = !mergedOk ? newHead > prevHead : hasHiddenToolRow
       if (needsToolSync) {
-        const notify = laneSyncListeners.get(memberSid) || laneSyncListeners.get(sid)
-        if (notify) notify()
+        notifyLaneSync(memberSid)
+        if (sid !== memberSid) notifyLaneSync(sid)
       }
     },
     [viewer, scopeId, storedSessionId]
@@ -196,7 +196,14 @@ function useCockpitSessionData({ ctx, viewer, storedSessionId = '', uiKey = '', 
   })
   const query = useSwarm(ctx, viewer, scopeId, expanded, events.live, storedSessionId)
   const rawQueryData = query.data && query.data.ok === true ? query.data : null
-  const rawData = pushedState && pushedState.key === scopeKey && pushedState.data && pushedState.data.ok === true ? pushedState.data : rawQueryData
+  const queryUpdatedAt = Number(query.dataUpdatedAt) || 0
+  const usePushedState =
+    pushedState &&
+    pushedState.key === scopeKey &&
+    pushedState.data &&
+    pushedState.data.ok === true &&
+    (!rawQueryData || (events.live && (Number(pushedState.ts) || 0) >= queryUpdatedAt))
+  const rawData = usePushedState ? pushedState.data : rawQueryData
 
   const [olderBoard, setOlderBoard] = useState({ key: '', items: [], hasOlder: undefined, loading: false })
   const olderBoardKeyRef = useRef(scopeKey)
@@ -273,7 +280,7 @@ function useCockpitSessionData({ ctx, viewer, storedSessionId = '', uiKey = '', 
     )
     if (prev.key === scopeKey && prev.data && sameSwarm && !reopenedTransition) {
       if (headSeq < prev.headSeq || (headSeq === prev.headSeq && liveRev < prev.liveRev)) return prev.data
-      if (rev && prev.rev && rev === prev.rev) return prev.data
+      if (rev && prev.rev && rev === prev.rev && liveRev <= prev.liveRev) return prev.data
     }
     const reconciled = reconcileStateData(prev.key === scopeKey && sameSwarm && !reopenedTransition ? prev.data : null, rawData)
     committedRef.current = { key: scopeKey, rootId: nextRootId, headSeq, liveRev, rev, data: reconciled }
@@ -347,14 +354,16 @@ function useCockpitSessionData({ ctx, viewer, storedSessionId = '', uiKey = '', 
     const resolvedKnown = ok || Boolean(query.data && query.data.ok === false)
     if (!resolvedKnown) return
     const open = Boolean(ok && !(data.status || {}).closed)
+    const closed = Boolean(ok && (data.status || {}).closed)
+    const hasRoom = Boolean(ok)
     const cur = $swarmStatus.get()
     const keys = [viewer, storedSessionId].filter(Boolean)
     let changed = false
     const next = { ...cur }
     for (const k of keys) {
       const prev = cur[k]
-      if (!prev || prev.known !== true || prev.open !== open) {
-        next[k] = { known: true, open }
+      if (!prev || prev.known !== true || prev.open !== open || prev.hasRoom !== hasRoom || prev.closed !== closed) {
+        next[k] = { known: true, open, hasRoom, closed }
         changed = true
       }
     }
@@ -362,14 +371,18 @@ function useCockpitSessionData({ ctx, viewer, storedSessionId = '', uiKey = '', 
   }, [viewer, storedSessionId, data, query.data])
 
   const telemetry = useTelemetry(ctx, viewer, scopeId, Boolean(data), events.live, storedSessionId)
-  const tele =
-    pushedTele && pushedTele.key === scopeKey && pushedTele.data && pushedTele.data.ok === true
-      ? pushedTele.data
-      : telemetry.data && telemetry.data.ok === true
-        ? telemetry.data
-        : null
+  const teleQueryData = telemetry.data && telemetry.data.ok === true ? telemetry.data : null
+  const teleUpdatedAt = Number(telemetry.dataUpdatedAt) || 0
+  const usePushedTele =
+    pushedTele &&
+    pushedTele.key === scopeKey &&
+    pushedTele.data &&
+    pushedTele.data.ok === true &&
+    (!teleQueryData || (events.live && (Number(pushedTele.ts) || 0) >= teleUpdatedAt))
+  const tele = usePushedTele ? pushedTele.data : teleQueryData
 
   refetchRef.current = () => {
+    if (!events.live && typeof retryTransportLease === 'function') retryTransportLease({ viewer, scopeId, storedSessionId })
     if (typeof query.refetch === 'function') query.refetch()
     if (typeof telemetry.refetch === 'function') telemetry.refetch()
   }
@@ -382,17 +395,21 @@ function useCockpitSessionData({ ctx, viewer, storedSessionId = '', uiKey = '', 
     const ov = (data && data.overview) || {}
     const tTotals = (tele && (tele.totals || tele.total)) || {}
     const rawCache =
-      ov.cache_hit_pct !== undefined
+      ov.cache_hit_pct !== undefined && ov.cache_hit_pct !== null
         ? Number(ov.cache_hit_pct)
-        : tTotals.cacheHitRate !== undefined
+        : tTotals.cacheHitRate !== undefined && tTotals.cacheHitRate !== null
           ? Number(tTotals.cacheHitRate) * 100
           : Number(tTotals.cache_pct || 0)
     const cachePct = Number.isFinite(rawCache) ? Math.round(rawCache) : 0
-    const open = Boolean(data && data.ok === true && !(data.status || {}).closed)
+    const hasRoom = Boolean(data && data.ok === true)
+    const closed = Boolean(hasRoom && (data.status || {}).closed)
+    const open = Boolean(hasRoom && !closed)
     const { paused, runStatus } = deriveStatusBarPauseState(data, open)
     const cur = $statusBarSummary.get() || {}
     const nextEntry = {
       open,
+      hasRoom,
+      closed,
       active: Number(counts.active) || 0,
       total: Number(counts.members) || 0,
       epoch: camp ? Number(camp.current_epoch) || 0 : 0,
@@ -408,6 +425,8 @@ function useCockpitSessionData({ ctx, viewer, storedSessionId = '', uiKey = '', 
       if (
         !prev ||
         prev.open !== nextEntry.open ||
+        prev.hasRoom !== nextEntry.hasRoom ||
+        prev.closed !== nextEntry.closed ||
         prev.active !== nextEntry.active ||
         prev.total !== nextEntry.total ||
         prev.epoch !== nextEntry.epoch ||

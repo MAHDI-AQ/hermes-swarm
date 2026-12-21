@@ -40,14 +40,52 @@ def test_provides_tools_match_schemas() -> None:
     assert set(manifest["provides_tools"]) == schema_names
 
 
+def _extract_registered_hooks_ast(path: Path) -> set[str]:
+    """Extract hook names passed to ``*.register_hook(...)`` or tuple-loop tables via AST."""
+    import ast
+
+    src = path.read_text(encoding="utf-8")
+    tree = ast.parse(src, filename=str(path))
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        # Direct calls: ctx.register_hook("name", fn) or reg("name", fn)
+        if isinstance(node, ast.Call):
+            fn = node.func
+            is_reg = (
+                (isinstance(fn, ast.Attribute) and fn.attr == "register_hook")
+                or (isinstance(fn, ast.Name) and fn.id in ("reg", "register_hook"))
+            )
+            if is_reg and node.args:
+                arg0 = node.args[0]
+                if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
+                    found.add(arg0.value)
+        # Tuple loops: for hook_name, fn in (("subagent_start", ...), ...)
+        if isinstance(node, ast.For):
+            tgt = node.target
+            if isinstance(tgt, ast.Tuple) and tgt.elts:
+                first_id = getattr(tgt.elts[0], "id", "")
+                if first_id == "hook_name" and isinstance(node.iter, (ast.Tuple, ast.List)):
+                    for elt in node.iter.elts:
+                        if isinstance(elt, (ast.Tuple, ast.List)) and elt.elts:
+                            e0 = elt.elts[0]
+                            if isinstance(e0, ast.Constant) and isinstance(e0.value, str):
+                                found.add(e0.value)
+    return found
+
+
 def test_provides_hooks_registered_in_plugin_entrypoint() -> None:
+    """R3: AST-verify every declared provides_hooks entry is genuinely passed to register_hook()."""
     manifest = yaml.safe_load((REPO_ROOT / "plugin.yaml").read_text(encoding="utf-8"))
-    hook_sources = "\n".join(
-        (REPO_ROOT / rel).read_text(encoding="utf-8")
-        for rel in ("__init__.py", "_host/messaging_cards.py")
-    )
-    missing = [h for h in manifest["provides_hooks"] if f'"{h}"' not in hook_sources and f"'{h}'" not in hook_sources]
-    assert not missing, f"Declared provides_hooks not registered in entrypoint/messaging_cards: {missing}"
+    declared = set(manifest["provides_hooks"])
+    init_path = REPO_ROOT / "__init__.py"
+    cards_path = REPO_ROOT / "_host" / "messaging_cards.py"
+    registered = _extract_registered_hooks_ast(init_path)
+    init_src = init_path.read_text(encoding="utf-8")
+    # Include messaging_cards hooks only when __init__.py actually wires its registration helper.
+    if "register_gateway_event_hook" in init_src or "register_messaging_surfaces" in init_src:
+        registered |= _extract_registered_hooks_ast(cards_path)
+    missing = sorted(declared - registered)
+    assert not missing, f"Declared provides_hooks not AST-registered in entrypoint/messaging_cards: {missing}"
 
 
 def test_unified_package_layout_clean() -> None:
@@ -125,7 +163,12 @@ def test_python_311_syntax_compatibility_across_repo() -> None:
 
     errors: list[str] = []
     for path in sorted(REPO_ROOT.rglob("*.py")):
-        if any(part in (".git", "__pycache__", "node_modules", ".pytest_cache") for part in path.parts):
+        if any(
+            part in (".git", "__pycache__", "node_modules", ".pytest_cache")
+            or part.startswith(".venv")
+            or part.startswith("venv")
+            for part in path.parts
+        ):
             continue
         src = path.read_text(encoding="utf-8", errors="replace")
         try:

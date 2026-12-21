@@ -14,10 +14,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import tempfile
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 try:  # normal plugin package import
     from . import builtins as _builtins
@@ -69,21 +72,101 @@ def _effective_auto_run_cap() -> int:
 
 def _scope_doc(conn: Any, bus: Any, scope_id: str) -> tuple[dict[str, Any], str]:
     """``(oracle_manifest_json as dict, project_root)`` for a scope; ``({}, '')`` when absent."""
+    doc, root, _loop_spec = _scope_context(conn, bus, scope_id)
+    return doc, root
+
+
+def _scope_context(conn: Any, bus: Any, scope_id: str) -> tuple[dict[str, Any], str, dict[str, Any]]:
+    """``(oracle_manifest_json, project_root, loop_spec_json)`` for a scope."""
     try:
-        row = conn.execute("SELECT oracle_manifest_json, loop_spec_json FROM scopes WHERE scope_id=?",
+        row = conn.execute("SELECT oracle_manifest_json, loop_spec_json, domain_pack FROM scopes WHERE scope_id=?",
                            (scope_id,)).fetchone()
     except Exception:
-        return {}, ""
+        try:
+            row = conn.execute("SELECT oracle_manifest_json, loop_spec_json FROM scopes WHERE scope_id=?",
+                               (scope_id,)).fetchone()
+        except Exception:
+            return {}, "", {}
     if row is None:
-        return {}, ""
+        return {}, "", {}
     doc = bus._parse_meta(row["oracle_manifest_json"])
     if not isinstance(doc, dict):
         doc = {}
     loop_spec = bus._parse_meta(row["loop_spec_json"])
-    root = ""
-    if isinstance(loop_spec, dict):
-        root = str(loop_spec.get("project_root") or loop_spec.get("cwd") or "").strip()
-    return doc, root
+    if not isinstance(loop_spec, dict):
+        loop_spec = {}
+    root = str(loop_spec.get("project_root") or loop_spec.get("cwd") or "").strip()
+    try:
+        col_pack = str(row["domain_pack"] or "").strip()
+        if col_pack and not loop_spec.get("domain_pack"):
+            loop_spec = {**loop_spec, "domain_pack": col_pack}
+    except Exception:
+        pass
+    return doc, root, loop_spec
+
+
+def _recent_step_spans(
+    conn: Any,
+    bus: Any,
+    scope_id: str,
+    step_id: int,
+    attempt: int,
+    *,
+    limit: int = 24,
+) -> list[dict[str, Any]]:
+    """Collect recent step evidence/tool outputs as claim-verification spans for ``forensics.py``."""
+    spans: list[dict[str, Any]] = []
+    if not scope_id:
+        return spans
+    try:
+        ev_rows = conn.execute(
+            "SELECT id, name, body, meta_json FROM artifacts "
+            "WHERE scope_id=? AND step_id=? AND attempt>=? AND type IN ('evidence', 'report', 'log') "
+            "ORDER BY id DESC LIMIT ?",
+            (scope_id, int(step_id or 0), max(1, int(attempt or 1)), int(limit)),
+        ).fetchall()
+    except Exception:
+        ev_rows = []
+    for r in ev_rows:
+        meta = bus._parse_meta(r["meta_json"]) if hasattr(bus, "_parse_meta") else {}
+        if not isinstance(meta, dict):
+            meta = {}
+        parts = [
+            str(meta.get("command") or ""),
+            str(meta.get("stdout_tail") or ""),
+            str(meta.get("stderr_tail") or ""),
+            str(r["body"] or "")[:2000],
+        ]
+        output = "\n".join(p for p in parts if p).strip()
+        if output:
+            spans.append({
+                "id": f"artifact:{r['id']}",
+                "tool": str(meta.get("oracle_type") or r["name"] or "evidence"),
+                "output": output[:4000],
+            })
+    if len(spans) < limit:
+        rem = max(0, int(limit) - len(spans))
+        try:
+            evt_rows = conn.execute(
+                "SELECT seq, event_type, actor, payload_json FROM events "
+                "WHERE scope_id=? AND event_type IN ('span.tool_execution', 'middleware.tool_execution', 'tool_call', 'tool') "
+                "ORDER BY seq DESC LIMIT ?",
+                (scope_id, rem),
+            ).fetchall()
+        except Exception:
+            evt_rows = []
+        for er in evt_rows:
+            pl = bus._parse_meta(er["payload_json"]) if hasattr(bus, "_parse_meta") else {}
+            if not isinstance(pl, dict):
+                pl = {}
+            out_txt = str(pl.get("output") or pl.get("result") or pl.get("snippet") or pl.get("stdout") or "").strip()
+            if out_txt:
+                spans.append({
+                    "id": f"event:{er['seq']}",
+                    "tool": str(pl.get("tool") or pl.get("tool_name") or er["event_type"]),
+                    "output": out_txt[:4000],
+                })
+    return spans
 
 
 def scope_manifest(conn: Any, bus: Any, scope_id: str, *, project_root: str = "",
@@ -193,7 +276,7 @@ def step_plan(conn: Any, bus: Any, scope_id: str, step: dict[str, Any], *,
                 "source": "work_packet.acceptance_cmd", "label": pkt_cmd}
     if _builtins is None:
         return empty
-    _doc, loop_root = _scope_doc(conn, bus, scope_id)
+    _doc, loop_root, loop_spec = _scope_context(conn, bus, scope_id)
     work_root = str(cwd or root or loop_root or "").strip()
     files = _plan_files(conn, bus, scope_id, step, files_changed)
     if not files and work_root:
@@ -216,6 +299,22 @@ def step_plan(conn: Any, bus: Any, scope_id: str, step: dict[str, Any], *,
     if not isinstance(plan, dict):
         return empty
     plan.setdefault("source", "builtin")
+    # Forward step/scope context so postures, rubric_gen, prose_math, anti_slop,
+    # doc_file_auditor, and forensics receive real runtime inputs instead of blanks.
+    task_text = str(packet.get("objective") or step.get("objective") or packet.get("task") or step.get("name") or "").strip()
+    if task_text and not plan.get("task"):
+        plan["task"] = task_text
+    posture_val = str(packet.get("posture") or step.get("posture") or loop_spec.get("posture") or "").strip()
+    if posture_val and not plan.get("posture_requested"):
+        plan["posture_requested"] = posture_val
+    pack_val = str(packet.get("domain_pack") or loop_spec.get("domain_pack") or "").strip()
+    if pack_val and not plan.get("domain_pack"):
+        plan["domain_pack"] = pack_val
+    doc_spec_val = packet.get("doc_spec") or loop_spec.get("doc_spec")
+    if isinstance(doc_spec_val, dict) and doc_spec_val and not plan.get("doc_spec"):
+        plan["doc_spec"] = dict(doc_spec_val)
+    if packet.get("anti_slop") is not None and "anti_slop" not in plan:
+        plan["anti_slop"] = bool(packet.get("anti_slop"))
     return plan
 
 
@@ -593,13 +692,26 @@ def run_evidence(conn: Any, bus: Any, scope_id: str, step: dict[str, Any], *,
             return {"ok": False, "error_code": "verification_error", "error": "fallback oracles unavailable",
                     "command": "", "returncode": -1, "stderr_tail": "", "tree_sha": sha}
         manifest = scope_manifest(conn, bus, scope_id, project_root=work_root)
-        raw = _builtins.run_plan(
-            plan,
-            root=work_root,
-            manifest=manifest,
-            timeout_s=max(10.0, timeout),
-            visual_options={"scope_id": scope_id} if scope_id else None,
-        )
+        step_spans = _recent_step_spans(conn, bus, scope_id, step_id, attempt_i)
+        base_kwargs: dict[str, Any] = {
+            "root": work_root,
+            "manifest": manifest,
+            "timeout_s": max(10.0, timeout),
+            "visual_options": {"scope_id": scope_id} if scope_id else None,
+        }
+        extra_kwargs: dict[str, Any] = {
+            "task": str(plan.get("task") or ""),
+            "posture": str(plan.get("posture_requested") or ""),
+            "domain_pack": str(plan.get("domain_pack") or ""),
+            "doc_spec": plan.get("doc_spec") if isinstance(plan.get("doc_spec"), dict) else None,
+            "spans": step_spans,
+        }
+        try:
+            raw = _builtins.run_plan(plan, **base_kwargs, **extra_kwargs)
+        except TypeError as exc:
+            if "unexpected keyword argument" not in str(exc):
+                raise
+            raw = _builtins.run_plan(plan, **base_kwargs)
         result = {**raw, "oracle_type": "builtin", "oracle_label": str(plan.get("label") or ""),
                   "command": str(plan.get("label") or "oracle:builtin"),
                   "returncode": 0 if raw.get("ok") else 1}
@@ -608,14 +720,20 @@ def run_evidence(conn: Any, bus: Any, scope_id: str, step: dict[str, Any], *,
         conn, bus, scope_id, step_id, attempt_i, producer_session,
         result.get("visual") if isinstance(result.get("visual"), dict) else {}, sha,
     )
+    record_error = ""
     try:
         art = _record(
             conn, bus, scope_id, step_id, attempt_i, producer_session, result, sha,
             visual_artifact_ids=visual_artifact_ids,
         )
         artifact_id = int(art.get("id") or 0)
-    except Exception:
+    except Exception as exc:
         artifact_id = 0
+        record_error = f"{type(exc).__name__}: {exc}"[:240]
+        logger.warning(
+            "failed to persist oracle evidence for %s#%s (attempt %s): %s",
+            scope_id, step_id, attempt_i, record_error,
+        )
     ok = bool(result.get("ok"))
     all_failures = list(result.get("failures") or [])
     all_checks = list(result.get("checks") or [])
@@ -647,6 +765,8 @@ def run_evidence(conn: Any, bus: Any, scope_id: str, step: dict[str, Any], *,
         payload["visual_artifact_ids"] = visual_artifact_ids
     if not ok:
         payload["error_code"] = "verification_failed"
+    if record_error:
+        payload["record_error"] = record_error
     try:
         bus._publish_scope_event(conn, "verification.auto_run", scope_id=scope_id,
                                  payload={"step_id": step_id, "attempt": attempt_i, "ok": ok,

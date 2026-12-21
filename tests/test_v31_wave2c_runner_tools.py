@@ -213,9 +213,9 @@ def test_schemas_parity_for_submit_task_scope():
     for schema in (schemas.HIVE_SUBMIT, schemas.HIVE_TASK, schemas.HIVE_SCOPE):
         assert schema["parameters"].get("additionalProperties") is not False
 
-    assert len(schemas.HIVE_SUBMIT["parameters"]["properties"]) == 15
-    assert len(schemas.HIVE_TASK["parameters"]["properties"]) == 23
-    assert len(schemas.HIVE_SCOPE["parameters"]["properties"]) == 24
+    assert len(schemas.HIVE_SUBMIT["parameters"]["properties"]) == 19
+    assert len(schemas.HIVE_TASK["parameters"]["properties"]) == 25
+    assert len(schemas.HIVE_SCOPE["parameters"]["properties"]) == 25
 
     # Inline submit props and request_helper remain advertised in seat micro-schemas.
     micro_submit_props = schemas.MICRO_SUBMIT["parameters"]["properties"]

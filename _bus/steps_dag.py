@@ -1443,8 +1443,24 @@ _WORKFLOW_BUILTINS: dict[str, dict[str, Any]] = {
 WORKFLOW_NAMES: tuple[str, ...] = tuple(_WORKFLOW_BUILTINS)
 
 
+def _bundled_workflows_dir() -> str:
+    """Read-only path to shipped ``skills/swarm/workflows`` recipes (lowest priority)."""
+    return os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "skills",
+        "swarm",
+        "workflows",
+    )
+
+
 def _workflow_dirs(project_root: str = "", bus_root: str = "") -> list[str]:
-    """Directories a user workflow file may live in, most specific first."""
+    """Directories a workflow file may live in, most specific first.
+
+    Search order:
+      1. ``<project_root>/.swarm/workflows`` (repo overrides win)
+      2. ``<bus_root>/.swarm/workflows`` (bus/space overrides)
+      3. ``<plugin_root>/skills/swarm/workflows`` (shipped read-only YAML recipes)
+    """
     out: list[str] = []
     for base in (project_root, bus_root):
         clean = str(base or "").strip()
@@ -1453,6 +1469,9 @@ def _workflow_dirs(project_root: str = "", bus_root: str = "") -> list[str]:
         path = os.path.join(clean, ".swarm", "workflows")
         if path not in out:
             out.append(path)
+    bundled = _bundled_workflows_dir()
+    if os.path.isdir(bundled) and bundled not in out:
+        out.append(bundled)
     return out
 
 
@@ -1678,12 +1697,19 @@ def _normalize_workflow(raw: Any, *, name: str = "", source: str = "builtin") ->
 
 
 def workflow_template(name: str) -> dict[str, Any] | None:
-    """A built-in template by name (``None`` when the name is unknown)."""
+    """A built-in or bundled workflow template by name (``None`` when unknown)."""
     key = str(name or "").strip().lower()
     raw = _WORKFLOW_BUILTINS.get(key)
-    if raw is None:
-        return None
-    return _normalize_workflow({**raw, "name": key}, name=key, source="builtin")
+    if raw is not None:
+        return _normalize_workflow({**raw, "name": key}, name=key, source="builtin")
+    bdir = _bundled_workflows_dir()
+    if bdir:
+        for wf_name, path in _user_workflow_files([bdir]):
+            if wf_name == key:
+                parsed = _read_workflow_file(path)
+                if parsed is not None:
+                    return _normalize_workflow(parsed, name=wf_name, source=path)
+    return None
 
 
 def _user_workflow_files(dirs: list[str]) -> list[tuple[str, str]]:

@@ -23,7 +23,7 @@ swarm:
   attention:
     red: "Needs your decision"
     yellow: "Review the why"
-    green: "Verified boilerplate"
+    green: "Ready to land"
   messages:
     escalation_waiting: "Waiting for your decision"
     approved: "Approved"

@@ -198,8 +198,8 @@ def test_l7_close_hooks_seed_north_star_ledger_and_proof_capsule(tmp_path, monke
         assert brain_layout.seed_north_star_if_placeholder(proj_dir, vision_anchor="Should not overwrite") is False
         assert (proj_dir / "brain" / "NORTH_STAR.md").read_text(encoding="utf-8") == custom
 
-        ledger = json.loads((proj_dir / "brain" / "ledger.json").read_text(encoding="utf-8"))
-        assert len(ledger) == 1 and ledger[0]["scope_id"] == sc and ledger[0]["proof_count"] == 1
+        outcomes = json.loads((proj_dir / "brain" / "outcomes.json").read_text(encoding="utf-8"))
+        assert len(outcomes) == 1 and outcomes[0]["scope_id"] == sc and outcomes[0]["proof_count"] == 1
     finally:
         bus.close_pooled(db_file)
 

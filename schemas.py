@@ -85,6 +85,9 @@ HIVE_SUBMIT = {
             "targets": _arr(),
             "files": _arr(),
             "evidence": _arr(),
+            "artifacts": _arr(),
+            "checklist_completed": _arr(),
+            "handoff": _o(),
             "attachments": _ATTACHMENTS_PROP,
             "claims": {"type": "array"},
             "facts": {
@@ -277,6 +280,8 @@ HIVE_TASK = {
             "task": _s(),
             "step_id": {"type": "integer", "minimum": 1},
             "role": _s(),
+            "helper": {"type": "string", "enum": ["toolsmith", "briefer", "chore"]},
+            "brief": _s(),
             "paths": _arr(),
             "subtasks": {"type": "array", "items": _STEP_ITEM_SCHEMA},
             "steps": {"type": "array", "description": "Alias for subtasks (same item shape)."},
@@ -336,11 +341,9 @@ HIVE_REVIEW = {
 HIVE_SCOPE = {
     "name": "hive_scope",
     "description": (
-        "Launch, control, and manage swarms (0 = unlimited caps; Primary is never locked out). "
-        "Control actions: budget/limits, set_limits(max_tokens,max_uncached_tokens,max_cost_usd,clear_all,resume), "
-        "unfreeze(raise_multiplier,clear_limits,resume), config/plugin_config(op=get|set|reset,key,value), "
-        "inspect, step_control(step_id,op=skip|cancel|reset|retry|pause|resume|reset_attempts|unblock), member_control(member,op=pause|resume|retire|nudge). "
-        "Loose-In kwargs: reason, summary, topology, needs_coordinator, coordinator_opt_in, profile, domain_pack, cwd, project_root, max_members, max_epochs, campaign_id, target_metric, backlog_items, approval_id, decision, pin_budget_chars, force_new."
+        "Launch & control swarms (0=unlimited; Primary never locked): "
+        "budget/limits/set_limits/unfreeze/config/inspect/step_control/member_control. "
+        "Loose-In: reason, topology, needs_coordinator, coordinator_opt_in, profile, domain_pack, cwd, project_root, max_members, max_epochs, campaign_id, target_metric, backlog_items, approval_id, decision, pin_budget_chars, force_new."
     ),
     "parameters": {
         "type": "object",
@@ -358,13 +361,14 @@ HIVE_SCOPE = {
                     "ack_root_changes", "history", "inspect_archive", "capabilities",
                 ],
             },
-            "goal": {"type": "string", "description": "launch/open: the full task, spec included."},
+            "goal": {"type": "string", "description": "launch/open task spec."},
+            "summary": _s(),
             "steps": {
                 "type": "array",
-                "description": "Optional launch DAG [{role, objective, paths, review_paths, depends_on_indices}]; omit on standard tasks (maker->verifier is auto-built).",
+                "description": "Optional DAG [{role, objective, paths, review_paths, depends_on_indices}].",
                 "items": {"type": "object"},
             },
-            "pin_sources": {"type": "array", "description": "Spec/contract file paths to pin verbatim."},
+            "pin_sources": {"type": "array", "description": "Spec/contract paths pinned verbatim."},
             "scope_id": _s(),
             "target": {"type": ["string", "null"]},
             "op": _s(),
@@ -387,7 +391,7 @@ HIVE_SCOPE = {
                 "enum": ["bounded", "metric", "overnight"],
                 "description": "Campaign mode; coordinator opt-in uses coordinator_opt_in=true.",
             },
-            "wait": {"type": "boolean", "default": False, "description": "launch/resume: block until the verified receipt (defaults false in interactive sessions, true in oneshot)."},
+            "wait": {"type": "boolean", "default": False, "description": "launch/resume: block for receipt (false interactive, true oneshot)."},
             "force": _b(),
         },
         "required": ["action"],
@@ -590,12 +594,11 @@ MICRO_SCOPE = _micro(
                 "ack_root_changes", "history", "inspect_archive", "capabilities",
             ],
         },
-        "target": _s(),
+        "target": {"type": ["string", "null"]},
         "scope_id": _s(),
         "goal": _s(),
         "wait": _b(),
         "summary": _s(),
-        "reason": _s(),
         "op": _s(),
         "key": _s(),
         "value": {"description": "Config value."},

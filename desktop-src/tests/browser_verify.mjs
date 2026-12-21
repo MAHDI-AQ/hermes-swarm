@@ -1485,7 +1485,9 @@ try {
     assertCheck(`Overflow [${w}px] LaneDetail`, issues.length === 0, issues.slice(0, 3).join('; '))
     if (w < 820) {
       const backBtn = page.locator('.hsw-back-btn')
-      if ((await backBtn.count()) > 0) await backBtn.click()
+      const hasBackBtn = (await backBtn.count()) > 0
+      assertCheck(`Overflow [${w}px] LaneDetail shows .hsw-back-btn`, hasBackBtn)
+      if (hasBackBtn) await backBtn.click()
     }
 
     // Graph (Hive + Mentions + Timeline)
@@ -1636,7 +1638,9 @@ try {
     )
 
     const backBtn = page.locator('.hsw-back-btn')
-    if ((await backBtn.count()) > 0) await backBtn.click()
+    const hasBackBtn = (await backBtn.count()) > 0
+    assertCheck(`Activity pill LaneDetail shows .hsw-back-btn (${tag})`, hasBackBtn)
+    if (hasBackBtn) await backBtn.click()
   }
   await page.evaluate(() => window.__HSW_TEST.setLocale('en', 'ltr'))
   await page.waitForTimeout(80)
@@ -4730,6 +4734,8 @@ try {
       await page.click('.hsw-band')
       await page.waitForSelector('.hsw-panel', { state: 'detached' })
     }
+    const rtlPanelCollapsed = (await page.locator('.hsw-panel').count()) === 0
+    assertCheck(`RTL [${w}px] Band collapses .hsw-panel cleanly`, rtlPanelCollapsed)
     let rtlIssues = await measureRtlOverflow(['.hsw-root', '.hsw-band'])
     const bandTxtAr = (await page.locator('.hsw-band').innerText()).trim()
     assertCheck(
@@ -4785,8 +4791,10 @@ try {
     await page.waitForSelector('.hsw-drawer-head')
     await page.waitForTimeout(80)
     const firstToolHead = page.locator('.hsw-drawer .hsw-tool-card-head').first()
-    if ((await firstToolHead.count()) > 0) {
-      await firstToolHead.click().catch(() => {})
+    const hasToolHead = (await firstToolHead.count()) > 0
+    assertCheck(`RTL [${w}px] LaneDetail renders .hsw-tool-card-head`, hasToolHead)
+    if (hasToolHead) {
+      await firstToolHead.click()
       await page.waitForTimeout(50)
     }
     rtlIssues = await measureRtlOverflow(OVERFLOW_SELECTORS)
@@ -4801,7 +4809,9 @@ try {
     )
     if (w < 820) {
       const backBtn = page.locator('.hsw-back-btn')
-      if ((await backBtn.count()) > 0) await backBtn.click()
+      const hasBackBtn = (await backBtn.count()) > 0
+      assertCheck(`RTL [${w}px] LaneDetail shows .hsw-back-btn`, hasBackBtn)
+      if (hasBackBtn) await backBtn.click()
     }
 
     // Files (الملفات)
@@ -4809,7 +4819,9 @@ try {
     await page.waitForSelector('.hsw-files')
     await page.waitForTimeout(80)
     const diffChip = page.locator('.hsw-file-chip.is-diff').first()
-    if ((await diffChip.count()) > 0) {
+    const hasDiffChip = (await diffChip.count()) > 0
+    assertCheck(`RTL [${w}px] Files renders .hsw-file-chip.is-diff`, hasDiffChip)
+    if (hasDiffChip) {
       await diffChip.click()
       await page.waitForTimeout(60)
     }
@@ -4839,21 +4851,27 @@ try {
       rtlIssues.slice(0, 3).join('; ') || rtlMeta.ltrViolations.slice(0, 3).join('; ')
     )
     const rtlMentionsBtn = page.getByRole('button', { name: /تدفق الرسائل/ })
-    if ((await rtlMentionsBtn.count()) > 0) {
+    const hasMentionsBtn = (await rtlMentionsBtn.count()) > 0
+    assertCheck(`RTL [${w}px] Graph renders Message flow button (تدفق الرسائل)`, hasMentionsBtn)
+    if (hasMentionsBtn) {
       await rtlMentionsBtn.click()
       await page.waitForTimeout(60)
       const gMentionsOv = await measureRtlOverflow(OVERFLOW_SELECTORS)
       assertCheck(`RTL [${w}px] Graph Message flow (تدفق الرسائل) 0 overflow`, gMentionsOv.length === 0, gMentionsOv.slice(0, 3).join('; '))
     }
     const rtlTimelineBtn = page.getByRole('button', { name: /الجدول الزمني/ })
-    if ((await rtlTimelineBtn.count()) > 0) {
+    const hasTimelineBtn = (await rtlTimelineBtn.count()) > 0
+    assertCheck(`RTL [${w}px] Graph renders Timeline button (الجدول الزمني)`, hasTimelineBtn)
+    if (hasTimelineBtn) {
       await rtlTimelineBtn.click()
       await page.waitForTimeout(60)
       const gTlOv = await measureRtlOverflow(OVERFLOW_SELECTORS)
       assertCheck(`RTL [${w}px] Graph Timeline (الجدول الزمني) 0 overflow`, gTlOv.length === 0, gTlOv.slice(0, 3).join('; '))
     }
     const rtlClustersBtn = page.getByRole('button', { name: /المجموعات/ })
-    if ((await rtlClustersBtn.count()) > 0) {
+    const hasClustersBtn = (await rtlClustersBtn.count()) > 0
+    assertCheck(`RTL [${w}px] Graph renders Clusters button (المجموعات)`, hasClustersBtn)
+    if (hasClustersBtn) {
       await rtlClustersBtn.click()
       await page.waitForTimeout(40)
     }
@@ -4928,8 +4946,9 @@ try {
   await page.evaluate(() =>
     window.__HSW_TEST.pushWs({ type: 'hello', state: window.__HSW_DEGRADE_STATE, telemetry: null })
   )
-  await page
-    .waitForFunction(
+  let wsWaitErr = ''
+  try {
+    await page.waitForFunction(
       () => {
         const badge = document.querySelector('.hsw-band [data-transport]')
         return Boolean(badge) && badge.getAttribute('data-transport') === 'ws'
@@ -4937,12 +4956,14 @@ try {
       null,
       { timeout: 5000 }
     )
-    .catch(() => {})
+  } catch (err) {
+    wsWaitErr = String(err && err.message ? err.message : err)
+  }
   const wsBadge = await page.evaluate(() => {
     const badge = document.querySelector('.hsw-band [data-transport]')
     return badge ? badge.getAttribute('data-transport') : ''
   })
-  assertCheck('UI-03 a ws hello frame upgrades the transport badge to ws', wsBadge === 'ws', wsBadge)
+  assertCheck('UI-03 a ws hello frame upgrades the transport badge to ws', !wsWaitErr && wsBadge === 'ws', wsWaitErr || wsBadge)
 
   await page.evaluate(() => window.__HSW_TEST.setScenario(window.__HSW_DEGRADE_STATE))
   await page.waitForSelector('.hsw-version-banner', { timeout: 5000 })
@@ -5127,7 +5148,11 @@ try {
   }
   await page.waitForSelector('.hsw-panel', { timeout: 5000 })
   const ovTab = page.getByRole('tab', { name: /Overview/i })
-  if ((await ovTab.count()) > 0) await ovTab.click()
+  const ovCount = await ovTab.count()
+  assertCheck('INV-F4: Overview tab exists before 352px check', ovCount > 0, `count=${ovCount}`)
+  await ovTab.first().click()
+  const ovSelected = await ovTab.first().getAttribute('aria-selected')
+  assertCheck('INV-F4: Overview tab activates (aria-selected="true")', ovSelected === 'true', `aria-selected=${ovSelected}`)
   await page.waitForTimeout(100)
   const megaStats352 = await page.evaluate(() => ({
     domNodes: document.querySelectorAll('.hsw-panel *:not(svg *)').length,
@@ -5178,7 +5203,11 @@ try {
     window.__HSW_TEST.setLocale('en', 'ltr')
     window.__HSW_TEST.setWidth(900)
   })
-  if ((await ovTab.count()) > 0) await ovTab.click()
+  const ovTabLightCount = await ovTab.count()
+  assertCheck('A11Y-01: Overview tab exists before Light Mode contrast sweep', ovTabLightCount > 0, `count=${ovTabLightCount}`)
+  await ovTab.first().click()
+  const ovTabLightSelected = await ovTab.first().getAttribute('aria-selected')
+  assertCheck('A11Y-01: Overview tab activates before Light Mode sweep', ovTabLightSelected === 'true', `aria-selected=${ovTabLightSelected}`)
   await page.waitForTimeout(100)
 
   const measureLightContrast = async (rootSel = '.hsw-panel') =>
@@ -5306,20 +5335,27 @@ try {
 
   for (const tabLabel of ['Overview', 'Board', 'Members', 'Files', 'Graph', 'Past']) {
     const tabBtn = page.getByRole('tab', { name: new RegExp(`^${tabLabel}`, 'i') })
-    if ((await tabBtn.count()) > 0) {
+    const tabCount = await tabBtn.count()
+    let tabSelected = ''
+    if (tabCount > 0) {
       await tabBtn.first().click()
       await page.waitForTimeout(100)
+      tabSelected = (await tabBtn.first().getAttribute('aria-selected')) || ''
     }
     const res = await measureLightContrast('.hsw-panel')
     assertCheck(
       `A11Y-01: Light Mode ${tabLabel} meets WCAG AA 4.5:1 (alpha-composited)`,
-      res.checked > 0 && res.failCount === 0,
-      JSON.stringify(res)
+      tabCount > 0 && tabSelected === 'true' && res.checked > 0 && res.failCount === 0,
+      JSON.stringify({ tabCount, tabSelected, ...res })
     )
   }
 
   // Return to Overview for RTL <bdi> isolation + Palette modal contrast & Tab-trap checks
-  if ((await ovTab.count()) > 0) await ovTab.click()
+  const ovReturnCount = await ovTab.count()
+  assertCheck('A11Y-06: Overview tab exists before RTL <bdi> check', ovReturnCount > 0, `count=${ovReturnCount}`)
+  await ovTab.first().click()
+  const ovReturnSel = await ovTab.first().getAttribute('aria-selected')
+  assertCheck('A11Y-06: Overview tab activates before RTL <bdi> check', ovReturnSel === 'true', `aria-selected=${ovReturnSel}`)
   await page.waitForTimeout(100)
 
   // RTL <bdi> isolation check (MF5-13: >= 4 isolated <bdi dir="ltr"> elements incl. #seq or @handle)
@@ -5441,7 +5477,11 @@ try {
     window.__HSW_TEST.setWidth(352)
     window.__HSW_TEST.setScenario(st)
   }, budgetUnlimitedState)
-  if ((await ovTab.count()) > 0) await ovTab.click()
+  const ovUnlimCount = await ovTab.count()
+  assertCheck('UI7-01: Overview tab exists before ∞ Unlimited check', ovUnlimCount > 0, `count=${ovUnlimCount}`)
+  await ovTab.first().click()
+  const ovUnlimSel = await ovTab.first().getAttribute('aria-selected')
+  assertCheck('UI7-01: Overview tab activates before ∞ Unlimited check', ovUnlimSel === 'true', `aria-selected=${ovUnlimSel}`)
   await page.waitForTimeout(100)
   const unlimDom = await page.evaluate(() => ({
     text: (document.querySelector('.hsw-panel')?.textContent || ''),
@@ -5584,7 +5624,11 @@ try {
       },
       { st: iter8State, w: widthPx }
     )
-    if ((await ovTab.count()) > 0) await ovTab.click()
+    const ovWsCount = await ovTab.count()
+    assertCheck(`Iter8 [${widthPx}px]: Overview tab exists`, ovWsCount > 0, `count=${ovWsCount}`)
+    await ovTab.first().click()
+    const ovWsSel = await ovTab.first().getAttribute('aria-selected')
+    assertCheck(`Iter8 [${widthPx}px]: Overview tab activates`, ovWsSel === 'true', `aria-selected=${ovWsSel}`)
     await page.waitForTimeout(100)
     return page.evaluate(() => {
       const titles = [...document.querySelectorAll('.hsw-ws-title')].map(el => ({

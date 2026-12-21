@@ -111,8 +111,17 @@ const TONE_PALETTE = {
 let fxLayerEl = null
 let fxMountRefs = 0
 
+const isAnyModalOpen = () => {
+  if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return false
+  try {
+    return Boolean(document.querySelector('[aria-modal="true"]'))
+  } catch {
+    return false
+  }
+}
+
 const getFxLayer = () => {
-  if (typeof document === 'undefined' || !document.body) return null
+  if (typeof document === 'undefined' || !document.body || isAnyModalOpen()) return null
   if (fxLayerEl && fxLayerEl.isConnected) {
     if (typeof fxLayerEl.showPopover === 'function') {
       try {
@@ -200,6 +209,7 @@ const measureAnchor = el => {
 }
 
 const spawnAbsorbFlight = ({ targetEl, text, tone, dx = 0, metricKey = '', ownedNodes, ownedTimers }) => {
+  if (isAnyModalOpen()) return
   const layer = getFxLayer()
   const pt = measureAnchor(targetEl)
   if (!layer || !pt || typeof document === 'undefined') return

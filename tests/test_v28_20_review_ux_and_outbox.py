@@ -388,7 +388,9 @@ def test_outbox_cards_batch_approve_and_override(env):
     )
     assert result["ok"] is True
     assert result["count"] == 3
-    assert result["executed_count"] == 3
+    assert result["executed_count"] == 0
+    assert result["dry_run"] is True
+    assert result["execution_mode"] == "dry_run"
     assert len(result["compensation_descriptors"]) == 3
     comp_kinds = {c["kind"] for c in result["compensation_descriptors"]}
     assert comp_kinds == {"iac", "api", "mcp"}
@@ -400,12 +402,12 @@ def test_outbox_cards_batch_approve_and_override(env):
     mcp_comp = next(c for c in result["compensation_descriptors"] if c["kind"] == "mcp")
     assert mcp_comp["action"] == "invoke_inverse"
 
-    # Edited command persisted on the DB card; file card flipped to executed.
+    # Edited command persisted on the DB card; file card marked approved_dry_run (no executor supplied).
     row = conn.execute("SELECT status, args_json FROM pending_external_actions WHERE id=?", (int(api_id),)).fetchone()
-    assert row["status"] == "consumed"
+    assert row["status"] == "approved"
     assert "edited dry-run" in row["args_json"]
     stored_iac = json.loads((outbox / "iac-pending.json").read_text(encoding="utf-8"))
-    assert stored_iac["status"] == "executed"
+    assert stored_iac["status"] == "approved_dry_run"
 
     # Second batch approve of the same cards is a no-op (approvals are terminal).
     again = governance.outbox_batch_approve(conn, root, None, project_root=str(proj), actor_session="owner_1")

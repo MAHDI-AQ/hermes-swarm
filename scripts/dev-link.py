@@ -123,9 +123,12 @@ def _link(home: Path, *, skip_enable: bool = False) -> int:
     if hermes and not skip_enable and (home / "config.yaml").is_file():
         env = {**os.environ, "HERMES_HOME": str(home)}
         nt_kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if (os.name == "nt" and getattr(subprocess, "CREATE_NO_WINDOW", 0)) else {}
-        res = subprocess.run([hermes, "plugins", "enable", PLUGIN_NAME], env=env, check=False, **nt_kw)
-        if res.returncode != 0:
-            print(f"dev-link: warn: `hermes plugins enable {PLUGIN_NAME}` exited {res.returncode}", file=sys.stderr)
+        try:
+            res = subprocess.run([hermes, "plugins", "enable", PLUGIN_NAME], env=env, timeout=30, check=False, **nt_kw)
+            if res.returncode != 0:
+                print(f"dev-link: warn: `hermes plugins enable {PLUGIN_NAME}` exited {res.returncode}", file=sys.stderr)
+        except subprocess.TimeoutExpired:
+            print(f"dev-link: warn: `hermes plugins enable {PLUGIN_NAME}` timed out after 30s", file=sys.stderr)
     return 0
 
 
@@ -155,7 +158,7 @@ def _verify(home: Path) -> int:
     if (plugin_link / "plugin.yaml").is_file() and (plugin_link / "desktop/plugin.js").is_file():
         ver = _read_yaml_version(plugin_link / "plugin.yaml")
         bundle = (plugin_link / "desktop/plugin.js").read_text(encoding="utf-8", errors="ignore")
-        if f"PLUGIN_VERSION_FALLBACK = '{ver}'" not in bundle:
+        if not re.search(rf"PLUGIN_VERSION_FALLBACK\s*=\s*['\"]{re.escape(ver)}['\"]", bundle):
             problems.append(f"desktop/plugin.js version does not match plugin.yaml ({ver})")
     plugins_dir = home / "plugins"
     if plugins_dir.is_dir():

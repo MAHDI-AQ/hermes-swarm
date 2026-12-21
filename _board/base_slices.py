@@ -55,6 +55,7 @@ def _load_base_room_slices(
     else:
         wd_muted_col = "watchdog_muted" if "watchdog_muted" in scope_cols else "0 AS watchdog_muted"
         dom_prof_col = "domain_profile" if "domain_profile" in scope_cols else "'auto' AS domain_profile"
+        dom_pack_col = "domain_pack" if "domain_pack" in scope_cols else "'' AS domain_pack"
         budget_col = "budget_json" if "budget_json" in scope_cols else "'' AS budget_json"
         wd_state_col = "watchdog_state_json" if "watchdog_state_json" in scope_cols else "'' AS watchdog_state_json"
         oracle_col = "oracle_manifest_json" if "oracle_manifest_json" in scope_cols else "'' AS oracle_manifest_json"
@@ -62,7 +63,7 @@ def _load_base_room_slices(
             f"SELECT scope_id, root_swarm_id, parent_scope_id, parent_step_id, scope_path, "
             f"depth, owner_session, tier, vision_anchor_json, plan_json, loop_spec_json, "
             f"max_members, state, created_ts, closed_ts, closed_by, summary, "
-            f"{wd_muted_col}, {dom_prof_col}, {budget_col}, {wd_state_col}, {oracle_col} "
+            f"{wd_muted_col}, {dom_prof_col}, {dom_pack_col}, {budget_col}, {wd_state_col}, {oracle_col} "
             f"FROM scopes WHERE root_swarm_id=? ORDER BY depth ASC, created_ts ASC, scope_id ASC",
             (root_swarm_id,),
         ).fetchall()
@@ -535,6 +536,7 @@ def _load_base_room_slices(
         "summary": active_row.get("summary") or "",
         "watchdog_muted": bool(active_row.get("watchdog_muted")),
         "domain_profile": str(active_row.get("domain_profile") or "auto"),
+        "domain_pack": str(active_row.get("domain_pack") or ""),
         "cost_usd": _subtree_cost(str(root_scope["scope_id"]) if is_all_scopes else active_scope_id),
         "channels": target_channels,
         "breadcrumbs": breadcrumbs,

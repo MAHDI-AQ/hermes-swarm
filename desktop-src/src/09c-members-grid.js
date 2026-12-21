@@ -218,7 +218,8 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, comp
       ? activeTaskName
       : t('members.noPostsYet'))
   const activeClaims = m.active_claims || []
-  const stateTone = toneOf(m)
+  const isCancelled = resolveMemberIsCancelled(m) || actInfo.animState === 'cancelled'
+  const stateTone = isCancelled ? 'cancelled' : toneOf(m)
   const working = actInfo.working
   const isStandby = actInfo.isStandby
   const parked = !retired && !settled && !working && isParkedState(m.display_state || m.state)
@@ -232,7 +233,6 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, comp
   const tokCount = Number(mTel.tokens || mTel.proc) || 0
   const unreadCnt = Number(m.unread) || 0
   const waitClean = cleanHandle(m.waiting_on_label)
-  const isCancelled = resolveMemberIsCancelled(m) || actInfo.animState === 'cancelled'
   const rawBadges = Array.isArray(m.badges) ? m.badges : []
   const badges =
     typeof filterEarnedBadges === 'function'
@@ -1036,7 +1036,7 @@ const Members = memo(function Members({
                 role: 'group',
                 'aria-label': t('members.triageLabel'),
                 children: [
-                  { id: 'all', label: 'All', count: triageCounts.all, cls: 'is-all', gainTone: 'info', dropTone: 'standby' },
+                  { id: 'all', label: t('members.triageAll'), count: triageCounts.all, cls: 'is-all', gainTone: 'info', dropTone: 'standby' },
                   {
                     id: 'attention',
                     label: t('members.triageAttention'),
@@ -1063,7 +1063,7 @@ const Members = memo(function Members({
                   },
                   {
                     id: 'done',
-                    label: 'Done',
+                    label: t('members.triageDone'),
                     count: triageCounts.done,
                     cls: 'is-done',
                     gainTone: 'good',
@@ -1071,7 +1071,7 @@ const Members = memo(function Members({
                   },
                   {
                     id: 'cancelled',
-                    label: '⊘ Cancelled',
+                    label: t('members.triageCancelled'),
                     count: triageCounts.cancelled,
                     cls: 'is-cancelled',
                     gainTone: 'standby',

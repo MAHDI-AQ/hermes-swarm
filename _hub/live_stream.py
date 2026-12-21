@@ -135,15 +135,14 @@ class LiveMemberStreamStore:
             return False
         with self._lock:
             active_turns, streams = self._merged_sidecar_snapshot_locked(bdir, root_swarm_id)
-        if not active_turns and not streams and not activity:
-            return _sidecar.write_live_state_sidecar(bdir, None, force=True)
         live_rev, inproc_act, inproc_tele = _collect_inproc_activity_and_telemetry(root_swarm_id)
         eff_act = dict(inproc_act)
         if isinstance(activity, dict):
             eff_act.update(activity)
-        eff_tele = inproc_tele
-        if isinstance(telemetry, dict):
-            eff_tele = telemetry
+        eff_tele = telemetry if isinstance(telemetry, dict) else inproc_tele
+        has_tele = bool(isinstance(eff_tele, dict) and (eff_tele.get("sessions") or eff_tele.get("scopes") or eff_tele.get("entries")))
+        if not active_turns and not streams and not eff_act and not has_tele:
+            return _sidecar.write_live_state_sidecar(bdir, None, force=True)
         hub_rev = self._hub.get_rev(root_swarm_id) if self._hub is not None else 0
         payload = {
             "pid": os.getpid(),

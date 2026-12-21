@@ -278,11 +278,13 @@ const InlineDiffBlock = memo(function InlineDiffBlock({
         if (typeof onMutate === 'function') onMutate()
       } else {
         setFailedSubmit(true)
-        setNote((out && out.error) || `${labelFor(comments.length)} failed — retry`)
+        const failLabel = typeof t === 'function' ? t('files.changesFailed', labelFor(comments.length)) : `${labelFor(comments.length)} failed — retry`
+        setNote((out && out.error) || failLabel)
       }
     } catch {
       setFailedSubmit(true)
-      setNote(`${labelFor(comments.length)} failed — retry`)
+      const failLabel = typeof t === 'function' ? t('files.changesFailed', labelFor(comments.length)) : `${labelFor(comments.length)} failed — retry`
+      setNote(failLabel)
     } finally {
       setBusy('')
     }
@@ -325,15 +327,15 @@ const InlineDiffBlock = memo(function InlineDiffBlock({
         })
       }
       if (out && out.ok) {
-        setNote('Quick edit landed')
+        setNote(typeof t === 'function' ? t('files.quickEditLanded') : 'Quick edit landed')
         setEditing(null)
         setEditDraft('')
         if (typeof onMutate === 'function') onMutate()
       } else {
-        setNote((out && out.error) || 'Quick edit failed')
+        setNote((out && out.error) || (typeof t === 'function' ? t('files.quickEditFailed') : 'Quick edit failed'))
       }
     } catch {
-      setNote('Quick edit failed')
+      setNote(typeof t === 'function' ? t('files.quickEditFailed') : 'Quick edit failed')
     } finally {
       setBusy('')
     }
@@ -1050,20 +1052,23 @@ const FilePreviewDrawer = memo(function FilePreviewDrawer({ t, ctx, viewer = '',
               className: 'hsw-annotations',
               children: [
                 jsx('span', { className: 'hsw-section-label-inline', children: t('files.annotations') }, 'lbl'),
-                ...content.annotations.map((ann, idx) =>
-                  jsxs(
+                ...content.annotations.map((ann, idx) => {
+                  const annLine = ann && typeof ann === 'object' ? (ann.anchor && ann.anchor.line != null ? ann.anchor.line : ann.line) : null
+                  const annAuthor = ann && typeof ann === 'object' ? (ann.author_name || ann.author_session || ann.author || '') : ''
+                  const annText = typeof ann === 'string' ? ann : (ann && (ann.body ?? ann.note ?? ann.text ?? ann.message)) || ''
+                  return jsxs(
                     'div',
                     {
                       className: 'hsw-ann-row',
                       children: [
-                        ann && ann.line != null ? jsx('span', { className: 'hsw-chip hsw-mono', children: `L${ann.line}` }, 'ln') : null,
-                        ann && ann.author ? jsx('span', { className: 'hsw-muted hsw-mono', children: `@${cleanHandle(ann.author)}` }, 'au') : null,
-                        jsx('span', { children: cleanUiText(typeof ann === 'string' ? ann : (ann && (ann.note || ann.text || ann.message)) || '') }, 'tx')
+                        annLine != null && Number(annLine) > 0 ? jsx('span', { className: 'hsw-chip hsw-mono', children: `L${annLine}` }, 'ln') : null,
+                        annAuthor ? jsx('span', { className: 'hsw-muted hsw-mono', children: `@${cleanHandle(annAuthor)}` }, 'au') : null,
+                        jsx('span', { children: cleanUiText(annText) }, 'tx')
                       ]
                     },
-                    `ann-${idx}`
+                    `ann-${(ann && ann.id) || idx}`
                   )
-                )
+                })
               ]
             },
             'ann'

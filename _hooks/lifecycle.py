@@ -1838,7 +1838,7 @@ def _brain_pkg_roots() -> list[str]:
             root = name.split("._brain", 1)[0]
             if root and root not in roots:
                 roots.append(root)
-    for cand in ("hermes_swarm", "plugin", "packages.plugin"):
+    for cand in ("hermes_swarm", "plugin", "packages.plugin", ""):
         if cand not in roots:
             roots.append(cand)
     return roots
@@ -1847,9 +1847,10 @@ def _brain_pkg_roots() -> list[str]:
 def _brain_modules() -> list[Any]:
     """Resolved ``_brain`` modules (root + layout/lease_desk/fold_up/ledger), or ``[]``."""
     for root in _brain_pkg_roots():
+        base = f"{root}._brain" if root else "_brain"
         loaded_key = tuple(
             sorted(
-                n for n in sys.modules if n == f"{root}._brain" or n.startswith(f"{root}._brain.")
+                n for n in sys.modules if n == base or n.startswith(f"{base}.")
             )
         )
         cached = _BRAIN_MODS_CACHE.get(root)
@@ -1860,7 +1861,7 @@ def _brain_modules() -> list[Any]:
         found: list[Any] = []
         seen: set[int] = set()
         for sub in _BRAIN_SUBMODULES:
-            mname = f"{root}._brain" + (f".{sub}" if sub else "")
+            mname = base + (f".{sub}" if sub else "")
             mod = sys.modules.get(mname)
             if mod is None:
                 try:
@@ -2014,6 +2015,33 @@ def _brain_add_git_exclude(project_root: str) -> None:
                 fh.write(prefix + "\n".join(missing) + "\n")
 
 
+def _vision_anchor_text(value: Any, scope: Any = None) -> str:
+    """Extract a clean single-line vision string from a vision_anchor payload or scope row."""
+    raw = value if value not in (None, "") else _brain_vision_anchor(scope)
+    if isinstance(raw, Mapping):
+        for key in ("goal", "vision", "objective", "text"):
+            v = raw.get(key)
+            if isinstance(v, str) and v.strip():
+                return " ".join(v.split()).strip()
+        return ""
+    if isinstance(raw, str) and raw.strip():
+        s = raw.strip()
+        if s.startswith("{"):
+            with contextlib.suppress(Exception):
+                parsed = json.loads(s)
+                if isinstance(parsed, Mapping):
+                    return _vision_anchor_text(parsed)
+        return " ".join(s.split()).strip()
+    if isinstance(scope, Mapping):
+        raw_ls = scope.get("loop_spec_json")
+        if isinstance(raw_ls, str) and raw_ls.strip():
+            with contextlib.suppress(Exception):
+                ls = json.loads(raw_ls)
+                if isinstance(ls, Mapping) and str(ls.get("goal") or "").strip():
+                    return " ".join(str(ls["goal"]).split()).strip()
+    return ""
+
+
 def _brain_ensure_project(
     project_root: str,
     *,
@@ -2023,7 +2051,6 @@ def _brain_ensure_project(
     vision_anchor: Any = None,
 ) -> dict[str, Any]:
     """Ensure the Tier-1 project brain exists (no-op when ``_brain`` is absent)."""
-    del vision_anchor
     root = str(project_root or "").strip()
     if not root and conn is not None and scope_id:
         root = _brain_scope_project_root(conn, scope_id, scope)
@@ -2051,6 +2078,12 @@ def _brain_ensure_project(
                 path = str(bd_fn(root))
     if not path:
         path = os.path.join(root, ".swarm", "brain")
+    vision_txt = _vision_anchor_text(vision_anchor, scope)
+    if vision_txt and path:
+        seed_fn = _brain_fn("seed_north_star_if_placeholder")
+        if callable(seed_fn):
+            with contextlib.suppress(Exception):
+                seed_fn(path, primary_session=primary_session, vision_anchor=vision_txt)
     if fn is not None:
         try:
             in_repo_swarm = os.path.normcase(os.path.abspath(path)).startswith(
@@ -2280,6 +2313,37 @@ def _brain_close_scope_one(
     with contextlib.suppress(Exception):
         scope = _rs._scope_get(conn, sid) or _rs._bus_mod().scope_get(conn, sid)
     project_root = _brain_scope_project_root(conn, sid, scope)
+    # EL-03: cancelled scopes NEVER fold handovers, domain briefs, or flip ledger items.
+    scope_state_low = str((scope or {}).get("state") or "").strip().lower() if isinstance(scope, Mapping) else ""
+    scope_closed_by_low = str((scope or {}).get("closed_by") or "").strip().lower() if isinstance(scope, Mapping) else ""
+    is_cancelled = (
+        bool(cancelled)
+        or scope_state_low in ("cancelled", "canceled")
+        or scope_closed_by_low in ("user_stop", "user_cancel", "cancelled", "canceled", "cancel", "force_stop")
+    )
+    if is_cancelled:
+        mission = _brain_mission_root(sid)
+        removed_mission = False
+        if mission and os.path.isdir(mission):
+            norm = os.path.normcase(os.path.abspath(mission))
+            root_norm = os.path.normcase(os.path.abspath(project_root)) if project_root else ""
+            if not root_norm or norm != root_norm:
+                with contextlib.suppress(Exception):
+                    shutil.rmtree(mission, ignore_errors=True)
+                    removed_mission = not os.path.isdir(mission)
+        clear_fn = _brain_fn("clear_ram_brain")
+        if callable(clear_fn):
+            with contextlib.suppress(Exception):
+                clear_fn(sid)
+        return {
+            "ok": True,
+            "scope_id": sid,
+            "project_root": project_root,
+            "cancelled": True,
+            "fold": {},
+            "mission_dir": mission,
+            "mission_removed": removed_mission,
+        }
     ensure_info = _brain_ensure_project(project_root, conn=conn, scope_id=sid, scope=scope)
 
     verified_domains: set[str] = set()

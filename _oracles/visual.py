@@ -505,12 +505,11 @@ def _kill_process_tree(pid: int) -> None:
             "text": True,
             "encoding": "utf-8",
             "errors": "replace",
-            "timeout": 5.0,
         }
         if hasattr(subprocess, "CREATE_NO_WINDOW"):
             tk_kw["creationflags"] = subprocess.CREATE_NO_WINDOW
         try:
-            subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid_i)], **tk_kw)
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid_i)], timeout=5.0, **tk_kw)
         except Exception:
             pass
         return
@@ -751,7 +750,6 @@ def _git_base_copy(root: str, path: str, dest: Path, *, timeout_s: float = 15.0)
         "capture_output": True,
         "text": False,
         "env": scrubbed_env,
-        "timeout": max(3.0, timeout_s),
     }
     if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
         kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
@@ -760,7 +758,7 @@ def _git_base_copy(root: str, path: str, dest: Path, *, timeout_s: float = 15.0)
         cmd.extend(["-c", "core.longpaths=true"])
     cmd.extend(["-C", work, "show", f"HEAD:{rel}"])
     try:
-        res = subprocess.run(cmd, **kwargs)
+        res = subprocess.run(cmd, timeout=max(3.0, timeout_s), **kwargs)
     except Exception as exc:
         return {"ok": False, "reason": f"git show failed: {exc.__class__.__name__}"}
     if res.returncode != 0 or res.stdout is None:

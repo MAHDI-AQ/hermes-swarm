@@ -315,6 +315,7 @@ const GovernanceAndDomainStrip = memo(function GovernanceAndDomainStrip({
 }) {
   const [auditLive, setAuditLive] = useState(null)
   const [auditBusy, setAuditBusy] = useState(false)
+  const [auditErr, setAuditErr] = useState('')
   const [resolvedMap, setResolvedMap] = useState({})
   const [approvalErrMap, setApprovalErrMap] = useState({})
   const [resolvingId, setResolvingId] = useState(null)
@@ -333,6 +334,12 @@ const GovernanceAndDomainStrip = memo(function GovernanceAndDomainStrip({
   const verifyAuditNow = async () => {
     if (!ctx || typeof ctx.rest !== 'function' || auditBusy) return
     setAuditBusy(true)
+    setAuditErr('')
+    const errLabel = detail => {
+      const lbl = t('overview.auditVerifyFailed')
+      const base = lbl && lbl !== 'overview.auditVerifyFailed' ? lbl : 'Audit verification failed'
+      return detail ? `${base}: ${detail}` : base
+    }
     try {
       const qs = new URLSearchParams()
       if (viewer) qs.set('viewer', viewer)
@@ -344,9 +351,11 @@ const GovernanceAndDomainStrip = memo(function GovernanceAndDomainStrip({
           entries: Number(res.entries ?? res.count ?? 0) || 0,
           anomalies: Number(Array.isArray(res.anomalies) ? res.anomalies.length : res.anomalies || 0) || 0
         })
+      } else {
+        setAuditErr(errLabel(String((res && res.error) || '')))
       }
-    } catch {
-      /* isolate transient error */
+    } catch (err) {
+      setAuditErr(errLabel(String((err && err.message) || '')))
     } finally {
       setAuditBusy(false)
     }
@@ -420,6 +429,9 @@ const GovernanceAndDomainStrip = memo(function GovernanceAndDomainStrip({
                       },
                       'audit'
                     )
+                  : null,
+                auditErr
+                  ? jsx('span', { className: 'hsw-inline-err hsw-mono', role: 'alert', 'data-audit-err': '1', children: auditErr }, 'audit-err')
                   : null,
                 mergeQ.length > 0
                   ? jsx(
@@ -858,7 +870,7 @@ const Overview = memo(function Overview({
         method: 'POST',
         body: withStoredSessionBody(viewer, {
           viewer,
-          scope_id: esc.scope_id || (data.active_scope && data.active_scope.id) || (scopeId === 'all' ? '' : scopeId) || '',
+          scope_id: esc.scope_id || (data.active_scope && (data.active_scope.scope_id || data.active_scope.id)) || (scopeId === 'all' ? '' : scopeId) || '',
           action,
           reply_to_seq: esc.seq
         })
@@ -891,7 +903,7 @@ const Overview = memo(function Overview({
         method: 'POST',
         body: withStoredSessionBody(viewer, {
           viewer,
-          scope_id: esc.scope_id || (data.active_scope && data.active_scope.id) || (scopeId === 'all' ? '' : scopeId) || '',
+          scope_id: esc.scope_id || (data.active_scope && (data.active_scope.scope_id || data.active_scope.id)) || (scopeId === 'all' ? '' : scopeId) || '',
           to: esc.sender_session || esc.sender_label || 'coordinator',
           action: 'say',
           wake: true,
@@ -986,7 +998,7 @@ const Overview = memo(function Overview({
     className: 'hsw-rows hsw-overview',
     children: [
       jsx(PausedScopeCard, { t, ctx, viewer, scopeId, data, onMutate }, 'paused-scope'),
-      isClosed && !scopeCancelled && typeof ShippedSummaryCard === 'function'
+      isClosed && !scopeCancelled && ShippedSummaryCard
         ? jsx(ShippedSummaryCard, { t, ctx, viewer, scopeId, data, onOpenFiles }, 'shipped-summary')
         : null,
       (() => {
@@ -1583,7 +1595,14 @@ const Overview = memo(function Overview({
                         scopeId,
                         podPaused:
                           Array.isArray(data.paused_pods) &&
-                          data.paused_pods.includes(String(ws.title || ws.id || '').trim()),
+                          (() => {
+                            const wsId = String(ws.id || '').trim()
+                            const wsTitle = String(ws.title || '').trim()
+                            return data.paused_pods.some(p => {
+                              const s = String(p || '').trim()
+                              return Boolean(s && ((wsId && s === wsId) || (wsTitle && s === wsTitle)))
+                            })
+                          })(),
                         onMutate
                       },
                       String(ws.id)

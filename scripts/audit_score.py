@@ -51,18 +51,18 @@ QUESTION_ID_RE = re.compile(r"^[A-Z]{2,5}-[0-9]{2}$")
 VERIFIER_MARKERS = ("status", "verifier", "verifier_path", "lens", "schema", "candidate", "commit_under_test", "results", "clause_results")
 
 
+STRICT_VERIFIER_MARKERS = ("verifier", "verifier_path", "results", "clause_results")
+
+
 def _is_verification_artifact(data: dict[str, Any]) -> bool:
     """A reverify-*.json is evidence about findings, not a finding package.
 
     Auditor packages are identified by `audit_id` plus a `findings` array and carry
-    no verifier markers. Verification reports (results/clause_results, or a findings
-    array written to a different shape) are evidence the ledger cites, not records
-    this gate scores. Without this guard the documented
-    `--findings docs/v25/findings` invocation refuses to run on its own evidence
-    directory. A file that is neither a package nor a recognised artifact is still
-    an error.
+    no verifier-result markers (`verifier`, `verifier_path`, `results`, `clause_results`).
+    Harmless metadata keys like `status` or `schema` must NOT cause a real finding
+    package to be silently skipped.
     """
-    if data.get("audit_id") and "findings" in data and not any(k in data for k in VERIFIER_MARKERS):
+    if data.get("audit_id") and isinstance(data.get("findings"), list) and not any(k in data for k in STRICT_VERIFIER_MARKERS):
         return False
     return "findings" in data or any(k in data for k in VERIFIER_MARKERS)
 

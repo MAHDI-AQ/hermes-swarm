@@ -753,6 +753,8 @@ def test_windows_pid_liveness_never_calls_os_kill(monkeypatch, label, mod, fn_na
             out_ptr._obj.value = 259  # STILL_ACTIVE
             return 1
 
+    _pu_mod = load("path_utils")
+    monkeypatch.setattr(_pu_mod, "_WIN_KERNEL32", None, raising=False)
     monkeypatch.setattr(ctypes, "WinDLL", lambda *a, **kw: _FakeKernel32Alive(), raising=False)
     assert fn(probe_pid) is True
 
@@ -770,6 +772,7 @@ def test_windows_pid_liveness_never_calls_os_kill(monkeypatch, label, mod, fn_na
         def __init__(self):
             self.OpenProcess = self._Fn(lambda access, inherit, pid: 0)
 
+    monkeypatch.setattr(_pu_mod, "_WIN_KERNEL32", None, raising=False)
     monkeypatch.setattr(ctypes, "WinDLL", lambda *a, **kw: _FakeKernel32NoHandle(), raising=False)
     monkeypatch.setattr(ctypes, "get_last_error", lambda: 5, raising=False)
     assert fn(probe_pid) is True
@@ -781,6 +784,7 @@ def test_windows_pid_liveness_never_calls_os_kill(monkeypatch, label, mod, fn_na
     def _boom_windll(*a, **kw):
         raise OSError("kernel32 unavailable")
 
+    monkeypatch.setattr(_pu_mod, "_WIN_KERNEL32", None, raising=False)
     monkeypatch.setattr(ctypes, "WinDLL", _boom_windll, raising=False)
     assert fn(probe_pid) is False
 
@@ -795,5 +799,6 @@ def test_windows_pid_liveness_never_calls_os_kill(monkeypatch, label, mod, fn_na
         def __init__(self):
             self.OpenProcess = self._Fn()
 
+    monkeypatch.setattr(_pu_mod, "_WIN_KERNEL32", None, raising=False)
     monkeypatch.setattr(ctypes, "WinDLL", lambda *a, **kw: _FakeKernel32OpenBoom())
     assert fn(probe_pid) is False

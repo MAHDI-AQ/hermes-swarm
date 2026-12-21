@@ -6,6 +6,25 @@ from typing import Any
 
 from ._ref import bus_ref as _b
 
+
+def _publish_review_event(
+    event_type: str,
+    conn: sqlite3.Connection,
+    scope_id: str,
+    session_id: str = "",
+    payload: dict[str, Any] | None = None,
+) -> None:
+    hub = getattr(_b, "EVENT_HUB", None)
+    publish = getattr(hub, "publish", None)
+    if not callable(publish) or not scope_id:
+        return
+    try:
+        row = conn.execute("SELECT root_swarm_id FROM scopes WHERE scope_id=? LIMIT 1", (scope_id,)).fetchone()
+        root_id = str(row[0] or scope_id) if row else str(scope_id)
+        publish(event_type, root_swarm_id=root_id, scope_id=str(scope_id), session_id=str(session_id or ""), payload=dict(payload or {}))
+    except Exception:
+        pass
+
 def _review_viewer_aliases(conn: sqlite3.Connection, scope_id: str, session_id: str) -> set[str]:
     clean = (session_id or "").strip()
     if not clean:
@@ -362,6 +381,7 @@ def review_open(
         ).lastrowid or 0)
         row = conn.execute("SELECT * FROM reviews WHERE id=?", (rid,)).fetchone()
         assert row is not None
+        _publish_review_event("review.opened", conn, scope_id, a_canon, {"review_id": rid, "state": "open"})
         return _format_review(conn, row, viewer_session=a_canon)
     return _b._run_immediate(conn, _op)
 
@@ -461,6 +481,7 @@ def review_commit(
         out["commit"] = commitment
         out["committed"] = True
         out["already_committed"] = False
+        _publish_review_event("review.committed", conn, scope_id, canon, {"review_id": int(review_id)})
         return out
     return _b._run_immediate(conn, _op)
 
@@ -634,6 +655,7 @@ def review_critique(
         conn.execute("UPDATE reviews SET crs_json=?, updated_ts=? WHERE id=?", (json.dumps(crs, ensure_ascii=False), now, int(review_id)))
         updated = conn.execute("SELECT * FROM reviews WHERE id=?", (int(review_id),)).fetchone()
         assert updated is not None
+        _publish_review_event("review.critiqued", conn, scope_id, canon, {"review_id": int(review_id), "severity": _b._norm_ann_severity(severity)})
         return _format_review(conn, updated, viewer_session=canon)
     return _b._run_immediate(conn, _op)
 
@@ -802,6 +824,7 @@ def review_vote(
         )
         updated = conn.execute("SELECT * FROM reviews WHERE id=?", (int(review_id),)).fetchone()
         assert updated is not None
+        _publish_review_event("review.voted", conn, scope_id, canon, {"review_id": int(review_id), "decision": str(decision or "")})
         return _format_review(conn, updated, viewer_session=canon)
     return _b._run_immediate(conn, _op)
 
@@ -889,6 +912,7 @@ def review_resolve(
         )
         updated = conn.execute("SELECT * FROM reviews WHERE id=?", (int(review_id),)).fetchone()
         assert updated is not None
+        _publish_review_event("review.resolved", conn, scope_id, actor_session, {"review_id": int(review_id), "state": new_state, "round": new_round})
         return _format_review(conn, updated, viewer_session=actor_session)
     return _b._run_immediate(conn, _op)
 

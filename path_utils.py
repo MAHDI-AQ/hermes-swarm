@@ -687,7 +687,28 @@ def safe_tempdir(prefix: str = "hermes-swarm-") -> Path:
     return alt
 
 
-def mklink_junction(link_path: str | os.PathLike[str], target_path: str | os.PathLike[str]) -> bool:
+_NT_JUNCTION_META_CHARS = (
+    "%", "^", "&", "!", "(", ")", ";", "$", "`", ",", "'", '"',
+    "\u2018", "\u2019", "\u201c", "\u201d",
+)
+
+
+def _ps_single_quote_escape(text: str) -> str:
+    """Escape ASCII and curly single quotes for PowerShell single-quoted literals."""
+    return (
+        str(text or "")
+        .replace("'", "''")
+        .replace("\u2018", "\u2018\u2018")
+        .replace("\u2019", "\u2019\u2019")
+    )
+
+
+def mklink_junction(
+    link_path: str | os.PathLike[str],
+    target_path: str | os.PathLike[str],
+    *,
+    timeout: float = 15.0,
+) -> bool:
     """Create an NTFS directory junction (Windows) or directory symlink (POSIX) safely."""
     import subprocess as _sp
 
@@ -697,30 +718,39 @@ def mklink_junction(link_path: str | os.PathLike[str], target_path: str | os.Pat
         return False
     dst_p = Path(dst)
     dst_p.parent.mkdir(parents=True, exist_ok=True)
+    eff_timeout = max(1.0, float(timeout))
     if os.name == "nt":
-        # Avoid cmd.exe %VAR% / ^ / & / ! expansion when paths contain shell metacharacters.
-        if any(ch in dst or ch in src for ch in ("%", "^", "&", "!", "(", ")")):
-            ps_dst = dst.replace("'", "''")
-            ps_src = src.replace("'", "''")
+        # Avoid cmd.exe %VAR% / ^ / & / ! / ; / $ / ` / quote expansion on metacharacter paths.
+        if any(ch in dst or ch in src for ch in _NT_JUNCTION_META_CHARS):
+            ps_dst = _ps_single_quote_escape(dst)
+            ps_src = _ps_single_quote_escape(src)
+            try:
+                proc = _sp.run(
+                    [
+                        "powershell",
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        f"New-Item -ItemType Junction -Path '{ps_dst}' -Target '{ps_src}' | Out-Null",
+                    ],
+                    capture_output=True,
+                    check=False,
+                    timeout=eff_timeout,
+                    **subprocess_text_kwargs(),
+                )
+            except (_sp.SubprocessError, OSError):
+                return False
+            return proc.returncode == 0 and dst_p.exists()
+        try:
             proc = _sp.run(
-                [
-                    "powershell",
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    f"New-Item -ItemType Junction -Path '{ps_dst}' -Target '{ps_src}' | Out-Null",
-                ],
+                ["cmd", "/c", "mklink", "/J", dst, src],
                 capture_output=True,
                 check=False,
+                timeout=eff_timeout,
                 **subprocess_text_kwargs(),
             )
-            return proc.returncode == 0 and dst_p.exists()
-        proc = _sp.run(
-            ["cmd", "/c", "mklink", "/J", dst, src],
-            capture_output=True,
-            check=False,
-            **subprocess_text_kwargs(),
-        )
+        except (_sp.SubprocessError, OSError):
+            return False
         return proc.returncode == 0 and dst_p.exists()
     os.symlink(src, dst, target_is_directory=True)
     return True
@@ -744,13 +774,13 @@ def pid_is_alive(pid: int) -> bool:
             k32 = ctypes.WinDLL("kernel32", use_last_error=True)
             k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
             k32.OpenProcess.restype = ctypes.c_void_p
+            handle = k32.OpenProcess(0x1000, False, p)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not handle:
+                return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED => alive
             k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD)]
             k32.GetExitCodeProcess.restype = wintypes.BOOL
             k32.CloseHandle.argtypes = [ctypes.c_void_p]
             k32.CloseHandle.restype = wintypes.BOOL
-            handle = k32.OpenProcess(0x1000, False, p)  # PROCESS_QUERY_LIMITED_INFORMATION
-            if not handle:
-                return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED => alive
             try:
                 exit_code = wintypes.DWORD(0)
                 if k32.GetExitCodeProcess(ctypes.c_void_p(int(handle)), ctypes.byref(exit_code)):

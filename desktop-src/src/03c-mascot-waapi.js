@@ -98,7 +98,9 @@ export function createReactPixelMascot({ jsx, jsxs, memo }) {
                             {
                               'data-ms-layer': 'eyes-open',
                               style:
-                                st === 'done' || st === 'reviewing' || st === 'blocked'
+                                (ch.eyeMode
+                                  ? ch.eyeMode === 'happy' || ch.eyeMode === 'squint' || ch.eyeMode === 'wide'
+                                  : st === 'done' || st === 'reviewing' || st === 'blocked')
                                   ? { opacity: 0 }
                                   : undefined,
                               children: [
@@ -109,9 +111,9 @@ export function createReactPixelMascot({ jsx, jsxs, memo }) {
                             'eyes-open'
                           ),
                           gWrap('eyes-blink', 'pose-blink', ch.eyesBlink, { style: { opacity: 0 } }),
-                          gWrap('eyes-happy', null, ch.eyesHappy, { style: { opacity: st === 'done' ? 1 : 0 } }),
-                          gWrap('eyes-squint', null, ch.eyesSquint, { style: { opacity: st === 'reviewing' ? 1 : 0 } }),
-                          gWrap('eyes-wide', null, ch.eyesWide, { style: { opacity: st === 'blocked' ? 1 : 0 } })
+                          gWrap('eyes-happy', null, ch.eyesHappy, { style: { opacity: (ch.eyeMode ? ch.eyeMode === 'happy' : st === 'done') ? 1 : 0 } }),
+                          gWrap('eyes-squint', null, ch.eyesSquint, { style: { opacity: (ch.eyeMode ? ch.eyeMode === 'squint' : st === 'reviewing') ? 1 : 0 } }),
+                          gWrap('eyes-wide', null, ch.eyesWide, { style: { opacity: (ch.eyeMode ? ch.eyeMode === 'wide' : st === 'blocked') ? 1 : 0 } })
                         ]
                       },
                       'eyes-rig'

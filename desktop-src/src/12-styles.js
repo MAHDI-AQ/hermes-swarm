@@ -1645,6 +1645,13 @@ const CSS = `
 
 /* ── Iteration 2B: Mascot Matrix LOD thumbnails (pixel-crisp <img>) ──────── */
 .hsw-av-thumb{display:block;width:100%;height:100%;object-fit:contain;image-rendering:pixelated;image-rendering:crisp-edges;pointer-events:none;user-select:none}
+/* ── v0.35.2 Lane F13: neutral cancelled state & flamegraph diagnostics ──── */
+.hsw-member-card.is-cancelled{border-color:color-mix(in srgb,var(--ui-stroke-secondary) 80%,transparent);opacity:.86}
+.hsw-member-state.is-cancelled{background:var(--hsw-sink-2);border-color:var(--ui-stroke-secondary);color:var(--ui-text-secondary)}
+.hsw-triage-pill.is-cancelled.is-on{border-color:var(--ui-stroke-primary);color:var(--ui-text-primary);background:var(--hsw-sink-2)}
+.hsw-matrix-av-ring.is-cancelled{border-color:var(--ui-stroke-secondary);opacity:.78;filter:saturate(.4)}
+.hsw-flame-badge{font-size:.66rem;padding:1px 6px;border-radius:999px;border:1px solid var(--ui-stroke-tertiary);color:var(--ui-text-secondary)}
+.hsw-flame-error{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:6px 8px;margin-bottom:6px;border-radius:7px;border:1px solid color-mix(in srgb,var(--hsw-bad-fg) 42%,var(--ui-stroke-tertiary));background:color-mix(in srgb,var(--hsw-bad-fg) 8%,var(--ui-bg-secondary));color:var(--hsw-bad-fg);font-size:.72rem}
 
 /* ── Iteration 2B: Full CSS coverage for all emitted .hsw-* classes ──────── */
 .hsw-diff-review{display:flex;flex-direction:column;gap:6px;margin-top:6px;padding:7px 9px;border:1px solid var(--ui-stroke-tertiary);border-radius:8px;background:color-mix(in srgb,var(--ui-bg-secondary) 84%,var(--hsw-chip-bg-mix));min-width:0}

@@ -538,11 +538,10 @@ def _truthy_flag(val: Any) -> bool:
 
 def _auto_janitor_on_close_enabled(*, config: Mapping[str, Any] | None = None) -> bool:
     """Close-time automatic repo janitor sweep is opt-in (default False)."""
-    cfg = config if isinstance(config, Mapping) else _runtime_cfg()
-    if isinstance(cfg, Mapping):
-        if "auto_janitor_on_close" in cfg and cfg["auto_janitor_on_close"] is not None:
-            return _truthy_flag(cfg["auto_janitor_on_close"])
-        hygiene_cfg = cfg.get("hygiene")
+    if isinstance(config, Mapping):
+        if "auto_janitor_on_close" in config and config["auto_janitor_on_close"] is not None:
+            return _truthy_flag(config["auto_janitor_on_close"])
+        hygiene_cfg = config.get("hygiene")
         if isinstance(hygiene_cfg, Mapping) and hygiene_cfg.get("auto_janitor_on_close") is not None:
             return _truthy_flag(hygiene_cfg.get("auto_janitor_on_close"))
     ctx = getattr(_rs, "get_plugin_ctx", lambda: None)()
@@ -552,6 +551,13 @@ def _auto_janitor_on_close_enabled(*, config: Mapping[str, Any] | None = None) -
     env_val = os.environ.get("HERMES_SWARM_AUTO_JANITOR_ON_CLOSE")
     if env_val is not None and str(env_val).strip() != "":
         return _truthy_flag(env_val)
+    cfg = _runtime_cfg()
+    if isinstance(cfg, Mapping):
+        if "auto_janitor_on_close" in cfg and cfg["auto_janitor_on_close"] is not None:
+            return _truthy_flag(cfg["auto_janitor_on_close"])
+        hygiene_cfg = cfg.get("hygiene")
+        if isinstance(hygiene_cfg, Mapping) and hygiene_cfg.get("auto_janitor_on_close") is not None:
+            return _truthy_flag(hygiene_cfg.get("auto_janitor_on_close"))
     return False
 
 
@@ -804,10 +810,15 @@ def steward_post_close_dispatch(
         cfg["rsi_mode"] = ctx_rsi
     db_file = _conn_db_file(conn)
 
-    def _run_dispatch_fresh(_run: Any = None) -> Any:
-        """Run canary observation + post-close dispatch on a fresh bus connection."""
-        fresh, path = _open_bus_conn(db_file)
-        active_conn = fresh if fresh is not None else conn
+    def _run_dispatch_fresh(_run: Any = None, *, use_conn: Any = None) -> Any:
+        """Run canary observation + post-close dispatch on an open/fresh bus connection."""
+        fresh = None
+        path = ""
+        if use_conn is not None:
+            active_conn = use_conn
+        else:
+            fresh, path = _open_bus_conn(db_file)
+            active_conn = fresh if fresh is not None else conn
         try:
             with contextlib.suppress(Exception):
                 warden_mod = _mod("_stewards.warden")
@@ -831,6 +842,23 @@ def steward_post_close_dispatch(
             if fresh is not None:
                 _close_fresh_conn(fresh, path)
 
+    # Lightweight deterministic shadow/post-close pass runs inline when not cancelled so
+    # `rsi_mutations` rows persist immediately at scope close (never lost to a volatile
+    # 1h RAM-only idle queue on gateway restart), while STILL registering the shared
+    # 1h idle task when the host exposes `register_idle_task` (preserving LCK-06 / HSW-09).
+    warden_eff = _mod("_stewards.warden")
+    eff_mode = warden_eff.resolve_rsi_mode(config=cfg) if warden_eff is not None else "propose_only"
+    inline_rep: dict[str, Any] = {}
+    inline_ran = False
+    inline_wait_ms = 0.0
+    if not cancelled and eff_mode in ("propose_only", "canary_auto"):
+        t0 = time.monotonic()
+        with contextlib.suppress(Exception):
+            rep = _run_dispatch_fresh(use_conn=conn if conn is not None else None)
+            inline_wait_ms = round((time.monotonic() - t0) * 1000.0, 2)
+            inline_rep = dict(rep) if isinstance(rep, Mapping) else {}
+            inline_ran = True
+
     reg_idle = getattr(ctx_eff, "register_idle_task", None) if ctx_eff is not None else None
     if callable(reg_idle):
         try:
@@ -843,7 +871,8 @@ def steward_post_close_dispatch(
             # LCK-06 / HSW-09: register ONE shared idle task at interval_hours=1.0 (Hermes floor),
             # draining a bounded FIFO queue instead of leaking per-scope tasks at 0.25h.
             with _STEWARD_IDLE_LOCK:
-                _STEWARD_IDLE_QUEUE.append(_run_dispatch_fresh)
+                if not inline_ran:
+                    _STEWARD_IDLE_QUEUE.append(_run_dispatch_fresh)
                 should_reg = not _STEWARD_IDLE_REGISTERED
                 if should_reg:
                     _STEWARD_IDLE_REGISTERED = True
@@ -865,21 +894,44 @@ def steward_post_close_dispatch(
                 else:
                     reg_idle(_STEWARD_IDLE_TASK_NAME, _drain_steward_queue)
             return {
-                "ok": True,
+                "ok": bool(inline_rep.get("ok", True)) if inline_ran else True,
                 "scope_id": scope_id,
                 "scheduled": "idle_task",
                 "idle_task_name": _STEWARD_IDLE_TASK_NAME,
-                "triggers": disp.evaluate_triggers(event),
-                "tokens": 0,
-                "llm_calls": 0,
-                "critical_path_wait_ms": 0,
+                "mode": eff_mode,
+                "triggers": inline_rep.get("triggers") if inline_ran and "triggers" in inline_rep else disp.evaluate_triggers(event),
+                "woke": list(inline_rep.get("woke") or []) if inline_ran else [],
+                "proposals": list(inline_rep.get("proposals") or []) if inline_ran else [],
+                "applied": list(inline_rep.get("applied") or []) if inline_ran else [],
+                "rejected": list(inline_rep.get("rejected") or []) if inline_ran else [],
+                "mutations": list(inline_rep.get("mutations") or []) if inline_ran else [],
+                "tokens": _int(inline_rep.get("tokens"), 0) if inline_ran else 0,
+                "llm_calls": _int(inline_rep.get("llm_calls"), 0) if inline_ran else 0,
+                "critical_path_wait_ms": inline_wait_ms if inline_ran else 0,
             }
         except Exception:
             with _STEWARD_IDLE_LOCK:
                 _STEWARD_IDLE_REGISTERED = False
-            # Hermes v1.0.8 signature/policy mismatch: fall back cleanly to daemon thread
+            # Hermes v1.0.8 signature/policy mismatch: fall back cleanly to inline/thread
             # instead of dropping post-close @steward dispatch and canary observation.
             pass
+    if inline_ran:
+        return {
+            "ok": bool(inline_rep.get("ok", True)),
+            "scope_id": scope_id,
+            "scheduled": "inline",
+            "mode": eff_mode,
+            "triggers": inline_rep.get("triggers") if "triggers" in inline_rep else disp.evaluate_triggers(event),
+            "woke": list(inline_rep.get("woke") or []),
+            "proposals": list(inline_rep.get("proposals") or []),
+            "applied": list(inline_rep.get("applied") or []),
+            "rejected": list(inline_rep.get("rejected") or []),
+            "mutations": list(inline_rep.get("mutations") or []),
+            "tokens": _int(inline_rep.get("tokens"), 0),
+            "llm_calls": _int(inline_rep.get("llm_calls"), 0),
+            "critical_path_wait_ms": inline_wait_ms,
+            "report": inline_rep,
+        }
     box: dict[str, Any] = {}
 
     def _run() -> None:

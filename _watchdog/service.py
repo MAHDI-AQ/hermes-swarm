@@ -501,10 +501,12 @@ GATEWAY_LEASE_HOST_BOUNDARY = (
     "heartbeat/loop/handoff gates). PluginContext has no public active-work lease/keepalive API; "
     "ctx.subagent_lifecycle runs on a private executor outside agent.subagents.background records."
 )
+GATEWAY_LEASE_ACTIVE_LOG_INTERVAL_S = 3600.0
 _LEASE_LOCK = threading.RLock()
 _LEASE_STATE: dict[str, Any] = {}
 _LEASE_LAST_LOOP_RENEW_MONO = 0.0
 _LEASE_ACTIVE_LOGGED = False
+_LEASE_ACTIVE_LAST_LOG_MONO = 0.0
 _TERMINAL_STEP_STATUSES = frozenset(
     {"done", "verified", "completed", "cancelled", "canceled", "skipped", "archived"}
 )
@@ -726,8 +728,9 @@ def renew_gateway_activity_lease(
     ``hive_scope(action='launch', wait=True)`` blocked inside the tool call also holds the
     lease active (the Primary turn is in-flight for the whole wait). Never raises.
     """
-    global _LEASE_ACTIVE_LOGGED
+    global _LEASE_ACTIVE_LOGGED, _LEASE_ACTIVE_LAST_LOG_MONO
     wall = float(now if now is not None else time.time())
+    mono_now = time.monotonic()
     ttl = _gateway_lease_ttl_s()
     try:
         paths = list(db_paths) if db_paths is not None else _gateway_lease_db_paths()
@@ -756,21 +759,44 @@ def renew_gateway_activity_lease(
             "keepalive": _hold_public_keepalive(ctx, active=True, ttl_s=ttl) if active else {"held": False},
             "host_boundary": GATEWAY_LEASE_HOST_BOUNDARY,
         }
+        emit_lease_info = False
+        emit_lease_debug = False
         with _LEASE_LOCK:
             _LEASE_STATE.clear()
             _LEASE_STATE.update(snapshot)
+            if active:
+                should_info = (not _LEASE_ACTIVE_LOGGED) and (
+                    _LEASE_ACTIVE_LAST_LOG_MONO == 0.0
+                    or (mono_now - _LEASE_ACTIVE_LAST_LOG_MONO) >= GATEWAY_LEASE_ACTIVE_LOG_INTERVAL_S
+                )
+                if should_info or (
+                    _LEASE_ACTIVE_LOGGED
+                    and _LEASE_ACTIVE_LAST_LOG_MONO > 0.0
+                    and (mono_now - _LEASE_ACTIVE_LAST_LOG_MONO) >= GATEWAY_LEASE_ACTIVE_LOG_INTERVAL_S
+                ):
+                    _LEASE_ACTIVE_LOGGED = True
+                    _LEASE_ACTIVE_LAST_LOG_MONO = mono_now
+                    emit_lease_info = True
+                else:
+                    _LEASE_ACTIVE_LOGGED = True
+                    emit_lease_debug = True
+            else:
+                _LEASE_ACTIVE_LOGGED = False
         if active:
             _write_gateway_lease_file(_gateway_lease_path(), snapshot)
-            if not _LEASE_ACTIVE_LOGGED:
-                _LEASE_ACTIVE_LOGGED = True
+            if emit_lease_info:
                 _state._log.info(
                     "hermes-swarm gateway lease active (advisory): %s; host auto-started gateway "
                     "idle exit is not plugin-controllable — %s",
                     snapshot["reason"],
                     GATEWAY_LEASE_HOST_BOUNDARY,
                 )
+            elif emit_lease_debug:
+                _state._log.debug(
+                    "hermes-swarm gateway lease renewed (advisory): %s",
+                    snapshot["reason"],
+                )
         else:
-            _LEASE_ACTIVE_LOGGED = False
             _clear_gateway_lease_file()
         return dict(snapshot)
     except Exception as exc:
@@ -881,37 +907,24 @@ def _supervise_once(*, restart_after_s: float | None = None) -> dict[str, Any]:
     age = _sweep_age_s()
     shift = sleep_grace_shift_s()
     stall_after = max(0.5, poll_s * STALL_POLL_MULTIPLE) + shift
-    limit = float(
-        restart_after_s
-        if restart_after_s is not None
-        else max(1.0, poll_s * WEDGE_RESTART_POLL_MULTIPLE)
-    ) + shift
+    limit = float(restart_after_s if restart_after_s is not None else max(1.0, poll_s * WEDGE_RESTART_POLL_MULTIPLE)) + shift
     if th is None or not alive:
         new_th, spawned = _spawn_loop_thread(restart=True, expected=th)
         if new_th is None:
             return {"action": "none", "reason": "shutting_down"}
         if not spawned:
-            # Another supervisor already replaced the loop we observed as dead.
             return {"action": "none", "reason": "peer_restarted"}
         _state._log.warning("watchdog supervisor restarted a dead loop thread")
         return {"action": "restarted", "reason": "thread_dead"}
     if age > limit:
-        # The loop is provably wedged past its own sweep budget; abandon it (its sweep-lock
-        # release is token-fenced) and start a fresh loop so self-healing resumes.
         new_th, spawned = _spawn_loop_thread(restart=True, expected=th)
         if new_th is None:
             return {"action": "none", "reason": "shutting_down"}
         if not spawned:
             return {"action": "none", "reason": "peer_restarted"}
-        _state._log.warning(
-            "watchdog supervisor replaced a wedged loop thread (no progress %.1fs)", age
-        )
+        _state._log.warning("watchdog supervisor replaced a wedged loop thread (no progress %.1fs)", age)
         return {"action": "restarted", "reason": "thread_wedged", "sweep_age_s": round(age, 3)}
-    return {
-        "action": "none",
-        "reason": "degraded" if age > stall_after else "ok",
-        "sweep_age_s": round(age, 3),
-    }
+    return {"action": "none", "reason": "degraded" if age > stall_after else "ok", "sweep_age_s": round(age, 3)}
 
 
 def _supervisor_loop(local_stop: threading.Event) -> None:
@@ -938,14 +951,7 @@ def _start_supervisor() -> None:
         if cur is not None and cur.is_alive():
             return
         local_stop = threading.Event()
-        sup = threading.Thread(
-            target=_supervisor_loop,
-            args=(local_stop,),
-            name="hermes-swarm-watchdog-supervisor",
-            daemon=True,
-        )
-        # R-06: start before publishing, so a concurrent stop() can never join (or a
-        # racing ensure_started() can never mistake) a not-yet-started supervisor.
+        sup = threading.Thread(target=_supervisor_loop, args=(local_stop,), name="hermes-swarm-watchdog-supervisor", daemon=True)
         sup.start()
         _state._SUPERVISOR = sup
         _state._SUPERVISOR_STOP = local_stop
@@ -976,7 +982,6 @@ def start(ctx: Any = None, *, poll_s: float = _state.POLL_DEFAULT_S) -> bool:
         respawn = bool(observed is not None and not observed.is_alive())
     th, _spawned = _spawn_loop_thread(restart=respawn, expected=observed)
     if th is None:
-        # A concurrent stop() won the race; do not claim a running daemon.
         return False
     _start_supervisor()
     return True
@@ -991,13 +996,8 @@ def ensure_started(ctx: Any = None, *, poll_s: float = _state.POLL_DEFAULT_S) ->
             return False
         if ctx is not None:
             _state.set_plugin_ctx(ctx)
-        running = bool(
-            _state._THREAD is not None
-            and _state._THREAD.is_alive()
-            and not _state._STOP_EVENT.is_set()
-        )
+        running = bool(_state._THREAD is not None and _state._THREAD.is_alive() and not _state._STOP_EVENT.is_set())
     if running:
-        # A live-but-wedged loop is not self-healing: let the supervisor replace it.
         with contextlib.suppress(Exception):
             _supervise_once()
         _start_supervisor()
@@ -1019,14 +1019,7 @@ def stop(timeout_s: float = 2.0) -> None:
         _state._WAKE_PENDING = True
         _state._COND.notify_all()
     for t in (th, sup):
-        # R-06: `ident is None` means the thread was never started; joining it raises
-        # RuntimeError("cannot join thread before it is started"). Publishing is
-        # start-then-publish now, so this guard is belt and braces for any future path.
-        if (
-            t is not None
-            and t is not threading.current_thread()
-            and t.ident is not None
-        ):
+        if t is not None and t is not threading.current_thread() and t.ident is not None:
             t.join(timeout=max(0.05, float(timeout_s or 2.0)))
     with _state._STATE_LOCK:
         if _state._THREAD is th and (th is None or not th.is_alive()):
@@ -1072,11 +1065,12 @@ def reset_state_for_tests() -> None:
         _state._STATS["sweep_cursor"] = None
         _state._SWEEP_LOCK_OWNER = ""
         _state._SWEEP_LOCK_TS = 0.0
-    global _LEASE_LAST_LOOP_RENEW_MONO, _LEASE_ACTIVE_LOGGED
+    global _LEASE_LAST_LOOP_RENEW_MONO, _LEASE_ACTIVE_LOGGED, _LEASE_ACTIVE_LAST_LOG_MONO
     with _LEASE_LOCK:
         _LEASE_STATE.clear()
         _LEASE_LAST_LOOP_RENEW_MONO = 0.0
         _LEASE_ACTIVE_LOGGED = False
+        _LEASE_ACTIVE_LAST_LOG_MONO = 0.0
     reset_idle_exit_notice_for_tests()
     _state.reset_cross_process_cache()
     _state.reset_heartbeat_anchors()

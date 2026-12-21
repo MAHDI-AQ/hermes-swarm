@@ -36,7 +36,11 @@ def _read(rel_path: str) -> str:
 def test_skill_frontmatter_version_and_v35_guidance(rel_path: str) -> None:
     text = _read(rel_path)
     low = text.lower()
-    assert 'version: "0.35.0"' in text, f"{rel_path} version frontmatter changed"
+    manifest_ver = next(
+        (ln.split(":", 1)[1].strip().strip("\"'") for ln in _read("plugin.yaml").splitlines() if ln.strip().startswith("version:")),
+        "",
+    )
+    assert manifest_ver and f'version: "{manifest_ver}"' in text, f"{rel_path} version frontmatter drifted from plugin.yaml ({manifest_ver})"
     assert "wave-0 contract-first" in low
     assert "600-900 loc" in low
     assert "pathtofileurl" in low

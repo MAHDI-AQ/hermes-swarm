@@ -1647,22 +1647,27 @@ def run_plan(
                         except Exception as exc:
                             degraded = True
                             _add(kind, rel, "prose_math", True, f"prose math check unavailable: {exc}"[:300])
-                    if anti_slop_enforced:
-                        as_mod = _anti_slop_module()
-                        if as_mod is not None and callable(getattr(as_mod, "scan", None)):
-                            try:
-                                as_res = as_mod.scan(doc_text, project_root=str(base))
-                                findings = as_res.get("findings") or []
-                                detail = (
-                                    "anti-slop: " + "; ".join(
-                                        f"{f.get('rule')}:{f.get('match')!r}" for f in findings[:4]
-                                    )
-                                    if findings else "zero generic filler matches"
+                    as_mod = _anti_slop_module()
+                    if as_mod is not None and callable(getattr(as_mod, "scan", None)):
+                        try:
+                            as_res = as_mod.scan(doc_text, project_root=str(base))
+                            findings = as_res.get("findings") or []
+                            detail = (
+                                "anti-slop: " + "; ".join(
+                                    f"{f.get('rule')}:{f.get('match')!r}" for f in findings[:4]
                                 )
-                                _add(kind, rel, "anti_slop", bool(as_res.get("ok")), detail)
-                            except Exception as exc:
-                                degraded = True
-                                _add(kind, rel, "anti_slop", True, f"anti-slop unavailable: {exc}"[:300])
+                                if findings else "zero generic filler matches"
+                            )
+                            as_ok = bool(as_res.get("ok"))
+                            if anti_slop_enforced:
+                                _add(kind, rel, "anti_slop", as_ok, detail)
+                            elif not as_ok:
+                                _add(kind, rel, "anti_slop", True, f"advisory: {detail}")
+                            else:
+                                _add(kind, rel, "anti_slop", True, detail)
+                        except Exception as exc:
+                            degraded = True
+                            _add(kind, rel, "anti_slop", True, f"anti-slop unavailable: {exc}"[:300])
             elif kind == "html":
                 file_include_console = include_console
                 if _vis_will_run:
@@ -1752,6 +1757,7 @@ def run_plan(
                     posture_info.get("id") or "dynamic_rubric",
                     deliverable=deliverable,
                     max_polish_rounds=posture_info.get("max_polish_rounds"),
+                    project_root=str(base),
                 )
                 criteria = rubric_doc.get("criteria") if isinstance(rubric_doc, dict) else []
                 _add(

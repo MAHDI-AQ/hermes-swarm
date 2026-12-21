@@ -136,6 +136,23 @@ def replay_state_at_seq(conn: sqlite3.Connection, scope_id: str, at_seq: int) ->
                 git_sha = str(s["git_base_sha"]).strip()
                 break
 
+    member_rows: list[dict[str, Any]] = []
+    for r in conn.execute(
+        "SELECT * FROM roster WHERE scope_id=? ORDER BY started_ts ASC",
+        (scope_id,),
+    ).fetchall():
+        md = dict(r)
+        m_start = float(md.get("started_ts") or 0.0)
+        if m_start and m_start > cutoff_ts + _TS_EPS:
+            continue
+        if cutoff_ts <= 0.0 and not m_start:
+            continue
+        m_stop = md.get("stopped_ts")
+        if m_stop is not None and float(m_stop) > cutoff_ts + _TS_EPS:
+            md["state"] = "active"
+            md["stopped_ts"] = None
+        member_rows.append(md)
+
     event_seqs = [int(ev["seq"]) for ev in ev_rows if ev.get("seq") is not None]
     return {
         "ok": True,
@@ -149,6 +166,7 @@ def replay_state_at_seq(conn: sqlite3.Connection, scope_id: str, at_seq: int) ->
         "cutoff_ts": cutoff_ts,
         "git_tree_sha": git_sha,
         "messages": msg_rows,
+        "members": member_rows,
         "steps": step_rows,
         "facts": fact_rows,
         "events": ev_rows,

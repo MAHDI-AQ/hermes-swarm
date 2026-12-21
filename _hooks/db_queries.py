@@ -797,8 +797,8 @@ def _ensure_watchdog_started(ctx: Any) -> None:
         ensure_fn = getattr(wd, "ensure_started", None)
         if callable(ensure_fn):
             ensure_fn(ctx)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("hermes-swarm watchdog ensure_started failed: %s", exc)
 
 
 # ── Browser Tab Cleanup & Runtime Shutdown ───────────────────────────────────

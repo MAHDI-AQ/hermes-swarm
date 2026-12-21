@@ -569,6 +569,100 @@ def _artifact_by_id_for_conn(
     }
 
 
+def _resolve_workspace_or_proof_by_sha256(
+    bus: sqlite3.Connection,
+    *,
+    root_id: str,
+    scope_ids: list[str],
+    sha256: str,
+) -> tuple[Path | None, str, str, str]:
+    """Confined fallback for L5 ``ws-*`` deliverables and ``proof-*`` scratch files (F2 #3)."""
+    import hashlib
+
+    target_sha = str(sha256 or "").strip().lower()
+    if not target_sha:
+        return None, "", "", ""
+    roots: list[tuple[Path, str]] = []
+    seen_roots: set[Path] = set()
+    sc_cols = _auth._table_columns(bus, "scopes")
+    if scope_ids:
+        marks = ",".join("?" * len(scope_ids))
+        sp_sel = "scope_path" if "scope_path" in sc_cols else "'' AS scope_path"
+        ls_sel = "loop_spec_json" if "loop_spec_json" in sc_cols else "'{}' AS loop_spec_json"
+        for row in bus.execute(
+            f"SELECT scope_id, {sp_sel}, {ls_sel} FROM scopes WHERE scope_id IN ({marks})",
+            tuple(scope_ids),
+        ).fetchall():
+            sp = str(row["scope_path"] or "").strip()
+            if sp and sp != "/":
+                try:
+                    rp = Path(sp).expanduser().resolve()
+                    if rp.is_dir() and rp not in seen_roots:
+                        seen_roots.add(rp)
+                        roots.append((rp, "file"))
+                except Exception:
+                    pass
+            ls = _auth._parse_json_field(row["loop_spec_json"], {})
+            if isinstance(ls, dict):
+                for key in ("project_root", "scratch_dir"):
+                    raw_d = str(ls.get(key) or "").strip()
+                    if raw_d:
+                        try:
+                            rp = Path(raw_d).expanduser().resolve()
+                            if rp.is_dir() and rp not in seen_roots:
+                                seen_roots.add(rp)
+                                roots.append((rp, "proof" if key == "scratch_dir" else "file"))
+                        except Exception:
+                            pass
+    try:
+        import path_utils as _pu
+
+        st_root = _pu.hermes_swarm_state_root()
+        for sid in scope_ids:
+            for sub in ("scratch", "proof", "artifacts"):
+                cand_d = (st_root / "scopes" / str(sid) / sub).resolve()
+                if cand_d.is_dir() and cand_d not in seen_roots:
+                    seen_roots.add(cand_d)
+                    roots.append((cand_d, "proof"))
+    except Exception:
+        pass
+
+    skip_dirs = {".git", "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache"}
+    max_scanned = 400
+    scanned = 0
+    for base_dir, kind_hint in roots:
+        for dirpath, dirnames, filenames in os.walk(base_dir):
+            dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+            for fn in filenames:
+                if scanned >= max_scanned:
+                    return None, "", "", ""
+                cand = Path(dirpath) / fn
+                try:
+                    rp = cand.resolve()
+                    if not rp.is_file():
+                        continue
+                    if os.path.commonpath([str(base_dir), str(rp)]) != str(base_dir):
+                        continue
+                    if _is_disallowed_attachment(rp):
+                        continue
+                    if rp.stat().st_size > _auth._ARTIFACT_MAX_IMAGE_BYTES:
+                        continue
+                except Exception:
+                    continue
+                scanned += 1
+                try:
+                    h = hashlib.sha256()
+                    with open(rp, "rb") as fh:
+                        for chunk in iter(lambda: fh.read(65536), b""):
+                            h.update(chunk)
+                    if h.hexdigest().lower() == target_sha:
+                        rel_name = rp.relative_to(base_dir).as_posix()
+                        return rp, rel_name, kind_hint, ""
+                except Exception:
+                    continue
+    return None, "", "", ""
+
+
 def _sha256_belongs_to_room(
     bus: sqlite3.Connection,
     *,
@@ -777,13 +871,23 @@ def attachment(
         found, att_name, att_kind, claimed_mime = _sha256_belongs_to_room(
             bus, root_id=root_id, sha256=sha, req_scope_id=req_scope
         )
+        ws_proof_path: Path | None = None
+        if not found:
+            ws_proof_path, ws_name, ws_kind, ws_mime = _resolve_workspace_or_proof_by_sha256(
+                bus,
+                root_id=root_id,
+                scope_ids=([req_scope] if req_scope else scope_ids),
+                sha256=sha,
+            )
+            if ws_proof_path is not None:
+                found, att_name, att_kind, claimed_mime = True, ws_name, ws_kind, ws_mime
         if not found:
             return _auth._error_payload(
                 "not_found", f"attachment {sha[:12]} not found in this room", response=response
             )
 
         _, eff_owner, _ = _auth._effective_root_owner(bus, board, root_id)
-        blob_path = _resolve_confined_blob(
+        blob_path = ws_proof_path or _resolve_confined_blob(
             bus_mod,
             root_id=root_id,
             allowed_scope_ids=([req_scope] if req_scope else scope_ids),

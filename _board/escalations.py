@@ -200,9 +200,17 @@ def _apply_escalations_cadence_and_mascot(
     overview_tasks: list[dict[str, Any]],
 ) -> dict[str, Any]:
     """Classify 3-tier escalations, cadence bins, needs_you, summary_progress, and canonical 11-state mascot activity."""
-    # Strict 3-tier escalation & human-only needs_you (closed scopes never alert human)
+    # Strict 3-tier escalation & human-only needs_you (closed/cancelled scopes never alert human)
+    _term_sc_states = ("closed", "cancelled", "canceled")
     closed = bool(active_row.get("state") == "closed" or active_row.get("closed_ts") is not None)
     root_closed = bool(root_scope.get("state") == "closed" or root_scope.get("closed_ts") is not None)
+    scope_terminal = bool(
+        closed
+        or root_closed
+        or scope_cancelled
+        or str(active_row.get("state") or "").strip().lower() in _term_sc_states
+        or str(root_scope.get("state") or "").strip().lower() in _term_sc_states
+    )
     coord_sessions = {
         sid for sid, prof in role_profile_by_session.items()
         if prof.lower() in ("coordinator", "lead")
@@ -284,7 +292,11 @@ def _apply_escalations_cadence_and_mascot(
             continue
         aud = _classify_escalation_audience(m)
         m_sc = scope_map.get(m["scope_id"]) or root_scope
-        sc_closed = bool(root_closed or closed or m_sc.get("state") == "closed" or m_sc.get("closed_ts") is not None)
+        sc_closed = bool(
+            scope_terminal
+            or str(m_sc.get("state") or "").strip().lower() in _term_sc_states
+            or m_sc.get("closed_ts") is not None
+        )
         sender_k = str(m.get("sender_canonical") or m.get("sender_session") or "")
         stale_internal = False
         if aud != "human" and not (sc_closed or m.get("resolved_ts") is not None):
@@ -497,9 +509,9 @@ def _apply_escalations_cadence_and_mascot(
                     pending_approvals_all = []
         if sc_cache is not None:
             sc_cache["pea_slot"] = (pea_wm_key, pending_approvals_all)
-    pending_approvals_early = [] if (closed or root_closed) else list(pending_approvals_all)
+    pending_approvals_early = [] if scope_terminal else list(pending_approvals_all)
 
-    if closed or root_closed:
+    if scope_terminal:
         needs_you = False
     else:
         # needs_you is human-only: a level-4 escalation authored by the Primary, or a pending

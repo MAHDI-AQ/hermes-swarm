@@ -90,6 +90,7 @@ def env(tmp_path, monkeypatch):
     yield SimpleNamespace(home=tmp_path, db=db, conn=conn, ctx=ctx)
     try:
         loop_driver.shutdown_runtime()
+        loop_driver.reset_runtime_for_start()
     except Exception:
         pass
     try:

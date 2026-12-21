@@ -105,6 +105,7 @@ CONFIG_DEFAULTS: dict[str, Any] = {
     "ui_placement": "sidecar",
     "rsi_mode": "shadow",
     "rsi_max_budget_share": 0.03,
+    "auto_janitor_on_close": False,
 }
 
 # The Desktop cockpit's `ui_prefs` slice: derived from the config policy above so

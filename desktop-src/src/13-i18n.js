@@ -1,6 +1,20 @@
 // ── strings ───────────────────────────────────────────────────────────────
 
 const EN = {
+  head: {
+    switchLanguage: 'Switch language'
+  },
+  finops: {
+    seatOverheadTitle: 'Seat & Protocol Overhead',
+    domainLabel: 'Domain',
+    protocolLabel: 'Protocol',
+    rejectedLabel: 'Rejected',
+    activeLabel: 'Active',
+    idleLabel: 'Idle',
+    reportedUsd: 'Reported cost',
+    apiEquivUsd: 'API equivalent',
+    overheadLabel: 'Overhead'
+  },
   band: {
     title: 'Swarm',
     label: (room, active, total) => `Swarm ${room}: ${active} of ${total} agents active. Open the swarm panel.`,
@@ -306,6 +320,9 @@ const EN = {
       chipNext: 'Next',
       chipSending: 'Sending…',
       chipDone: label => `Sent: ${label}`,
+      chipLanded: 'Approved & landed',
+      chipWoke: 'Approved — coordinator notified',
+      chipQueued: 'Approval recorded',
       chipFocusedRed: 'Focused Red Zone',
       chipFailed: 'Action failed',
       undoExternal: 'Undo external',
@@ -313,7 +330,9 @@ const EN = {
       undoExternalDone: n => `Compensated ${n} external mutation(s)`,
       undoExternalNoop: 'No external mutations to compensate',
       undoExternalFailed: 'External undo failed'
-    }
+    },
+    auditVerifyFailed: 'Audit chain verification failed',
+    continueIterate: 'Continue / Iterate'
   },
   await: n => `${n} waiting on you`,
   steps: {
@@ -355,9 +374,12 @@ const EN = {
     wakeCount: n => `Woke ${n}×`,
     tasksLabel: (done, total) => `Tasks (${done}/${total})`,
     triageLabel: 'Filter by status',
+    triageAll: 'All',
     triageAttention: 'Attention',
     triageActive: 'Active',
     triageStandby: 'Standby',
+    triageDone: 'Done',
+    triageCancelled: '⊘ Cancelled',
     densityLabel: 'Layout density',
     densityAuto: 'Auto',
     densityCards: 'Cards',
@@ -398,6 +420,7 @@ const EN = {
     open: 'Open this member as its own session',
     retire: 'Retire',
     retireHint: 'Retire this teammate (stops future wakes)',
+    retiredAck: 'Retired',
     nudge: 'Nudge',
     nudgeHint: 'Nudge this teammate to advance its active turn',
     nudgedAck: 'Nudged',
@@ -545,6 +568,9 @@ const EN = {
     quickEditAria: 'Quick edit line',
     applyQuickEdit: 'Apply quick edit',
     savingEdit: 'Saving…',
+    quickEditLanded: 'Quick edit landed',
+    quickEditFailed: 'Quick edit failed',
+    changesFailed: lbl => `${lbl} failed — retry`,
     cancel: 'Cancel',
     commentPlaceholder: 'Line-anchored review comment…',
     commentAria: 'Review comment',
@@ -615,6 +641,7 @@ const EN = {
     validationJsonObject: 'expected a JSON object or list',
     validationJsonInvalid: 'invalid JSON',
     validationUnknown: 'unknown field',
+    limitsLoadFailed: err => `Could not load runtime limits: ${err}`,
     fields: {
       activation_mode: {
         label: 'Activation Mode',
@@ -732,8 +759,14 @@ const EN = {
     statusWaiting: 'Standby',
     statusDone: 'Done',
     showMoreLanes: n => (n === 1 ? 'Show 1 more lane' : `Show ${n} more lanes`),
+    lanesCount: (shown, total) => `${shown}/${total} lanes`,
     flameTime: 'Time',
-    flameTokens: 'Tokens'
+    flameTokens: 'Tokens',
+    flameSpans: n => (n === 1 ? '1 span' : `${n} spans`),
+    flameLoadFailed: 'Could not load flamegraph',
+    replayLoadFailed: 'Could not load replay snapshot',
+    retrySpans: n => (n === 1 ? '1 retry' : `${n} retries`),
+    edgesCount: n => (n === 1 ? '1 edge' : `${n} edges`)
   },
   palette: {
     placeholder: 'Jump to view, teammate, workstream, or action…',
@@ -934,6 +967,7 @@ const EN = {
     compensating: 'Compensating…',
     unavailable: 'Outbox unavailable',
     approvedNote: (count, compCount) => `Approved & executed ${count} card(s) · ${compCount} compensation descriptor(s)`,
+    approvedDryRunNote: (count, compCount) => `Approved (dry-run — not executed) ${count} card(s) · ${compCount} compensation descriptor(s)`,
     approveFailed: 'Batch approval failed — selection kept for retry',
     rejectedNote: n => `Rejected ${n} card(s)`,
     rejectFailed: 'Reject failed',
@@ -1035,7 +1069,9 @@ const EN = {
     }
   },
   statusBar: {
-    cachePct: pct => `${pct}% cache`
+    cachePct: pct => `${pct}% cache`,
+    closed: 'Closed',
+    cancelled: 'Cancelled'
   },
   placement: {
     label: 'Cockpit placement',
@@ -1064,6 +1100,20 @@ const EN = {
 }
 
 const AR = {
+  head: {
+    switchLanguage: 'تغيير اللغة'
+  },
+  finops: {
+    seatOverheadTitle: 'عبء المقاعد والبروتوكول',
+    domainLabel: 'العمل',
+    protocolLabel: 'البروتوكول',
+    rejectedLabel: 'المرفوض',
+    activeLabel: 'نشط',
+    idleLabel: 'خامل',
+    reportedUsd: 'التكلفة المعلنة',
+    apiEquivUsd: 'المعادل عبر واجهة برمجة',
+    overheadLabel: 'العبء'
+  },
   band: {
     title: 'السرب',
     label: (room, active, total) => `السرب ${room}: ${active} من ${total} وكلاء نشطون. افتح لوحة السرب.`,
@@ -1368,6 +1418,9 @@ const AR = {
       chipNext: 'التالي',
       chipSending: 'جارٍ الإرسال…',
       chipDone: label => `تم الإرسال: ${label}`,
+      chipLanded: 'تم الاعتماد والدمج',
+      chipWoke: 'تم الاعتماد — أُبلغ المنسّق',
+      chipQueued: 'تم تسجيل الاعتماد',
       chipFocusedRed: 'تم التركيز على المنطقة الحمراء',
       chipFailed: 'تعذّر تنفيذ الإجراء',
       undoExternal: 'تراجع خارجي',
@@ -1375,7 +1428,9 @@ const AR = {
       undoExternalDone: n => `تم تعويض ${n} تعديل خارجي`,
       undoExternalNoop: 'لا توجد تعديلات خارجية للتعويض',
       undoExternalFailed: 'فشل التراجع الخارجي'
-    }
+    },
+    auditVerifyFailed: 'تعذّر التحقق من سلسلة التدقيق',
+    continueIterate: 'متابعة / تطوير'
   },
   await: n => `${n} بانتظارك`,
   steps: {
@@ -1417,9 +1472,12 @@ const AR = {
     wakeCount: n => `إيقاظ ${n}×`,
     tasksLabel: (done, total) => `المهام (${done}/${total})`,
     triageLabel: 'تصفية حسب الحالة',
+    triageAll: 'الكل',
     triageAttention: 'انتباه',
     triageActive: 'نشط',
     triageStandby: 'استعداد',
+    triageDone: 'مكتمل',
+    triageCancelled: '⊘ ملغى',
     densityLabel: 'كثافة العرض',
     densityAuto: 'تلقائي',
     densityCards: 'بطاقات',
@@ -1460,6 +1518,7 @@ const AR = {
     open: 'فتح هذا العضو كجلسة مستقلة',
     retire: 'تقاعد',
     retireHint: 'تقاعد هذا العضو (إيقاف الإيقاظات القادمة)',
+    retiredAck: 'تم التقاعد',
     nudge: 'تنبيه',
     nudgeHint: 'تنبيه هذا العضو لمواصلة خطوته',
     nudgedAck: 'تم التنبيه',
@@ -1607,6 +1666,9 @@ const AR = {
     quickEditAria: 'تعديل السطر سريعاً',
     applyQuickEdit: 'تطبيق التعديل السريع',
     savingEdit: 'جارٍ الحفظ…',
+    quickEditLanded: 'تم تطبيق التعديل السريع',
+    quickEditFailed: 'تعذّر التعديل السريع',
+    changesFailed: lbl => `فشل ${lbl} — أعد المحاولة`,
     cancel: 'إلغاء',
     commentPlaceholder: 'تعليق مراجعة مرتبط بالسطر…',
     commentAria: 'تعليق مراجعة',
@@ -1677,6 +1739,7 @@ const AR = {
     validationJsonObject: 'يُتوقع كائن أو قائمة JSON',
     validationJsonInvalid: 'صيغة JSON غير صالحة',
     validationUnknown: 'حقل غير معروف',
+    limitsLoadFailed: err => `تعذّر تحميل حدود التشغيل: ${err}`,
     fields: {
       activation_mode: {
         label: 'وضع التفعيل',
@@ -1794,8 +1857,14 @@ const AR = {
     statusWaiting: 'استعداد',
     statusDone: 'انتهى',
     showMoreLanes: n => (n === 1 ? 'عرض مسار إضافي واحد' : `عرض ${n} مسارات إضافية`),
+    lanesCount: (shown, total) => `${shown}/${total} مسارات`,
     flameTime: 'الوقت',
-    flameTokens: 'الرموز'
+    flameTokens: 'الرموز',
+    flameSpans: n => (n === 1 ? 'نطاق واحد' : `${n} نطاقات`),
+    flameLoadFailed: 'تعذّر تحميل مخطط اللهب',
+    replayLoadFailed: 'تعذّر تحميل لقطة الإعادة',
+    retrySpans: n => (n === 1 ? 'محاولة واحدة' : `${n} محاولات`),
+    edgesCount: n => (n === 1 ? 'رابط واحد' : `${n} روابط`)
   },
   palette: {
     placeholder: 'انتقل إلى عرض، عضو، مسار عمل، أو إجراء…',
@@ -1996,6 +2065,7 @@ const AR = {
     compensating: 'جارٍ التعويض…',
     unavailable: 'صندوق الصادر غير متاح',
     approvedNote: (count, compCount) => `تم اعتماد وتنفيذ ${count} بطاقة · ${compCount} وصف تعويض`,
+    approvedDryRunNote: (count, compCount) => `تم الاعتماد (تشغيل تجريبي — غير منفّذ) ${count} بطاقة · ${compCount} وصف تعويض`,
     approveFailed: 'فشل الاعتماد الجماعي — تم الاحتفاظ بالتحديد لإعادة المحاولة',
     rejectedNote: n => `تم رفض ${n} بطاقة`,
     rejectFailed: 'فشل الرفض',
@@ -2097,7 +2167,9 @@ const AR = {
     }
   },
   statusBar: {
-    cachePct: pct => `${pct}% مخبّأ`
+    cachePct: pct => `${pct}% مخبّأ`,
+    closed: 'مغلق',
+    cancelled: 'ملغى'
   },
   placement: {
     label: 'موضع لوحة السرب',

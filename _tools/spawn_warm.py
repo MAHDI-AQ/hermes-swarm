@@ -178,14 +178,19 @@ def _launch_warm_reassignment(
     wt_alive = bool(wt_path and os.path.isdir(wt_path))
     if wt_alive and not wt_branch:
         with contextlib.suppress(Exception):
+            _br_kw: dict[str, Any] = {
+                "capture_output": True,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "timeout": 3.0,
+                "env": _t._clean_git_env(),
+            }
+            if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+                _br_kw["creationflags"] = subprocess.CREATE_NO_WINDOW
             br_proc = subprocess.run(
                 ["git", "-C", wt_path, "rev-parse", "--abbrev-ref", "HEAD"],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=3.0,
-                env=_t._clean_git_env(),
+                **_br_kw,
             )
             if br_proc.returncode == 0 and br_proc.stdout.strip() and br_proc.stdout.strip() != "HEAD":
                 wt_branch = br_proc.stdout.strip()

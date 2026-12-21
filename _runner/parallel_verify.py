@@ -1062,7 +1062,14 @@ def _run_builder_tests(cmd: str, candidate_dir: str, timeout_s: float) -> tuple[
     except subprocess.TimeoutExpired as exc:
         if proc_obj is not None:
             if os.name == "nt":
-                tk_kw: dict[str, Any] = {"capture_output": True, "timeout": 5.0, "check": False}
+                tk_kw: dict[str, Any] = {
+                    "capture_output": True,
+                    "text": True,
+                    "encoding": "utf-8",
+                    "errors": "replace",
+                    "timeout": 5.0,
+                    "check": False,
+                }
                 if hasattr(subprocess, "CREATE_NO_WINDOW"):
                     tk_kw["creationflags"] = subprocess.CREATE_NO_WINDOW
                 with contextlib.suppress(Exception):

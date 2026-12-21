@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import json
 import os
 import time
@@ -21,6 +22,9 @@ from .state import (
     logger,
 )
 
+_KV_DDL_LRU_CAP = 256
+_KV_DDL_LRU: OrderedDict[str, None] = OrderedDict()
+
 
 def _kv_conn_id(conn: Any) -> str:
     try:
@@ -34,10 +38,10 @@ def _kv_conn_id(conn: Any) -> str:
 
 def _kv_ensure_fallback_table(conn: Any) -> None:
     cid = _kv_conn_id(conn)
-    if cid in _KV_DDL_DONE_DBS:
-        return
     with _KV_DDL_LOCK:
         if cid in _KV_DDL_DONE_DBS:
+            _KV_DDL_LRU[cid] = None
+            _KV_DDL_LRU.move_to_end(cid)
             return
         _db_write(
             conn,
@@ -50,9 +54,14 @@ def _kv_ensure_fallback_table(conn: Any) -> None:
                 "PRIMARY KEY(scope_id, key))"
             ),
         )
-        if len(_KV_DDL_DONE_DBS) > 256:
-            _KV_DDL_DONE_DBS.clear()
+        _KV_DDL_LRU[cid] = None
+        _KV_DDL_LRU.move_to_end(cid)
         _KV_DDL_DONE_DBS.add(cid)
+        while len(_KV_DDL_LRU) > _KV_DDL_LRU_CAP:
+            evicted, _ = _KV_DDL_LRU.popitem(last=False)
+            _KV_DDL_DONE_DBS.discard(evicted)
+        while len(_KV_DDL_DONE_DBS) > _KV_DDL_LRU_CAP:
+            _KV_DDL_DONE_DBS.pop()
 
 
 def _kv_get(conn: Any, scope_id: str, key: str, default: Any = None) -> Any:

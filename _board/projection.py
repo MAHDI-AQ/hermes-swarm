@@ -393,9 +393,37 @@ def _extract_reversibility_slice(
                         attention_zones = az
                     elif any(k in body_obj for k in ("red", "yellow", "green", "zones")):
                         attention_zones = body_obj
+                    raw_proofs = body_obj.get("proof_artifacts")
+                    proof_arts = (
+                        [dict(p) if isinstance(p, dict) else p for p in raw_proofs[:12]]
+                        if isinstance(raw_proofs, list)
+                        else []
+                    )
+                    cost_blk = body_obj.get("cost")
+                    cost_tok = int(cost_blk.get("tokens") or 0) if isinstance(cost_blk, dict) else 0
+                    tele_blk = body_obj.get("telemetry") if isinstance(body_obj.get("telemetry"), dict) else {}
+                    total_tok_val = int(
+                        body_obj.get("total_tokens")
+                        or tele_blk.get("total_tokens")
+                        or cost_tok
+                        or 0
+                    )
+                    deliv_cnt = body_obj.get("deliverables_count")
+                    if deliv_cnt is None and isinstance(body_obj.get("deliverables"), list):
+                        deliv_cnt = len(body_obj["deliverables"])
+                    proof_cnt = body_obj.get("proof_count")
+                    if proof_cnt is None:
+                        proof_cnt = len(proof_arts)
                     review_receipt = {
                         "scope_id": str(body_obj.get("scope_id") or active_scope_id or ""),
                         "verified": bool(body_obj.get("verified", meta.get("verified", False))),
+                        "summary": str(body_obj.get("summary") or meta.get("summary") or "")[:400],
+                        "run_cmd": str(body_obj.get("run_cmd") or meta.get("run_cmd") or "")[:240],
+                        "deliverables_count": int(deliv_cnt or 0),
+                        "proof_count": int(proof_cnt or 0),
+                        "total_tokens": total_tok_val,
+                        "proof_artifacts": proof_arts,
+                        "cost": cost_blk if isinstance(cost_blk, (dict, int, float)) else None,
                         "git_landed_sha": receipt_landed,
                         "git": {
                             "base_sha": str(git_blk.get("base_sha") or meta.get("base_sha") or ""),
@@ -816,15 +844,15 @@ def _compute_waiting_reason(
         detail["primary_unlocked"] = bool(scope_row.get("primary_unlocked") or scope_ls.get("primary_unlocked"))
         return {"code": "scope_suspended", "label": "Swarm is paused", "detail": detail}
     # 2. a human decision is the only thing that can unblock the room.
-    if decisions:
+    if decisions or open_decisions_n > 0:
         detail["step_ids"] = [int(d.get("step_id") or 0) for d in decisions[:5] if isinstance(d, dict)]
         return {"code": "awaiting_human_decision", "label": "Waiting for your decision", "detail": detail}
     # 3. an operator-paused pod explains pending steps in that pod.
-    if pods and steps:
+    if pods and (steps or waiting_steps_n > 0):
         detail["paused_pods"] = pods[:10]
         return {"code": "pod_paused", "label": f"Pod paused: {', '.join(pods[:3])}", "detail": detail}
     # 4. steps parked on a missing verdict/evidence gate.
-    if steps:
+    if steps or waiting_steps_n > 0:
         detail["step_ids"] = [int(s.get("step_id") or 0) for s in steps[:5] if isinstance(s, dict)]
         detail["statuses"] = sorted({str(s.get("status") or "") for s in steps if isinstance(s, dict)})
         detail["stopped_steps"] = [
@@ -1253,6 +1281,28 @@ def state_payload(
         steps=steps,
         members=members,
     )
+    project_root_val = _brain_scope_root(active_row, root_scope)
+    scope_scratch_dirs: list[str] = []
+    try:
+        import path_utils as _pu_sc  # noqa: PLC0415
+
+        _s_roots = [_pu_sc.hermes_swarm_state_root(), _pu_sc.swarm_bus_root()]
+    except Exception:
+        _s_roots = []
+    _vis_env = str(os.environ.get("HERMES_SWARM_VISUAL_DIR") or "").strip()
+    if _vis_env:
+        _s_roots.append(Path(_vis_env))
+    _sc_cands = [s for s in dict.fromkeys([active_scope_id, root_swarm_id]) if s and s != "all"]
+    for _sr in _s_roots:
+        for _sc_id in _sc_cands:
+            for _sub in (_sr / "scratch" / _sc_id, _sr / _sc_id):
+                try:
+                    if _sub.is_dir():
+                        _sp = str(_sub.resolve())
+                        if _sp not in scope_scratch_dirs:
+                            scope_scratch_dirs.append(_sp)
+                except OSError:
+                    continue
     deliverables, claims_summary, files_payload = _build_unified_files_slice(
         claims=claims,
         artifacts=artifacts,
@@ -1262,6 +1312,8 @@ def state_payload(
         timeline_messages=timeline_messages,
         lookup_lock_holder=lookup_lock_holder,
         ann_counts_by_art=ann_counts_by_art,
+        project_root=project_root_val,
+        scratch_dirs=tuple(scope_scratch_dirs),
     )
     bb_res = _build_blackboard_slice(
         conn,
@@ -1491,7 +1543,6 @@ def state_payload(
         wall_seconds=wall_s_bs,
     )
     oracle_project_root = _extract_oracle_project_root(active_row) or _extract_oracle_project_root(root_scope)
-    project_root_val = _brain_scope_root(active_row, root_scope)
     root_mismatch = bool(
         project_root_val
         and oracle_project_root
@@ -1505,12 +1556,13 @@ def state_payload(
     # OBS-05 / OBS-09 / SILENT-01: "why is nothing moving?", per-scope self-metrics and the config
     # warning banner are all backend facts, so every client (Desktop, /swarm status, CLI) reads one
     # answer instead of re-deriving it.
+    waiting_step_rows = [s for s in steps if str(s.get("status") or "").lower() == "waiting"]
     waiting_reason = _compute_waiting_reason(
         conn,
         members_active=members_active,
         run_status=run_status,
-        waiting_steps=waiting_steps,
-        need_decisions=need_decisions,
+        waiting_steps=waiting_step_rows,
+        need_decisions=human_escalations,
         paused_pods=v20_meta.get("paused_pods") or [],
         capacity=capacity_payload,
         active_row=active_row,
@@ -1573,9 +1625,11 @@ def state_payload(
         active_scope["git_landed_sha"] = git_landed_sha
     if review_receipt is not None:
         active_scope["review_receipt"] = review_receipt
+        active_scope["completion_receipt"] = review_receipt
     if attention_zones is not None:
         active_scope["attention_zones"] = attention_zones
     active_scope["interaction_mode"] = interaction_mode
+    outbox_pending_count = len(pending_approvals_all)
 
     # Hash structural pause_summary fields (never ticking age_s/idle_seconds).
     slice_revs["waiting_reason"] = _slice_hash(
@@ -1611,6 +1665,7 @@ def state_payload(
     slice_revs["brain"] = _slice_hash(brain_payload)
     slice_revs["workstreams"] = _slice_hash(registered_workstreams)
     slice_revs["reversibility"] = _slice_hash((git_landed_sha, review_receipt, attention_zones))
+    slice_revs["outbox"] = _slice_hash(outbox_pending_count)
     slice_revs["interaction_mode"] = _slice_hash(interaction_mode)
     rev = _slice_hash((rev, tuple(sorted(slice_revs.items()))))
 
@@ -1625,6 +1680,8 @@ def state_payload(
         "interaction_mode": interaction_mode,
         "git_landed_sha": git_landed_sha,
         "review_receipt": review_receipt,
+        "completion_receipt": review_receipt,
+        "outbox_pending_count": outbox_pending_count,
         "attention_zones": attention_zones,
         "capacity": capacity_payload,
         "brain": brain_payload,

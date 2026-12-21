@@ -623,7 +623,7 @@ def test_v16_board_state_caps_work_packet_and_skill_lockstep(v16_env):
         bus.step_claim_cas(conn, scope_id, coder, step_id=int(st1))
         bus.fact_put(conn, scope_id, "test_cmd", "pytest -q", author_session=coord)
         for idx in range(16):
-            bus.artifact_add(conn, scope_id, coder, f"report_{idx}.md", type_value="note", body=("Long deliverable " * 40), step_id=st1, attempt=1)
+            bus.artifact_add(conn, scope_id, coder, f"report_{idx}.md", type_value="report", body=("Long deliverable " * 40), step_id=st1, attempt=1)
         for idx in range(42):
             bus.artifact_add(conn, scope_id, coder, f"ev_{idx}", type_value="evidence", body=f"ok-{idx}", step_id=st1, attempt=1)
         bus.artifact_add(
@@ -648,9 +648,9 @@ def test_v16_board_state_caps_work_packet_and_skill_lockstep(v16_env):
     assert cs["deliverables_count"] == 17 and cs["deliverables_truncated"] is True and len(cs["deliverables"]) == 12
     assert all(len(d["summary"]) <= 160 for d in cs["deliverables"])
     ev_in_arts = [a for a in payload["artifacts"] if a.get("type") == "evidence"]
-    note_in_arts = [a for a in payload["artifacts"] if a.get("type") == "note"]
+    report_in_arts = [a for a in payload["artifacts"] if a.get("type") == "report"]
     shot_in_arts = [a for a in payload["artifacts"] if a.get("type") == "screenshot"]
-    assert len(ev_in_arts) == 30 and len(note_in_arts) == 16 and len(shot_in_arts) == 1
+    assert len(ev_in_arts) == 30 and len(report_in_arts) == 16 and len(shot_in_arts) == 1
 
     m_coder = next(m for m in payload["members"] if m["name"] == "coder")
     assert m_coder["state"] == "dormant" and m_coder["display_state"] == "done"

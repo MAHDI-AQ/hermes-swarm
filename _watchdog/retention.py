@@ -518,7 +518,11 @@ def maybe_gc_merged_swarm_branches(
         if callable(day_fn):
             try:
                 days = int(day_fn(getattr(b, "_RETENTION_DAYS", None)))
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
+                _state._log.warning(
+                    "branch GC retention_days lookup failed; defaulting to 14: %s",
+                    exc,
+                )
                 days = 14
         if int(days) <= 0 and min_age_s is None:
             # Retention disabled: nothing is old enough to be Tier-2 eligible.

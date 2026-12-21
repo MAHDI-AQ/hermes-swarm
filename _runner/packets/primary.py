@@ -31,7 +31,8 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
         "with a concise 1-line status — you wake automatically when the team finishes or needs you). "
         "Use hive_scope(action='launch', goal='<the full task, spec included>', wait=True) only in one-shot mode. "
         "Omit steps on standard single-module tasks so Python runs [maker -> verifier]; for multi-subsystem or "
-        "greenfield builds pass disjoint steps=[{role, objective, paths, depends_on_indices}] or needs_coordinator=True.",
+        "greenfield builds pass disjoint steps=[{role, objective, paths, review_paths, depends_on_indices}] "
+        "(use review_paths for read-only judge steps) or needs_coordinator=True with coordinator_opt_in=True.",
         "- If a blocking launch returns status='continue_wait', call hive_scope(action='resume', scope_id=<scope_id>, wait=True) immediately. "
         "Call ONLY hive_scope(action='launch', ...) on Turn 1 — never batch hive_scope(action='status') in the same turn. "
         "Do NOT poll status or close, and send no hive_post/hive_inbox chatter.",

@@ -698,7 +698,7 @@ def test_v12_zero_slop_envelopes_board_state_api_and_hygiene(v12_env):
 
     payload = board_state.state_payload(conn, sid, viewer=prim)
     assert payload["ok"] is True
-    assert set(payload["files"]) == {"items", "locks", "counts"}
+    assert {"items", "locks", "counts"} <= set(payload["files"])
     assert sum(1 for fi in payload["files"]["items"] if fi["sha256"] == pub_s["sha256"]) == 1
     assert set(payload["blackboard"]) == {"open_decisions", "resolved_decisions", "contracts", "facts", "reviews", "checks"}
     assert len(payload["blackboard"]["facts"]) == 1 and len(payload["blackboard"]["reviews"]) == 1

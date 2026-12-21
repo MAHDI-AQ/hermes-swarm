@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from .room_auth import (
@@ -362,8 +363,13 @@ def _build_v20_metadata(
     pb_mod = _load_sibling_mod("playbooks")
     if pb_mod is not None and hasattr(pb_mod, "playbook_stats"):
         try:
-            pb_path = _hermes_home() / "plugin-data" / "swarm-bus" / "playbooks.db"
-            if pb_path.is_file():
+            pb_path = None
+            resolver_fn = getattr(pb_mod, "resolve_playbooks_db_path", None)
+            if callable(resolver_fn):
+                pb_path = resolver_fn()
+            if pb_path is None:
+                pb_path = _hermes_home() / "plugin-data" / "swarm-bus" / "playbooks.db"
+            if pb_path is not None and pb_path.is_file():
                 st = pb_mod.playbook_stats(pb_path)
                 if isinstance(st, dict):
                     playbook_stats["active_rules"] = int(st.get("active_rules") or 0)
@@ -569,7 +575,19 @@ def _build_graph_timeline_slice(
         from_label = m["sender_label"]
         raw_kind = str(m.get("kind") or "info")
         if raw_kind == "verdict":
-            ev_kind = "verdict_pass" if str(m.get("body") or "").lstrip().upper().startswith("PASS") else "verdict_fail"
+            meta_v = m.get("verdict") or (m.get("meta") or {}).get("verdict") if isinstance(m.get("meta"), dict) else m.get("verdict")
+            v_enum = str(meta_v or "").strip().upper()
+            if v_enum:
+                ev_kind = "verdict_pass" if v_enum == "PASS" else "verdict_fail"
+            else:
+                body_up = str(m.get("body") or "").strip().upper()
+                first_line_up = body_up.splitlines()[0].strip() if body_up else ""
+                m_vrd = re.match(r"^(?:VERDICT\s*:\s*)?(PASS|FAIL)(?:\s|$|[:.,;—–-])", first_line_up)
+                ev_kind = (
+                    "verdict_pass"
+                    if (m_vrd and m_vrd.group(1) == "PASS" and not re.search(r"\bFAIL(?:ED|S|URE)?\b", first_line_up))
+                    else "verdict_fail"
+                )
         else:
             ev_kind = raw_kind
 

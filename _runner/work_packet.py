@@ -2144,7 +2144,13 @@ def _provisioning_lines(packet: dict | None, project_root: str = "") -> list[str
     return lines
 
 
-def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
+def compile_work_packet(
+    conn: Any,
+    scope_id: str,
+    step: dict | int,
+    *,
+    include_schemas: bool | None = None,
+) -> str:
     """Compile a self-contained, calm opening context for a coordinator or specialist."""
     step_dict = _step_fetch(conn, scope_id, step) if isinstance(step, int) else dict(step)
     if step_dict is None:
@@ -2795,7 +2801,10 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
         # Stratum 0 is emitted in-packet only for project scopes (a folderless scope keeps its
         # lean packet budget; the launch bridge still prepends the identical Stratum 0 block).
         if project_root_pkt:
-            s0 = _radix.stratum0_block(include_schemas=not jargon_free_scope)
+            # EL-08: callers with native tools pass include_schemas=False (matching hermes_bridge._build_child_kwargs);
+            # default preserves historical behavior for callers expecting full S0 tool-schema dumps.
+            eff_inc_schemas = (not jargon_free_scope) if include_schemas is None else bool(include_schemas)
+            s0 = _radix.stratum0_block(include_schemas=eff_inc_schemas)
             if s0:
                 parts.append(s0)
                 shared_prefix_chars += len(s0) + 2

@@ -264,12 +264,15 @@ def state_db_path() -> Path | None:
 
 # ── SQLite ────────────────────────────────────────────────────────────────────
 def read_only_db_uri(path: str | Path) -> str:
-    """A ``mode=ro`` URI from ``sqlite_support``; the pre-28 URI shape otherwise."""
+    """A ``mode=ro`` URI from ``sqlite_support``; RFC-3986 ``as_uri()`` fallback otherwise."""
     fn = _fn("sqlite_support", "read_only_db_uri")
     if fn is not None:
         with suppress(Exception):
             return str(fn(Path(path)))
-    return f"file:{Path(path).as_posix()}?mode=ro"
+    try:
+        return f"{Path(path).resolve().as_uri()}?mode=ro"
+    except ValueError:
+        return f"file:{Path(path).as_posix()}?mode=ro"
 
 
 def open_readonly_connection(
@@ -293,6 +296,27 @@ def apply_wal_with_fallback(conn: sqlite3.Connection, *, db_label: str = STATE_D
         if row:
             return str(row[0] or "")
     return ""
+
+
+def count_assistant_messages_by_session(
+    state_conn: sqlite3.Connection | None, session_ids: list[str]
+) -> dict[str, int]:
+    """Return ``{session_id: assistant_turn_count}`` from host ``state.db`` (read-only)."""
+    s_list = [str(s) for s in (session_ids or ()) if str(s or "").strip()]
+    if state_conn is None or not s_list:
+        return {}
+    out: dict[str, int] = {}
+    with suppress(Exception):
+        ph = ",".join("?" for _ in s_list)
+        rows = state_conn.execute(
+            f"SELECT session_id, COUNT(*) FROM messages WHERE session_id IN ({ph}) AND role = 'assistant' GROUP BY session_id",
+            tuple(s_list),
+        ).fetchall()
+        for sid_row, asst_n in rows:
+            asst_i = int(asst_n or 0)
+            if sid_row and asst_i > 0:
+                out[str(sid_row)] = asst_i
+    return out
 
 
 # ── clocks ────────────────────────────────────────────────────────────────────

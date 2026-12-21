@@ -363,6 +363,7 @@ function boardChannelTabsFor(messages, data, copy) {
   const extra = [
     data && data.active_scope && data.active_scope.channels,
     data && data.board_channels,
+    data && data.board_channel_counts ? Object.keys(data.board_channel_counts) : null,
     data && data.channel_counts ? Object.keys(data.channel_counts) : null,
     data && data.active_scope && data.active_scope.channel_counts ? Object.keys(data.active_scope.channel_counts) : null,
     data && data.tree_counts && Array.isArray(data.tree_counts.channels) ? data.tree_counts.channels : null

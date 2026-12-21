@@ -283,40 +283,28 @@ def test_v72_find_or_spawn_at_cap_readonly_verifier_and_delegate_ban(v72_env):
     merged_paths = json.loads(bus.member_row(conn, sid, "w_0")["allowed_paths_json"])
     assert "src/m0.js" in merged_paths and "src/extra.js" in merged_paths
 
-    # 2. Read-only verifier moves allowed_paths -> review_paths cleanly
-    sp_v = json.loads(
-        tools.hive_spawn(
-            {"scope_id": sid, "name": "ver-ro", "role_profile": "verifier", "goal": "Verify", "allowed_paths": ["tools/verify/**"]},
-            session_id="coord_cap",
-        )
-    )
-    # Free 1 slot so verifier spawn runs (read_only=True keeps allowed_paths=[] and review_paths populated)
+    # 2. EL-02 / EL-23: judge roles reject writable allowed_paths explicitly (zero silent downgrade)
+    # and accept review_paths cleanly with allowed_paths=[].
     bus.roster_retire(conn, sid, "w_6", fail_waiting=False)
-    sp_v = json.loads(
+    sp_v_bad = json.loads(
         tools.hive_spawn(
             {"scope_id": sid, "name": "ver-ro", "role_profile": "verifier", "goal": "Verify", "allowed_paths": ["tools/verify/**"], "read_only": True},
             session_id="coord_cap",
         )
     )
-    assert sp_v["ok"] is True
-    v_step = conn.execute("SELECT work_packet_json FROM steps WHERE step_id=?", (sp_v["step_id"],)).fetchone()
-    v_wp = json.loads(v_step["work_packet_json"])
-    assert v_wp.get("allowed_paths") == [] and "tools/verify/**" in (v_wp.get("review_paths") or [])
-
-    # Judge/verifier with paths but without read_only=False stays read-only (B3 judge clamping); read_only=False empowers scoped report writing
-    ver_cs = conn.execute("SELECT child_session FROM roster WHERE scope_id=? AND role_name='ver-ro'", (sid,)).fetchone()[0]
-    bus.roster_retire(conn, sid, ver_cs, fail_waiting=False)
-    sp_v_clamped = json.loads(
+    assert sp_v_bad["ok"] is False and sp_v_bad.get("error_code") == "judge_write_paths_forbidden", sp_v_bad
+    sp_v = json.loads(
         tools.hive_spawn(
-            {"scope_id": sid, "name": "ver-clamped", "role_profile": "verifier", "goal": "Review report", "allowed_paths": ["docs/AUDIT.md"]},
+            {"scope_id": sid, "name": "ver-ro", "role_profile": "verifier", "goal": "Verify", "review_paths": ["tools/verify/**"], "read_only": True},
             session_id="coord_cap",
         )
     )
-    assert sp_v_clamped["ok"] is True
-    vc_wp = json.loads(conn.execute("SELECT work_packet_json FROM steps WHERE step_id=?", (sp_v_clamped["step_id"],)).fetchone()["work_packet_json"])
-    assert vc_wp.get("allowed_paths") == [] and "docs/AUDIT.md" in (vc_wp.get("review_paths") or [])
-    vc_cs = conn.execute("SELECT child_session FROM roster WHERE scope_id=? AND role_name='ver-clamped'", (sid,)).fetchone()[0]
-    bus.roster_retire(conn, sid, vc_cs, fail_waiting=False)
+    assert sp_v["ok"] is True, sp_v
+    v_step = conn.execute("SELECT work_packet_json FROM steps WHERE step_id=?", (sp_v["step_id"],)).fetchone()
+    v_wp = json.loads(v_step["work_packet_json"])
+    assert v_wp.get("allowed_paths") == [] and "tools/verify/**" in (v_wp.get("review_paths") or [])
+    ver_cs = conn.execute("SELECT child_session FROM roster WHERE scope_id=? AND role_name='ver-ro'", (sid,)).fetchone()[0]
+    bus.roster_retire(conn, sid, ver_cs, fail_waiting=False)
 
     # Verifier write ban: read_only=False never unlocks scoped writing for a judge role.
     sp_vw = json.loads(

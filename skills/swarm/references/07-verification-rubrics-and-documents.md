@@ -11,7 +11,7 @@
 - For `.xlsx`/`.docx`/`.pptx`, run the stdlib document auditor: broken references, static sum formulas, leftover placeholders, overflowing slides.
 
 ## Judge verdicts
-- `PASS` requires every must criterion proven; `FAIL` names the exact failed criterion and reproduction command; `PENDING` only when external approval is genuinely required.
+- `PASS` requires every must criterion proven (omit `verdict_data.falsifier` on `PASS`); `FAIL` names the exact failed criterion and reproduction command; use `needs_info` when evidence is missing/ambiguous or `blocked` when external approval or environment access prevents verification.
 - If tests fail, the builder retries with the judge's reproduction; duplicate failed hypotheses belong in `Ruled-Out Dead Ends`.
 
 Anti-patterns: self-verifying as the builder; accepting "looks good" without a command/file hash; weakening an oracle or test to get green; judging prose without opening the rendered output.

@@ -2271,7 +2271,9 @@ def escalation_resolve(conn: sqlite3.Connection, scope_id: str, step_id: int, by
         except Exception:
             pass
         return {"ok": True, "scope_id": scope_id, "step_id": int(step_id), "state": "resolved", "answer": ans[:8000], "resolved_by": by_session}
-    return _b._run_immediate(conn, _op)
+    out = _b._run_immediate(conn, _op)
+    _b._publish_scope_event(conn, "escalation.resolved", scope_id=scope_id, session_id=by_session or "", payload={"step_id": int(step_id), "resolved_by": by_session})
+    return out
 
 def escalation_resolve_msg(conn: sqlite3.Connection, scope_id: str, msg_id: int, by_session: str, answer: str = "") -> dict[str, Any]:
     """Resolve a specific need_decision message (enforcing root owner on audience='human')."""
@@ -2313,7 +2315,9 @@ def escalation_resolve_msg(conn: sqlite3.Connection, scope_id: str, msg_id: int,
             except Exception:
                 pass
         return {"ok": True, "scope_id": scope_id, "message_id": int(msg_id), "resolved_by": by_session, "resolved_ts": now}
-    return _b._run_immediate(conn, _op)
+    out = _b._run_immediate(conn, _op)
+    _b._publish_scope_event(conn, "escalation.resolved", scope_id=scope_id, session_id=by_session or "", payload={"message_id": int(msg_id), "resolved_by": by_session})
+    return out
 
 def scope_has_open_human_escalation(conn: sqlite3.Connection, scope_id: str) -> bool:
     """Return True if scope_id has any unresolved human-audience escalation message or step escalation."""
@@ -2344,7 +2348,10 @@ def resolve_watchdog_pause(conn: sqlite3.Connection, scope_id: str, resolver_ses
             " AND lower(COALESCE(audience, ''))='human' AND body LIKE '[Watchdog Pause]%'",
             (now, res_by, scope_id),
         ).rowcount or 0)
-    return int(_b._run_immediate(conn, _op))
+    cnt = int(_b._run_immediate(conn, _op))
+    if cnt > 0:
+        _b._publish_scope_event(conn, "escalation.resolved", scope_id=scope_id, session_id=res_by, payload={"watchdog_resolved": cnt})
+    return cnt
 
 def escalation_resolve_for_session(conn: sqlite3.Connection, scope_id: str, target_session: str, by_session: str) -> int:
     """Resolve open step/audience escalations (or already-read reports) raised by target_session without wiping unread hive_post reports."""

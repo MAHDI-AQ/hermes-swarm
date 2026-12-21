@@ -344,14 +344,23 @@ def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
     return {str(r[1]) for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
 
 
-def _signal_board_event(ld: Any = None) -> None:
+def _signal_board_event(ld: Any = None, *, root_swarm_id: str = "", scope_id: str = "") -> None:
     drv = ld if ld is not None else _loop_driver()
     sig_ev = getattr(drv, "signal_board_event", None) if drv is not None else None
     if callable(sig_ev):
         try:
             sig_ev()
+            return
         except Exception:
             pass
+    # Fallback: publish directly to EVENT_HUB when loop_driver is unavailable in-process.
+    try:
+        eh, _ = _event_hub(_board_state())
+        pub = getattr(eh, "publish", None) if eh is not None else None
+        if callable(pub):
+            pub("board.mutated", root_swarm_id=str(root_swarm_id or scope_id or ""), scope_id=str(scope_id or ""))
+    except Exception:
+        pass
 
 
 #: POSIX system temp roots that must always be redacted. These are deliberately

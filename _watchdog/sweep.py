@@ -946,11 +946,7 @@ _db_has_closing_scope = _retention._db_has_closing_scope
 def reconcile_stuck_closing_partitions(*, reason: str = CLOSING_RECONCILE_REASON) -> dict[str, Any]:
     """Boot/periodic pass: reopen scopes stranded in 'closing' in every visible partition.
 
-    ``discovery._sweep_once_from_disk`` only selects partitions that hold an **open** scope,
-    so a partition whose only work is a two-phase close that died between phase 1 and phase 2
-    was never swept and needed an explicit close/reopen. This pass closes that gap: it probes
-    each partition read-only, then reopens the orphaned rows through the bus reconciler.
-    Bounded by the shared sweep lock, so it can never race a concurrent sweep. Never raises.
+    Probes each partition read-only and reopens orphaned closing rows under the shared sweep lock.
     """
     out: dict[str, Any] = {"recovered": [], "partitions": [], "skipped": ""}
     try:
@@ -965,11 +961,8 @@ def reconcile_stuck_closing_partitions(*, reason: str = CLOSING_RECONCILE_REASON
         out["partitions"] = list(targets)
         if not targets:
             return out
-        token = _state.sweep_lock_acquire(
-            stale_after_s=max(30.0, float(_state.sweep_budget_s()) * 6.0)
-        )
+        token = _state.sweep_lock_acquire(stale_after_s=max(30.0, float(_state.sweep_budget_s()) * 6.0))
         if not token:
-            # Another sweep owns the bus right now; the next tick retries.
             out["skipped"] = "sweep_lock_held"
             return out
         try:
@@ -1007,16 +1000,7 @@ def run_once(
     cursor: tuple[float, float, str] | None = None,
     use_cursor: bool = True,
 ) -> list[dict[str, Any]]:
-    """Run one *bounded* self-healing watchdog sweep pass.
-
-    ``budget_s`` caps the pass in monotonic seconds (default ``watchdog_sweep_budget_s`` /
-    ``state.SWEEP_BUDGET_S``, chosen to fit inside one ``POLL_DEFAULT_S`` 10s interval) so a
-    partition with thousands of open scopes can never exceed the poll window and degrade
-    stall detection. The pass stops on the budget and records a resume cursor, so the next
-    tick continues after the last visited scope and every scope still gets visited (worst
-    case one extra tick of latency instead of an unbounded sweep). One scope always runs per
-    pass, so the cursor cannot deadlock progress.
-    """
+    """Run one bounded self-healing watchdog sweep pass with resume cursor and sweep budget."""
     if _state._STOP_EVENT.is_set():
         return []
     b = _state._bus()

@@ -184,10 +184,10 @@ def run_command(
             rc = 124
             try:
                 if os.name == "nt":
-                    tk_kw: dict[str, Any] = {"capture_output": True, "timeout": 5}
+                    tk_kw: dict[str, Any] = {"capture_output": True}
                     if hasattr(subprocess, "CREATE_NO_WINDOW"):
                         tk_kw["creationflags"] = subprocess.CREATE_NO_WINDOW
-                    subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], **tk_kw)
+                    subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], timeout=5, **tk_kw)
                 else:
                     proc.kill()
             except Exception:

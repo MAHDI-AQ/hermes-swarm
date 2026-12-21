@@ -62,7 +62,7 @@ _SPECS: tuple[TopologySpec, ...] = (
     TopologySpec(
         "solo", "Solo", "single",
         "Direct single-agent execution with full tools/skills and zero delegation hops.",
-        ("single", "direct", "solo_turbo", "alone"),
+        ("single", "direct", "solo_turbo", "alone", "minimal"),
         default_params=(("delegation_hops", 0), ("tools", "full")),
     ),
     TopologySpec(
@@ -87,14 +87,14 @@ _SPECS: tuple[TopologySpec, ...] = (
     TopologySpec(
         "hierarchical", "Hierarchical / pyramid", "tree",
         "Multi-tier Primary <-> @coordinator <-> @lead workstreams <-> Workers tree.",
-        ("pyramid", "tree", "multi_tier", "org_chart"),
+        ("pyramid", "tree", "multi_tier", "org_chart", "hub_spoke", "workstream_pods"),
         coordinator=True,
         default_params=(("leads", 2), ("workers_per_lead", 2)),
     ),
     TopologySpec(
         "generator_critic", "Generator-critic", "dyadic",
         "Paired Maker <-> Blinded Verifier/Critic dyad iterating until oracle/rubric pass.",
-        ("generatorcritic", "generator_critic_dyad", "maker_critic", "critic", "adversarial"),
+        ("generatorcritic", "generator_critic_dyad", "maker_critic", "critic", "adversarial", "triad"),
         default_params=(("max_rounds", 3), ("blinded_critic", True)),
     ),
     TopologySpec(
@@ -112,7 +112,7 @@ _SPECS: tuple[TopologySpec, ...] = (
     TopologySpec(
         "group_chat", "Group chat", "room",
         "Shared multi-specialist room coordinated by a round-robin or relevance speaker selector.",
-        ("groupchat", "chat", "round_robin", "room"),
+        ("groupchat", "chat", "round_robin", "room", "research_council"),
         default_params=(("speaker_strategy", "round_robin"),),
     ),
     TopologySpec(
@@ -173,6 +173,8 @@ def normalize_topology(value: Any, *, strict: bool = True, default: str = "solo"
     ``strict=False`` returns ``default`` instead.
     """
     key = _alias_key(value)
+    if key == "auto":
+        return default if default in TOPOLOGIES else "solo"
     if key in ALIASES:
         return ALIASES[key]
     if not strict:

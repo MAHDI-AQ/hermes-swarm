@@ -154,19 +154,8 @@ def _hydrate_inspection_deps(proj: str, wt_abs: str) -> list[str]:
             and not _path_utils.has_reparse_or_symlink_ancestor(src_dep)
         ):
             with contextlib.suppress(Exception):
-                if os.name == "nt":
-                    mk = subprocess.run(
-                        ["cmd", "/c", "mklink", "/J", dst_dep, src_dep],
-                        capture_output=True,
-                        check=False,
-                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                    )
-                    if mk.returncode == 0 and os.path.exists(dst_dep):
-                        hydrated.append(dep_name)
-                else:
-                    os.symlink(src_dep, dst_dep)
-                    if os.path.exists(dst_dep):
-                        hydrated.append(dep_name)
+                if _path_utils.mklink_junction(dst_dep, src_dep, timeout=15.0) and os.path.exists(dst_dep):
+                    hydrated.append(dep_name)
     with contextlib.suppress(Exception):
         inc = _apply_worktreeinclude(proj, wt_abs)
         if isinstance(inc, dict):

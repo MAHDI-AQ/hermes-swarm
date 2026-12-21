@@ -60,14 +60,19 @@ const OutboxTray = memo(function OutboxTray({
   const canAct = Boolean(ctx && typeof ctx.rest === 'function' && viewer)
   const targetScope = String(scopeId && scopeId !== 'all' ? scopeId : (data && data.active_scope && data.active_scope.scope_id) || '')
 
-  const applyLoaded = list => {
+  const applyLoaded = (list, { preserveEdits = false } = {}) => {
     const clean = Array.isArray(list) ? list.filter(Boolean) : []
     setCards(clean)
-    setSelected(clean.filter(outboxIsPending).map(outboxCardKey))
-    setEdits({})
+    setSelected(prev => {
+      const pending = clean.filter(outboxIsPending).map(outboxCardKey)
+      if (!preserveEdits) return pending
+      const keep = prev.filter(k => pending.includes(k))
+      return keep.length ? keep : pending
+    })
+    if (!preserveEdits) setEdits({})
   }
 
-  const loadCards = async () => {
+  const loadCards = async ({ preserveEdits = false } = {}) => {
     if (!canAct) return
     const scopeParam = targetScope ? `&scope_id=${encodeURIComponent(targetScope)}` : ''
     const storedParam = storedSessionQueryParam(viewer, resolveStoredSessionForViewer(viewer))
@@ -90,7 +95,7 @@ const OutboxTray = memo(function OutboxTray({
         })
       }
       if (out && out.ok) {
-        applyLoaded(out.cards || [])
+        applyLoaded(out.cards || [], { preserveEdits })
         setLoaded(true)
         if (out.error) setNote(String(out.error))
       } else {
@@ -103,10 +108,23 @@ const OutboxTray = memo(function OutboxTray({
     }
   }
 
+  const incomingPendingCount = Number(
+    (data && (data.outbox_pending_count ?? (data.active_scope && data.active_scope.outbox_pending_count) ?? (data.counts && data.counts.outbox_pending))) ?? -1
+  )
+  const prevPendingCountRef = useRef(incomingPendingCount)
+
   useEffect(() => {
     if (!canAct) return
     loadCards()
   }, [viewer, targetScope, canAct])
+
+  useEffect(() => {
+    if (!canAct || incomingPendingCount < 0) return
+    if (prevPendingCountRef.current !== incomingPendingCount) {
+      prevPendingCountRef.current = incomingPendingCount
+      loadCards({ preserveEdits: true })
+    }
+  }, [incomingPendingCount, canAct])
 
   useEffect(() => {
     const incoming = outboxCardsFromData(data)
@@ -174,7 +192,8 @@ const OutboxTray = memo(function OutboxTray({
       if (out && out.ok) {
         const count = Number(out.count || (out.approved && out.approved.length) || selected.length)
         const compCount = Number((out.compensation_descriptors && out.compensation_descriptors.length) || 0)
-        setNote(t('outbox.approvedNote', count, compCount))
+        const isDryRun = Boolean(out.dry_run || out.execution_mode === 'dry_run')
+        setNote(isDryRun ? t('outbox.approvedDryRunNote', count, compCount) : t('outbox.approvedNote', count, compCount))
         setEdits({})
         if (typeof onMutate === 'function') onMutate()
         await loadCards()

@@ -12,6 +12,7 @@ export function LaneDetail({
   artifacts = [],
   wsLive = false,
   offline = false,
+  storedSession = '',
   showBack = true,
   onSelectScope = null,
   onBack,
@@ -45,7 +46,8 @@ export function LaneDetail({
 
   const effectiveScopeId = member.scope_id || (scopeId === 'all' ? '' : scopeId || '')
   const tipSessionId = member.tip_session_id || ''
-  const { query: q, loadOlder, loadingOlder } = useLane(ctx, viewer, member.session, effectiveScopeId, tipSessionId, true, wsLive)
+  const effStoredSession = storedSession || resolveStoredSessionForViewer(viewer)
+  const { query: q, loadOlder, loadingOlder } = useLane(ctx, viewer, member.session, effectiveScopeId, tipSessionId, true, wsLive, effStoredSession)
   const hasMoreOlder = Boolean(q.data && q.data.has_more_older)
   const name = (q.data || {}).name || label(member)
   const tel = telemetry || member.telemetry || {}
@@ -57,7 +59,10 @@ export function LaneDetail({
   const actInfo = useMemberLiveActivity(member, liveStream)
   const working = actInfo.working
   const liveAct = actInfo.liveAct
-  const isCancelledMem = isCancelledState(member.display_state || member.state || '') || actInfo.animState === 'cancelled'
+  const isCancelledMem =
+    (typeof resolveMemberIsCancelled === 'function'
+      ? resolveMemberIsCancelled(member)
+      : isCancelledState(member.display_state || member.state || '')) || actInfo.animState === 'cancelled'
   const rawBadges = Array.isArray(member.badges) ? member.badges : []
   const taskHistory = Array.isArray(member.task_history) ? member.task_history : []
   const tasksTotal = Number(member.tasks_total ?? taskHistory.length) || 0
@@ -306,7 +311,7 @@ export function LaneDetail({
 
   const handleUnitAction = useCallback(
     async action => {
-      if (unitBusy || retired || closed || isRootOwner || !viewer) return
+      if (unitBusy || retired || closed || offline || isRootOwner || !viewer) return
       setUnitBusy(action)
       setUnitHint('')
       try {
@@ -324,7 +329,9 @@ export function LaneDetail({
                   ? t('lane.nudgedAck')
                   : action === 'wake'
                     ? t('members.recoveredAck')
-                    : ''
+                    : action === 'retire'
+                      ? t('lane.retiredAck')
+                      : ''
           )
           if (typeof q.refetch === 'function') q.refetch()
           if (onMutate) onMutate()
@@ -513,7 +520,7 @@ export function LaneDetail({
                               {
                                 type: 'button',
                                 className: 'hsw-unit-btn',
-                                disabled: Boolean(unitBusy),
+                                disabled: Boolean(unitBusy) || offline,
                                 onClick: () => handleUnitAction('nudge'),
                                 title: t('lane.nudgeHint'),
                                 children: t('lane.nudge')
@@ -525,7 +532,7 @@ export function LaneDetail({
                               {
                                 type: 'button',
                                 className: cn('hsw-unit-btn', paused && 'is-resume'),
-                                disabled: Boolean(unitBusy),
+                                disabled: Boolean(unitBusy) || offline,
                                 onClick: () => handleUnitAction(paused ? 'resume' : 'pause'),
                                 title: paused ? t('lane.resumeHint') : t('lane.pauseHint'),
                                 children: paused ? t('lane.resume') : t('lane.pause')
@@ -537,7 +544,7 @@ export function LaneDetail({
                               {
                                 type: 'button',
                                 className: 'hsw-retire-btn',
-                                disabled: Boolean(unitBusy),
+                                disabled: Boolean(unitBusy) || offline,
                                 onClick: () => handleUnitAction('retire'),
                                 title: t('lane.retireHint'),
                                 children: t('lane.retire')

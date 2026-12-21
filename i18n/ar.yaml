@@ -25,7 +25,7 @@ swarm:
   attention:
     red: "بحاجة إلى قرارك"
     yellow: "راجع السبب"
-    green: "قالب مُتحقَّق منه"
+    green: "جاهز للدمج"
   messages:
     escalation_waiting: "بانتظار قرارك"
     approved: "تمت الموافقة"

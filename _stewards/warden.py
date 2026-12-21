@@ -769,8 +769,19 @@ def review(
         reasons.append(str(budget.get("reason") or "budget_denied"))
 
     # Non-destructive copy: preserve content, identifiers, and paths verbatim.
+    # Run advisory typo check via _hygiene.canonicalizer without mutating proposal text.
     reviewed_proposal: dict[str, Any] = dict(proposal)
     reviewed_proposal["target_path"] = target_path or reviewed_proposal.get("target_path", "")
+    canonical_check_ran = False
+    canonical_suggestions: list[dict[str, str]] = []
+    if isinstance(reviewed_proposal.get("content"), str) and reviewed_proposal["content"].strip():
+        canon_mod = _canonicalizer()
+        if canon_mod is not None:
+            canonical_check_ran = True
+            _advisory_text, canonical_suggestions = _canonicalize_text(
+                reviewed_proposal["content"],
+                project_root=project_root,
+            )
     compacted = False
     demoted: list[str] = []
     if isinstance(reviewed_proposal.get("content"), str) and target_path.endswith(".memory.md"):
@@ -798,6 +809,8 @@ def review(
         "proposal": reviewed_proposal,
         "canonicalized": False,
         "canonical_replacements": [],
+        "canonical_check_ran": canonical_check_ran,
+        "canonical_suggestions": canonical_suggestions,
         "compacted": compacted,
         "demoted_lines": demoted,
         "tainted": tainted,

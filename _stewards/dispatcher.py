@@ -204,7 +204,88 @@ def _register_idle(ctx: Any, task: Any) -> bool:
 
 _CONFLICT_ACTIONS = frozenset({"conflict", "denied", "rejected", "collision", "contended", "steal"})
 _DELTA_ARTIFACT_TYPES = frozenset({"delta", "diff", "patch", "file_change", "changes", "structural_diff"})
+_TOOL_EVENT_TYPES: tuple[str, ...] = (
+    "span.tool_execution",
+    "middleware.tool_execution",
+    "tool_call",
+    "tool",
+    "post_tool",
+)
+_UNDO_EVENT_TYPES: tuple[str, ...] = (
+    "scope.undo",
+    "swarm_undo",
+    "scope_undo",
+    "undo",
+    "worktree_undo",
+    "git_undo",
+)
+_VERDICT_MSG_KINDS: tuple[str, ...] = ("verdict", "verdict_pass", "verdict_fail", "pass", "fail")
+_COACH_FAIL_ART_TYPES: tuple[str, ...] = ("verdict", "evidence", "error", "failure", "verdict_fail", "test_failure")
 _DIFF_FILE_RE = re.compile(r"^\+\+\+\s+b/(.+)$", re.MULTILINE)
+_LEADING_VERDICT_RE = re.compile(r"^\s*(?:VERDICT\s*[:=]\s*)?(PASS|FAIL)\b", re.IGNORECASE)
+
+
+def _extract_canonical_verdict(kind: Any, body: Any, meta_raw: Any = None) -> str:
+    """Return canonical ``'PASS' | 'FAIL' | ''`` from a verdict message (EL-12 exact enum)."""
+    k = str(kind or "").strip().lower()
+    if k in ("verdict_pass", "pass"):
+        return "PASS"
+    if k in ("verdict_fail", "fail"):
+        return "FAIL"
+    meta = _safe_json_loads(meta_raw, {})
+    if isinstance(meta, dict):
+        for key in ("verdict", "outcome", "status"):
+            val = str(meta.get(key) or "").strip().upper()
+            if val in ("PASS", "FAIL"):
+                return val
+    body_s = str(body or "").strip()
+    if body_s.startswith("{"):
+        parsed = _safe_json_loads(body_s, {})
+        if isinstance(parsed, dict):
+            for key in ("verdict", "outcome", "status"):
+                val = str(parsed.get(key) or "").strip().upper()
+                if val in ("PASS", "FAIL"):
+                    return val
+    m = _LEADING_VERDICT_RE.match(body_s)
+    if m:
+        return str(m.group(1)).upper()
+    return ""
+
+
+def _is_failure_artifact(art_type: Any, body: Any, meta_raw: Any) -> bool:
+    """True when an artifact row represents a real test/verdict failure."""
+    at = str(art_type or "").strip().lower()
+    if at in ("error", "failure", "verdict_fail", "test_failure"):
+        return True
+    meta = _safe_json_loads(meta_raw, {})
+    if isinstance(meta, dict):
+        if meta.get("valid") is False:
+            return True
+        verdict = str(meta.get("verdict") or meta.get("outcome") or "").strip().upper()
+        if verdict == "FAIL":
+            return True
+        for rc_key in ("rc", "returncode", "exit_code"):
+            if rc_key in meta and meta[rc_key] is not None:
+                try:
+                    if int(meta[rc_key]) != 0:
+                        return True
+                except (TypeError, ValueError):
+                    pass
+    if at == "verdict" and _extract_canonical_verdict("verdict", body, meta_raw) == "FAIL":
+        return True
+    return False
+
+
+def _extract_tool_name_from_event(payload_raw: Any) -> str:
+    """Extract tool name from ``events.payload_json`` across span/middleware/legacy schemas."""
+    payload = _safe_json_loads(payload_raw, {})
+    if not isinstance(payload, dict):
+        return ""
+    for key in ("tool", "tool_name", "name", "tool_label", "subject"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip().lower()
+    return ""
 
 
 def _safe_json_loads(raw: Any, default: Any) -> Any:
@@ -397,36 +478,39 @@ def hydrate_steward_event(
             err_text = ""
             fix_text = ""
             try:
-                msg_fail = conn.execute(
-                    "SELECT body FROM messages WHERE scope_id=? AND verdict_of_step=? "
-                    "AND (LOWER(kind) LIKE '%fail%' OR verdict_of_attempt < ?) ORDER BY id ASC LIMIT 1",
-                    (scope_id, sid, attempt_n),
-                ).fetchone()
-                if msg_fail and msg_fail[0]:
-                    err_text = str(msg_fail[0]).strip()
+                v_ph = ",".join("?" for _ in _VERDICT_MSG_KINDS)
+                msg_rows = conn.execute(
+                    f"SELECT kind, body, verdict_of_attempt FROM messages "
+                    f"WHERE scope_id=? AND verdict_of_step=? AND LOWER(kind) IN ({v_ph}) "
+                    "ORDER BY id ASC",
+                    (scope_id, sid, *_VERDICT_MSG_KINDS),
+                ).fetchall()
+                for mrow in msg_rows:
+                    mkind, mbody, m_att = mrow[0], mrow[1], mrow[2]
+                    ver = _extract_canonical_verdict(mkind, mbody)
+                    m_att_i = _int(m_att)
+                    if not err_text and mbody and (ver == "FAIL" or (m_att_i and m_att_i < attempt_n)):
+                        err_text = str(mbody).strip()
+                    if mbody and (ver == "PASS" or m_att_i == attempt_n):
+                        fix_text = str(mbody).strip()
             except Exception:
                 pass
             if not err_text:
                 try:
-                    art_fail = conn.execute(
-                        "SELECT body FROM artifacts WHERE scope_id=? AND step_id=? AND attempt < ? "
-                        "AND LOWER(type) IN ('error', 'failure', 'verdict_fail', 'test_failure') ORDER BY id DESC LIMIT 1",
-                        (scope_id, sid, attempt_n),
-                    ).fetchone()
-                    if art_fail and art_fail[0]:
-                        err_text = str(art_fail[0]).strip()
+                    a_ph = ",".join("?" for _ in _COACH_FAIL_ART_TYPES)
+                    art_rows_f = conn.execute(
+                        f"SELECT type, body, meta_json FROM artifacts "
+                        f"WHERE scope_id=? AND step_id=? AND attempt < ? "
+                        f"AND LOWER(type) IN ({a_ph}) ORDER BY id DESC LIMIT 10",
+                        (scope_id, sid, attempt_n, *_COACH_FAIL_ART_TYPES),
+                    ).fetchall()
+                    for arow_f in art_rows_f:
+                        atype_f, abody_f, ameta_f = arow_f[0], arow_f[1], arow_f[2]
+                        if _is_failure_artifact(atype_f, abody_f, ameta_f) and (abody_f or ameta_f):
+                            err_text = str(abody_f or ameta_f).strip()
+                            break
                 except Exception:
                     pass
-            try:
-                msg_pass = conn.execute(
-                    "SELECT body FROM messages WHERE scope_id=? AND verdict_of_step=? "
-                    "AND (LOWER(kind) LIKE '%pass%' OR verdict_of_attempt = ?) ORDER BY id DESC LIMIT 1",
-                    (scope_id, sid, attempt_n),
-                ).fetchone()
-                if msg_pass and msg_pass[0]:
-                    fix_text = str(msg_pass[0]).strip()
-            except Exception:
-                pass
             if not fix_text:
                 try:
                     art_fix = conn.execute(
@@ -456,26 +540,33 @@ def hydrate_steward_event(
     eff_human_reason = str(human_reason or metrics_dict.get("human_reason") or "").strip()
     if not eff_undo_after_pass and conn is not None and scope_id:
         try:
-            pass_row = conn.execute(
-                "SELECT id, ts FROM messages WHERE scope_id=? AND LOWER(kind) IN ('verdict_pass', 'pass') "
-                "ORDER BY id DESC LIMIT 1",
+            vp_rows = conn.execute(
+                "SELECT id, ts, kind, body FROM messages "
+                "WHERE scope_id=? AND LOWER(kind) IN ('verdict', 'verdict_pass', 'pass') "
+                "ORDER BY id DESC LIMIT 20",
                 (scope_id,),
-            ).fetchone()
+            ).fetchall()
+            pass_row = None
+            for vr in vp_rows:
+                if _extract_canonical_verdict(vr[2], vr[3]) == "PASS":
+                    pass_row = vr
+                    break
+            u_ph = ",".join("?" for _ in _UNDO_EVENT_TYPES)
             if pass_row is not None:
                 pass_ts = pass_row[1] if len(pass_row) > 1 else None
                 if pass_ts is not None:
                     undo_row = conn.execute(
-                        "SELECT payload_json FROM events WHERE scope_id=? "
-                        "AND LOWER(event_type) IN ('swarm_undo', 'scope_undo', 'undo', 'worktree_undo', 'git_undo') "
+                        f"SELECT payload_json FROM events WHERE scope_id=? "
+                        f"AND LOWER(event_type) IN ({u_ph}) "
                         "AND ts >= ? ORDER BY seq DESC LIMIT 1",
-                        (scope_id, pass_ts),
+                        (scope_id, *_UNDO_EVENT_TYPES, pass_ts),
                     ).fetchone()
                 else:
                     undo_row = conn.execute(
-                        "SELECT payload_json FROM events WHERE scope_id=? "
-                        "AND LOWER(event_type) IN ('swarm_undo', 'scope_undo', 'undo', 'worktree_undo', 'git_undo') "
+                        f"SELECT payload_json FROM events WHERE scope_id=? "
+                        f"AND LOWER(event_type) IN ({u_ph}) "
                         "ORDER BY seq DESC LIMIT 1",
-                        (scope_id,),
+                        (scope_id, *_UNDO_EVENT_TYPES),
                     ).fetchone()
             else:
                 undo_row = None
@@ -490,12 +581,13 @@ def hydrate_steward_event(
 
     # 5. @alchemist — closed_runs count & real closed_run_history tool sequences.
     eff_closed_runs = _int(closed_runs)
+    _tool_ev_sql = ",".join(f"'{t}'" for t in _TOOL_EVENT_TYPES)
     _nonempty_scope_sql = (
         "COALESCE(closed_by, '') NOT IN ('user_stop', 'cancelled', 'cancel') "
         "AND (EXISTS (SELECT 1 FROM steps st WHERE st.scope_id=scopes.scope_id "
         "AND LOWER(st.status) IN ('done', 'passed', 'success', 'verified')) "
         "OR EXISTS (SELECT 1 FROM events ev WHERE ev.scope_id=scopes.scope_id "
-        "AND LOWER(ev.event_type) IN ('tool_call', 'tool', 'post_tool')))"
+        f"AND LOWER(ev.event_type) IN ({_tool_ev_sql})))"
     )
     if not eff_closed_runs and conn is not None:
         try:
@@ -534,18 +626,17 @@ def hydrate_steward_event(
                 hist_sid = str(srow[0] or "")
                 if not hist_sid:
                     continue
+                t_ph = ",".join("?" for _ in _TOOL_EVENT_TYPES)
                 ev_rows = conn.execute(
-                    "SELECT event_type, payload_json FROM events WHERE scope_id=? "
-                    "AND LOWER(event_type) IN ('tool_call', 'tool', 'post_tool') ORDER BY seq ASC",
-                    (hist_sid,),
+                    f"SELECT event_type, payload_json FROM events WHERE scope_id=? "
+                    f"AND LOWER(event_type) IN ({t_ph}) ORDER BY seq ASC",
+                    (hist_sid, *_TOOL_EVENT_TYPES),
                 ).fetchall()
                 calls: list[str] = []
                 for erow in ev_rows:
-                    payload = _safe_json_loads(erow[1], {})
-                    if isinstance(payload, dict):
-                        tool = payload.get("tool") or payload.get("tool_name") or payload.get("name")
-                        if tool:
-                            calls.append(str(tool).strip().lower())
+                    tool = _extract_tool_name_from_event(erow[1])
+                    if tool:
+                        calls.append(tool)
                 if calls:
                     closed_run_history.append({"scope_id": hist_sid, "tool_calls": calls})
         except Exception:

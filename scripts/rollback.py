@@ -7,7 +7,9 @@
     python scripts/rollback.py --drill --to v24.0.0 --candidate .   # two-version drill
 
 ``--to`` accepts a git ref (``git archive`` is extracted to a temp dir) or a
-directory that contains ``plugin.yaml`` (or legacy ``scripts/install.py`` + ``packages/plugin``).
+directory that contains ``plugin.yaml`` (unified root layout; legacy
+``scripts/install.py`` + ``packages/plugin`` trees remain supported for
+pre-v0.31 rollbacks).
 
 What a rollback does (OPS-04)
 -----------------------------
@@ -98,9 +100,39 @@ def _skill_names(home: Path) -> list[str]:
     return names
 
 
+def _is_link_or_junction(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    if os.name == "nt":
+        is_junc = getattr(os.path, "isjunction", None)
+        if callable(is_junc) and is_junc(path):
+            return True
+    return False
+
+
+def _remove_path_safely(path: Path) -> None:
+    if not path.exists() and not _is_link_or_junction(path):
+        return
+    if _is_link_or_junction(path):
+        try:
+            path.unlink()
+        except OSError:
+            os.rmdir(path)
+    elif path.is_dir():
+        shutil.rmtree(path)
+    else:
+        path.unlink()
+
+
 def _pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
+    pu = _load_path_utils()
+    if pu is not None and callable(getattr(pu, "pid_is_alive", None)):
+        try:
+            return bool(pu.pid_is_alive(int(pid)))
+        except Exception:
+            pass
     if os.name == "nt":
         import ctypes
 
@@ -249,6 +281,49 @@ def installed_version(home: Path) -> str:
         return ""
 
 
+_GIT_SCRUB_KEYS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_PREFIX",
+    "GIT_SUPER_PREFIX",
+)
+
+_UNIFIED_IGNORE = shutil.ignore_patterns(
+    ".git",
+    "__pycache__",
+    "*.pyc",
+    "*.pyo",
+    ".pytest_cache",
+    ".venv*",
+    "node_modules",
+    "pytest-of-*",
+    "swarm-golden-repo-*",
+    "*.db",
+    "*.db-wal",
+    "*.db-shm",
+)
+
+
+def _scrubbed_git_env() -> dict[str, str]:
+    pu = _load_path_utils()
+    if pu is not None and callable(getattr(pu, "scrubbed_git_env", None)):
+        return pu.scrubbed_git_env()
+    env = {k: v for k, v in _env().items() if k not in _GIT_SCRUB_KEYS}
+    env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    env.setdefault("GIT_OPTIONAL_LOCKS", "0")
+    return env
+
+
+def _bus_dir_for(tree: Path) -> Path:
+    if (tree / "bus.py").is_file():
+        return tree
+    return tree / "packages" / "plugin"
+
+
 def resolve_source(spec: str) -> tuple[Path, Path | None]:
     """Return ``(tree, temp_dir_to_clean)`` for a directory or a git ref."""
     candidate = Path(spec).expanduser()
@@ -262,7 +337,7 @@ def resolve_source(spec: str) -> tuple[Path, Path | None]:
     tmp = Path(tempfile.mkdtemp(prefix="swarm-rollback-"))
     try:
         pu = _load_path_utils()
-        git_env = pu.scrubbed_git_env() if (pu is not None and callable(getattr(pu, "scrubbed_git_env", None))) else _env()
+        git_env = _scrubbed_git_env()
         git_prefix = pu.git_cmd_prefix() if (pu is not None and callable(getattr(pu, "git_cmd_prefix", None))) else ["git"]
         nt_kw = pu.subprocess_nt_kwargs() if (pu is not None and callable(getattr(pu, "subprocess_nt_kwargs", None))) else {}
         proc = subprocess.run(
@@ -283,7 +358,10 @@ def resolve_source(spec: str) -> tuple[Path, Path | None]:
         import io
 
         with tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r:") as tar:
-            tar.extractall(tmp)
+            try:
+                tar.extractall(tmp, filter="data")
+            except TypeError:
+                tar.extractall(tmp)
     except RollbackError:
         shutil.rmtree(tmp, ignore_errors=True)
         raise
@@ -294,11 +372,13 @@ def resolve_source(spec: str) -> tuple[Path, Path | None]:
             f"cannot extract git ref {spec!r}: {type(exc).__name__}: {exc}",
             next_step="check `git tag --list` and retry",
         ) from None
-    if not (tmp / "scripts" / "install.py").is_file():
+    has_unified = (tmp / "plugin.yaml").is_file() and (tmp / "bus.py").is_file()
+    has_legacy = (tmp / "scripts" / "install.py").is_file()
+    if not (has_unified or has_legacy):
         shutil.rmtree(tmp, ignore_errors=True)
         raise RollbackError(
             "SOURCE_INVALID",
-            f"{spec!r} does not contain scripts/install.py",
+            f"{spec!r} does not contain a unified root plugin.yaml+bus.py or legacy scripts/install.py",
             next_step="roll back with a release tree, not an arbitrary archive",
         )
     return tmp, tmp
@@ -468,7 +548,7 @@ def restore(home: Path, backup: Path) -> list[str]:
         src = backup / rel
         if not src.is_dir():
             continue
-        shutil.rmtree(target, ignore_errors=True)
+        _remove_path_safely(target)
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(src, target)
         restored.append(target.relative_to(home).as_posix())
@@ -497,8 +577,50 @@ def _installer_supports_home_flag(tree: Path) -> bool:
     return "--hermes-home" in f"{proc.stdout}\n{proc.stderr}"
 
 
+def _install_unified(from_tree: Path, home: Path) -> int:
+    target = home / "plugins" / ID
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        _remove_path_safely(target)
+        shutil.copytree(from_tree, target, ignore=_UNIFIED_IGNORE)
+    except OSError as exc:
+        print(f"ERROR: unified install failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    print(f"installed unified plugin tree into {target} ({_read_version(target)})")
+    return EXIT_OK
+
+
+def _verify_unified(tree: Path, home: Path) -> int:
+    target = home / "plugins" / ID
+    expected_ver = _read_version(tree)
+    problems: list[str] = []
+    for rel in ("plugin.yaml", "__init__.py", "bus.py", "dashboard/plugin_api.py", "desktop/plugin.js"):
+        if not (target / rel).is_file():
+            problems.append(f"missing {rel} under {target}")
+    installed_ver = _read_version(target)
+    if expected_ver and installed_ver != expected_ver:
+        problems.append(f"installed version {installed_ver!r} != target {expected_ver!r}")
+    bundle = target / "desktop" / "plugin.js"
+    if expected_ver and bundle.is_file():
+        text = bundle.read_text(encoding="utf-8", errors="ignore")
+        if not re.search(rf"PLUGIN_VERSION_FALLBACK\s*=\s*['\"]{re.escape(expected_ver)}['\"]", text):
+            problems.append(f"desktop/plugin.js version does not match {expected_ver}")
+    if problems:
+        for p in problems:
+            print(f"ERROR: verify failed: {p}", file=sys.stderr)
+        return EXIT_ERROR
+    print(f"verify: OK ({target} at {installed_ver})")
+    return EXIT_OK
+
+
 def _install(from_tree: Path, home: Path, *, run_verify: bool) -> int:
-    args = [sys.executable, str(from_tree / "scripts" / "install.py")]
+    legacy = from_tree / "scripts" / "install.py"
+    if not legacy.is_file():
+        rc = _install_unified(from_tree, home)
+        if rc == EXIT_OK and run_verify:
+            return _verify_unified(from_tree, home)
+        return rc
+    args = [sys.executable, str(legacy)]
     env_extra: dict[str, str] = {}
     if _installer_supports_home_flag(from_tree):
         args.extend(["--hermes-home", str(home)])
@@ -522,7 +644,10 @@ def _install_and_verify(tree: Path, home: Path) -> int:
 
 
 def _verify(tree: Path, home: Path) -> int:
-    args = [sys.executable, str(tree / "scripts" / "install.py"), "--verify"]
+    legacy = tree / "scripts" / "install.py"
+    if not legacy.is_file():
+        return _verify_unified(tree, home)
+    args = [sys.executable, str(legacy), "--verify"]
     env_extra: dict[str, str] = {}
     if _installer_supports_home_flag(tree):
         args.extend(["--hermes-home", str(home)])
@@ -573,7 +698,7 @@ def rollback(*, to_spec: str, home: Path, dry_run: bool, force: bool, allow_sche
             return rc
 
         db = db_path(home)
-        pre = probe_db(tree / "packages" / "plugin", db)
+        pre = probe_db(_bus_dir_for(tree), db)
         if pre.get("skipped"):
             print(f"db: {pre['skipped']}")
         elif pre.get("ok"):
@@ -595,7 +720,7 @@ def rollback(*, to_spec: str, home: Path, dry_run: bool, force: bool, allow_sche
         if dry_run:
             print(f"files: would snapshot the current install under {home / BACKUP_DIRNAME}")
             print(f"files: would install {target_ver} from {tree}")
-            print("verify: would run the target release's install.py --verify")
+            print("verify: would verify the unified plugin root (or legacy install.py --verify)")
             print("\nDry run — nothing was changed.")
             return EXIT_OK
 
@@ -635,12 +760,12 @@ def rollback(*, to_spec: str, home: Path, dry_run: bool, force: bool, allow_sche
         else:
             print(
                 f"WARN: the downgraded build failed the DB round-trip ({post.get('error')}); "
-                f"files verify green, roll forward with scripts/install.py if the bus misbehaves",
+                f"files verify green, roll forward with `hermes plugins update hermes-swarm` or dev-link if needed",
                 file=sys.stderr,
             )
 
         print(f"rollback: OK (installed {installed_version(home) or target_ver}, backup {backup})")
-        print("next: open a NEW chat (plugin tools load per session); roll forward with scripts/install.py")
+        print("next: open a NEW chat (plugin tools load per session); roll forward with `hermes plugins update hermes-swarm`")
         return EXIT_OK
     finally:
         if temp is not None:
@@ -732,7 +857,7 @@ def drill(*, previous_spec: str, candidate_spec: str, home: Path, force: bool, k
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Roll the installed Hermes Swarm plugin back to a previous release.")
-    parser.add_argument("--to", required=True, help="Previous release: git ref or a tree containing scripts/install.py")
+    parser.add_argument("--to", required=True, help="Previous release: git ref or a directory with plugin.yaml (or legacy scripts/install.py)")
     parser.add_argument("--candidate", default="", help="With --drill: the newer tree to upgrade to first")
     parser.add_argument("--drill", action="store_true", help="Run install -> upgrade -> rollback -> verify -> DB probe")
     parser.add_argument("--hermes-home", default="", help="Override target $HERMES_HOME directory")

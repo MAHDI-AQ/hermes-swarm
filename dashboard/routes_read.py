@@ -731,7 +731,7 @@ def state(
         )
         return payload
     except Exception as exc:
-        return _auth._error_payload("internal", f"state read failed: {_redact(exc)}")
+        return _auth._error_payload("internal", f"state read failed: {_redact(exc)}", response=response)
     finally:
         _auth._close_quietly(conn)
 
@@ -899,7 +899,7 @@ def audit_verify_endpoint(
             "anomalies": [],
         }
     except Exception as exc:
-        return _auth._error_payload("internal", f"audit verify failed: {_redact(exc)}")
+        return _auth._error_payload("internal", f"audit verify failed: {_redact(exc)}", response=response)
     finally:
         _auth._close_quietly(conn)
 
@@ -1145,7 +1145,46 @@ def flamegraph_endpoint(
         spans: list[dict[str, Any]] = []
         max_end_ms = 0
         total_tokens = 0
-        counted_tok_sessions: set[str] = set()
+        # Split each canonical session's tokens/cost proportionally across its steps so
+        # sum(step_span.tokens) <= total_tokens (never duplicate full session totals per step).
+        session_step_durs: dict[str, list[tuple[int, int]]] = {}
+        for r in step_rows:
+            sid_p = int(r[0])
+            sess_p = str(r[4] or "").strip()
+            canon_p = tip_map.get(sess_p, sess_p)
+            if canon_p:
+                session_step_durs.setdefault(canon_p, []).append((sid_p, dur_map[sid_p]))
+        step_tok_alloc: dict[int, dict[str, Any]] = {}
+        for canon_k, pairs in session_step_durs.items():
+            st_t = by_canonical.get(canon_k) or by_raw.get(canon_k) or {}
+            tot_p = int(st_t.get("proc") or 0)
+            tot_pure = int(st_t.get("pure") or 0)
+            tot_cr = int(st_t.get("cached") or 0)
+            tot_out = int(st_t.get("out") or 0)
+            tot_cost = float(st_t.get("cost_usd") or 0.0)
+            total_tokens += tot_p
+            dur_sum = sum(max(1, d) for _, d in pairs) or 1
+            rem_p, rem_pure, rem_cr, rem_out = tot_p, tot_pure, tot_cr, tot_out
+            for idx_p, (sid_p, d_p) in enumerate(pairs):
+                if idx_p == len(pairs) - 1:
+                    ap, apure, acr, aout = rem_p, rem_pure, rem_cr, rem_out
+                else:
+                    frac = max(1, d_p) / dur_sum
+                    ap = min(rem_p, int(round(tot_p * frac)))
+                    apure = min(rem_pure, int(round(tot_pure * frac)))
+                    acr = min(rem_cr, int(round(tot_cr * frac)))
+                    aout = min(rem_out, int(round(tot_out * frac)))
+                    rem_p -= ap
+                    rem_pure -= apure
+                    rem_cr -= acr
+                    rem_out -= aout
+                step_tok_alloc[sid_p] = {
+                    "tokens": ap,
+                    "input_tokens": apure,
+                    "cache_read_tokens": acr,
+                    "output_tokens": aout,
+                    "cost_usd": round(tot_cost * (max(1, d_p) / dur_sum), 4),
+                }
         for r in step_rows:
             sid = int(r[0])
             sess = str(r[4] or "").strip()
@@ -1154,16 +1193,10 @@ def flamegraph_endpoint(
             start_ms = max(0, int(round((st_ts - base_ts) * 1000.0)))
             dur_ms = dur_map[sid]
             max_end_ms = max(max_end_ms, start_ms + dur_ms)
-            st_tele = by_canonical.get(canon) or by_raw.get(sess) or {}
-            tok = int(st_tele.get("proc") or 0)
-            if canon and canon not in counted_tok_sessions:
-                counted_tok_sessions.add(canon)
-                total_tokens += tok
-            elif not canon:
-                total_tokens += tok
+            alloc = step_tok_alloc.get(sid) or {"tokens": 0, "input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0, "cost_usd": 0.0}
             step_cost = float(r[8] or 0.0)
-            if step_cost <= 0.0 and st_tele:
-                step_cost = float(st_tele.get("cost_usd") or 0.0)
+            if step_cost <= 0.0:
+                step_cost = float(alloc["cost_usd"])
             preds = preds_map.get(sid, [])
             parent_sid = best_prev.get(sid) or (preds[0] if preds else None)
             spans.append(
@@ -1177,18 +1210,33 @@ def flamegraph_endpoint(
                     "status": str(r[3] or "pending"),
                     "start_ms": start_ms,
                     "dur_ms": dur_ms,
-                    "tokens": tok,
-                    "input_tokens": int(st_tele.get("pure") or 0),
-                    "cache_read_tokens": int(st_tele.get("cached") or 0),
-                    "output_tokens": int(st_tele.get("out") or 0),
+                    "duration_ms": dur_ms,
+                    "tokens": int(alloc["tokens"]),
+                    "input_tokens": int(alloc["input_tokens"]),
+                    "cache_read_tokens": int(alloc["cache_read_tokens"]),
+                    "output_tokens": int(alloc["output_tokens"]),
                     "cost_usd": round(step_cost, 4),
                     "is_critical_path": sid in crit_set,
                 }
             )
 
-        # Attach child sub-spans from events WHERE scope_id IN (...) AND event_type LIKE 'span.%'
+        # Attach child sub-spans from events across target_scope and any child scopes.
         if "events" in _auth._table_names(conn):
-            ev_scopes = [target_scope]
+            if target_scope == root_id:
+                ev_scopes = [
+                    str(sr[0])
+                    for sr in conn.execute(
+                        "SELECT scope_id FROM scopes WHERE root_swarm_id=?",
+                        (root_id,),
+                    ).fetchall()
+                ] or [target_scope]
+            else:
+                ev_scopes = [target_scope]
+                for ch_r in conn.execute(
+                    "SELECT scope_id FROM scopes WHERE parent_scope_id=?",
+                    (target_scope,),
+                ).fetchall():
+                    ev_scopes.append(str(ch_r[0]))
             ev_marks = ",".join("?" * len(ev_scopes))
             ev_rows = conn.execute(
                 f"SELECT seq, ts, scope_id, event_type, actor, payload_json FROM events "
@@ -1239,6 +1287,7 @@ def flamegraph_endpoint(
                         "status": "error" if ev_payload.get("error") else "done",
                         "start_ms": ev_start_ms,
                         "dur_ms": ev_dur_ms,
+                        "duration_ms": ev_dur_ms,
                         "tokens": int(ev_payload.get("tokens") or 0),
                         "cost_usd": round(float(ev_payload.get("cost_usd") or 0.0), 4),
                         "is_critical_path": False,
@@ -1272,7 +1321,8 @@ def flamegraph_endpoint(
                 edges = list(annotated.get("edges") or [])
                 edge_counts = dict(annotated.get("edge_counts") or {})
                 retry_spans = int(annotated.get("retry_spans") or 0)
-            except Exception:
+            except Exception as exc:
+                _auth.logger.warning("annotate_flamegraph failed for %s: %s", target_scope, exc)
                 edges, edge_counts, retry_spans = [], {}, 0
 
         return {
@@ -1287,7 +1337,7 @@ def flamegraph_endpoint(
             "retry_spans": retry_spans,
         }
     except Exception as exc:
-        return _auth._error_payload("internal", f"flamegraph failed: {_redact(exc)}")
+        return _auth._error_payload("internal", f"flamegraph failed: {_redact(exc)}", response=response)
     finally:
         _auth._close_quietly(conn)
 
@@ -1749,7 +1799,7 @@ def transcript(
         bus = _auth._open_ro(bus_path)
         state_conn = _open_state() if state_available else None
     except sqlite3.Error as exc:
-        return _auth._error_payload("unavailable", f"transcript unavailable: {_redact(exc)}")
+        return _auth._error_payload("unavailable", f"transcript unavailable: {_redact(exc)}", response=response)
 
     try:
         board = _auth._board_state()
@@ -1783,7 +1833,7 @@ def transcript(
                 response.status_code = _auth._ERROR_STATUS.get(code, 200)
         return out
     except sqlite3.Error as exc:
-        return _auth._error_payload("unavailable", f"transcript unavailable: {_redact(exc)}")
+        return _auth._error_payload("unavailable", f"transcript unavailable: {_redact(exc)}", response=response)
     finally:
         _auth._close_quietly(bus, state_conn)
 
@@ -2241,11 +2291,28 @@ def plugin_config_get(
 ) -> dict[str, Any]:
     """``GET /plugin-config`` — read effective runtime plugin config, sources, and schema."""
     board = _auth._board_state()
-    eff_viewer, _aliases, err_payload = _auth._resolve_viewer_or_error(
+    eff_viewer, aliases, err_payload = _auth._resolve_viewer_or_error(
         request, viewer, stored_session, response, board=board
     )
     if err_payload is not None:
         return err_payload
+    # Reject non-owner worker sessions reading global runtime config when a room exists.
+    bus_path, _, _ = _auth._resolve_viewer_db(aliases, swarm_ref=str(swarm or ""))
+    if bus_path is not None and bus_path.exists():
+        conn_chk = None
+        try:
+            conn_chk = _auth._open_ro(bus_path)
+            root_id = board.resolve_room(conn_chk, str(swarm or "").strip(), eff_viewer, viewer_aliases=aliases)
+            if root_id:
+                _, _, root_owner_aliases = _auth._effective_root_owner(conn_chk, board, root_id)
+                if not _auth._viewer_is_authorized_root_owner(conn_chk, root_id, eff_viewer, aliases, root_owner_aliases):
+                    return _auth._refused_payload(
+                        "forbidden",
+                        "only the root room's primary owner_session may read plugin config",
+                        response=response,
+                    )
+        finally:
+            _auth._close_quietly(conn_chk)
     limited = _auth._rate_limited(
         request,
         eff_viewer,

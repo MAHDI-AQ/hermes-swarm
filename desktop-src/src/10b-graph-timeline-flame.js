@@ -463,7 +463,7 @@ const TimelineCanvas = memo(function TimelineCanvas({
               className: 'hsw-more-bar',
               'data-tl-more': '1',
               children: [
-                jsx('span', { className: 'hsw-dim hsw-mono', children: `${visibleLanes.length}/${sortedLanes.length} lanes` }, 'cnt'),
+                jsx('span', { className: 'hsw-dim hsw-mono', children: t('timeline.lanesCount', visibleLanes.length, sortedLanes.length) }, 'cnt'),
                 hiddenLanes > 0
                   ? jsx(
                       'button',
@@ -471,7 +471,7 @@ const TimelineCanvas = memo(function TimelineCanvas({
                         type: 'button',
                         className: 'hsw-btn hsw-more-btn',
                         onClick: () => setLaneCap(c => c + TIMELINE_LANE_PAGE),
-                        children: `Show ${Math.min(TIMELINE_LANE_PAGE, hiddenLanes)} more lanes`
+                        children: t('timeline.showMoreLanes', Math.min(TIMELINE_LANE_PAGE, hiddenLanes))
                       },
                       'more'
                     )
@@ -496,6 +496,8 @@ const TimelineCanvas = memo(function TimelineCanvas({
 
 const FlamegraphCanvas = memo(function FlamegraphCanvas({
   flameData,
+  flameError = null,
+  onRetryFlame = null,
   state,
   criticalOnly = false,
   onSelectMember,
@@ -650,13 +652,49 @@ const FlamegraphCanvas = memo(function FlamegraphCanvas({
   }, [rawRows, criticalOnly, metric, flameData])
 
   if (!ordered.length) {
-    return jsx('div', { className: 'hsw-flame-empty hsw-dim', children: t('v20.flameEmpty') })
+    return jsxs('div', {
+      className: 'hsw-flame-empty hsw-dim',
+      children: [
+        flameError
+          ? jsxs('div', {
+              className: 'hsw-flame-error',
+              role: 'alert',
+              children: [
+                jsx('span', { children: flameError.message || t('timeline.flameLoadFailed') }, 'msg'),
+                flameError.retryable && typeof onRetryFlame === 'function'
+                  ? jsx('button', { type: 'button', className: 'hsw-link', onClick: onRetryFlame, children: t('band.retry') }, 'ret')
+                  : null
+              ]
+            }, 'err')
+          : null,
+        jsx('div', { children: t('v20.flameEmpty') }, 'emp')
+      ]
+    })
   }
+
+  const retrySpansCount = Array.isArray(flameData && flameData.retry_spans)
+    ? flameData.retry_spans.length
+    : Number((flameData && flameData.edge_counts && flameData.edge_counts.retry) || 0)
+  const totalEdgesCount = flameData && flameData.edge_counts && typeof flameData.edge_counts === 'object'
+    ? Object.values(flameData.edge_counts).reduce((s, n) => s + (Number(n) || 0), 0)
+    : Array.isArray(flameData && flameData.edges) ? flameData.edges.length : 0
 
   return jsxs('div', {
     className: 'hsw-flame-wrap',
     'data-flame-metric': metric,
     children: [
+      flameError
+        ? jsxs('div', {
+            className: 'hsw-flame-error',
+            role: 'alert',
+            children: [
+              jsx('span', { children: flameError.message || t('timeline.flameLoadFailed') }, 'msg'),
+              flameError.retryable && typeof onRetryFlame === 'function'
+                ? jsx('button', { type: 'button', className: 'hsw-link', onClick: onRetryFlame, children: t('band.retry') }, 'ret')
+                : null
+            ]
+          }, 'err')
+        : null,
       jsxs(
         'div',
         {
@@ -697,14 +735,26 @@ const FlamegraphCanvas = memo(function FlamegraphCanvas({
               },
               'toggle'
             ),
+            retrySpansCount > 0 || totalEdgesCount > 0
+              ? jsxs('span', {
+                  className: 'hsw-flame-badge hsw-chip hsw-mono',
+                  'data-flame-retries': String(retrySpansCount),
+                  'data-flame-edges': String(totalEdgesCount),
+                  children: [
+                    retrySpansCount > 0 ? t('timeline.retrySpans', retrySpansCount) : null,
+                    retrySpansCount > 0 && totalEdgesCount > 0 ? ' · ' : null,
+                    totalEdgesCount > 0 ? t('timeline.edgesCount', totalEdgesCount) : null
+                  ]
+                }, 'obs07')
+              : null,
             jsx(
               'span',
               {
                 className: 'hsw-dim hsw-mono hsw-tabular hsw-flame-summary',
                 children:
                   metric === 'time'
-                    ? `${totalDurMs >= 1000 ? `${(totalDurMs / 1000).toFixed(1)}s` : `${Math.round(totalDurMs)}ms`} · ${ordered.length} spans`
-                    : `${num(Number(flameData && flameData.total_tokens) || ordered.reduce((s, r) => s + r.tokens, 0))} tok · ${ordered.length} spans`
+                    ? `${totalDurMs >= 1000 ? `${(totalDurMs / 1000).toFixed(1)}s` : `${Math.round(totalDurMs)}ms`} · ${t('timeline.flameSpans', ordered.length)}`
+                    : `${num(Number(flameData && flameData.total_tokens) || ordered.reduce((s, r) => s + r.tokens, 0))} tok · ${t('timeline.flameSpans', ordered.length)}`
               },
               'sum'
             )
@@ -865,12 +915,15 @@ export const GraphTab = memo(function GraphTab({
   const [hoverId, setHoverId] = useState(null)
   const [zoom, setZoom] = useState(1)
   const [replaySnap, setReplaySnap] = useState(null)
+  const [replayError, setReplayError] = useState('')
   const [forkOpen, setForkOpen] = useState(false)
   const [forkNote, setForkNote] = useState('')
   const [forkBusy, setForkBusy] = useState(false)
   const [forkStatus, setForkStatus] = useState('')
   const [forkError, setForkError] = useState(false)
   const [flameData, setFlameData] = useState(null)
+  const [flameError, setFlameError] = useState(null)
+  const [flameTick, setFlameTick] = useState(0)
   const prevGraphClosedRef = useRef(graphClosed)
 
   useEffect(() => {
@@ -905,9 +958,11 @@ export const GraphTab = memo(function GraphTab({
   useEffect(() => {
     if (isLive || !activeReplaySeq || !ctx || typeof ctx.rest !== 'function') {
       setReplaySnap(null)
+      setReplayError('')
       return undefined
     }
     let alive = true
+    setReplayError('')
     const qs = new URLSearchParams()
     if (viewer) qs.set('viewer', viewer)
     if (scopeId) qs.set('scope_id', scopeId)
@@ -917,19 +972,29 @@ export const GraphTab = memo(function GraphTab({
     ctx
       .rest(`/replay?${qs.toString()}`)
       .then(res => {
-        if (alive && res && typeof res === 'object') setReplaySnap(res)
+        if (!alive) return
+        if (res && typeof res === 'object' && res.ok !== false) {
+          setReplaySnap(res)
+          setReplayError('')
+        } else {
+          setReplaySnap(null)
+          setReplayError(String((res && res.error) || t('timeline.replayLoadFailed')))
+        }
       })
-      .catch(() => {
-        if (alive) setReplaySnap(null)
+      .catch(err => {
+        if (!alive) return
+        setReplaySnap(null)
+        setReplayError(String((err && err.message) || t('timeline.replayLoadFailed')))
       })
     return () => {
       alive = false
     }
-  }, [isLive, activeReplaySeq, ctx, viewer, scopeId])
+  }, [isLive, activeReplaySeq, ctx, viewer, scopeId, t])
 
   useEffect(() => {
     if (mode !== 'flamegraph' || !ctx || typeof ctx.rest !== 'function') return undefined
     let alive = true
+    setFlameError(null)
     const qs = new URLSearchParams()
     if (viewer) qs.set('viewer', viewer)
     if (scopeId) qs.set('scope_id', scopeId)
@@ -938,13 +1003,25 @@ export const GraphTab = memo(function GraphTab({
     ctx
       .rest(`/flamegraph?${qs.toString()}`)
       .then(res => {
-        if (alive && res && typeof res === 'object') setFlameData(res)
+        if (!alive) return
+        if (res && typeof res === 'object' && res.ok !== false) {
+          setFlameData(res)
+          setFlameError(null)
+        } else {
+          const code = String((res && (res.error_code || res.status || res.http_status)) || '')
+          const retryable = code !== 'forbidden' && code !== '403' && Number(res && res.http_status) !== 403
+          setFlameError({ message: String((res && res.error) || t('timeline.flameLoadFailed')), retryable })
+        }
       })
-      .catch(() => {})
+      .catch(err => {
+        if (!alive) return
+        const status = Number((err && (err.status || err.http_status)) || 0)
+        setFlameError({ message: String((err && err.message) || t('timeline.flameLoadFailed')), retryable: status !== 403 })
+      })
     return () => {
       alive = false
     }
-  }, [mode, ctx, viewer, scopeId])
+  }, [mode, ctx, viewer, scopeId, flameTick, t])
 
   const handleForkFromSeq = async e => {
     if (e) e.preventDefault()
@@ -1402,12 +1479,15 @@ export const GraphTab = memo(function GraphTab({
         },
         'scrubber'
       ),
-      !isLive && (forkOpen || forkStatus || replaySnap)
+      !isLive && (forkOpen || forkStatus || replaySnap || replayError)
         ? jsxs(
             'div',
             {
               className: 'hsw-replay-strip',
               children: [
+                replayError
+                  ? jsx('span', { className: 'hsw-inline-err hsw-mono', role: 'alert', children: replayError }, 'rerr')
+                  : null,
                 replaySnap
                   ? jsx(
                       'span',
@@ -1614,26 +1694,30 @@ export const GraphTab = memo(function GraphTab({
                         'zoom'
                       )
                     : null,
-                  jsx(
-                    'button',
-                    {
-                      type: 'button',
-                      className: 'hsw-graph-pill',
-                      onClick: () => setPacing(p => (p === 'even' ? 'realtime' : 'even')),
-                      children: t(pacing === 'even' ? 'graph.evenPacing' : 'graph.realTime')
-                    },
-                    'pace'
-                  ),
-                  jsx(
-                    'button',
-                    {
-                      type: 'button',
-                      className: 'hsw-graph-pill hsw-mono',
-                      onClick: () => setSpeed(s => (s === 1 ? 2 : s === 2 ? 4 : 1)),
-                      children: `${speed}x`
-                    },
-                    'spd'
-                  )
+                  mode !== 'flamegraph'
+                    ? jsx(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'hsw-graph-pill',
+                          onClick: () => setPacing(p => (p === 'even' ? 'realtime' : 'even')),
+                          children: t(pacing === 'even' ? 'graph.evenPacing' : 'graph.realTime')
+                        },
+                        'pace'
+                      )
+                    : null,
+                  mode !== 'flamegraph'
+                    ? jsx(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'hsw-graph-pill hsw-mono',
+                          onClick: () => setSpeed(s => (s === 1 ? 2 : s === 2 ? 4 : 1)),
+                          children: `${speed}x`
+                        },
+                        'spd'
+                      )
+                    : null
                 ]
               },
               'ctrls'
@@ -1742,6 +1826,8 @@ export const GraphTab = memo(function GraphTab({
                   FlamegraphCanvas,
                   {
                     flameData,
+                    flameError,
+                    onRetryFlame: () => setFlameTick(x => x + 1),
                     state,
                     criticalOnly: criticalPath,
                     onSelectMember,

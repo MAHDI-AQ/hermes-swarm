@@ -8,6 +8,7 @@ import importlib
 import inspect
 import json
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -387,7 +388,7 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
     try:
         conn = _auth._open_bus_rw_path(bus_path)
     except sqlite3.Error as exc:
-        return _auth._error_payload("unavailable", f"bus unavailable: {_auth._redact_error_text(exc)}")
+        return _auth._error_payload("unavailable", f"bus unavailable: {_auth._redact_error_text(exc)}", response=response)
 
     try:
         board = _auth._board_state()
@@ -445,6 +446,7 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
             "undo_external",
             "export_capsule",
             "land_workstream",
+            "approve_all",
             "request_changes",
             "inline_comment",
             "inline_comments",
@@ -482,7 +484,7 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
                 )
             land_fn = getattr(bus_mod, "workstream_land", None)
             if not callable(land_fn):
-                return _auth._error_payload("unavailable", "workstream_land is unavailable in this bus module")
+                return _auth._error_payload("unavailable", "workstream_land is unavailable in this bus module", response=response)
             res = land_fn(
                 conn,
                 target_scope,
@@ -515,6 +517,52 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
                     )
                 return {**res, "swarm": root_id, "room": root_id, "scope_id": target_scope, "workstream": slug, "viewer": eff_viewer}
             return _auth._error_payload("internal", "workstream_land returned no result", response=response)
+
+        if action == "approve_all":
+            ws_slug = str(payload.get("workstream") or payload.get("slug") or "").strip()
+            msg_body = str(payload.get("body") or "").strip() or "Approved from Cockpit — proceed to land verified work."
+            landed_res: dict[str, Any] | None = None
+            if ws_slug:
+                land_fn = getattr(bus_mod, "workstream_land", None)
+                if callable(land_fn):
+                    cand = land_fn(
+                        conn,
+                        target_scope,
+                        ws_slug,
+                        reason=msg_body,
+                        actor_session=say_actor,
+                    )
+                    if isinstance(cand, dict):
+                        landed_res = cand
+            bus_mod.post_msg(conn, target_scope, say_actor, "primary", "steer", msg_body, to_session="")
+            woke_flag = False
+            ld = _auth._loop_driver()
+            wake_fn = getattr(ld, "wake_teammate", None) if ld is not None else None
+            if callable(wake_fn) and root_owner:
+                try:
+                    wres = wake_fn(
+                        root_id,
+                        target_scope,
+                        root_owner,
+                        msg_body,
+                        by_session=say_actor,
+                        reason="ui_approve_all",
+                        allow_stand_in=True,
+                    )
+                    woke_flag = bool(isinstance(wres, dict) and wres.get("woke"))
+                except Exception as exc:
+                    _auth.logger.debug("approve_all wake failed: %s", exc)
+            _auth._signal_board_event(ld, root_swarm_id=root_id, scope_id=target_scope)
+            _auth._audit({"action": "approve_all", "room": root_id, "scope_id": target_scope, "viewer": eff_viewer, "workstream": ws_slug})
+            return {
+                "ok": True,
+                "action": "approve_all",
+                "swarm": root_id,
+                "scope_id": target_scope,
+                "woke": woke_flag,
+                "landed": bool(landed_res and landed_res.get("ok")),
+                **({"land_result": landed_res} if landed_res is not None else {}),
+            }
 
         # Wave 28.20 — inline diff review comments + Visual Outbox actions (owner-authenticated above).
         if action in ("request_changes", "inline_comment", "inline_comments"):
@@ -1315,14 +1363,14 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
             now_ts = time.time()
             pw_set = ", pending_wake=0" if "pending_wake" in roster_cols else ""
             conn.execute(
-                f"UPDATE roster SET state='waiting', last_seen_ts=?{pw_set} "
+                f"UPDATE roster SET state='paused', last_seen_ts=?{pw_set} "
                 f"WHERE scope_id=? AND child_session=? AND state!='retired'",
                 (now_ts, post_scope, target_session),
             )
             conn.commit()
             if body:
                 bus_mod.post_msg(conn, post_scope, say_actor, "primary", "steer", body, to_session=target_session)
-            _auth._signal_board_event(ld)
+            _auth._signal_board_event(ld, root_swarm_id=root_id, scope_id=post_scope)
             _auth._audit({"action": "pause", "room": root_id, "scope_id": post_scope, "viewer": eff_viewer, "to": target_session})
             return {
                 "ok": True,
@@ -1332,7 +1380,7 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
                 "to": target_session,
                 "to_label": target_label,
                 "paused": True,
-                "member_state": "waiting",
+                "member_state": "paused",
             }
 
         real_reply_msg_id = 0
@@ -1407,8 +1455,15 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
             except Exception as exc:
                 _auth.logger.debug("escalation_resolve_for_session failed (%s): %s", target_session, exc)
 
+        if wake_flag and prev_state == "paused":
+            with contextlib.suppress(Exception):
+                conn.execute(
+                    "UPDATE roster SET state='active', last_seen_ts=? WHERE scope_id=? AND child_session=? AND state='paused'",
+                    (time.time(), post_scope, target_session),
+                )
+                conn.commit()
         woke = False
-        member_state = prev_state
+        member_state = "active" if (wake_flag and prev_state == "paused") else prev_state
         if wake_flag:
             ld = _auth._loop_driver()
             wake_fn = getattr(ld, "wake_teammate", None) if ld is not None else None
@@ -1525,11 +1580,11 @@ def campaign_control(payload: dict, request: Request = None, response: Response 
     try:
         bus_mod = _auth._bus_module()
     except Exception as exc:
-        return _auth._error_payload("unavailable", f"bus unavailable: {_auth._redact_error_text(exc)}")
+        return _auth._error_payload("unavailable", f"bus unavailable: {_auth._redact_error_text(exc)}", response=response)
     try:
         conn = _auth._open_bus_rw_path(bus_path)
     except sqlite3.Error as exc:
-        return _auth._error_payload("unavailable", f"bus unavailable: {_auth._redact_error_text(exc)}")
+        return _auth._error_payload("unavailable", f"bus unavailable: {_auth._redact_error_text(exc)}", response=response)
 
     try:
         board = _auth._board_state()
@@ -1695,7 +1750,7 @@ async def approvals_resolve(request: Request, response: Response = None) -> dict
     try:
         conn = _auth._open_bus_rw_path(bus_path)
     except Exception as exc:
-        return _auth._error_payload("unavailable", f"bus unavailable: {_auth._redact_error_text(exc)}")
+        return _auth._error_payload("unavailable", f"bus unavailable: {_auth._redact_error_text(exc)}", response=response)
     try:
         tables = _auth._table_names(conn)
         if "pending_external_actions" not in tables:
@@ -1978,7 +2033,7 @@ async def fork_endpoint(request: Request, response: Response = None) -> dict[str
     try:
         conn = _auth._open_bus_rw_path(bus_path)
     except Exception as exc:
-        return _auth._error_payload("unavailable", f"bus unavailable: {_auth._redact_error_text(exc)}")
+        return _auth._error_payload("unavailable", f"bus unavailable: {_auth._redact_error_text(exc)}", response=response)
     try:
         bus_mod = _auth._bus_module()
         fork_fn = getattr(bus_mod, "fork_scope_from_seq", None) if bus_mod is not None else None
@@ -2689,6 +2744,14 @@ def _handle_inline_edit_payload(
     new_bytes = len(new_content.encode("utf-8", errors="replace"))
     file_written = False
     if disk_target is not None:
+        head_stripped = new_content.lstrip()
+        looks_like_diff = head_stripped.startswith(("diff --git ", "--- a/", "+++ b/"))
+        if looks_like_diff and not str(path).lower().endswith((".diff", ".patch")):
+            return _auth._error_payload(
+                "invalid_request",
+                "refusing to overwrite a workspace file with raw diff text; edit the target source file instead",
+                response=response,
+            )
         if not disk_target.is_file() and not (payload.get("create") or payload.get("allow_create")):
             return _auth._error_payload("not_found", f"file {path!r} does not exist", response=response)
         if not disk_target.parent.exists():
@@ -2976,12 +3039,14 @@ async def plugin_config_post(request: Request, response: Response = None) -> dic
     if limited is not None:
         return limited
     bus_path, _, _ = _auth._resolve_viewer_db(aliases, swarm_ref=str(body_in.get("swarm") or ""))
+    has_authorized_owner = False
     if bus_path is not None and bus_path.exists():
         conn = None
         try:
             conn = _auth._open_ro(bus_path)
             board = _auth._board_state()
-            root_id = board.resolve_room(conn, str(body_in.get("swarm") or "").strip(), eff_viewer, viewer_aliases=aliases)
+            req_swarm = str(body_in.get("swarm") or "").strip()
+            root_id = board.resolve_room(conn, req_swarm, eff_viewer, viewer_aliases=aliases)
             if root_id:
                 _, _, root_owner_aliases = _auth._effective_root_owner(conn, board, root_id)
                 if not _auth._viewer_is_authorized_root_owner(conn, root_id, eff_viewer, aliases, root_owner_aliases):
@@ -2990,8 +3055,29 @@ async def plugin_config_post(request: Request, response: Response = None) -> dic
                         "only the root room's primary owner_session may modify plugin config",
                         response=response,
                     )
+                has_authorized_owner = True
+            elif req_swarm:
+                return _auth._refused_payload(
+                    "forbidden",
+                    "only the root room's primary owner_session may modify plugin config",
+                    response=response,
+                )
         finally:
             _auth._close_quietly(conn)
+    if not has_authorized_owner:
+        # Admit local Desktop Settings with no open room, but reject subagent/worker sessions.
+        is_worker_sess = bool(
+            re.match(r"^20\d{6}_", str(eff_viewer or ""))
+            and str(body_in.get("stored_session") or "") != str(eff_viewer or "")
+        )
+        host_sess = _auth._session_from_host_state(request) if request is not None else ""
+        if is_worker_sess or (not host_sess and str(eff_viewer or "").strip().lower() not in ("", "primary", "owner", "user", "human")):
+            if str(body_in.get("stored_session") or "").strip() == "" and not re.match(r"^local-", str(eff_viewer or "")):
+                return _auth._refused_payload(
+                    "forbidden",
+                    "only the root room's primary owner_session may modify plugin config",
+                    response=response,
+                )
 
     cfg_mod = _hooks_submodule("config")
     if cfg_mod is None:
@@ -3009,16 +3095,45 @@ async def plugin_config_post(request: Request, response: Response = None) -> dic
             return _auth._error_payload("unavailable", "set_runtime_config_override is unavailable", response=response)
         updates = body_in.get("updates")
         if isinstance(updates, dict) and updates:
+            # Atomic pre-validation: reject invalid keys/choices before mutating any key.
+            pcfg = _dashboard_policies_config()
+            valid_choices = getattr(pcfg, "CONFIG_CHOICES", {}) if pcfg is not None else {}
+            valid_defaults = getattr(pcfg, "CONFIG_DEFAULTS", {}) if pcfg is not None else {}
+            staged: list[tuple[str, Any]] = []
+            for raw_k, val in updates.items():
+                k = str(raw_k).strip()
+                if not k or (valid_defaults and k not in valid_defaults):
+                    return _auth._error_payload(
+                        "invalid_request",
+                        f"unknown plugin config key {k!r}",
+                        response=response,
+                    )
+                if k in valid_choices and val not in valid_choices[k]:
+                    return _auth._error_payload(
+                        "invalid_request",
+                        f"invalid value {val!r} for {k!r}; expected one of {list(valid_choices[k])}",
+                        response=response,
+                    )
+                staged.append((k, val))
+            snap_fn_pre = getattr(cfg_mod, "get_runtime_config_snapshot", None)
+            prev_overrides = dict((snap_fn_pre() or {}).get("overrides") or {}) if callable(snap_fn_pre) else {}
+            reset_fn_rb = getattr(cfg_mod, "reset_runtime_config_override", None)
             applied: dict[str, Any] = {}
-            for k, v in updates.items():
-                r_one = set_fn(str(k).strip(), v)
+            for k, val in staged:
+                r_one = set_fn(k, val)
                 if isinstance(r_one, dict) and not r_one.get("ok", True):
+                    # Roll back previously applied keys in this batch.
+                    for prev_k in applied:
+                        if prev_k in prev_overrides:
+                            set_fn(prev_k, prev_overrides[prev_k])
+                        elif callable(reset_fn_rb):
+                            reset_fn_rb(prev_k)
                     return _auth._error_payload(
                         str(r_one.get("error_code") or "invalid_request"),
                         str(r_one.get("error") or f"invalid config key {k!r}"),
                         response=response,
                     )
-                applied[str(k).strip()] = v
+                applied[k] = val
             res = {"ok": True, "applied": applied}
         else:
             key = str(body_in.get("key") or "").strip()
@@ -3036,6 +3151,13 @@ async def plugin_config_post(request: Request, response: Response = None) -> dic
     snap_fn = getattr(cfg_mod, "get_runtime_config_snapshot", None)
     snap = snap_fn() if callable(snap_fn) else {}
     _auth._signal_board_event()
+    try:
+        eh, _ = _auth._event_hub(_auth._board_state())
+        pub = getattr(eh, "publish", None) if eh is not None else None
+        if callable(pub):
+            pub("plugin.hermes-swarm.settings.changed", payload={"op": op, "key": body_in.get("key")})
+    except Exception:
+        pass
     _auth._audit({"action": f"plugin_config_{op}", "viewer": eff_viewer, "key": body_in.get("key")})
     return {
         "ok": True,

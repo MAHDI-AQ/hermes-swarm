@@ -308,6 +308,48 @@ def _canonical_history_item(conn: sqlite3.Connection, scope_id: str, item: str) 
     return _claim_fold(norm, proj_root)
 
 
+def _bump_claims_version(conn: sqlite3.Connection, scope_id: str, now: float) -> None:
+    """Increment ``scope_counters.claims_version`` atomically on every claim mutation."""
+    try:
+        row = conn.execute(
+            "SELECT root_swarm_id FROM scopes WHERE scope_id=? LIMIT 1", (scope_id,)
+        ).fetchone()
+        root_id = str(row[0] or scope_id) if row else str(scope_id)
+        conn.execute(
+            "INSERT INTO scope_counters(root_swarm_id, next_board_seq, claims_version, updated_ts)"
+            " VALUES(?, 1, 1, ?)"
+            " ON CONFLICT(root_swarm_id) DO UPDATE SET"
+            " claims_version = COALESCE(scope_counters.claims_version, 0) + 1,"
+            " updated_ts = excluded.updated_ts",
+            (root_id, float(now)),
+        )
+    except Exception:
+        pass
+
+
+def _publish_claim_event(
+    event_type: str, scope_id: str, item: str, holder_session: str = "", action: str = ""
+) -> None:
+    hub = getattr(_b, "EVENT_HUB", None)
+    publish = getattr(hub, "publish", None)
+    if not callable(publish) or not scope_id or not item:
+        return
+    try:
+        publish(
+            event_type,
+            root_swarm_id=str(scope_id),
+            scope_id=str(scope_id),
+            session_id=str(holder_session or ""),
+            payload={
+                "item": str(item),
+                "holder_session": str(holder_session or ""),
+                "action": str(action or ""),
+            },
+        )
+    except Exception:
+        pass
+
+
 def _log_claim_history(
     conn: sqlite3.Connection,
     scope_id: str,
@@ -330,6 +372,7 @@ def _log_claim_history(
         m = _b.member_row(conn, scope_id, holder_session)
         if m is not None:
             resolved_name = str(m.get("role_name") or "")
+    eff_ts = float(_b._now() if ts is None else ts)
     try:
         conn.execute(
             "INSERT INTO claim_history(scope_id, item, holder_session, holder_name, action, actor_session, lease_gen, ts, expires_ts, meta_json)"
@@ -342,18 +385,22 @@ def _log_claim_history(
                 str(action),
                 str(actor_session or holder_session or ""),
                 int(lease_gen or 1),
-                float(_b._now() if ts is None else ts),
+                eff_ts,
                 float(expires_ts or 0.0),
                 _b._to_json(meta, "{}"),
             ),
         )
+        _bump_claims_version(conn, scope_id, eff_ts)
     except sqlite3.OperationalError:
         pass
     # Wave 1.3: every release/expiry is the one moment a parked waiter can be served.
     # Publishing here (in-memory, non-blocking) covers every release path -- explicit
     # release, bulk release, roster park and the TTL sweep -- from a single choke point.
-    if str(action) in ("release", "expire"):
-        _publish_claim_release(scope_id, canon_item, str(holder_session or ""), str(action))
+    act_s = str(action)
+    if act_s in ("release", "expire"):
+        _publish_claim_release(scope_id, canon_item, str(holder_session or ""), act_s)
+    else:
+        _publish_claim_event("claim.updated", scope_id, canon_item, str(holder_session or ""), act_s)
 
 def claim_history_list(
     conn: sqlite3.Connection,
@@ -1058,7 +1105,7 @@ def claim_upsert(conn: sqlite3.Connection, scope_id: str, item: str, holder_sess
         if scope_chk is None or str(scope_chk.get("state") or "").strip().lower() != "open" or scope_chk.get("closed_ts"):
             return {
                 "ok": False,
-                "item": disp_item or item,
+                "item": item,
                 "error_code": "scope_not_open",
                 "error": f"scope {scope_id!r} is closed or cancelled; cannot acquire claim",
             }
@@ -1143,7 +1190,7 @@ def claim_renew(conn: sqlite3.Connection, scope_id: str, item: str, holder_sessi
         if scope_chk is None or str(scope_chk.get("state") or "").strip().lower() != "open" or scope_chk.get("closed_ts"):
             return {
                 "ok": False,
-                "item": disp_item or item,
+                "item": item,
                 "error_code": "scope_not_open",
                 "error": f"scope {scope_id!r} is closed or cancelled; cannot acquire claim",
             }

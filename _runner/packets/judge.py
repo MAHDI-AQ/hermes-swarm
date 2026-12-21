@@ -210,7 +210,8 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
         "or failing test. Never FAIL for style, nitpicks, or unrequested features."
     )
     lines.append(
-        f"- Submit once: hive_submit(outcome='pass'|'fail'|'needs_info'|'blocked'{target_part}, summary=..., evidence=[...])."
+        f"- Submit once: hive_submit(outcome='pass'|'fail'|'needs_info'|'blocked'{target_part}, summary=..., evidence=[...]). "
+        "Omit verdict_data.falsifier on PASS (never 'none')."
     )
     return "\n".join(lines)
 
@@ -275,7 +276,7 @@ def review_sections(ctx: dict[str, Any] | None = None, **overrides: Any) -> list
     obligations = c.get("obligations") or c.get("source_obligations") or c.get("obligation_matrix")
     obligation_lines: list[str] = [
         "Obligation Falsification Matrix — probe the explicit spec clauses: " + "; ".join(c.split(" (")[0] for c in OBLIGATION_FALSIFICATION_CLASSES) + ".",
-        "- On a violated clause submit FAIL with verdict_data={failed_checks, falsifier:'<file>:<line> — observed vs clause', source_clause}.",
+        "- On a violated clause submit FAIL with verdict_data={failed_checks, falsifier:'<file>:<line> — observed vs clause', source_clause}. Omit verdict_data.falsifier on PASS.",
     ]
     if isinstance(obligations, (list, tuple)) and obligations:
         obligation_lines.append("Extracted source obligations:")

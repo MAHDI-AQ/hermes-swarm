@@ -5,7 +5,7 @@ Blocks NEW sprint/wave/version/cut/iter/pod/ticket identifiers from entering:
   * production Python filenames, defs, classes, module constants, params, locals
   * production JS filenames, identifiers, CSS ``.hsw-*`` classes, i18n keys
   * ``scripts/*.py``, ``skills/**``, and ``desktop-src/tests/*.mjs`` filenames
-  * ``tests/test_v<N>_*.py`` / ``tests/test_*_v<N>.py`` new test filenames
+  * ``tests/test_v<N>_*.py`` / ``tests/test_*_v<N>.py`` when ``--check-test-names`` is passed
 
 Legitimate technical version/domain tokens are explicitly allowed (see
 ``ALLOWED_TOKENS``): ``manifest_version``, ``api_version``, ``API_VERSION``,
@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import os
 import re
 import subprocess
 import sys
@@ -215,15 +216,35 @@ def _list_repo_files(root: Path) -> list[str]:
     """Return tracked files via ``git ls-files``, falling back to filesystem walk."""
     if (root / ".git").exists():
         try:
-            out = subprocess.run(
-                ["git", "-C", str(root), "ls-files"],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=30,
-                check=False,
-            )
+            env = {
+                str(k): str(v)
+                for k, v in os.environ.items()
+                if k not in (
+                    "GIT_DIR",
+                    "GIT_WORK_TREE",
+                    "GIT_INDEX_FILE",
+                    "GIT_OBJECT_DIRECTORY",
+                    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                    "GIT_COMMON_DIR",
+                    "GIT_PREFIX",
+                    "GIT_SUPER_PREFIX",
+                )
+            }
+            env.setdefault("GIT_TERMINAL_PROMPT", "0")
+            env.setdefault("GIT_OPTIONAL_LOCKS", "0")
+            kw: dict[str, object] = {
+                "capture_output": True,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "timeout": 30,
+                "check": False,
+                "env": env,
+            }
+            cf = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            if os.name == "nt" and cf:
+                kw["creationflags"] = cf
+            out = subprocess.run(["git", "-C", str(root), "ls-files"], **kw)  # type: ignore[arg-type]
             if out.returncode == 0 and out.stdout.strip():
                 return [line.strip().replace("\\", "/") for line in out.stdout.splitlines() if line.strip()]
         except (OSError, subprocess.SubprocessError):
@@ -287,7 +308,7 @@ def scan_js_source(text: str, rel: str) -> set[str]:
         stripped = raw_line.strip()
         if stripped.startswith("//") or stripped.startswith("/*") or stripped.startswith("*"):
             continue
-        code = raw_line.split("//", 1)[0] if "://" not in raw_line else raw_line
+        code = re.sub(r"(?<!:)//.*$", "", raw_line)
         for m in _JS_DEF_RE.finditer(code):
             name = m.group(1)
             if _has_arch_token(name):
@@ -395,6 +416,11 @@ def main(argv: list[str] | None = None) -> int:
         help="also fail with exit 1 if grandfathered entries were removed without pruning the allowlist",
     )
     parser.add_argument(
+        "--check-test-names",
+        action="store_true",
+        help="also enforce naming lint on tests/test_v<N>_*.py filenames",
+    )
+    parser.add_argument(
         "--print-baseline",
         action="store_true",
         help="print current hits (useful when reviewing baseline shrinkage)",
@@ -407,14 +433,14 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if args.print_baseline:
-        found = scan_tree(root, check_test_names=False)
-        for key in ("filenames", "py_symbols", "js_items"):
+        found = scan_tree(root, check_test_names=args.check_test_names)
+        for key in ("filenames", "py_symbols", "js_items", *(() if not args.check_test_names else ("test_names",))):
             print(f"# {key} ({len(found[key])})")
             for item in sorted(found[key]):
                 print(f'    "{item}",')
         return 0
 
-    violations, stale = check_repo(root, strict_shrink=args.strict_shrink)
+    violations, stale = check_repo(root, strict_shrink=args.strict_shrink, check_test_names=args.check_test_names)
     if stale and not args.strict_shrink:
         print(f"check_naming_slop: note — {len(stale)} grandfathered entries can be pruned from allowlist")
     if violations:
