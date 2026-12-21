@@ -179,6 +179,7 @@ def _budget_sig(bs: Any) -> Any:
         bs.get("pct_used"),
         bs.get("freeze_reason"),
         bool(bs.get("reserve_locked")),
+        bs.get("cost_status"),
         lim.get("max_tokens"),
         lim.get("max_uncached_tokens"),
         lim.get("max_cost_usd"),
@@ -261,7 +262,7 @@ def _extract_patch_data(st: dict[str, Any], changed_slices: list[str]) -> dict[s
             if ov_patch and "overview" not in data:
                 data["overview_patch"] = ov_patch
     if "steps" in changed:
-        _copy_keys(("steps", "race_groups", "counts", "status", "metrics"))
+        _copy_keys(("steps", "race_groups", "counts", "status", "active_scope", "metrics"))
     if "claims" in changed:
         _copy_keys(("claims", "claim_history", "counts"))
     if "artifacts" in changed:
@@ -278,6 +279,8 @@ def _extract_patch_data(st: dict[str, Any], changed_slices: list[str]) -> dict[s
                 "paused_pods",
                 "playbook_stats",
                 "awaiting",
+                "status",
+                "active_scope",
             )
         )
     if "scopes" in changed:
@@ -324,6 +327,8 @@ def _extract_patch_data(st: dict[str, Any], changed_slices: list[str]) -> dict[s
             data["waiting_reason"] = st_status["waiting_reason"]
         elif "waiting_reason" in st:
             data["waiting_reason"] = st["waiting_reason"]
+        if isinstance(st_status, dict) and "pause_summary" in st_status:
+            data["pause_summary"] = st_status["pause_summary"]
     if "budget" in changed:
         _copy_keys(("status", "active_scope"))
         st_status = st.get("status")

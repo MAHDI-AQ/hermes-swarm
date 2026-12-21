@@ -121,10 +121,16 @@ def _build_budget_summary(
     cr_tok = _safe_int(
         ts.get("cache_read_tokens") or d_usage.get("cache_read_tokens") or b_usage.get("cache_read_tokens")
     )
+    cw_tok = _safe_int(
+        ts.get("cache_write_tokens") or d_usage.get("cache_write_tokens") or b_usage.get("cache_write_tokens")
+    )
+    rs_tok = _safe_int(
+        ts.get("reasoning_tokens") or d_usage.get("reasoning_tokens") or b_usage.get("reasoning_tokens")
+    )
     b_uncached = _safe_int(d_usage.get("uncached_tokens") or b_usage.get("uncached_tokens"))
     uncached = max(b_uncached, in_tok + out_tok)
     b_total_tok = _safe_int(d_usage.get("tokens") or b_usage.get("tokens"))
-    total_tokens = max(b_total_tok, uncached + cr_tok)
+    total_tokens = max(b_total_tok, uncached + cr_tok + cw_tok)
 
     eff_cost = (
         float(cost_usd)
@@ -132,12 +138,7 @@ def _build_budget_summary(
         else _safe_float(d_usage.get("cost_usd", b_usage.get("cost_usd", b_dict.get("cost_usd"))))
     )
     eff_cost = round(max(0.0, eff_cost), 4)
-    if eff_cost > 0.0:
-        raw_cost_status = "priced"
-    elif total_tokens > 0 or uncached > 0:
-        raw_cost_status = "unknown"
-    else:
-        raw_cost_status = "zero"
+    raw_cost_status = "priced" if eff_cost > 0.0 else "unknown"
 
     eff_wall = round(
         max(0.0, float(wall_seconds) if wall_seconds is not None else _safe_float(d_usage.get("wall_seconds", b_usage.get("wall_seconds")))),
@@ -213,6 +214,8 @@ def _build_budget_summary(
             "tokens": total_tokens,
             "uncached_tokens": uncached,
             "cache_read_tokens": cr_tok,
+            "cache_write_tokens": cw_tok,
+            "reasoning_tokens": rs_tok,
             "input_tokens": in_tok,
             "output_tokens": out_tok,
             "cost_usd": eff_cost,
@@ -701,6 +704,222 @@ def _humanize_check_name(art_name: str, cmd: str, stype: str) -> str:
     return "Verdict" if stype == "verdict" else "Verification check"
 
 
+def _extract_step_stop_reason(step: Any, esc: Any = None, wp: Any = None) -> str:
+    """Return normalized human-readable stop/block/skip reason for one step."""
+    st = step if isinstance(step, dict) else {}
+    e = esc if isinstance(esc, dict) else (_json_load(st.get("escalation_json"), {}) if st.get("escalation_json") else {})
+    w = wp if isinstance(wp, dict) else (_json_load(st.get("work_packet_json"), {}) if st.get("work_packet_json") else {})
+    if isinstance(e, dict):
+        for k in ("reason", "summary", "message", "detail", "cause", "error"):
+            v = str(e.get(k) or "").strip()
+            if v:
+                return _clean_preview(v, 220)
+    if isinstance(w, dict):
+        for k in ("stop_reason", "exit_reason", "last_error", "error", "blocked_reason"):
+            v = str(w.get(k) or "").strip()
+            if v:
+                return _clean_preview(v, 220)
+    for k in ("stop_reason", "exit_reason", "last_error"):
+        v = str(st.get(k) or "").strip()
+        if v:
+            return _clean_preview(v, 220)
+    return ""
+
+
+def _compute_pause_summary(
+    conn: Any,
+    scope_id: str,
+    *,
+    active_row: dict[str, Any],
+    root_scope: dict[str, Any],
+    steps: list[dict[str, Any]],
+    budget_summary: dict[str, Any],
+    waiting_reason: dict[str, Any] | None,
+    closed: bool,
+    cancelled: bool,
+    last_progress_ts: float | None = None,
+    now: float | None = None,
+    sc_cache: dict[str, Any] | None = None,
+    cache_key: Any = None,
+) -> dict[str, Any]:
+    """Canonical ``pause_summary`` matching Iter 8 Contract 1 across /state, status, inspect & WS."""
+    eff_now = float(now if now is not None else time.time())
+    scope_ls = active_row.get("loop_spec") if isinstance(active_row.get("loop_spec"), dict) else {}
+    raw_wd = active_row.get("watchdog_state_json") or root_scope.get("watchdog_state_json")
+    wd_obj = _json_load(raw_wd, {}) if isinstance(raw_wd, str) else (raw_wd if isinstance(raw_wd, dict) else {})
+    if not isinstance(wd_obj, dict):
+        wd_obj = {}
+    ps_wd = wd_obj.get("pause_state") if isinstance(wd_obj.get("pause_state"), dict) else {}
+
+    is_budget_frozen = bool(budget_summary.get("budget_frozen"))
+    is_suspended = bool(active_row.get("suspended") or scope_ls.get("suspended"))
+    is_ws_missing = bool(isinstance(raw_wd, str) and "workspace_missing" in raw_wd)
+    wr_code = str((waiting_reason or {}).get("code") or "")
+    is_paused = (not closed and not cancelled) and bool(
+        is_budget_frozen
+        or is_suspended
+        or is_ws_missing
+        or bool(ps_wd.get("state"))
+        or wr_code in ("budget_frozen", "workspace_missing", "scope_suspended", "pod_paused")
+    )
+
+    delegated: dict[str, Any] | None = None
+    if is_paused and conn is not None and scope_id:
+        full_ck = (cache_key, is_budget_frozen, wr_code) if cache_key is not None else None
+        cached_slot = sc_cache.get("pause_stop_slot") if (sc_cache is not None and full_ck is not None) else None
+        if cached_slot is not None and cached_slot[0] == full_ck:
+            delegated = cached_slot[1]
+        else:
+            try:
+                bus_mod = load_bus()
+                fn = getattr(bus_mod, "compute_scope_stop_summary", None) if bus_mod is not None else None
+                if callable(fn):
+                    res = fn(conn, scope_id)
+                    if isinstance(res, dict):
+                        delegated = res
+            except Exception:
+                delegated = None
+            if sc_cache is not None and full_ck is not None:
+                sc_cache["pause_stop_slot"] = (full_ck, delegated)
+
+    step_reason_by_id: dict[int, str] = {}
+    for st in steps:
+        sid_s = int(st.get("step_id") or st.get("id") or 0)
+        if sid_s > 0:
+            step_reason_by_id[sid_s] = str(st.get("stop_reason") or _extract_step_stop_reason(st) or "")
+
+    stopped_steps: list[dict[str, Any]] = []
+    if isinstance(delegated, dict) and isinstance(delegated.get("stopped_steps"), list) and delegated["stopped_steps"]:
+        for item in delegated["stopped_steps"][:12]:
+            if isinstance(item, dict):
+                st_id_i = int(item.get("step_id") or 0)
+                st_stat = str(item.get("status") or "")
+                raw_r = str(item.get("reason") or "").strip()
+                if (not raw_r or raw_r.lower() == st_stat.lower()) and step_reason_by_id.get(st_id_i):
+                    raw_r = step_reason_by_id[st_id_i]
+                stopped_steps.append(
+                    {
+                        "step_id": st_id_i,
+                        "name": str(item.get("name") or ""),
+                        "role": str(item.get("role") or item.get("role_profile") or ""),
+                        "status": st_stat,
+                        "reason": _clean_preview(raw_r, 200),
+                    }
+                )
+    else:
+        for st in steps:
+            if st.get("superseded"):
+                continue
+            rst = str(st.get("status") or "").lower()
+            if rst in ("failed", "blocked", "skipped", "cancelled", "canceled", "paused"):
+                sid_s = int(st.get("step_id") or st.get("id") or 0)
+                stopped_steps.append(
+                    {
+                        "step_id": sid_s,
+                        "name": str(st.get("name") or ""),
+                        "role": str(st.get("role_profile") or ""),
+                        "status": rst,
+                        "reason": step_reason_by_id.get(sid_s, ""),
+                    }
+                )
+        stopped_steps = stopped_steps[:12]
+
+    if isinstance(delegated, dict) and delegated.get("kind") and delegated.get("reason"):
+        kind = str(delegated.get("kind") or "")
+        reason_code = str(delegated.get("reason_code") or kind)
+        reason = str(delegated.get("reason") or "")
+        actor = str(delegated.get("actor") or "")
+        since_ts = _safe_float(delegated.get("since_ts") or scope_ls.get("suspended_ts") or ps_wd.get("paused_ts"))
+        triggered_by_rule = str(delegated.get("triggered_by_rule") or ps_wd.get("triggered_by_rule") or "")
+        primary_notified = bool(delegated.get("primary_notified", ps_wd.get("primary_notified", False)))
+        user_owned = bool(delegated.get("user_owned", ps_wd.get("user_owned", False)))
+        resume_hint = str(delegated.get("resume_hint") or "")
+    elif is_budget_frozen:
+        kind = "budget_freeze"
+        reason_code = "budget_frozen"
+        b_key = str(budget_summary.get("binding_limit") or "budget")
+        reason = str(budget_summary.get("freeze_reason") or f"{b_key} limit reached").strip()
+        actor = "budget"
+        since_ts = _safe_float(scope_ls.get("suspended_ts") or ps_wd.get("paused_ts") or last_progress_ts)
+        triggered_by_rule = b_key
+        primary_notified = True
+        user_owned = False
+        resume_hint = f"hive_scope(action='unfreeze', scope_id='{scope_id}', clear_limits=true)"
+    elif is_ws_missing:
+        kind = "workspace_missing"
+        reason_code = "workspace_missing"
+        reason = str((waiting_reason or {}).get("label") or "Project folder is missing")
+        actor = "watchdog"
+        since_ts = _safe_float(ps_wd.get("paused_ts") or last_progress_ts)
+        triggered_by_rule = "workspace_missing"
+        primary_notified = bool(ps_wd.get("primary_notified", False))
+        user_owned = False
+        resume_hint = "Restore project folder or resume with a valid project_root"
+    elif is_suspended or ps_wd.get("state"):
+        s_reason = str(
+            scope_ls.get("suspend_reason")
+            or active_row.get("suspend_reason")
+            or ps_wd.get("summary")
+            or ps_wd.get("reason")
+            or ""
+        ).strip()
+        s_by = str(scope_ls.get("suspended_by") or active_row.get("suspended_by") or ps_wd.get("actor") or "").strip()
+        user_owned = bool(ps_wd.get("user_owned") or scope_ls.get("user_stopped") or (s_by and s_by not in ("watchdog", "budget", "system")))
+        kind = "user_suspend" if user_owned else "watchdog_pause"
+        reason_code = str(ps_wd.get("reason_code") or ("user_suspended" if user_owned else "watchdog_paused"))
+        if s_reason:
+            reason = s_reason
+        elif stopped_steps:
+            first_st = stopped_steps[0]
+            r_snip = f": {first_st['reason']}" if first_st.get("reason") else ""
+            reason = f"{len(stopped_steps)} step(s) stopped ({first_st['name']} {first_st['status']}{r_snip})"
+        else:
+            reason = str((waiting_reason or {}).get("label") or "Swarm is paused")
+        actor = s_by or ("watchdog" if not user_owned else "primary")
+        since_ts = _safe_float(scope_ls.get("suspended_ts") or ps_wd.get("paused_ts") or last_progress_ts)
+        triggered_by_rule = str(ps_wd.get("triggered_by_rule") or "")
+        primary_notified = bool(ps_wd.get("primary_notified", user_owned))
+        resume_hint = f"hive_scope(action='resume', scope_id='{scope_id}')"
+    else:
+        kind = "none"
+        reason_code = ""
+        reason = ""
+        actor = ""
+        since_ts = 0.0
+        triggered_by_rule = ""
+        primary_notified = False
+        user_owned = False
+        resume_hint = ""
+
+    lp_ts = _safe_float(last_progress_ts or (delegated or {}).get("last_progress_ts") or active_row.get("created_ts"))
+    idle_s = max(0, int(round(eff_now - lp_ts))) if (lp_ts > 0 and not closed and not cancelled) else 0
+    age_s = max(0, int(round(eff_now - since_ts))) if (is_paused and since_ts > 0) else (idle_s if is_paused else 0)
+    primary_unlocked = bool(
+        active_row.get("primary_unlocked")
+        or scope_ls.get("primary_unlocked")
+        or (delegated or {}).get("primary_unlocked")
+        or (str(budget_summary.get("freeze_action") or "pause_workers") != "pause_all")
+    )
+
+    return {
+        "paused": is_paused,
+        "kind": kind,
+        "reason_code": reason_code,
+        "reason": reason,
+        "actor": actor,
+        "since_ts": since_ts if since_ts > 0 else None,
+        "age_s": age_s,
+        "primary_unlocked": primary_unlocked,
+        "triggered_by_rule": triggered_by_rule,
+        "primary_notified": primary_notified,
+        "user_owned": user_owned,
+        "stopped_steps": stopped_steps,
+        "resume_hint": resume_hint,
+        "last_progress_ts": lp_ts if lp_ts > 0 else None,
+        "idle_seconds": idle_s,
+    }
+
+
 def _step_is_frozen(step: dict[str, Any]) -> bool:
     if _step_is_superseded(step):
         return False
@@ -865,6 +1084,7 @@ def _build_steps_slice(
                 "ended_ts": ended,
                 "age_s": age_s,
                 "escalation": esc,
+                "stop_reason": _extract_step_stop_reason(st, esc, wp),
                 "latest_verdict": latest_verdict_by_step.get(sid_int),
                 "child_scope_id": child_scope_id,
                 "sub_progress": sub_progress,

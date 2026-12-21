@@ -950,6 +950,17 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
                 )
             cancelled_scopes = list(res.get("scope_ids") or [target_scope])
             cancelled_sessions = list(res.get("session_ids") or [])
+            if cancelled_scopes and "paused_pods_json" in _auth._table_columns(conn, "scopes"):
+                try:
+                    ph_pp = ",".join("?" * len(cancelled_scopes))
+                    conn.execute(
+                        f"UPDATE scopes SET paused_pods_json='[]' WHERE scope_id IN ({ph_pp})",
+                        tuple(cancelled_scopes),
+                    )
+                    conn.commit()
+                except Exception:
+                    with contextlib.suppress(Exception):
+                        conn.rollback()
             for sid_clr in cancelled_scopes:
                 _clear_scope_budget_freeze_ram(str(sid_clr))
             ld = _auth._loop_driver()

@@ -34,18 +34,19 @@ except Exception:  # pragma: no cover - bare-file loading in a loose harness
 MANIFEST_KEY = "toolchain"
 
 #: Same-tree auto-runs are never repeated (see ``run_step_evidence``); this is the
-#: default per-attempt ceiling (``0`` = unlimited via ``oracle_auto_run_cap``).
+#: default per-attempt ceiling (``0`` = unlimited via ``auto_oracle_run_cap``).
 AUTO_RUN_CAP = 12
 
 
 def _effective_auto_run_cap() -> int:
-    """Resolve ``oracle_auto_run_cap`` from env or runtime config (``0`` = unlimited)."""
-    raw_env = os.environ.get("HERMES_SWARM_ORACLE_AUTO_RUN_CAP")
-    if raw_env is not None and str(raw_env).strip() != "":
-        try:
-            return max(0, int(raw_env))
-        except Exception:
-            pass
+    """Resolve ``auto_oracle_run_cap`` (legacy alias ``oracle_auto_run_cap``) from env/config (``0`` = unlimited)."""
+    for env_key in ("HERMES_SWARM_AUTO_ORACLE_RUN_CAP", "HERMES_SWARM_ORACLE_AUTO_RUN_CAP"):
+        raw_env = os.environ.get(env_key)
+        if raw_env is not None and str(raw_env).strip() != "":
+            try:
+                return max(0, int(raw_env))
+            except Exception:
+                pass
     try:
         from .._hooks import config as _cfg  # type: ignore
     except Exception:
@@ -58,8 +59,9 @@ def _effective_auto_run_cap() -> int:
         if callable(snap_fn):
             try:
                 vals = (snap_fn() or {}).get("values") or {}
-                if "oracle_auto_run_cap" in vals and vals["oracle_auto_run_cap"] is not None:
-                    return max(0, int(vals["oracle_auto_run_cap"]))
+                for cfg_key in ("auto_oracle_run_cap", "oracle_auto_run_cap"):
+                    if cfg_key in vals and vals[cfg_key] is not None:
+                        return max(0, int(vals[cfg_key]))
             except Exception:
                 pass
     return max(0, int(AUTO_RUN_CAP))
@@ -570,7 +572,7 @@ def run_evidence(conn: Any, bus: Any, scope_id: str, step: dict[str, Any], *,
                 "returncode": -1, "stderr_tail": "",
                 "retry_blocked_reason": (
                     f"auto-run ceiling ({eff_cap}) reached for this attempt; "
-                    "pass force_recheck=True or set oracle_auto_run_cap=0 (unlimited)"
+                    "pass force_recheck=True or set auto_oracle_run_cap=0 (unlimited)"
                 ),
                 "tree_sha": sha, "attempt": attempt_i}
 

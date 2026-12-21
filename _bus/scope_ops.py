@@ -1422,3 +1422,212 @@ def scope_metrics(conn: sqlite3.Connection, scope_id: str, *, derive: bool = Tru
     out["source"] = "recorded+derived" if recorded else "derived"
     return out
 
+
+def compute_scope_stop_summary(conn: sqlite3.Connection, scope_id: str, *, now: float | None = None) -> dict[str, Any]:
+    """Canonical stop/pause summary shared by watchdog, hive_scope(status|inspect), /state & UI (EL-22).
+
+    Returns exact keys:
+    ``{kind, reason_code, reason, actor, since_ts, age_s, primary_unlocked, triggered_by_rule,
+       primary_notified, user_owned, stopped_steps, resume_hint, last_progress_ts, idle_seconds}``.
+    """
+    now_ts = float(now) if now is not None else float(_b._now())
+    sid = str(scope_id or "").strip()
+    empty: dict[str, Any] = {
+        "kind": "running",
+        "reason_code": "",
+        "reason": "",
+        "actor": "",
+        "since_ts": 0.0,
+        "age_s": 0.0,
+        "primary_unlocked": False,
+        "triggered_by_rule": "",
+        "primary_notified": True,
+        "user_owned": False,
+        "stopped_steps": [],
+        "resume_hint": "",
+        "last_progress_ts": 0.0,
+        "idle_seconds": 0.0,
+    }
+    if not sid or conn is None:
+        return empty
+    scope = _b.scope_get(conn, sid)
+    if not isinstance(scope, dict):
+        return empty
+
+    spec = _b._parse_meta(scope.get("loop_spec_json"))
+    wd_state = _b._parse_meta(scope.get("watchdog_state_json")) if "watchdog_state_json" in scope else {}
+    bud = _b._parse_meta(scope.get("budget_json")) if "budget_json" in scope else {}
+    ps = wd_state.get("pause_state") if isinstance(wd_state.get("pause_state"), dict) else {}
+
+    # Compute last_progress_ts across steps/artifacts/messages/roster.
+    last_ts = float(scope.get("created_ts") or 0.0)
+    for sql in (
+        "SELECT COALESCE(MAX(ts), 0.0) FROM messages WHERE scope_id=?",
+        "SELECT COALESCE(MAX(MAX(COALESCE(last_seen_ts, 0.0), COALESCE(last_turn_end_ts, 0.0), COALESCE(stopped_ts, 0.0), COALESCE(started_ts, 0.0))), 0.0) FROM roster WHERE scope_id=?",
+        "SELECT COALESCE(MAX(MAX(COALESCE(started_ts, 0.0), COALESCE(ended_ts, 0.0))), 0.0) FROM steps WHERE scope_id=?",
+        "SELECT COALESCE(MAX(created_ts), 0.0) FROM artifacts WHERE scope_id=?",
+    ):
+        try:
+            r = conn.execute(sql, (sid,)).fetchone()
+            if r and r[0] is not None:
+                last_ts = max(last_ts, float(r[0]))
+        except sqlite3.Error:
+            pass
+    idle_s = round(max(0.0, now_ts - last_ts), 1) if last_ts > 0 else 0.0
+
+    # Collect non-superseded stopped/failed/blocked/frozen steps with human-readable reasons.
+    stopped_steps: list[dict[str, Any]] = []
+    try:
+        step_rows = _b.step_list(conn, sid)
+    except Exception:
+        step_rows = []
+    for st in step_rows:
+        st_status = str(st.get("status") or "").strip().lower()
+        pkt = _b._parse_meta(st.get("work_packet_json"))
+        esc = _b._parse_meta(st.get("escalation_json"))
+        if pkt.get("superseded_by"):
+            continue
+        is_frozen_wait = st_status == "waiting" and bool(esc.get("frozen"))
+        if st_status not in ("failed", "blocked", "paused") and not is_frozen_wait and not (st_status == "skipped" and pkt.get("cancelled")):
+            continue
+        s_reason = str(
+            pkt.get("stop_reason")
+            or pkt.get("exit_reason")
+            or pkt.get("blocked_reason")
+            or pkt.get("last_failure")
+            or pkt.get("last_error")
+            or pkt.get("cancel_reason")
+            or pkt.get("pause_reason")
+            or esc.get("reason")
+            or esc.get("summary")
+            or esc.get("message")
+            or esc.get("detail")
+            or esc.get("question")
+            or ""
+        ).strip()
+        s_reason = " ".join(s_reason.split())[:200]
+        if not s_reason:
+            s_reason = "frozen awaiting retry/review" if is_frozen_wait else st_status
+        stopped_steps.append({
+            "step_id": int(st.get("step_id") or 0),
+            "name": str(st.get("name") or st.get("lane_key") or f"step-{st.get('step_id')}"),
+            "role": str(st.get("role_profile") or ""),
+            "status": "frozen" if is_frozen_wait else st_status,
+            "reason": s_reason,
+        })
+
+    sc_state = str(scope.get("state") or "open").strip().lower()
+    closed_by = str(scope.get("closed_by") or "").strip().lower()
+    suspended = bool(spec.get("suspended"))
+    user_stopped = bool(spec.get("user_stopped"))
+    budget_frozen = str(bud.get("status") or "").strip().lower() == "freeze_100" or bool(bud.get("frozen"))
+    prov_pause = wd_state.get("provider_pause") if isinstance(wd_state.get("provider_pause"), dict) else {}
+    wd_muted = bool(wd_state.get("muted")) or int(scope.get("watchdog_muted") or 0) == 1
+
+    kind = "running"
+    reason_code = ""
+    reason = ""
+    actor = ""
+    since_ts = 0.0
+    triggered_by_rule = str(ps.get("triggered_by_rule") or "")
+    primary_notified = bool(ps.get("primary_notified", True))
+    user_owned = False
+    resume_hint = ""
+
+    if sc_state in ("cancelled", "canceled") or closed_by in _b.CANCELLED_CLOSED_BY:
+        kind = "cancelled"
+        reason_code = "cancelled"
+        reason = str(spec.get("user_stopped_reason") or scope.get("summary") or "Swarm cancelled")[:300]
+        actor = str(closed_by or "user")
+        since_ts = float(scope.get("closed_ts") or spec.get("suspended_ts") or 0.0)
+        user_owned = True
+    elif sc_state == "closed":
+        kind = "closed"
+        reason_code = "closed"
+        reason = str(scope.get("summary") or closed_by or "Swarm closed")[:300]
+        actor = str(closed_by or "scope_closed")
+        since_ts = float(scope.get("closed_ts") or 0.0)
+    elif budget_frozen:
+        kind = "paused_budget"
+        reason_code = "budget_freeze"
+        reason = str(bud.get("freeze_reason") or "Scope budget limit reached (100%)")[:300]
+        actor = "budget"
+        since_ts = float(bud.get("updated_ts") or ps.get("paused_ts") or 0.0)
+        resume_hint = f"hive_scope(action='unfreeze', scope_id='{sid}', clear_limits=true)"
+    elif prov_pause:
+        kind = "paused_provider"
+        reason_code = "provider_outage"
+        reason = str(prov_pause.get("reason") or prov_pause.get("kind") or "Provider outage")[:300]
+        actor = "provider"
+        since_ts = float(prov_pause.get("ts") or 0.0)
+        resume_hint = f"hive_scope(action='resume', scope_id='{sid}')"
+    elif ps.get("state") and str(ps.get("state")) != "running":
+        kind = str(ps.get("state"))
+        reason_code = str(ps.get("reason_code") or "stalled")
+        reason = str(ps.get("summary") or "")[:300]
+        actor = str(ps.get("actor") or "watchdog")
+        since_ts = float(ps.get("paused_ts") or 0.0)
+        user_owned = bool(ps.get("user_owned"))
+        resume_hint = f"hive_scope(action='inspect', scope_id='{sid}')"
+    elif suspended or user_stopped:
+        susp_by = str(spec.get("suspended_by") or "")
+        susp_reason = str(spec.get("suspend_reason") or spec.get("user_stopped_reason") or "").strip()
+        if "workspace_missing" in susp_reason.lower():
+            kind = "paused_workspace_missing"
+            reason_code = "workspace_missing"
+            actor = susp_by or "watchdog"
+            user_owned = False
+        elif susp_by == "watchdog":
+            kind = "paused_stalled"
+            reason_code = "watchdog_pause"
+            actor = "watchdog"
+            user_owned = False
+        else:
+            kind = "paused_user"
+            reason_code = "user_pause" if suspended else "user_stop"
+            actor = susp_by or "user"
+            user_owned = True
+        reason = susp_reason[:300] if susp_reason else ("Paused by user" if user_owned else "Swarm paused")
+        since_ts = float(spec.get("suspended_ts") or spec.get("user_stopped_ts") or 0.0)
+        resume_hint = f"hive_scope(action='resume', scope_id='{sid}')"
+    elif wd_muted:
+        kind = "paused_stalled"
+        reason_code = "nudge_exhausted"
+        actor = "watchdog"
+        user_owned = False
+        since_ts = float(ps.get("paused_ts") or last_ts or 0.0)
+        primary_notified = bool(ps.get("primary_notified", False))
+        if stopped_steps:
+            top = ", ".join(f"@{s['name']} ({s['status']}: {s['reason'][:60]})" for s in stopped_steps[:3])
+            more = f" +{len(stopped_steps) - 3} more" if len(stopped_steps) > 3 else ""
+            reason = f"{len(stopped_steps)} stopped step(s): {top}{more}"[:300]
+        else:
+            reason = "Team stopped making progress; watchdog paused waiting for guidance."
+        resume_hint = f"hive_scope(action='inspect', scope_id='{sid}')"
+
+    if kind.startswith("paused") and not reason and stopped_steps:
+        top = ", ".join(f"@{s['name']} ({s['status']})" for s in stopped_steps[:3])
+        reason = f"{len(stopped_steps)} stopped step(s): {top}"[:300]
+
+    age_s = round(max(0.0, now_ts - since_ts), 1) if (since_ts > 0 and kind != "running") else 0.0
+    primary_unlocked = bool(
+        kind in ("paused_user", "paused_budget", "paused_stalled", "paused_provider", "paused_workspace_missing", "cancelled", "closed")
+        or spec.get("primary_unlocked")
+    )
+    return {
+        "kind": kind,
+        "reason_code": reason_code,
+        "reason": reason,
+        "actor": actor,
+        "since_ts": since_ts,
+        "age_s": age_s,
+        "primary_unlocked": primary_unlocked,
+        "triggered_by_rule": triggered_by_rule,
+        "primary_notified": primary_notified,
+        "user_owned": user_owned,
+        "stopped_steps": stopped_steps,
+        "resume_hint": resume_hint,
+        "last_progress_ts": last_ts,
+        "idle_seconds": idle_s,
+    }
+

@@ -470,10 +470,14 @@ def test_mod06_limits_resolve_coerce_and_clamp(env, tmp_path, monkeypatch):
     assert profiles_mod.apply_turn_budget(250, lim) == 30
     assert profiles_mod.apply_turn_budget(10, {"max_step_turns": 0}) == 10
     assert profiles_mod.resolve_runaway_limits({"max_step_turns": "off"})["max_step_turns"] == 0
-    # The per-response cap only binds a free local/custom route (or an explicit per-spawn cap).
-    assert profiles_mod.effective_max_tokens("ollama", "llama3", lim) == 4000
+    # The per-response cap only binds a free local/custom route (or an explicit per-spawn cap);
+    # canonical child_response_max_tokens (8192) takes precedence over deprecated max_tokens_default.
+    assert profiles_mod.effective_max_tokens("ollama", "llama3", lim) == 8192
     assert profiles_mod.effective_max_tokens("openai", "gpt-5", lim) == 0
-    assert profiles_mod.effective_max_tokens("openai", "gpt-5", lim, explicit=True) == 4000
+    assert profiles_mod.effective_max_tokens("openai", "gpt-5", lim, explicit=True) == 8192
+    lim_explicit = profiles_mod.resolve_runaway_limits({"child_response_max_tokens": "4k", "max_step_turns": "30"})
+    assert profiles_mod.effective_max_tokens("ollama", "llama3", lim_explicit) == 4000
+    assert profiles_mod.effective_max_tokens("openai", "gpt-5", lim_explicit, explicit=True) == 4000
 
     monkeypatch.setenv("HERMES_SWARM_MAX_STEP_TURNS", "25")
     assert profiles_mod.resolve_runaway_limits()["max_step_turns"] == 25
@@ -483,7 +487,17 @@ def test_mod06_limits_resolve_coerce_and_clamp(env, tmp_path, monkeypatch):
     _scope(conn, sid)
     st = _step(conn, sid, "bounded")
     text = work_packet.compile_work_packet(conn, sid, st)
-    assert "Runaway protection: at most 25 turns" in text
+    # Cloud/unspecified routes are NOT clipped by default max_step_turns.
+    assert "Runaway protection: at most 25 turns" not in text
+    # Free/local routes DO receive the soft wrap-up reminder at turns - 3.
+    st_local = _step(conn, sid, "bounded-local")
+    conn.execute(
+        "UPDATE steps SET work_packet_json=? WHERE scope_id=? AND step_id=?",
+        (json.dumps({"objective": "local", "provider": "ollama", "model": "llama3"}), sid, st_local),
+    )
+    conn.commit()
+    text_local = work_packet.compile_work_packet(conn, sid, st_local)
+    assert "Runaway protection: at most 25 turns (wrap up by turn 22)" in text_local
 
 
 # ── MOD-09: provider switch strips thinking blocks ──────────────────────────

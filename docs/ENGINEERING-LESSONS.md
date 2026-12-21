@@ -59,6 +59,7 @@ Rules for maintaining this file:
 | **EL-19** | Indirect Prompt-Injection Boundary & Untrusted Stratum Framing | P0 | Confined S1 read, untrusted framing, `iac_guard`/shell-lex & RSI poison tests |
 | **EL-20** | Mutation-Verified Test Integrity | P1 | Zero tautologies, zero swallowed `AssertionError`, real-DOM & CSS-template gates |
 | **EL-21** | `0 = unlimited` Honesty Law, Sovereign Primary Control Plane & Non-Lockout Separation | P0 | Config-unlimited, freeze non-lockout, `args_sha256`/alert & preflight/tempdir tests |
+| **EL-22** | Zero Silent Death, Per-Step Generation Ownership & First-Principles Token/Telemetry Parity | P0 | Stop-summary/wake, `owner_epoch`/no-replay, symmetric evidence, honest-clamp & token-parity tests |
 
 ---
 
@@ -421,6 +422,26 @@ Rules for maintaining this file:
   - Hook tests asserting Primary retains control/read-only tools on worker budget freezes, owner unlocks on cancelled/inactive scopes, and read-only judges remain blocked on inactive scopes.
   - Behavioral-alert tests asserting real `args_sha256` digests and zero `possible_prompt_injection` false positives on non-security blocks.
   - Preflight test rejecting missing workspace without falling back to `os.getcwd()`, plus `conftest.py` / tempdir isolation test proving `DEBRIS_LEFT=0` in `<REPO_ROOT>` after full suite runs.
+
+---
+
+### EL-22 — Zero Silent Death, Per-Step Generation Ownership & First-Principles Token/Telemetry Parity
+
+- **Symptom:** A live greenfield run burned `78.4M` tokens and ended in a 27-minute silent *"Swarm paused"* with no reason shown:
+  1. Watchdog permanently muted after 2 nudges (`NEVER wake Primary LLM!`), `primary_parked_async=True` suppressed S2, a single open escalation muted the entire scope forever, `outer_loop` skipped coordinators in `active`/`error`/`dormant`, `gate_eval()` failed open, and PowerShell `; ` chaining dropped exit codes.
+  2. A global cross-lane `_WAKE_TOKEN_SEQ` plus suppressed `status IN ('active','waiting')`-only stamping caused `stale_owner` rejection loops on the same owner across re-wakes, while un-advanced `last_wake_seq` and bypassed `_PAIR_BOUNCES` replayed peer chatter onto `done` builders (burning tens of millions of cached tokens).
+  3. Default verifier/maker choke caps (`3`/`6`/`45`/`60`) charged read-only inspection calls across a scope-wide `(scope_id, canon_sid)` key (waking a second verifier already dead at `6/6`), `is_non_evidence_cmd` disqualified `mkdir && node --test` chains, `Workspace root:` was hidden from judges, `auto_oracle_run_cap` mismatched `oracle_auto_run_cap`, `hive_inbox` silently clamped `12000 -> 3000` (`600c` bodies), and verifier crashes cloned duplicate `verify-*-a*-r2` cascades.
+  4. `cache_read_tokens` and `reasoning_tokens` were dropped between `telemetry_budget.py`, `db_conn.py`, `campaigns_audit.py`, and `telemetry_shared.py`, so `hive_scope(inspect)` reported `0` while Desktop showed `79.2M / 96%`, and `cost_status` drifted (`"reported"` vs. `"priced"`).
+- **Systemic Root Cause:** Control-plane liveness relied on overloaded mute flags and swallowed wake failures; generation ownership used a global volatile counter instead of per-step epochs; policy caps, evidence parsers, and message clamps operated silently with inconsistent scopes/keys; and token telemetry split across unaligned writers and readers.
+- **Generalized Engineering Rule:**
+  1. **Zero silent death:** Only explicit `paused_user` stays quiet. Every system pause records a typed `pause_state` / canonical `compute_scope_stop_summary()` surfaced across `inspect`, `status`, `/state`, WS, and `PausedScopeCard`, and wakes Primary once with retry backoff (`30s -> 60s -> 300s`). Never mute permanently on nudge exhaustion, `primary_parked_async`, a single escalation, or dead-zone coordinator states. `gate_eval()` must fail closed, and Windows PowerShell refinery chains must propagate `$LASTEXITCODE`.
+  2. **Per-step generation ownership & replay-free wakes:** Stamp a per-step monotonic `owner_epoch` atomically inside CAS (covering `tip_session_id` and non-active transitions — never a global counter or suppressed write). Advance wake delivery acks atomically, never wake `done`/`skipped`/`cancelled` builders for peer `info` chatter, keep `_PAIR_BOUNCES` enforced across coordinator/system wakes, and escalate deterministic verifier blockers instead of cloning duplicate verifier runs (`_has_verifier_for` checks `can_judge`).
+  3. **Honest caps, symmetric evidence & explicit clamps:** Default verifier/maker/turn caps to `0` (`unlimited` on cloud; gate free-endpoint defaults separately with soft wrap-up reserves), key `_seat_budget_key` by `(scope_id, step_id, attempt, canon_sid)` while exempting read-only + own-scratch calls, use one symmetric evidence segment analyzer (navigation/setup prefixes never disqualify test runners) with echoed `observed_commands`/`unresolved_falsifiers`, and never silently clamp `hive_inbox`, `hive_artifact`, or `_SCOPE_KEEP_KEYS` without `clamped`/`clamped_from`/`truncated` metadata.
+  4. **Canonical `Workspace root:` & unified telemetry:** Emit `Workspace root:` on *all* seats including judges (`loop_spec.project_root` authoritative), thread `cache_read_tokens`/`cache_write_tokens`/`reasoning_tokens`/`total_tokens` through every usage writer, merge live `collect_room_telemetry` into `inspect`/`budget`/`status`, preserve `reasoning` in `telemetry_shared.py`, and use one canonical `cost_status` enum (`"priced" | "unknown"`).
+- **Verification / CI Gate:**
+  - Bus/watchdog tests covering `compute_scope_stop_summary()`, system-pause Primary wake with backoff, S2 firing when `primary_parked_async=True`, single-escalation non-muting, fail-closed `gate_eval()`, PowerShell `$LASTEXITCODE` propagation, and `mkdir && node --test` evidence acceptance.
+  - Runner/tools tests verifying per-step `owner_epoch` across re-wakes (zero `stale_owner` on same owner), zero post-`done` `info`-chatter wakes, `_PAIR_BOUNCES` enforcement, no duplicate verifier clones on deterministic blockers, `Workspace root:` emitted for judges, `hive_inbox` honoring caller `max_chars` with `clamped_from`, and cross-step `_seat_budget_key` isolation.
+  - Telemetry parity tests asserting `cache_read_tokens`, `cache_write_tokens`, `reasoning_tokens`, `total_tokens`, and `cost_status="priced"` match across `inspect`, `budget`, `status`, `/state`, and `/telemetry`.
 
 ---
 

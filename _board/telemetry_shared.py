@@ -591,6 +591,7 @@ def collect_room_telemetry(
                 "cached": int(merged["cached"]),
                 "cache_write": int(merged["cacheWrite"]),
                 "output": int(merged["out"]),
+                "reasoning": int(merged["reasoning"]),
             }
 
     # 4. Direct per-scope totals + scope costs
@@ -728,12 +729,7 @@ def _build_cache_efficiency_summary(
     calls_total = sum(int((v or {}).get("calls") or 0) for v in tele_map.values())
     tool_calls_total = sum(int((v or {}).get("tool_calls") or 0) for v in tele_map.values())
     cost_total = round(sum(float((v or {}).get("cost_usd") or 0.0) for v in tele_map.values()), 4)
-    if cost_total > 0.0:
-        cost_status = "priced"
-    elif (pure_total + cached_total + output_total) > 0:
-        cost_status = "unknown"
-    else:
-        cost_status = "zero"
+    cost_status = "priced" if cost_total > 0.0 else "unknown"
     # Wave 28.19: cross-agent Radix prefix sharing observed from compiled work packets.
     _radix = _radix_default_stats(scope_ids)
     cross_agent_prefix_share_pct = round(

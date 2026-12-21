@@ -388,9 +388,11 @@ def test_v17_fresh_run_subagent_id_leaf_semaphore_and_pod_scale(v17_env, monkeyp
 
     # Leaf-only semaphore: saturating _LEAF_CONCURRENCY_SEM never blocks @coordinator or @lead
     cap = loop_driver._max_concurrent_children_cap(ctx)  # noqa: SLF001
-    for _ in range(cap):
-        loop_driver._LEAF_CONCURRENCY_SEM.acquire(cap)  # noqa: SLF001
+    acquired = 0
     try:
+        for _ in range(cap):
+            loop_driver._LEAF_CONCURRENCY_SEM.acquire(cap)  # noqa: SLF001
+            acquired += 1
         assert loop_driver._LEAF_CONCURRENCY_SEM._in_use == cap  # noqa: SLF001
         conn = bus.connect(db_file)
         try:
@@ -400,7 +402,7 @@ def test_v17_fresh_run_subagent_id_leaf_semaphore_and_pod_scale(v17_env, monkeyp
         finally:
             bus.close_pooled(db_file)
     finally:
-        for _ in range(cap):
+        for _ in range(acquired):
             loop_driver._LEAF_CONCURRENCY_SEM.release()  # noqa: SLF001
 
 

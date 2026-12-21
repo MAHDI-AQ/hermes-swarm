@@ -273,19 +273,23 @@ def test_scenario_c_exact_once_ticketed_steer_and_missed_steer_tail_drain(v71_en
     assert loop_driver.steer_or_wake_active_runner(sid, "cli_c", "@cli also add test", ticket=m2) is True
 
     woke_calls: list[tuple[str, str]] = []
+    seq_before_wake: list[int] = []
     orig_wake = loop_driver.wake_teammate
 
     def _spy_wake(root_id, scope_id, target_session, wakeup_text, **kwargs):
+        seq_before_wake.append(int(bus.member_row(conn, sid, "cli_c")["last_wake_seq"] or 0))
         woke_calls.append((target_session, wakeup_text))
         return orig_wake(root_id, scope_id, target_session, wakeup_text, **kwargs)
 
     monkeypatch.setattr(loop_driver, "wake_teammate", _spy_wake)
 
     # _on_subagent_stop withdraws steer tickets -> last_wake_seq advances to m1 (NOT m2!),
-    # so roster_park sees m2 unread and triggers ONE follow-up wake containing m2 only.
+    # so roster_park sees m2 unread and triggers ONE follow-up wake containing m2 only;
+    # [WAKE8-01] delegate_task.continue then advances last_wake_seq to m2 so m2 never replays.
     init._on_subagent_stop(parent_session_id="coord", child_session_id="cli_c", child_role="cli", child_status="completed")
     m_row = bus.member_row(conn, sid, "cli_c")
-    assert m_row["last_wake_seq"] == m1
+    assert seq_before_wake == [m1]
+    assert m_row["last_wake_seq"] == m2
     assert len(woke_calls) == 1
     assert f"#{m2}" in woke_calls[0][1]
     assert f"#{m1}" not in woke_calls[0][1]

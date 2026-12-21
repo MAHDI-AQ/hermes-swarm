@@ -208,6 +208,19 @@ def _run_scope(
     if ws_guard is not None and ws_guard.get("skip"):
         return [ws_guard["action"]] if ws_guard.get("action") else []
     if b.scope_has_open_human_escalation(conn, scope_id):
+        # EL-22 (SD-04): keep workers quiet while awaiting human input, BUT if Primary was never
+        # notified about a watchdog pause (primary_notified=False), retry the Primary alert on backoff.
+        wd_st = wd_get(conn, scope_id) if callable(wd_get) else {}
+        ps_cur = wd_st.get("pause_state") if isinstance(wd_st, dict) and isinstance(wd_st.get("pause_state"), dict) else {}
+        if ps_cur and not ps_cur.get("primary_notified") and now_ts >= float(ps_cur.get("next_reminder_ts") or 0.0) and root_owner:
+            retry_act, _ = _nudges._dispatch_with_ladder(
+                conn, scope, root_scope, (),
+                initial_target="", initial_scope_id=root_id, initial_tier="human",
+                rule=str(ps_cur.get("triggered_by_rule") or "watchdog_pause").removesuffix("_human_pause"),
+                message=str(ps_cur.get("summary") or ""),
+                now_ts=now_ts, ctx=ctx,
+            )
+            return [retry_act] if retry_act is not None else []
         return []
     if root_id != scope_id and (root_scope.get("state") != "open" or root_scope.get("closed_ts") or b.scope_has_open_human_escalation(conn, root_id)):
         return []
@@ -344,7 +357,6 @@ def _run_scope(
                             f_att = int((r_res or {}).get("attempt") or cur_att)
                             if not _state._is_freeze_notified(conn, scope_id, sid_i, f_att):
                                 all_froze_already_notified = False
-                                _state._mark_freeze_notified(conn, scope_id, sid_i, f_att, now_ts)
                         else:
                             all_froze_already_notified = False
 
@@ -369,6 +381,12 @@ def _run_scope(
                     step_id=recovered_steps[0]["step_id"] if recovered_steps else 0,
                 )
                 if act is not None:
+                    # EL-22 (SD-05): mark freeze notified ONLY after delivery succeeded (not before!).
+                    if any_froze and act.get("rule") != "zombie_active_member_undelivered":
+                        for rs_i in recovered_steps:
+                            rr = rs_i.get("retry") if isinstance(rs_i, dict) else {}
+                            if str((rr or {}).get("action") or "").lower() in ("freeze", "frozen"):
+                                _state._mark_freeze_notified(conn, scope_id, int(rs_i["step_id"]), int((rr or {}).get("attempt") or 1), now_ts)
                     act["zombie_session"] = cs
                     act["zombie_reason"] = z_reason
                     act["restart_orphan"] = is_restart_orphan
@@ -377,6 +395,15 @@ def _run_scope(
                 elif blocked:
                     deferred_to_specific = True
             else:
+                # EL-22 (SD-07): never drop silently when no unsticker target was found — escalate to human pause card.
+                esc_act, _ = _nudges._dispatch_with_ladder(
+                    conn, scope, root_scope, epoch,
+                    initial_target="", initial_scope_id=root_id, initial_tier="human",
+                    rule="zombie_active_member",
+                    message=f"@{role_label} stopped unexpectedly and no active coordinator/owner target was available.",
+                    now_ts=now_ts, ctx=ctx,
+                    step_id=recovered_steps[0]["step_id"] if recovered_steps else 0,
+                )
                 z_act = {
                     "rule": "zombie_active_member",
                     "scope_id": scope_id,
@@ -384,7 +411,7 @@ def _run_scope(
                     "zombie_reason": z_reason,
                     "restart_orphan": is_restart_orphan,
                     "recovered_steps": recovered_steps,
-                    "target_session": "",
+                    "target_session": str((esc_act or {}).get("target_session") or ""),
                 }
                 _nudges._emit_hub_event(scope_id, root_id, cs, z_act, root_owner_session=root_owner)
                 actions.append(z_act)
@@ -403,9 +430,23 @@ def _run_scope(
 
     # S3: Parked worker holding an active step (no open escalation on that step).
     busy_child_scopes = _has_busy_child_scope(conn, scope_id, rt, act_map, now_ts, mono_ages=mono_ages)
+    def _is_real_open_worker_step(s: dict[str, Any]) -> bool:
+        if str(s.get("role_profile") or "").lower() in ("coordinator", "lead"):
+            return False
+        st_l = str(s.get("status") or "").lower()
+        if st_l not in ("pending", "active", "waiting"):
+            return False
+        # EL-22 (SD-06): frozen-waiting steps and untouched auto_placeholder pending steps are NOT live work!
+        s_esc = _state._parse_json_obj(s.get("escalation_json"))
+        if st_l == "waiting" and bool(s_esc.get("frozen")):
+            return False
+        s_pkt = _state._parse_json_obj(s.get("work_packet_json"))
+        if st_l == "pending" and s_pkt.get("auto_placeholder") and not str(s.get("child_session") or "").strip():
+            return False
+        return True
+
     has_open_worker_work = busy_child_scopes or any(
-        str(s.get("role_profile") or "").lower() not in ("coordinator", "lead")
-        and str(s.get("status") or "").lower() in ("pending", "active", "waiting")
+        _is_real_open_worker_step(s)
         for s in steps
     ) or any(
         str(rm.get("state") or "").lower() != "retired"
@@ -620,7 +661,7 @@ def _run_scope(
             now_ts=now_ts, ctx=ctx, step_id=st_id, ticket=esc_mid,
         )
         if act is not None:
-            if is_frozen_esc:
+            if is_frozen_esc and not str(act.get("rule") or "").endswith("_undelivered"):
                 _state._mark_freeze_notified(conn, scope_id, st_id, st_att, now_ts)
             actions.append(act)
         elif blocked:
@@ -688,7 +729,7 @@ def _run_scope(
             now_ts=now_ts, ctx=ctx, ticket=mid,
         )
         if act is not None:
-            if "frozen after" in body_s.lower():
+            if "frozen after" in body_s.lower() and not str(act.get("rule") or "").endswith("_undelivered"):
                 import re as _re
                 m_f = _re.search(r"step\s*#?\s*(\d+)", body_s, _re.IGNORECASE)
                 if m_f:
@@ -745,12 +786,11 @@ def _run_scope(
             u_target, u_scope, u_tier = _nudges._resolve_unsticker_target(conn, scope, root_scope)
             if u_target:
                 spec_s2 = _state._parse_json_obj(scope.get("loop_spec_json"))
-                async_parked_primary = (
-                    u_tier == "primary"
-                    and bool(spec_s2.get("primary_parked_async") or spec_s2.get("user_stopped"))
-                )
+                # EL-22 (SD-02): primary_parked_async=True means Primary EXPECTS an async wake!
+                # Only suppress S2 for explicit user_stopped or an actively blocking sync_baton wait thread.
+                user_stopped_s2 = u_tier == "primary" and bool(spec_s2.get("user_stopped"))
                 if u_tier == "primary" and (
-                    async_parked_primary
+                    user_stopped_s2
                     or _discovery._sync_wait_active(scope_id)
                     or (root_id != scope_id and _discovery._sync_wait_active(root_id))
                 ):
@@ -876,58 +916,8 @@ def reconcile_closing_conn(conn: sqlite3.Connection, *, reason: str = CLOSING_RE
     return recovered
 
 
-def _closing_partition_paths() -> list[str]:
-    """Every live partition DB a sweep may own, in the same order discovery would try them.
-
-    Mirrors ``discovery._sweep_once_from_disk``: lineage partitions (any state) plus an
-    explicit ``HERMES_SWARM_DB_PATH`` override. The legacy default bus DB stays excluded for
-    the same reason discovery excludes it - it is not a live partition.
-    """
-    out: list[str] = []
-    seen: set[str] = set()
-
-    def _add(raw: Any) -> None:
-        p = str(raw or "").strip()
-        if not p or not os.path.isfile(p):
-            return
-        norm = os.path.normcase(os.path.abspath(p))
-        if norm in seen:
-            return
-        seen.add(norm)
-        out.append(p)
-
-    env_ov = str(os.environ.get("HERMES_SWARM_DB_PATH") or "").strip()
-    if env_ov:
-        _add(env_ov)
-    b = _state._bus()
-    lineage_fn = getattr(b, "lineage_active_roots", None) if b is not None else None
-    if callable(lineage_fn):
-        try:
-            for entry in lineage_fn(state=""):
-                _add((entry or {}).get("db_path"))
-        except Exception as exc:  # noqa: BLE001 - discovery is best effort
-            _state._log.debug("watchdog closing-partition lookup failed: %s", exc)
-    return out
-
-
-def _db_has_closing_scope(path: str) -> bool:
-    """Read-only probe: does this partition still hold a row in ``state='closing'``?"""
-    if not path or not os.path.isfile(path):
-        return False
-    conn: sqlite3.Connection | None = None
-    try:
-        uri = Path(path).resolve().as_uri() + "?mode=ro"
-        conn = sqlite3.connect(uri, uri=True, timeout=2.0, check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        return conn.execute(
-            "SELECT 1 FROM scopes WHERE state='closing' AND closed_ts IS NULL LIMIT 1"
-        ).fetchone() is not None
-    except (sqlite3.Error, OSError, ValueError):
-        return False
-    finally:
-        if conn is not None:
-            with contextlib.suppress(Exception):
-                conn.close()
+_closing_partition_paths = _retention._closing_partition_paths
+_db_has_closing_scope = _retention._db_has_closing_scope
 
 
 def reconcile_stuck_closing_partitions(*, reason: str = CLOSING_RECONCILE_REASON) -> dict[str, Any]:

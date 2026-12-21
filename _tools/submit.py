@@ -1,7 +1,7 @@
 """Swarm tools submodule: submit."""
 from __future__ import annotations
 
-import contextlib, importlib, json, os, re, subprocess, sys, time
+import contextlib, hashlib, importlib, json, os, re, subprocess, sys, time
 from pathlib import Path
 from typing import Any
 
@@ -797,6 +797,22 @@ def _inline_artifact_items(raw: Any) -> list[Any]:
                 out.append(entry)
         elif isinstance(item, int) and not isinstance(item, bool):
             out.append(item)
+    # Iter 8: coalesce tiny duplicate inline artifact.md spam rows (e.g. 22x 26-54B fragments in 1s).
+    tiny_default_idxs = [
+        i
+        for i, entry in enumerate(out)
+        if isinstance(entry, dict)
+        and str(entry.get("name") or "") == "artifact.md"
+        and "text" in entry
+        and not entry.get("path")
+        and len(str(entry.get("text") or "")) <= 256
+    ]
+    if len(tiny_default_idxs) > 1:
+        merged_text = "\n\n".join(str(out[i]["text"]).strip() for i in tiny_default_idxs if str(out[i]["text"]).strip())
+        first_idx = tiny_default_idxs[0]
+        out[first_idx] = {**out[first_idx], "text": merged_text}
+        drop_set = set(tiny_default_idxs[1:])
+        out = [entry for i, entry in enumerate(out) if i not in drop_set]
     return out
 
 
@@ -1602,15 +1618,27 @@ def _assert_owner_generation(
     token_fn = getattr(_t._driver, "current_run_token", None)
     caller_token = int(token_fn() or 0) if callable(token_fn) else 0
     if stamped > 0 and caller_token > 0 and caller_token != stamped:
-        raise _StaleOwner(
-            "your run generation was superseded (the step was reclaimed and reassigned); "
-            "this submission is ignored",
-            scope_id=scope_id,
-            step_id=int(step.get("step_id") or 0),
-            step_generation=stamped,
-            caller_generation=caller_token,
-            reason="generation_mismatch",
-        )
+        # GEN8-01: ownership already passed _submit_caller_owns() above. When the SAME active
+        # owner re-enters on a higher monotonic run token (e.g. Turn-2 wake across pending/blocked/
+        # done transitions), self-heal the stamp instead of rejecting the legitimate owner.
+        if caller_token > stamped and conn is not None and _submit_caller_owns(conn, scope_id, step, canon_caller, raw_session, owner):
+            with contextlib.suppress(Exception):
+                _t._driver._update_step_packet(
+                    conn,
+                    scope_id,
+                    int(step.get("step_id") or 0),
+                    {"owner_run_token": int(caller_token), "owner_run_pid": os.getpid()},
+                )
+        else:
+            raise _StaleOwner(
+                "your run generation was superseded (the step was reclaimed and reassigned); "
+                "this submission is ignored",
+                scope_id=scope_id,
+                step_id=int(step.get("step_id") or 0),
+                step_generation=stamped,
+                caller_generation=caller_token,
+                reason="generation_mismatch",
+            )
     if stamped > 0 and caller_token == 0 and stamped_pid and stamped_pid != os.getpid():
         # Cross-process submit from an unmanaged caller: the generation cannot be compared,
         # so it is allowed but flagged rather than silently accepted as fresh.
@@ -1635,10 +1663,24 @@ def _note_submit_rejection(conn: Any, scope_id: str) -> None:
         metric(conn, scope_id, "submit_rejections")
 
 
-def _audit_stale_owner(conn: Any, scope_id: str, step_id: int, canon_caller: str, err: _StaleOwner) -> None:
+def _audit_stale_owner(
+    conn: Any,
+    scope_id: str,
+    step_id: int,
+    canon_caller: str,
+    err: _StaleOwner,
+    *,
+    args: dict[str, Any] | None = None,
+) -> None:
     """Record the refusal so the board/audit trail shows a rejected generation."""
     _note_submit_rejection(conn, scope_id)
     now = time.time()
+    args_sha = hashlib.sha256(
+        json.dumps(args or {}, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8", errors="replace")
+    ).hexdigest()
+    audit_kw: dict[str, Any] = {}
+    if _t._BUS_CAPS.has(_t._bus.audit_append, "args_sha256"):
+        audit_kw["args_sha256"] = args_sha
     with contextlib.suppress(Exception):
         _t._bus.audit_append(
             conn,
@@ -1650,6 +1692,7 @@ def _audit_stale_owner(conn: Any, scope_id: str, step_id: int, canon_caller: str
             decision="deny",
             reason=str(err)[:400],
             ts=now,
+            **audit_kw,
         )
     with contextlib.suppress(Exception):
         _t._bus._publish_scope_event(
@@ -1822,12 +1865,16 @@ def _format_evidence_gate_fail(
 ) -> str:
     runner_miss = bool(isinstance(gate, dict) and gate.get("runner_evidence_required"))
     code_kw = {"error_code": "evidence_not_verification"} if runner_miss else {}
+    observed_cmds = list((gate or {}).get("observed_commands") or []) if isinstance(gate, dict) else []
+    rejected_reasons = list((gate or {}).get("rejected_reasons") or []) if isinstance(gate, dict) else []
     _note_evidence_rejection(conn, scope_id, step, caller_sid, attempt_cur)
     return _t._fail(
         str(gate.get("reason") or "missing valid exit=0 evidence"),
         **code_kw,
         scope_id=scope_id,
         step_id=step_id,
+        **({"observed_commands": observed_cmds} if observed_cmds else {}),
+        **({"rejected_reasons": rejected_reasons} if rejected_reasons else {}),
         next=(
             "No recognized verification run covers this tree. Run a real verification command for "
             "this project (e.g. its test suite, build/syntax check, typecheck/lint, or headless "
@@ -2053,7 +2100,7 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
             conn=conn,
         )
     except _StaleOwner as exc:
-        _audit_stale_owner(conn, scope_id, step_id, canon_caller, exc)
+        _audit_stale_owner(conn, scope_id, step_id, canon_caller, exc, args=args)
         return _t._fail(
             str(exc),
             error_code="stale_owner",
@@ -2109,6 +2156,23 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
             summary = f"Submitted outcome={raw_outcome or raw_status or 'done'}."
         else:
             summary = f"Submitted outcome={raw_outcome or raw_status or 'done'}."
+    # Iter 8: reject trivial stub/placeholder blocked submissions (e.g. Turn-1 accidental batch).
+    _stub_norm = re.sub(r"[^a-z0-9/]+", "", summary.lower())
+    if (
+        status_hint_pre == "blocked"
+        and not kwargs.get("auto_harvest")
+        and (
+            len(summary.strip()) < 12
+            or _stub_norm in ("placeholder", "todo", "tbd", "wip", "pending", "stub", "none", "n/a", "blocked", "temp")
+        )
+    ):
+        return _t._fail(
+            "Rejected stub/placeholder blocked submission: explain the concrete blocker (>= 12 chars) after inspecting the workspace.",
+            error_code="invalid_param",
+            scope_id=scope_id,
+            step_id=step_id,
+            fix_example='{"outcome": "blocked", "summary": "Specific blocker observed, file/command tested, and what is needed to proceed."}',
+        )
     structured_bundle: dict[str, Any] = {}
     if verdict_data:
         structured_bundle["verdict_data"] = verdict_data
@@ -2349,6 +2413,16 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                         ).fetchone()
                         if art_hit is not None:
                             has_indep_ev = True
+                        if not has_indep_ev:
+                            with contextlib.suppress(Exception):
+                                aud_hit = conn.execute(
+                                    f"SELECT 1 FROM audit_chain WHERE scope_id = ? AND actor_session IN ({ph}) "
+                                    "AND decision = 'allow' AND LOWER(COALESCE(tool_name, '')) NOT IN "
+                                    "('', 'hive_submit', 'hive_post', 'hive_inbox', 'hive_scope', 'hive_task', 'hive_memory', 'hive_review') LIMIT 1",
+                                    (scope_id, *sess_cands),
+                                ).fetchone()
+                                if aud_hit is not None:
+                                    has_indep_ev = True
                 if not has_indep_ev:
                     return _t._fail(
                         "Sycophancy guard: judge role cannot submit verdict='PASS' with 0 independent verification evidence or tool-run records.",
@@ -2492,6 +2566,11 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
         eff_verdict_data: dict[str, Any] = dict(verdict_data) if isinstance(verdict_data, dict) else {}
         if not eff_verdict_data and isinstance(structured_bundle.get("verdict_data"), dict):
             eff_verdict_data = dict(structured_bundle["verdict_data"])
+        resolved_falsifiers = _lenient_str_list(args.get("resolved_falsifiers"))
+        if resolved_falsifiers:
+            eff_verdict_data["resolved_falsifiers"] = resolved_falsifiers
+            if _t._BUS_CAPS.has(_t._bus.verdict_record, "resolved_falsifiers"):
+                vr_kwargs["resolved_falsifiers"] = resolved_falsifiers
         if checks_list and "checks" not in eff_verdict_data:
             eff_verdict_data["checks"] = list(checks_list)
         if verdict_val in ("PASS", "FAIL") and eff_verdict_data and _t._BUS_CAPS.has(_t._bus.verdict_record, "verdict_data"):
@@ -2551,11 +2630,17 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                         "report completion via hive_submit(outcome='done', summary=...) or ask @coordinator to assign a 'verifier'."
                     )
                 if "unresolved obligation falsifiers" in msg_e.lower():
+                    _unres = getattr(exc, "unresolved_falsifiers", None)
+                    if not _unres:
+                        _m_uf = re.search(r"unresolved obligation falsifiers[^:]*:\s*(.+)$", msg_e, flags=re.IGNORECASE)
+                        _unres = [x.strip() for x in _m_uf.group(1).split(",") if x.strip()] if _m_uf else [msg_e]
                     return _t._fail(
                         msg_e,
                         error_code="obligation_falsification_gate",
                         scope_id=scope_id,
                         step_id=step_id,
+                        unresolved_falsifiers=list(_unres),
+                        fix_example='{"outcome": "pass", "summary": "verified every falsifier", "resolved_falsifiers": ["<falsifier_id>"]}',
                     )
                 raise
             if isinstance(cur_v, dict) and cur_v.get("ok") is False:
@@ -2601,11 +2686,17 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                             "report completion via hive_submit(outcome='done', summary=...) or ask @coordinator to assign a 'verifier'."
                         )
                     if "unresolved obligation falsifiers" in msg_e.lower():
+                        _unres = getattr(exc, "unresolved_falsifiers", None)
+                        if not _unres:
+                            _m_uf = re.search(r"unresolved obligation falsifiers[^:]*:\s*(.+)$", msg_e, flags=re.IGNORECASE)
+                            _unres = [x.strip() for x in _m_uf.group(1).split(",") if x.strip()] if _m_uf else [msg_e]
                         return _t._fail(
                             msg_e,
                             error_code="obligation_falsification_gate",
                             scope_id=scope_id,
                             step_id=step_id,
+                            unresolved_falsifiers=list(_unres),
+                            fix_example='{"outcome": "pass", "summary": "verified every falsifier", "resolved_falsifiers": ["<falsifier_id>"]}',
                         )
                     raise
                 if isinstance(cur_v, dict) and cur_v.get("ok") is False:
@@ -3144,6 +3235,7 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                 step_id,
                 canon_caller,
                 _StaleOwner(str(stale_owner_res[0].get("error") or "stale owner")),
+                args=args,
             )
     if isinstance(sres, dict) and sres.get("ok") is False:
         if sres.get("error_code") in ("evidence_not_verification", "evidence_gate_failed") and isinstance(

@@ -3389,9 +3389,13 @@ def _resume_provider_pause_for_owner(conn: Any, scope_id: str, root_swarm_id: st
 
 
 _SEAT_BUDGET_LOCK = threading.Lock()
-_SEAT_DOMAIN_CALLS: dict[tuple[str, str], int] = {}
-_SEAT_MAKER_REMINDED: set[tuple[str, str]] = set()
+_SEAT_DOMAIN_CALLS: dict[tuple[str, int, int, str], int] = {}
+_SEAT_MAKER_REMINDED: set[tuple[str, int, int, str]] = set()
 _SEAT_BUDGET_CAP = 4096
+_SEAT_PROBE_EXEMPT_READ_TOOLS = frozenset({
+    "read_file", "search_files", "ls", "grep", "glob", "find_files",
+    "view_file", "list_dir", "vision_analyze",
+})
 
 _SPEC_TEST_ROLES = frozenset({"spec_test_author", "spec-tester", "spec_tester"})
 _SEAT_BUDGET_EXEMPT_TOOLS = frozenset({"hive_submit", "hive_post", "hive_escalate"})
@@ -3531,6 +3535,8 @@ def _resolve_seat_gate_context(session_id: str, coords: tuple[str, str] | None) 
     pkt_read_only: bool | None = None
     obligation_probe_path = ""
     pkt_cwd = ""
+    step_id_ctx = 0
+    attempt_ctx = 1
     scope_id = str(coords[1] or coords[0] or "") if coords else ""
     conn, must_close = _open_gate_conn(session_id)
     if conn is not None:
@@ -3542,6 +3548,11 @@ def _resolve_seat_gate_context(session_id: str, coords: tuple[str, str] | None) 
                 member = _rs._roster_row(conn, scope_id, session_id)
                 canon_sid = str((member or {}).get("child_session") or "") or str(_rs._tip_alias_get(session_id) or session_id)
                 step = _rs._step_for_session(conn, scope_id, canon_sid) or _rs._step_for_session(conn, scope_id, session_id)
+                if step:
+                    with contextlib.suppress(TypeError, ValueError):
+                        step_id_ctx = int(step.get("step_id") or 0)
+                    with contextlib.suppress(TypeError, ValueError):
+                        attempt_ctx = max(1, int(step.get("attempt") or 1))
                 if not role_profile:
                     role_profile = str(
                         (step or {}).get("role_profile")
@@ -3664,6 +3675,8 @@ def _resolve_seat_gate_context(session_id: str, coords: tuple[str, str] | None) 
     )
     return {
         "scope_id": scope_id,
+        "step_id": step_id_ctx,
+        "attempt": attempt_ctx,
         "role_profile": role_profile,
         "lane_key": lane_key,
         "is_owner": is_owner,
@@ -3829,10 +3842,46 @@ def _judge_report_write_eligible(tool_name: str, raw_args: Any, ctx_info: Mappin
     return True
 
 
-def _seat_budget_key(session_id: str, coords: tuple[str, str] | None) -> tuple[str, str]:
+def _seat_budget_key(
+    session_id: str,
+    coords: tuple[str, str] | None,
+    *,
+    step_id: int = 0,
+    attempt: int = 1,
+) -> tuple[str, int, int, str]:
+    """Contract 4: per-step/attempt seat budget key so retries never inherit exhausted counts."""
     scope_id = str(coords[1] or coords[0] or "") if coords else ""
     canon_sid = str(_rs._tip_alias_get(session_id) or session_id)
-    return (scope_id, canon_sid)
+    return (scope_id, int(step_id or 0), max(1, int(attempt or 1)), canon_sid)
+
+
+def _is_probe_cap_exempt_call(
+    wrapped_calls: list[tuple[str, Any]],
+    ctx_info: Mapping[str, Any],
+) -> bool:
+    """Exempt read-only inspection and own-scratch writes from probe caps even when cap > 0."""
+    if not wrapped_calls:
+        return True
+    scratch_dirs = [str(d) for d in (ctx_info.get("own_scratch_dirs") or ()) if str(d or "").strip()]
+    sd = str(ctx_info.get("scratch_dir") or "").strip()
+    if sd and sd not in scratch_dirs:
+        scratch_dirs.append(sd)
+    proj_root = str(ctx_info.get("project_root") or "").strip()
+    for raw_wn, raw_wa in wrapped_calls:
+        cn = str(raw_wn or "").strip().lower()
+        if not cn or cn in _SEAT_BUDGET_EXEMPT_TOOLS or cn.startswith("hive_"):
+            continue
+        if cn in _SEAT_PROBE_EXEMPT_READ_TOOLS:
+            continue
+        if cn in _READONLY_BLOCKED_WRITE_TOOLS and scratch_dirs:
+            targets = _extract_write_operands(cn, raw_wa)
+            if targets and all(
+                _ig._is_target_in_dirs(str(t), scratch_dirs, project_root=proj_root)
+                for t in targets
+            ):
+                continue
+        return False
+    return True
 
 
 def get_seat_domain_calls(scope_id: str, session_id: str) -> int:
@@ -3841,8 +3890,15 @@ def get_seat_domain_calls(scope_id: str, session_id: str) -> int:
         return 0
     canon_sid = str(_rs._tip_alias_get(session_id) or session_id)
     sid = str(scope_id or "")
+    sids = {canon_sid, session_id}
     with _SEAT_BUDGET_LOCK:
-        return int(_SEAT_DOMAIN_CALLS.get((sid, canon_sid), 0) or _SEAT_DOMAIN_CALLS.get((sid, session_id), 0))
+        total = 0
+        for k, v in _SEAT_DOMAIN_CALLS.items():
+            if len(k) == 4 and k[0] == sid and k[3] in sids:
+                total += int(v or 0)
+            elif len(k) == 2 and k[0] == sid and k[1] in sids:
+                total += int(v or 0)
+        return total
 
 
 def _check_seat_budgets_and_readonly(
@@ -3893,43 +3949,58 @@ def _check_seat_budgets_and_readonly(
     if not is_domain_call:
         return None
 
-    key = _seat_budget_key(session_id, coords)
+    key = _seat_budget_key(
+        session_id,
+        coords,
+        step_id=int(ctx_info.get("step_id") or 0),
+        attempt=int(ctx_info.get("attempt") or 1),
+    )
     with _SEAT_BUDGET_LOCK:
         cur = int(_SEAT_DOMAIN_CALLS.get(key, 0))
 
-    # 2. Verifier & spec_test_author HARD max_tool_calls probe cap (0 = unlimited)
-    if is_readonly_judge:
+    # 2. Verifier & spec_test_author HARD max_tool_calls probe cap (default 0 = unlimited;
+    #    read-only inspection and own-scratch writes are always exempt even when cap > 0).
+    probe_exempt = _is_probe_cap_exempt_call(wrapped_calls, ctx_info)
+    if is_readonly_judge and not probe_exempt:
         explicit_cap = ctx_info.get("explicit_max_tool_calls")
+        cap_key = "max_tool_calls"
         if explicit_cap is not None:
             cap = int(explicit_cap)
         elif ctx_info.get("is_verifier"):
             if _bundle_tests_green(ctx_info.get("bundle")):
-                cap = _seat_cfg_int("verifier_green_max_tool_calls", 3)
+                cap_key = "verifier_green_max_tool_calls"
+                cap = _seat_cfg_int(cap_key, 0)
             else:
-                cap = _seat_cfg_int("verifier_red_max_tool_calls", 6)
+                cap_key = "verifier_red_max_tool_calls"
+                cap = _seat_cfg_int(cap_key, 0)
         else:
-            cap = _seat_cfg_int("verifier_red_max_tool_calls", 6)
+            cap_key = "verifier_red_max_tool_calls"
+            cap = _seat_cfg_int(cap_key, 0)
         if cap > 0 and cur >= cap:
             return _block_pre_tool_call(
                 session_id,
                 coords,
                 call_names[0],
-                _VERIFIER_PROBE_BUDGET_MSG,
+                f"[swarm] {_VERIFIER_PROBE_BUDGET_MSG} "
+                f"({cap_key}: {cur}/{cap}; Primary override: "
+                f"hive_scope(action='config', op='set', key='{cap_key}', value=0))",
                 role=str(ctx_info.get("role_profile") or "verifier"),
             )
 
-    # 3. Tier-1 @maker anti-churn guard: soft wrap reminder at 25, hard submit gate at 45 (0 = unlimited).
-    # Direct-SSH invariant: productive distinct ssh/scp/sftp/rsync remote probes are never capped.
-    if is_maker and bool(ctx_info.get("is_tier1")) and not _is_direct_ssh_call(wrapped_calls):
-        soft_cap = _seat_cfg_int("maker_soft_tool_call_reminder", 25)
-        hard_cap = _seat_cfg_int("maker_hard_max_tool_calls", 45)
+    # 3. Tier-1 @maker anti-churn guard (default 0 = unlimited).
+    # Direct-SSH and read-only/scratch inspection calls are never capped.
+    if is_maker and bool(ctx_info.get("is_tier1")) and not _is_direct_ssh_call(wrapped_calls) and not probe_exempt:
+        soft_cap = _seat_cfg_int("maker_soft_tool_call_reminder", 0)
+        hard_cap = _seat_cfg_int("maker_hard_max_tool_calls", 0)
         if hard_cap > 0 and cur >= hard_cap:
             return _block_pre_tool_call(
                 session_id,
                 coords,
                 call_names[0],
-                f"[swarm] Tier-1 maker domain tool call budget reached ({hard_cap}/{hard_cap}); "
-                "submit your result via `hive_submit` now (or post a blocker via `hive_post`).",
+                f"[swarm] Tier-1 maker domain tool call budget reached "
+                f"(maker_hard_max_tool_calls: {cur}/{hard_cap}); "
+                "submit your result via `hive_submit` now (or post a blocker via `hive_post`). "
+                "Primary override: hive_scope(action='config', op='set', key='maker_hard_max_tool_calls', value=0).",
                 role=str(ctx_info.get("role_profile") or "coder"),
             )
         new_count = cur + (1 if is_new_call else 0)
@@ -3946,12 +4017,13 @@ def _check_seat_budgets_and_readonly(
                 with contextlib.suppress(Exception):
                     _rs._role_hint_put(
                         session_id,
-                        f"[swarm] Wrap reminder: {new_count} domain tool calls used on this Tier-1 task"
+                        f"[swarm] Wrap reminder (maker_soft_tool_call_reminder: {new_count}/{soft_cap}): "
+                        f"domain tool calls used on this Tier-1 task"
                         f"{f' (hard submit gate at {hard_cap})' if hard_cap > 0 else ''}. "
                         "Finish your minimal diff, verify once, and submit via `hive_submit`.",
                     )
 
-    if is_new_call and not (is_maker and _is_direct_ssh_call(wrapped_calls)):
+    if is_new_call and not (is_maker and _is_direct_ssh_call(wrapped_calls)) and not probe_exempt:
         with _SEAT_BUDGET_LOCK:
             if len(_SEAT_DOMAIN_CALLS) > _SEAT_BUDGET_CAP:
                 _SEAT_DOMAIN_CALLS.pop(next(iter(_SEAT_DOMAIN_CALLS)), None)

@@ -487,9 +487,20 @@ const WorkstreamCard = memo(function WorkstreamCard({
     })
   }, [whisperKey])
   const [whisperNote, setWhisperNote] = useState('')
+  const wsCancelled = Number(ws.cancelled ?? ws.skipped) || 0
+  const done = Number(ws.done_only ?? ws.done) || 0
+  const rawTotal = Number(ws.total) || 0
+  const total = wsCancelled > 0 ? Math.max(rawTotal, done + wsCancelled) : Number(ws.active_total ?? rawTotal) || 0
+  const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0
+  const wsDisp = resolveWorkstreamDisplay(ws, done, total, wsCancelled)
+  const pTone = wsDisp.pTone
+  const wsStateLower = String(wsDisp.state || '').toLowerCase()
+  const isPodTerminal =
+    Boolean(ws.is_terminal) ||
+    ['done', 'cancelled', 'canceled', 'closed', 'retired', 'skipped'].includes(wsStateLower)
   const isPodPaused = localPaused !== null ? localPaused : Boolean(podPaused)
   const podLabel = String(ws.title || ws.id || '').trim()
-  const canSteerPod = Boolean(ctx && typeof ctx.rest === 'function' && podLabel)
+  const canSteerPod = Boolean(ctx && typeof ctx.rest === 'function' && podLabel && !isPodTerminal)
 
   const togglePodPause = async e => {
     e.stopPropagation()
@@ -553,13 +564,6 @@ const WorkstreamCard = memo(function WorkstreamCard({
       setPodBusy(false)
     }
   }
-  const wsCancelled = Number(ws.cancelled ?? ws.skipped) || 0
-  const done = Number(ws.done_only ?? ws.done) || 0
-  const rawTotal = Number(ws.total) || 0
-  const total = wsCancelled > 0 ? Math.max(rawTotal, done + wsCancelled) : Number(ws.active_total ?? rawTotal) || 0
-  const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0
-  const wsDisp = resolveWorkstreamDisplay(ws, done, total, wsCancelled)
-  const pTone = wsDisp.pTone
   const wsMembers = Array.isArray(ws.members) ? ws.members : []
   const isLive = wsDisp.isWorking
   let memCalls = 0
@@ -602,143 +606,156 @@ const WorkstreamCard = memo(function WorkstreamCard({
               className: 'hsw-ws-row-main',
               children: [
                 jsx(StateDot, { state: wsDisp.state }, 'dot'),
-                jsx('span', { className: 'hsw-ws-title', children: ws.title }, 'title'),
+                jsx('span', { className: 'hsw-ws-title', title: ws.title, children: ws.title }, 'title'),
                 jsx('span', { className: cn('hsw-ws-state', `is-${pTone}`), children: stateWord(t, { state: wsDisp.state }) }, 'st'),
                 wsCancelled > 0
                   ? jsx('span', { className: 'hsw-stopped-pill hsw-mono', children: t('overview.stoppedTag', wsCancelled) }, 'stp')
                   : null,
                 wsDisp.isWorking && wsDisp.hasIssues
                   ? jsx('span', { className: 'hsw-issue-pill', children: t('overview.issueCount', wsDisp.issueCount) }, 'iss')
-                  : null
+                  : null,
+                jsxs(
+                  'div',
+                  {
+                    className: 'hsw-prog-wrap',
+                    children: [
+                      jsx(
+                        'div',
+                        {
+                          className: 'hsw-prog-track',
+                          children: jsx('div', {
+                            className: cn('hsw-prog-fill', `is-${pTone}`),
+                            style: { transform: `scaleX(${(pct / 100).toFixed(3)})` }
+                          })
+                        },
+                        'track'
+                      ),
+                      jsx(
+                        DualAbsorbMetric,
+                        {
+                          primary: done,
+                          secondary: total,
+                          format: (d, tot) => `${Math.round(d)}/${Math.round(tot)}`,
+                          tone: 'muted',
+                          primaryGainTone: 'activated',
+                          secondaryGainTone: 'info',
+                          placement: 'compact',
+                          metricKey: `ws:${ws.scope_id || 'root'}:${ws.id}:done`,
+                          className: 'hsw-mono hsw-muted'
+                        },
+                        'cnt'
+                      ),
+                      jsx('span', { className: 'hsw-dim', 'aria-hidden': 'true', children: '›' }, 'chev')
+                    ]
+                  },
+                  'prog'
+                )
               ]
             }, 'main'),
-            jsx('span', { className: 'hsw-spacer' }, 'sp'),
-            calls || tok
+            calls || tok || canSteerPod
               ? jsxs(
-                  'span',
+                  'div',
                   {
-                    className: 'hsw-mono hsw-ws-tele',
+                    className: 'hsw-ws-row-sub',
                     children: [
-                      calls
-                        ? jsx(
-                            AbsorbMetric,
+                      calls || tok
+                        ? jsxs(
+                            'span',
                             {
-                              rawValue: calls,
-                              format: v => t('panel.callsCompact', num(Math.round(v))),
-                              deltaFormat: d => num(Math.round(d)),
-                              tone: 'muted',
-                              gainTone: 'tools',
-                              placement: 'compact',
-                              animateFrom: callsOrigin,
-                              metricKey: `ws:${ws.scope_id || 'root'}:${ws.id}:calls`,
-                              title: t('panel.callsTitle')
+                              className: 'hsw-mono hsw-ws-tele',
+                              children: [
+                                calls
+                                  ? jsx(
+                                      AbsorbMetric,
+                                      {
+                                        rawValue: calls,
+                                        format: v => t('panel.callsCompact', num(Math.round(v))),
+                                        deltaFormat: d => num(Math.round(d)),
+                                        tone: 'muted',
+                                        gainTone: 'tools',
+                                        placement: 'compact',
+                                        animateFrom: callsOrigin,
+                                        metricKey: `ws:${ws.scope_id || 'root'}:${ws.id}:calls`,
+                                        title: t('panel.callsTitle')
+                                      },
+                                      'calls'
+                                    )
+                                  : null,
+                                calls && tok ? jsx('span', { className: 'hsw-sep', 'aria-hidden': 'true', children: ' · ' }, 'sep') : null,
+                                tok
+                                  ? jsx(
+                                      AbsorbMetric,
+                                      {
+                                        rawValue: tok,
+                                        format: v => t('panel.tokensCompact', num(Math.round(v))),
+                                        deltaFormat: d => num(Math.round(d)),
+                                        tone: 'muted',
+                                        gainTone: 'tokens',
+                                        placement: 'compact',
+                                        animateFrom: tokOrigin,
+                                        metricKey: `ws:${ws.scope_id || 'root'}:${ws.id}:tok`,
+                                        title: t('foot.tokensTitle')
+                                      },
+                                      'tok'
+                                    )
+                                  : null
+                              ]
                             },
-                            'calls'
+                            'tele'
                           )
                         : null,
-                      calls && tok ? jsx('span', { className: 'hsw-sep', 'aria-hidden': 'true', children: ' · ' }, 'sep') : null,
-                      tok
+                      jsx('span', { className: 'hsw-spacer' }, 'sp'),
+                      canSteerPod
                         ? jsx(
-                            AbsorbMetric,
+                            'span',
                             {
-                              rawValue: tok,
-                              format: v => t('panel.tokensCompact', num(Math.round(v))),
-                              deltaFormat: d => num(Math.round(d)),
-                              tone: 'muted',
-                              gainTone: 'tokens',
-                              placement: 'compact',
-                              animateFrom: tokOrigin,
-                              metricKey: `ws:${ws.scope_id || 'root'}:${ws.id}:tok`,
-                              title: t('foot.tokensTitle')
+                              role: 'button',
+                              tabIndex: 0,
+                              className: cn('hsw-ws-steer-btn', isPodPaused && 'is-paused'),
+                              'data-pod-action': isPodPaused ? 'resume' : 'pause',
+                              'aria-disabled': podBusy,
+                              onClick: togglePodPause,
+                              onKeyDown: e => {
+                                if (e.key === 'Enter' || e.key === ' ') {
+                                  e.preventDefault()
+                                  togglePodPause(e)
+                                }
+                              },
+                              children: isPodPaused ? t('v20.resumePod') : t('v20.pausePod')
                             },
-                            'tok'
+                            'pod-pause'
+                          )
+                        : null,
+                      canSteerPod
+                        ? jsx(
+                            'span',
+                            {
+                              role: 'button',
+                              tabIndex: 0,
+                              className: cn('hsw-ws-steer-btn', whisperOpen && 'is-on'),
+                              'data-pod-action': 'whisper',
+                              'aria-disabled': podBusy,
+                              onClick: e => {
+                                e.stopPropagation()
+                                setWhisperOpen(v => !v)
+                                setWhisperNote('')
+                              },
+                              onKeyDown: e => {
+                                if (e.key === 'Enter' || e.key === ' ') {
+                                  e.stopPropagation()
+                                  e.preventDefault()
+                                  setWhisperOpen(v => !v)
+                                  setWhisperNote('')
+                                }
+                              },
+                              children: t('v20.whisperPod')
+                            },
+                            'pod-whisp'
                           )
                         : null
                     ]
                   },
-                  'tele'
-                )
-              : null,
-            jsxs(
-              'div',
-              {
-                className: 'hsw-prog-wrap',
-                children: [
-                  jsx(
-                    'div',
-                    {
-                      className: 'hsw-prog-track',
-                      children: jsx('div', {
-                        className: cn('hsw-prog-fill', `is-${pTone}`),
-                        style: { transform: `scaleX(${(pct / 100).toFixed(3)})` }
-                      })
-                    },
-                    'track'
-                  ),
-                  jsx(
-                    DualAbsorbMetric,
-                    {
-                      primary: done,
-                      secondary: total,
-                      format: (d, tot) => `${Math.round(d)}/${Math.round(tot)}`,
-                      tone: 'muted',
-                      primaryGainTone: 'activated',
-                      secondaryGainTone: 'info',
-                      placement: 'compact',
-                      metricKey: `ws:${ws.scope_id || 'root'}:${ws.id}:done`,
-                      className: 'hsw-mono hsw-muted'
-                    },
-                    'cnt'
-                  ),
-                  jsx('span', { className: 'hsw-dim', 'aria-hidden': 'true', children: '›' }, 'chev')
-                ]
-              },
-              'prog'
-            ),
-            canSteerPod
-              ? jsx(
-                  'span',
-                  {
-                    role: 'button',
-                    tabIndex: 0,
-                    className: cn('hsw-ws-steer-btn', isPodPaused && 'is-paused'),
-                    'aria-disabled': podBusy,
-                    onClick: togglePodPause,
-                    onKeyDown: e => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault()
-                        togglePodPause(e)
-                      }
-                    },
-                    children: isPodPaused ? t('v20.resumePod') : t('v20.pausePod')
-                  },
-                  'pod-pause'
-                )
-              : null,
-            canSteerPod
-              ? jsx(
-                  'span',
-                  {
-                    role: 'button',
-                    tabIndex: 0,
-                    className: cn('hsw-ws-steer-btn', whisperOpen && 'is-on'),
-                    'aria-disabled': podBusy,
-                    onClick: e => {
-                      e.stopPropagation()
-                      setWhisperOpen(v => !v)
-                      setWhisperNote('')
-                    },
-                    onKeyDown: e => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.stopPropagation()
-                        e.preventDefault()
-                        setWhisperOpen(v => !v)
-                        setWhisperNote('')
-                      }
-                    },
-                    children: t('v20.whisperPod')
-                  },
-                  'pod-whisp'
+                  'sub'
                 )
               : null
           ]
@@ -753,7 +770,8 @@ const WorkstreamCard = memo(function WorkstreamCard({
               children: [
                 ...shownMembers.map(mm => {
                   const chipName = String(mm.name || mm.role || mm.session || 'agent').trim()
-                  const chipTone = wsChipTone(mm)
+                  const rawChipTone = wsChipTone(mm)
+                  const chipTone = isPodTerminal && rawChipTone === 'working' ? (wsStateLower === 'done' ? 'done' : 'cancelled') : rawChipTone
                   const waitClean = cleanHandle(mm.waiting_on_label)
                   return jsxs(
                     'span',
@@ -777,7 +795,7 @@ const WorkstreamCard = memo(function WorkstreamCard({
                       },
                       children: [
                         jsx('span', { className: cn('hsw-ws-chip-dot', `is-${chipTone}`), 'aria-hidden': 'true' }, 'd'),
-                        jsx('span', { children: `@${chipName}` }, 'n')
+                        jsx('bdi', { dir: 'ltr', children: `@${chipName}` }, 'n')
                       ]
                     },
                     String(mm.session || chipName)
@@ -896,14 +914,19 @@ const WorkstreamCard = memo(function WorkstreamCard({
             },
             'whisper'
           )
-        : ws.description
+        : ws.description && !(() => {
+              if (!shownMembers.length) return false
+              const mNames = new Set(wsMembers.map(mm => String(mm.name || mm.role || '').trim().toLowerCase()).filter(Boolean))
+              const toks = String(ws.description || '').split(/[,;|]+/).map(x => x.trim().replace(/^@/, '').toLowerCase()).filter(Boolean)
+              return toks.length > 0 && toks.every(tok => mNames.has(tok))
+            })()
           ? jsx('div', { className: 'hsw-ws-desc', children: ws.description }, 'desc')
           : null
     ]
   })
 })
 
-const TeamCard = memo(function TeamCard({ t, tm, tel, compact = false, onSelectMember }) {
+const TeamCard = memo(function TeamCard({ t, tm, tel, compact = false, isPaused = false, onSelectMember }) {
   const name = String(tm.name || tm.role || 'Coordinator').trim()
   const actInfo = useMemberLiveActivity(tm)
   const retired = actInfo.retired
@@ -929,11 +952,13 @@ const TeamCard = memo(function TeamCard({ t, tm, tel, compact = false, onSelectM
         ? tm.task_history.filter(h => String((h && (h.status || h.state)) || '').toLowerCase() === 'done').length
         : 0)
   ) || 0
-  const badges = filterEarnedBadges(Array.isArray(tm.badges) ? tm.badges : [], {
-    memberDone: memberDoneCount,
-    role: tm.role_profile || tm.avatar_role || tm.role || name,
-    toolCalls: callsCount
-  })
+  const badges = isPaused
+    ? []
+    : filterEarnedBadges(Array.isArray(tm.badges) ? tm.badges : [], {
+        memberDone: memberDoneCount,
+        role: tm.role_profile || tm.avatar_role || tm.role || name,
+        toolCalls: callsCount
+      })
   const avatarRole = normalizeAvatarRole(tm.avatar_role, tm.role_profile, name)
 
   return jsxs('button', {

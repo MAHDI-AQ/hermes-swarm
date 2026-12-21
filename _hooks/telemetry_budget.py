@@ -1831,6 +1831,10 @@ def _check_budget_and_record_span(
     had_err: bool = False,
     cost_usd: float = 0.0,
     uncached_tokens: int = 0,
+    cache_read_tokens: int = 0,
+    cache_write_tokens: int = 0,
+    reasoning_tokens: int = 0,
+    total_tokens: int = 0,
     files_changed: int = 0,
     loc_churn: int = 0,
     emit_span: bool = True,
@@ -1851,6 +1855,10 @@ def _check_budget_and_record_span(
             or had_err
             or float(cost_usd or 0.0) > 0.0
             or int(uncached_tokens or 0) > 0
+            or int(cache_read_tokens or 0) > 0
+            or int(cache_write_tokens or 0) > 0
+            or int(reasoning_tokens or 0) > 0
+            or int(total_tokens or 0) > 0
             or int(files_changed or 0) > 0
             or int(loc_churn or 0) > 0
             or force_flush
@@ -1878,6 +1886,10 @@ def _check_budget_and_record_span(
             scope_id,
             cost_usd=max(0.0, float(cost_usd or 0.0)),
             uncached_tokens=max(0, int(uncached_tokens or 0)),
+            cache_read_tokens=max(0, int(cache_read_tokens or 0)),
+            cache_write_tokens=max(0, int(cache_write_tokens or 0)),
+            reasoning_tokens=max(0, int(reasoning_tokens or 0)),
+            total_tokens=max(0, int(total_tokens or 0)),
             wall_seconds=max(0.0, float(elapsed_s or 0.0)),
             files_changed=max(0, int(files_changed or 0)),
             loc_churn=max(0, int(loc_churn or 0)),
@@ -2110,7 +2122,8 @@ def _on_post_api_request_inner(
             _record_finops_request_usage(
                 sid_str, eff_sid, scope_id, in_tok, out_tok, cr_tok, cw_tok, rs_tok, wall_s, cost_breakdown
             )
-        if t0 is not None or cost_delta > 0.0 or uncached_tok > 0:
+        if t0 is not None or cost_delta > 0.0 or uncached_tok > 0 or cr_tok > 0 or cw_tok > 0 or rs_tok > 0:
+            total_tok = max(0, base_in + cr_tok + out_tok + cw_tok + rs_tok)
             _check_budget_and_record_span(
                 eff_sid,
                 (root_id, scope_id),
@@ -2119,6 +2132,10 @@ def _on_post_api_request_inner(
                 had_err=False,
                 cost_usd=cost_delta,
                 uncached_tokens=uncached_tok,
+                cache_read_tokens=cr_tok,
+                cache_write_tokens=cw_tok,
+                reasoning_tokens=rs_tok,
+                total_tokens=total_tok,
                 emit_span=(t0 is not None),
             )
             _note_post_api_budget(sid_str, canon_sid, root_id, scope_id, cost_delta, uncached_tok)

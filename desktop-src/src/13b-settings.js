@@ -297,6 +297,38 @@ export const SWARM_CONTROL_LIMIT_FALLBACK = [
     type: 'number',
     min: 0,
     default: 2000
+  },
+  {
+    key: 'max_step_turns',
+    label: 'Max Step Turns',
+    description: 'Maximum model turns per delegated step (0 = unlimited).',
+    type: 'number',
+    min: 0,
+    default: 0
+  },
+  {
+    key: 'verifier_green_max_tool_calls',
+    label: 'Verifier Green Tool Cap',
+    description: 'Max probe calls for a verifier pass check (0 = unlimited).',
+    type: 'number',
+    min: 0,
+    default: 0
+  },
+  {
+    key: 'verifier_red_max_tool_calls',
+    label: 'Verifier Red Tool Cap',
+    description: 'Max probe calls for a verifier failure investigation (0 = unlimited).',
+    type: 'number',
+    min: 0,
+    default: 0
+  },
+  {
+    key: 'maker_hard_max_tool_calls',
+    label: 'Maker Hard Tool Cap',
+    description: 'Hard tool-call ceiling per maker turn (0 = unlimited).',
+    type: 'number',
+    min: 0,
+    default: 0
   }
 ]
 

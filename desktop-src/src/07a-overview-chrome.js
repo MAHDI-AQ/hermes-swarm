@@ -772,28 +772,61 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
               ? jsx('span', { className: 'hsw-head-scope', children: activeScope.label }, 'scope')
               : null,
             jsx('span', { className: 'hsw-spacer' }, 'sp'),
-            jsxs(
-              'span',
-              {
-                className: cn(
-                  'hsw-live-badge',
-                  closed ? (scopeCancelled ? 'is-cancelled' : 'is-closed') : activeMembers > 0 ? 'is-live' : 'is-idle'
-                ),
-                title: `${t(`transport.${transport}Title`)}`,
-                children: [
-                  jsx('span', { className: 'hsw-live-dot', 'aria-hidden': 'true' }, 'dot'),
-                  jsx(
-                    'span',
-                    {
-                      className: 'hsw-live-label',
-                      children: closed ? (scopeCancelled ? t('band.cancelled') : t('band.closed')) : t('panel.live')
-                    },
-                    'lbl'
-                  )
-                ]
-              },
-              'live'
-            ),
+            (() => {
+              const scopeSpec = (activeScope.loop_spec && typeof activeScope.loop_spec === 'object' && activeScope.loop_spec) || {}
+              const stObj = (data && data.status && typeof data.status === 'object' && data.status) || {}
+              const bsObj =
+                (activeScope.budget_summary && typeof activeScope.budget_summary === 'object' && activeScope.budget_summary) ||
+                (stObj.budget_summary && typeof stObj.budget_summary === 'object' && stObj.budget_summary) ||
+                null
+              const isPausedHead =
+                !closed &&
+                Boolean(
+                  scopeSpec.suspended ||
+                    stObj.suspended ||
+                    stObj.budget_frozen ||
+                    String(stObj.run_status || '').toLowerCase() === 'paused' ||
+                    (bsObj && (bsObj.frozen || String(bsObj.status || '').toLowerCase() === 'freeze_100'))
+                )
+              const liveLbl = (k, fb) => {
+                const v = t(k)
+                return v && v !== k ? v : fb
+              }
+              const badgeCls = closed
+                ? scopeCancelled
+                  ? 'is-cancelled'
+                  : 'is-closed'
+                : isPausedHead
+                  ? 'is-paused'
+                  : activeMembers > 0
+                    ? 'is-live'
+                    : 'is-idle'
+              const badgeText = closed
+                ? scopeCancelled
+                  ? t('band.cancelled')
+                  : t('band.closed')
+                : isPausedHead
+                  ? liveLbl('overview.livePaused', 'Paused')
+                  : activeMembers > 0
+                    ? t('panel.live')
+                    : liveLbl('overview.liveConnected', 'Connected')
+              const badgeTip = isPausedHead
+                ? liveLbl('overview.livePausedTip', 'Event stream connected · swarm is paused')
+                : `${t(`transport.${transport}Title`)}`
+              return jsxs(
+                'span',
+                {
+                  className: cn('hsw-live-badge', badgeCls),
+                  'data-hsw-live-state': closed ? (scopeCancelled ? 'cancelled' : 'closed') : isPausedHead ? 'paused' : activeMembers > 0 ? 'live' : 'idle',
+                  title: badgeTip,
+                  children: [
+                    jsx('span', { className: 'hsw-live-dot', 'aria-hidden': 'true' }, 'dot'),
+                    jsx('span', { className: 'hsw-live-label', children: badgeText }, 'lbl')
+                  ]
+                },
+                'live'
+              )
+            })(),
             onOpenPalette
               ? jsxs(
                   'button',
@@ -1369,7 +1402,11 @@ function resolveWorkstreamDisplay(ws, done = 0, total = 0, cancelled = 0) {
   const workingMember = rawMembers.some(mm => !isRetiredMember(mm) && isWorkingState(mm.display_state || mm.state))
   const rawState = String((ws && ws.state) || '').toLowerCase()
   const effCancelled = Math.max(Number(cancelled) || 0, Number(ws && (ws.cancelled ?? ws.skipped)) || 0)
-  const isWorking = workingMember || rawState === 'active' || rawState === 'working'
+  const rawIsTerminal =
+    Boolean(ws && ws.is_terminal) ||
+    isCancelledState(rawState) ||
+    ['done', 'closed', 'retired', 'skipped'].includes(rawState)
+  const isWorking = !rawIsTerminal && (workingMember || rawState === 'active' || rawState === 'working')
   const isCancelled =
     !isWorking &&
     (isCancelledState(rawState) ||

@@ -1011,13 +1011,10 @@ def _record_and_check_breaker(
             f"hive_scope(action='set_limits', scope_id='{scope_id}', max_wakes_per_member=0)",
         )
     owner = str(scope.get("owner_session") or "")
-    if not by_session or by_session in (owner, "coordinator", "lead", "primary", "owner", "ui", "system"):
-        if by_session and target_session:
-            removed_any = False
-            with _PAIR_BOUNCE_LOCK:
-                removed_any = _PAIR_BOUNCES.pop((scope_id, frozenset({by_session, target_session})), None) is not None
-            if removed_any and conn is not None:
-                _persist_scope_pair_bounces(conn, scope_id)
+    # LOOP-02: Only explicit bypass_breaker=True erases prior pair bounces. Primary/owner/UI bypass
+    # the pair-bounce check directly, while empty/"coordinator"/"lead"/"system" remain guarded
+    # against wake replay storms.
+    if by_session and by_session in (owner, "primary", "owner", "ui"):
         return True, ""
     pair_cap = _max_pair_bounces_cap(ctx)
     if pair_cap == 0:
@@ -1701,8 +1698,16 @@ def _submit_persistent_child_turn(
                     env=_lane_process_env(m_now, sc_now, brain_turn_env),
                     conversation_id=_lane_conversation_id(active_child, p_agent, m_now, ctx),
                 )
-            with contextlib.suppress(Exception):
-                stamp_step_run_generation(conn, scope_id, canon_sid, run_token)
+            try:
+                stamp_step_run_generation(
+                    conn,
+                    scope_id,
+                    canon_sid,
+                    run_token,
+                    tip_session_id=str(seat_session_for_resume or active_sid or ""),
+                )
+            except Exception as _st_exc:
+                logger.warning("stamp_step_run_generation failed (%s / %s): %s", scope_id, canon_sid, _st_exc)
 
             run_fn = _lazy_hermes_attr("agent.subagents.results", "_run_child_lifecycle")
             if callable(run_fn):

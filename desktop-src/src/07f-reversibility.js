@@ -26,7 +26,18 @@ const revScopeId = (data, scopeId) => {
 
 const revSuspended = data => {
   const active = (data && data.active_scope) || {}
-  const spec = (active.loop_spec && typeof active.loop_spec === 'object' && active.loop_spec) || {}
+  const st = (data && data.status) || {}
+  const spec =
+    (active.loop_spec && typeof active.loop_spec === 'object' && active.loop_spec) ||
+    (data && data.loop_spec && typeof data.loop_spec === 'object' && data.loop_spec) ||
+    {}
+  const ps =
+    (st.pause_summary && typeof st.pause_summary === 'object' && st.pause_summary) ||
+    (active.pause_summary && typeof active.pause_summary === 'object' && active.pause_summary) ||
+    (data && data.pause_summary && typeof data.pause_summary === 'object' && data.pause_summary) ||
+    null
+  if (ps && (ps.paused === true || (ps.kind && ps.kind !== 'none' && ps.kind !== 'running'))) return true
+  if (st.suspended || st.budget_frozen || String(st.run_status || '').toLowerCase() === 'paused') return true
   return Boolean(
     spec.suspended ??
       (data && (data.suspended ?? ((data.overview || {}).suspended)))
@@ -121,11 +132,29 @@ const PausedScopeCard = memo(function PausedScopeCard({ t, ctx, viewer, scopeId 
   if ((!suspended && !budgetFrozen) || closed || cancelled) return null
 
   const activeScope = (data && data.active_scope) || {}
-  const spec = (activeScope.loop_spec && typeof activeScope.loop_spec === 'object' && activeScope.loop_spec) || {}
+  const stObj = (data && data.status && typeof data.status === 'object' && data.status) || {}
+  const pauseSummary =
+    (stObj.pause_summary && typeof stObj.pause_summary === 'object' && stObj.pause_summary) ||
+    (activeScope.pause_summary && typeof activeScope.pause_summary === 'object' && activeScope.pause_summary) ||
+    (data && data.pause_summary && typeof data.pause_summary === 'object' && data.pause_summary) ||
+    null
+  const spec =
+    (activeScope.loop_spec && typeof activeScope.loop_spec === 'object' && activeScope.loop_spec) ||
+    (data && data.loop_spec && typeof data.loop_spec === 'object' && data.loop_spec) ||
+    {}
   const counts = (data && (data.tree_counts || data.counts)) || {}
   const activeCount = Number(counts.active) || 0
-  const suspendReason = String(spec.suspend_reason || (data && data.suspend_reason) || (bs && bs.freeze_reason) || '').trim()
-  const suspendedBy = String(spec.suspended_by || (data && data.suspended_by) || '').trim().toLowerCase()
+  const suspendReason = String(
+    (pauseSummary && (pauseSummary.reason || pauseSummary.reason_code)) ||
+      spec.suspend_reason ||
+      (data && data.suspend_reason) ||
+      (bs && bs.freeze_reason) ||
+      ''
+  ).trim()
+  const pauseReasonCode = String((pauseSummary && pauseSummary.reason_code) || '').trim()
+  const pauseIdleSec = Number(pauseSummary && (pauseSummary.idle_seconds ?? pauseSummary.age_s)) || 0
+  const stoppedSteps = pauseSummary && Array.isArray(pauseSummary.stopped_steps) ? pauseSummary.stopped_steps.slice(0, 3) : []
+  const suspendedBy = String((pauseSummary && pauseSummary.actor) || spec.suspended_by || (data && data.suspended_by) || '').trim().toLowerCase()
   const isBudgetPause = budgetFrozen || /budget|freeze_100|cap/i.test(suspendReason)
   const humanReason = suspendReason ? suspendReason.replace(/^paused_/i, '').replace(/_/g, ' ') : ''
   const isWatchdogActive = !isBudgetPause && activeCount > 0 && suspendedBy === 'watchdog'
@@ -274,6 +303,58 @@ const PausedScopeCard = memo(function PausedScopeCard({ t, ctx, viewer, scopeId 
           }, 'bsplit')
         : null,
       jsx('p', { className: 'hsw-dim', children: cardHint }, 'hint'),
+      pauseSummary && (pauseSummary.reason || pauseReasonCode || pauseIdleSec >= 60 || stoppedSteps.length > 0)
+        ? jsxs('div', {
+            className: 'hsw-paused-summary',
+            'data-pause-summary': '1',
+            children: [
+              pauseSummary.reason
+                ? jsx('p', { className: 'hsw-budget-reason', 'data-pause-reason': '1', children: String(pauseSummary.reason) }, 'pr')
+                : null,
+              jsxs('div', {
+                className: 'hsw-paused-summary-meta hsw-mono',
+                children: [
+                  pauseReasonCode
+                    ? jsx('span', { className: 'hsw-chip hsw-mono', children: jsx('bdi', { dir: 'ltr', children: pauseReasonCode }, 'rc') }, 'rcode')
+                    : null,
+                  pauseIdleSec >= 1
+                    ? jsx('span', {
+                        className: 'hsw-dim',
+                        children: (() => {
+                          const dur = fmtDurationShort(pauseIdleSec)
+                          const lbl = t('overview.pausedIdleFor', dur)
+                          return lbl && lbl !== 'overview.pausedIdleFor' ? lbl : `idle ${dur}`
+                        })()
+                      }, 'idle')
+                    : null,
+                  stoppedSteps.length > 0
+                    ? jsx('span', {
+                        className: 'hsw-stopped-pill',
+                        children: (() => {
+                          const lbl = t('overview.stoppedStepsCount', pauseSummary.stopped_steps.length)
+                          return lbl && lbl !== 'overview.stoppedStepsCount' ? lbl : `${pauseSummary.stopped_steps.length} stopped`
+                        })()
+                      }, 'stpc')
+                    : null
+                ]
+              }, 'meta'),
+              stoppedSteps.length > 0
+                ? jsx('div', {
+                    className: 'hsw-paused-steps',
+                    children: stoppedSteps.map((st, idx) =>
+                      jsxs('span', {
+                        className: 'hsw-paused-step-chip hsw-mono',
+                        children: [
+                          jsx('bdi', { dir: 'ltr', children: `@${st.name || st.role || `#${st.step_id || idx + 1}`}` }, 'sn'),
+                          st.reason ? jsx('span', { className: 'hsw-dim', children: `: ${String(st.reason).slice(0, 64)}` }, 'sr') : null
+                        ]
+                      }, String(st.step_id || idx))
+                    )
+                  }, 'steps')
+                : null
+            ]
+          }, 'psummary')
+        : null,
       jsxs('div', {
         className: 'hsw-paused-actions',
         children: [

@@ -436,16 +436,28 @@ def _with_topology_result(payload: dict[str, Any], state: dict[str, Any]) -> dic
 
 def _has_verifier_for(conn: Any, scope_id: str, step_id: int, attempt: int) -> bool:
     rows = conn.execute(
-        "SELECT step_id, work_packet_json, depends_on_json FROM steps WHERE scope_id = ? AND role_profile = 'verifier'",
+        "SELECT step_id, role_profile, status, work_packet_json, depends_on_json FROM steps WHERE scope_id = ?",
         (scope_id,),
     ).fetchall()
     for r in rows:
+        try:
+            if not resolve_role_profile(str(r["role_profile"] or "")).can_judge:
+                continue
+        except Exception:
+            if str(r["role_profile"] or "").strip().lower() not in ("verifier", "judge", "critic", "auditor"):
+                continue
+        if str(r["status"] or "").strip().lower() in ("skipped", "cancelled", "canceled"):
+            continue
         pkt = _json_loads(r["work_packet_json"], {})
-        if int(pkt.get("verify_of_step") or 0) == int(step_id) and int(pkt.get("verify_of_attempt") or 0) == int(attempt):
+        if not isinstance(pkt, dict):
+            pkt = {}
+        v_step = int(pkt.get("verify_of_step") or pkt.get("target_step_id") or 0)
+        v_att = int(pkt.get("verify_of_attempt") or 0)
+        if v_step == int(step_id) and (v_att == 0 or v_att == int(attempt)):
             return True
         # Wave 30.1C: a planner-created verifier step depends on the builder step; count it as
         # the round's verifier even before spawn-time metadata (verify_of_step) is attached.
-        if not pkt.get("verify_of_step"):
+        if not v_step:
             deps = _load_depends_on_expr(r["depends_on_json"]) if "depends_on_json" in r.keys() else None
             if int(step_id) in [int(d) for d in _dep_step_ids(deps) if str(d).isdigit()]:
                 return True
@@ -1233,6 +1245,14 @@ def _maybe_promote_on_step_friction(
     """Promote a Primary-direct scope when a structural blocker lands mid-flight."""
     if not _scope_is_primary_direct(scope):
         return None
+    # LOOP-01: never trigger coordinator promotion because a verifier/judge reported blocked —
+    # only builder blockers indicate under-planned implementation.
+    try:
+        if resolve_role_profile(str(step.get("role_profile") or "")).can_judge:
+            return None
+    except Exception:
+        if str(step.get("role_profile") or "").strip().lower() in ("verifier", "judge", "critic", "auditor"):
+            return None
     scope_id = str(scope.get("scope_id") or scope.get("root_swarm_id") or "")
     step_id = int(step.get("step_id") or 0)
     blocker_txt = _latest_blocker_text(conn, scope_id)
@@ -1673,7 +1693,7 @@ def _baton_verifier_pairs(conn: Any, scope_id: str) -> set[tuple[int, int]]:
                     ).fetchone()
                     if vrow is not None:
                         vmeta = _json_loads(vrow["meta_json"], {})
-                        passed = "PASS" in str((vmeta or {}).get("verdict") or "").upper()
+                        passed = str((vmeta or {}).get("verdict") or "").strip().upper() == "PASS"
             except Exception:
                 passed = False
             if not passed:
@@ -1734,19 +1754,19 @@ def _baton_run_chore(
         "debug_prints_removed": int((sweep.get("debug_cleanup") or {}).get("removed_count") or 0),
         "parity_ok": bool((sweep.get("parity") or {}).get("ok")),
     }
-    if summary["ran"] or summary["debug_prints_removed"] or not summary["parity_ok"]:
-        with contextlib.suppress(Exception):
-            art_ch = getattr(_bus, "artifact_add", None)
-            if callable(art_ch):
-                art_ch(
-                    conn,
-                    scope_id,
-                    "baton",
-                    f"chore_sweep:{scope_id}",
-                    "report",
-                    json.dumps({"summary": summary, "sweep": sweep}, ensure_ascii=False)[:20000],
-                    meta={"kind": "chore_sweep", **summary},
-                )
+    # CHORE-IDEM: record the sweep artifact even on clean repos so @chore does not re-run every round.
+    with contextlib.suppress(Exception):
+        art_ch = getattr(_bus, "artifact_add", None)
+        if callable(art_ch):
+            art_ch(
+                conn,
+                scope_id,
+                "baton",
+                f"chore_sweep:{scope_id}",
+                "report",
+                json.dumps({"summary": summary, "sweep": sweep}, ensure_ascii=False)[:20000],
+                meta={"kind": "chore_sweep", **summary},
+            )
     return summary
 
 
@@ -3151,6 +3171,44 @@ def _on_step_completed_impl(ctx: Any, conn: Any, scope_id: str, step_id: int) ->
                         "scope_id": scope_id,
                         "verified_step_id": target_step_id,
                     }
+                v_cur_pkt = _json_loads((step or {}).get("work_packet_json"), {})
+                v_fail_txt = str(
+                    v_cur_pkt.get("blocker")
+                    or v_cur_pkt.get("blocked_reason")
+                    or v_cur_pkt.get("last_failure")
+                    or v_cur_pkt.get("summary")
+                    or ""
+                ).lower()
+                _det_blocker = any(
+                    tok in v_fail_txt
+                    for tok in ("probe budget", "read-only", "outside assigned", "no such file", "permission denied", "project_root")
+                )
+                if _det_blocker:
+                    # VER8-01 / LOOP-01: deterministic infra/policy blockers must NOT clone doomed
+                    # verify-*-a*-r2 steps or blame the builder — escalate straight to coordinator/Primary.
+                    esc_msg = (
+                        f"Verifier step #{step_id} hit a deterministic blocker on target step #{target_step_id} "
+                        f"(attempt {target_attempt}): {v_fail_txt[:300]}. Not cloning a replacement verifier."
+                    )
+                    target_owner = str(scope.get("owner_session") or "")
+                    notify_owner_or_wake(
+                        conn,
+                        str(scope.get("root_swarm_id") or scope_id),
+                        scope_id,
+                        target_owner,
+                        esc_msg,
+                        ctx=ctx,
+                        audience="primary" if not scope.get("parent_scope_id") else "coordinator",
+                        by_session=f"step:{step_id}",
+                    )
+                    return {
+                        "ok": True,
+                        "action": "escalated_deterministic_verifier_blocker",
+                        "scope_id": scope_id,
+                        "verified_step_id": target_step_id,
+                        "verifier_step_id": int(step_id),
+                        "reason": v_fail_txt[:300],
+                    }
                 max_v_attempts = max(1, int(target_step.get("max_attempts") or 2))
                 crashed_count = _crashed_verifier_count(conn, scope_id, target_step_id, target_attempt)
                 if crashed_count < max_v_attempts:
@@ -3528,17 +3586,21 @@ def _on_step_completed_impl(ctx: Any, conn: Any, scope_id: str, step_id: int) ->
                 if ws_st in ("failed", "blocked"):
                     blockers.append(f"{ws_lbl} ({ws_st})")
                 elif ws_st == "done" and callable(gate_fn):
-                    with contextlib.suppress(Exception):
+                    try:
                         gev = gate_fn(conn, scope_id, int(ws_item["step_id"])) or {}
                         if not gev.get("ok"):
                             blockers.append(f"{ws_lbl} (unverified)")
+                    except Exception as _ge_exc:
+                        logger.warning("gate_eval failed for %s step %s: %s", scope_id, ws_item.get("step_id"), _ge_exc)
+                        blockers.append(f"{ws_lbl} (gate_eval_error)")
             coord_row = conn.execute(
                 "SELECT role_name, child_session, state FROM roster "
                 "WHERE scope_id = ? AND LOWER(role_profile) IN ('coordinator', 'lead') AND state != 'retired' "
                 "ORDER BY (state IN ('active','standby','waiting')) DESC, started_ts DESC LIMIT 1",
                 (scope_id,),
             ).fetchone()
-            if coord_row is not None and str(coord_row["state"] or "").lower() in ("waiting", "standby", "idle", "sleeping"):
+            _coord_st = str(coord_row["state"] or "").lower() if coord_row is not None else ""
+            if coord_row is not None and _coord_st in ("waiting", "standby", "idle", "sleeping"):
                 coord_cs = str(coord_row["child_session"] or "")
                 if coord_cs and coord_cs != str(step.get("child_session") or ""):
                     cname = str(coord_row["role_name"] or "coordinator")
@@ -3558,7 +3620,8 @@ def _on_step_completed_impl(ctx: Any, conn: Any, scope_id: str, step_id: int) ->
                         audience="coordinator",
                         by_session=str(step.get("child_session") or ""),
                     )
-            elif coord_row is None:
+            elif coord_row is None or _coord_st in ("error", "dormant", "paused", "blocked", "stopped"):
+                # SD-03: if coordinator is absent, errored, or dormant, escalate directly to owner/Primary.
                 owner_cs = str(scope.get("owner_session") or "")
                 if owner_cs and owner_cs != str(step.get("child_session") or ""):
                     is_root = not scope.get("parent_scope_id")
@@ -3589,7 +3652,7 @@ def _on_step_completed_impl(ctx: Any, conn: Any, scope_id: str, step_id: int) ->
                     if resolve_role_profile(str(s.get("role_profile") or "")).needs_refinery
                     and str(s.get("evidence_cmd") or "").strip()
                 ]
-                _cmd_sep = "; " if os.name == "nt" else " && "
+                _cmd_sep = "; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; " if os.name == "nt" else " && "
                 ref_cmd = _cmd_sep.join(dict.fromkeys(coder_cmds)) if coder_cmds else ""
                 ref_kwargs: dict[str, Any] = {
                     "work_packet": {

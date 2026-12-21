@@ -858,17 +858,21 @@ def stamp_step_run_generation(
     scope_id: str,
     child_session: str,
     run_token: int,
+    *,
+    tip_session_id: str = "",
+    force: bool = False,
 ) -> list[int]:
-    """Bind the steps a run now owns to that run generation (R-08 submit fence).
+    """Bind the steps a run now owns to that run generation (R-08 / GEN8-01 submit fence).
 
-    The stamp lives in ``steps.work_packet_json`` so it needs no schema change and travels
-    with the step row across processes; ``hive_submit`` refuses a submit whose caller token
-    differs from the stamp (a reclaimed generation's late runner).
+    Alias-aware (covers both ``child_session`` and ``tip_session_id``), stamps all non-terminal
+    step statuses (``pending``, ``active``, ``waiting``, ``blocked``, ``failed``), and maintains
+    a monotonic per-step ``owner_epoch`` incremented only on real ownership changes.
     """
     sid = str(scope_id or "")
     cs = str(child_session or "")
+    tip = str(tip_session_id or "")
     tok = int(run_token or 0)
-    if not (sid and cs and tok > 0):
+    if not (sid and (cs or tip) and tok > 0):
         return []
     try:
         boot = str(getattr(_bus, "BOOT_EPOCH_ID", "") or "")
@@ -876,12 +880,26 @@ def stamp_step_run_generation(
         boot = ""
 
     def _op() -> list[int]:
+        alias_ids: set[str] = {x for x in (cs, tip) if x}
+        with contextlib.suppress(Exception):
+            m_row = conn.execute(
+                "SELECT child_session, tip_session_id FROM roster WHERE scope_id=? AND (child_session=? OR tip_session_id=?) LIMIT 1",
+                (sid, cs or tip, cs or tip),
+            ).fetchone()
+            if m_row is not None:
+                for col in ("child_session", "tip_session_id"):
+                    val = str(m_row[col] or "").strip()
+                    if val:
+                        alias_ids.add(val)
+        ordered_aliases = sorted(alias_ids)
+        ph = ",".join("?" for _ in ordered_aliases)
         rows = conn.execute(
-            "SELECT step_id, work_packet_json FROM steps WHERE scope_id=? AND child_session=?"
-            " AND status IN ('active', 'waiting')",
-            (sid, cs),
+            f"SELECT step_id, child_session, work_packet_json FROM steps WHERE scope_id=? AND child_session IN ({ph})"
+            " AND status IN ('pending', 'active', 'waiting', 'blocked', 'failed')",
+            (sid, *ordered_aliases),
         ).fetchall()
         stamped: list[int] = []
+        now_ts = time.time()
         for row in rows:
             try:
                 pkt = _bus._parse_meta(row["work_packet_json"])
@@ -889,10 +907,21 @@ def stamp_step_run_generation(
                 pkt = {}
             if not isinstance(pkt, dict):
                 pkt = {}
+            prev_owner = str(pkt.get("owner_run_session") or "")
+            cur_tok = int(pkt.get(RUN_TOKEN_KEY) or 0)
+            prev_epoch = int(pkt.get("owner_epoch") or 0)
+            new_owner = cs or str(row["child_session"] or "")
+            same_owner = bool(prev_owner and (prev_owner in alias_ids))
+            if not force and same_owner and cur_tok > tok:
+                # Never regress an active same-owner token to an older value.
+                continue
+            if not same_owner or prev_epoch <= 0:
+                pkt["owner_epoch"] = prev_epoch + 1
+            pkt["owner_run_session"] = new_owner
             pkt[RUN_TOKEN_KEY] = tok
             pkt["owner_run_pid"] = os.getpid()
             pkt["owner_run_boot"] = boot
-            pkt["owner_run_ts"] = time.time()
+            pkt["owner_run_ts"] = now_ts
             conn.execute(
                 "UPDATE steps SET work_packet_json=? WHERE scope_id=? AND step_id=?",
                 (json.dumps(pkt, ensure_ascii=False), sid, int(row["step_id"])),

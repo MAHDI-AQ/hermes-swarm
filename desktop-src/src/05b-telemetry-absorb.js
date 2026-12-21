@@ -332,6 +332,25 @@ const StatusPulse = memo(function StatusPulse({ runSt, label, title }) {
   })
 })
 
+const fmtDurationShort = (sec, isAr = false) => {
+  const s = Math.max(0, Math.floor(Number(sec) || 0))
+  if (s < 60) return isAr ? `${s} ث` : `${s}s`
+  if (s < 3600) {
+    const m = Math.floor(s / 60)
+    return isAr ? `${m} د` : `${m}m`
+  }
+  if (s < 86400) {
+    const h = Math.floor(s / 3600)
+    const m = Math.floor((s % 3600) / 60)
+    if (isAr) return m > 0 ? `${h} س ${m} د` : `${h} س`
+    return m > 0 ? `${h}h ${m}m` : `${h}h`
+  }
+  const d = Math.floor(s / 86400)
+  const h = Math.floor((s % 86400) / 3600)
+  if (isAr) return h > 0 ? `${d} ي ${h} س` : `${d} ي`
+  return h > 0 ? `${d}d ${h}h` : `${d}d`
+}
+
 const FootUpdated = memo(function FootUpdated({ t, lastSyncMs, initialNow = 0 }) {
   const [ago, setAgo] = useState(initialNow)
   useEffect(() => {
@@ -339,21 +358,34 @@ const FootUpdated = memo(function FootUpdated({ t, lastSyncMs, initialNow = 0 })
       setAgo(initialNow)
       return undefined
     }
-    const update = () => {
-      if (typeof document !== 'undefined' && document.hidden) return
-      setAgo(Math.max(1, Math.floor((Date.now() - lastSyncMs) / 1000)))
+    let timer = null
+    let disposed = false
+    const tick = () => {
+      if (disposed) return
+      const cur = typeof document !== 'undefined' && document.hidden
+        ? Math.max(1, Math.floor((Date.now() - lastSyncMs) / 1000))
+        : Math.max(1, Math.floor((Date.now() - lastSyncMs) / 1000))
+      if (!(typeof document !== 'undefined' && document.hidden)) setAgo(cur)
+      const nextMs = cur >= 60 ? 15000 : 1000
+      timer = setTimeout(tick, nextMs)
     }
-    update()
-    const id = setInterval(update, 1000)
-    return () => clearInterval(id)
+    tick()
+    return () => {
+      disposed = true
+      if (timer) clearTimeout(timer)
+    }
   }, [lastSyncMs, initialNow])
 
   if (ago <= 0) return null
+  const isAr = typeof t === 'function' && String(t('panel.live') || '').includes('مباشر')
+  const dur = fmtDurationShort(ago, isAr)
+  const rawShort = typeof t === 'function' ? t('foot.updatedShort', dur) : ''
+  const text = rawShort && rawShort !== 'foot.updatedShort' ? rawShort : isAr ? `حُدّث قبل ${dur}` : `updated ${dur} ago`
   return jsxs('span', {
     className: 'hsw-foot-now-wrap',
     children: [
       jsx('span', { className: 'hsw-sep hsw-foot-sep-now', 'aria-hidden': 'true', children: ' · ' }, 'sep'),
-      jsx('span', { className: 'hsw-foot-updated', children: t('foot.updated', ago) }, 'txt')
+      jsx('span', { className: 'hsw-foot-updated', 'data-updated-ago': String(ago), children: jsx('bdi', { dir: isAr ? 'rtl' : 'ltr', children: text }, 'ub') }, 'txt')
     ]
   })
 })

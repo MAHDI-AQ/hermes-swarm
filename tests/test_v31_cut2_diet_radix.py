@@ -309,7 +309,7 @@ def test_hive_inbox_reply_is_bounded_and_lossless(armed_env):
     seen_steer = 0
     for _ in range(40):
         raw = tools.hive_inbox({"scope_id": sid}, session_id="ib_reader")
-        assert len(raw) <= messaging_tools.INBOX_PAYLOAD_CAP_CHARS == 6000, len(raw)
+        assert len(raw) <= messaging_tools.INBOX_PAYLOAD_CAP_CHARS == 64000, len(raw)
         reply = json.loads(raw)
         assert reply["ok"] is True
         assert "unread_count" in reply
@@ -339,9 +339,10 @@ def test_hive_inbox_steer_survives_cap_with_note(armed_env):
         bus.post_msg(conn, sid, "st_writer", "writer", "info", f"note {i} " + "x" * 2500)
     bus.post_msg(conn, sid, "owner_st", "owner", "steer", "STEER-MARKER change course", to_session="st_reader")
     raw = tools.hive_inbox({"scope_id": sid, "compact": False, "max_chars": 200000}, session_id="st_reader")
-    assert len(raw) <= 6000, len(raw)
+    assert len(raw) <= messaging_tools.INBOX_PAYLOAD_CAP_CHARS == 64000, len(raw)
     reply = json.loads(raw)
     assert reply["unread_count"] >= 2
     assert reply.get("steer_count") == 1
     assert any(m.get("kind") == "steer" and "STEER-MARKER" in str(m.get("body")) for m in reply["messages"])
-    assert reply["has_more"] is True and "stay unread" in reply["truncation_note"]
+    assert reply.get("clamped") is True and reply.get("clamped_from") == 200000
+    assert reply["max_chars"] == messaging_tools.INBOX_PAYLOAD_CAP_CHARS == 64000

@@ -146,14 +146,13 @@ def test_spec_test_author_readonly_blocks_write_and_honors_packet_cap(env):
     assert isinstance(wres, dict) and wres.get("action") == "block", wres
     assert "spec_test_author" in str(wres.get("message") or "")
 
-    # 6 domain probes allowed, 7th blocked with exact message.
+    # 6 non-exempt domain probes allowed, 7th blocked with exact message.
     for i in range(6):
-        assert _call_pre_tool("sess-spec-1", "read_file", {"path": f"f{i}.py"}, tcid=f"tc-s-{i}") is None
-    blocked = _call_pre_tool("sess-spec-1", "read_file", {"path": "f6.py"}, tcid="tc-s-6")
+        assert _call_pre_tool("sess-spec-1", "terminal", {"command": f"echo p{i}"}, tcid=f"tc-s-{i}") is None
+    blocked = _call_pre_tool("sess-spec-1", "terminal", {"command": "echo p6"}, tcid="tc-s-6")
     assert isinstance(blocked, dict) and blocked.get("action") == "block", blocked
-    assert "Verification probe budget reached; submit your spec-grounded verdict via hive_submit now." in str(
-        blocked.get("message") or ""
-    )
+    assert "Verification probe budget reached" in str(blocked.get("message") or "")
+    assert "hive_submit" in str(blocked.get("message") or "")
     # hive_submit and hive_post remain allowed.
     assert _call_pre_tool("sess-spec-1", "hive_submit", {"outcome": "done"}, tcid="tc-s-sub") is None
     assert _call_pre_tool("sess-spec-1", "hive_post", {"to": "coordinator", "message": "done"}, tcid="tc-s-post") is None
@@ -162,7 +161,8 @@ def test_spec_test_author_readonly_blocks_write_and_honors_packet_cap(env):
 # ── 2. Verifier hard probe cap (3 green / 6 red / 0 unlimited) ───────────────
 
 
-def test_verifier_green_bundle_capped_at_3_and_submit_allowed(env):
+def test_verifier_green_bundle_capped_at_3_and_submit_allowed(env, monkeypatch):
+    _set_cfg(monkeypatch, {"verifier_green_max_tool_calls": 3})
     sid = _open_scope(env.conn, "sw-c3-ver-green")
     _bind_seat(
         env.conn,
@@ -173,18 +173,18 @@ def test_verifier_green_bundle_capped_at_3_and_submit_allowed(env):
         packet={"precomputed_verify_bundle": {"builder_test_rc": 0, "builder_test_cmd": "pytest"}},
     )
     for i in range(3):
-        assert _call_pre_tool("sess-ver-g", "read_file", {"path": f"a{i}.py"}, tcid=f"vg-{i}") is None
+        assert _call_pre_tool("sess-ver-g", "terminal", {"command": f"echo g{i}"}, tcid=f"vg-{i}") is None
     blocked = _call_pre_tool("sess-ver-g", "terminal", {"command": "pytest -q"}, tcid="vg-3")
     assert isinstance(blocked, dict) and blocked.get("action") == "block", blocked
-    assert blocked.get("message") == (
-        "Verification probe budget reached; submit your spec-grounded verdict via hive_submit now."
-    )
+    bmsg = str(blocked.get("message") or "")
+    assert "Verification probe budget reached" in bmsg and "verifier_green_max_tool_calls" in bmsg
     # hive_submit and hive_post always exit cleanly.
     assert _call_pre_tool("sess-ver-g", "hive_submit", {"outcome": "pass"}, tcid="vg-sub") is None
     assert _call_pre_tool("sess-ver-g", "hive_post", {"to": "lead", "message": "verdict"}, tcid="vg-post") is None
 
 
-def test_verifier_red_or_absent_bundle_capped_at_6(env):
+def test_verifier_red_or_absent_bundle_capped_at_6(env, monkeypatch):
+    _set_cfg(monkeypatch, {"verifier_red_max_tool_calls": 6})
     sid = _open_scope(env.conn, "sw-c3-ver-red")
     _bind_seat(
         env.conn,
@@ -195,10 +195,11 @@ def test_verifier_red_or_absent_bundle_capped_at_6(env):
         packet={"precomputed_verify_bundle": {"builder_test_rc": 1, "builder_test_cmd": "pytest"}},
     )
     for i in range(6):
-        assert _call_pre_tool("sess-ver-r", "search_files", {"pattern": f"p{i}"}, tcid=f"vr-{i}") is None
-    blocked = _call_pre_tool("sess-ver-r", "read_file", {"path": "extra.py"}, tcid="vr-6")
+        assert _call_pre_tool("sess-ver-r", "terminal", {"command": f"echo r{i}"}, tcid=f"vr-{i}") is None
+    blocked = _call_pre_tool("sess-ver-r", "terminal", {"command": "echo extra"}, tcid="vr-6")
     assert isinstance(blocked, dict) and blocked.get("action") == "block", blocked
-    assert "Verification probe budget reached" in str(blocked.get("message") or "")
+    bmsg = str(blocked.get("message") or "")
+    assert "Verification probe budget reached" in bmsg and "verifier_red_max_tool_calls" in bmsg
 
 
 def test_verifier_zero_means_unlimited(env, monkeypatch):
@@ -220,26 +221,27 @@ def test_verifier_zero_means_unlimited(env, monkeypatch):
 
 
 def test_tier1_maker_25_reminder_and_45_hard_gate(env, monkeypatch):
+    _set_cfg(monkeypatch, {"maker_soft_tool_call_reminder": 25, "maker_hard_max_tool_calls": 45})
     reminders: list[tuple[str, str]] = []
     monkeypatch.setattr(rs, "_role_hint_put", lambda sess, msg: reminders.append((sess, msg)))
     sid = _open_scope(env.conn, "sw-c3-maker", tier="B", loop_spec={"topology": "pipeline"})
     _bind_seat(env.conn, sid, "sess-maker-1", role_name="coder-1", role_profile="coder")
 
     for i in range(24):
-        assert _call_pre_tool("sess-maker-1", "read_file", {"path": f"m{i}.py"}, tcid=f"mk-{i}") is None
+        assert _call_pre_tool("sess-maker-1", "terminal", {"command": f"echo m{i}"}, tcid=f"mk-{i}") is None
     assert reminders == [], f"Unexpected early reminder: {reminders}"
 
     # 25th call is allowed and triggers exactly one soft wrap reminder.
-    assert _call_pre_tool("sess-maker-1", "read_file", {"path": "m24.py"}, tcid="mk-24") is None
+    assert _call_pre_tool("sess-maker-1", "terminal", {"command": "echo m24"}, tcid="mk-24") is None
     assert len(reminders) == 1
     assert "25" in reminders[0][1] and "hive_submit" in reminders[0][1]
 
     for i in range(25, 45):
-        assert _call_pre_tool("sess-maker-1", "read_file", {"path": f"m{i}.py"}, tcid=f"mk-{i}") is None
+        assert _call_pre_tool("sess-maker-1", "terminal", {"command": f"echo m{i}"}, tcid=f"mk-{i}") is None
     assert len(reminders) == 1  # fired once only
 
     # 46th domain call is hard-blocked; hive_submit and hive_post remain allowed.
-    blocked = _call_pre_tool("sess-maker-1", "read_file", {"path": "m45.py"}, tcid="mk-45")
+    blocked = _call_pre_tool("sess-maker-1", "terminal", {"command": "echo m45"}, tcid="mk-45")
     assert isinstance(blocked, dict) and blocked.get("action") == "block", blocked
     assert "hive_submit" in str(blocked.get("message") or "")
     assert _call_pre_tool("sess-maker-1", "hive_submit", {"outcome": "done"}, tcid="mk-sub") is None

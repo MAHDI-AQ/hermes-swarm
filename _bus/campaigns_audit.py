@@ -476,6 +476,10 @@ def record_usage_and_check_budget(
     files_changed: int = 0,
     loc_churn: int = 0,
     tool_errors: int = 0,
+    cache_read_tokens: int = 0,
+    cache_write_tokens: int = 0,
+    reasoning_tokens: int = 0,
+    total_tokens: int = 0,
     limits: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Accumulate 5D blast-radius budget usage on scope_id and return ok | warn_80 | freeze_100."""
@@ -510,6 +514,10 @@ def record_usage_and_check_budget(
     has_delta = (
         max(0.0, float(cost_usd or 0.0)) > 0.0
         or max(0, int(uncached_tokens or 0)) > 0
+        or max(0, int(cache_read_tokens or 0)) > 0
+        or max(0, int(cache_write_tokens or 0)) > 0
+        or max(0, int(reasoning_tokens or 0)) > 0
+        or max(0, int(total_tokens or 0)) > 0
         or max(0.0, float(wall_seconds or 0.0)) > 0.0
         or max(0, int(files_changed or 0)) > 0
         or max(0, int(loc_churn or 0)) > 0
@@ -537,8 +545,18 @@ def record_usage_and_check_budget(
             for k, v in limits.items():
                 if v is not None:
                     eff_lim[str(k)] = float(v)
+        d_unc = max(0, int(uncached_tokens or 0))
+        d_cr = max(0, int(cache_read_tokens or 0))
+        d_cw = max(0, int(cache_write_tokens or 0))
+        d_rs = max(0, int(reasoning_tokens or 0))
+        d_tot = max(0, int(total_tokens or 0)) or (d_unc + d_cr)
         usage["cost_usd"] = float(usage.get("cost_usd") or 0.0) + max(0.0, float(cost_usd or 0.0))
-        usage["uncached_tokens"] = int(usage.get("uncached_tokens") or 0) + max(0, int(uncached_tokens or 0))
+        usage["uncached_tokens"] = int(usage.get("uncached_tokens") or 0) + d_unc
+        usage["cache_read_tokens"] = int(usage.get("cache_read_tokens") or 0) + d_cr
+        usage["cache_write_tokens"] = int(usage.get("cache_write_tokens") or 0) + d_cw
+        usage["reasoning_tokens"] = int(usage.get("reasoning_tokens") or 0) + d_rs
+        usage["tokens"] = int(usage.get("tokens") or 0) + d_tot
+        usage["cost_status"] = "priced" if float(usage.get("cost_usd") or 0.0) > 0.0 else "unknown"
         usage["wall_seconds"] = float(usage.get("wall_seconds") or 0.0) + max(0.0, float(wall_seconds or 0.0))
         usage["files_changed"] = int(usage.get("files_changed") or 0) + max(0, int(files_changed or 0))
         usage["loc_churn"] = int(usage.get("loc_churn") or 0) + max(0, int(loc_churn or 0))
@@ -639,13 +657,21 @@ def build_budget_summary(
     }
     uncached_used = int(_num_float(raw_use.get("uncached_tokens")))
     cache_read_used = int(_num_float(raw_use.get("cache_read_tokens")))
+    cache_write_used = int(_num_float(raw_use.get("cache_write_tokens")))
+    reasoning_used = int(_num_float(raw_use.get("reasoning_tokens")))
     total_tokens_used = int(_num_float(raw_use.get("tokens"))) or (uncached_used + cache_read_used)
     cost_used = round(_num_float(raw_use.get("cost_usd")), 6)
-    cost_status = str(raw_use.get("cost_status") or ("reported" if cost_used > 0 else "unknown"))
+    raw_cs = str(raw_use.get("cost_status") or "").strip().lower()
+    if raw_cs in ("priced", "reported", "estimated", "api_equiv_estimated") or cost_used > 0:
+        cost_status = "priced"
+    else:
+        cost_status = "unknown"
     usage_out = {
         "tokens": total_tokens_used,
         "uncached_tokens": uncached_used,
         "cache_read_tokens": cache_read_used,
+        "cache_write_tokens": cache_write_used,
+        "reasoning_tokens": reasoning_used,
         "cost_usd": cost_used,
         "cost_status": cost_status,
         "wall_seconds": round(_num_float(raw_use.get("wall_seconds")), 3),

@@ -1762,7 +1762,18 @@ def _build_child_kwargs(
     """Keyword-only argument dict matching agent.subagents.results._build_child_preserving_parent_tools."""
     iterations = int(max_iterations) if max_iterations else _resolve_child_max_iterations(parent_agent)
     if max_step_turns and int(max_step_turns) > 0:
-        iterations = min(iterations, int(max_step_turns))
+        # TURN-CAP: never silently slam priced/cloud routes from host >=250 down to 60 turns.
+        # Only clamp free/local endpoints automatically unless the caller passed max_iterations explicitly.
+        _apply_step_cap = True
+        try:
+            from .. import policies as _pol_hb  # type: ignore[import-not-found]
+            _is_free = getattr(_pol_hb, "is_free_endpoint", None)
+            if callable(_is_free) and (override_provider or model) and not _is_free(override_provider, model):
+                _apply_step_cap = False
+        except Exception:
+            pass
+        if _apply_step_cap:
+            iterations = min(iterations, int(max_step_turns))
     # Iteration 1 / Wave 31: Stratum-0 must stay byte-identical across ALL child seats
     # (@coordinator, coders, judges, helpers) when the host already passes native tools=[].
     # Dumping all 9 hive_* JSON schemas into @coordinator broke KV-cache sharing at byte ~2.5K!

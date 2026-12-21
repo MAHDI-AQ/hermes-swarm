@@ -333,6 +333,11 @@ def _build_v20_metadata(
         if isinstance(parsed, list):
             paused_pods = [str(p).strip()[:120] for p in parsed if str(p).strip()][:50]
 
+    # Filter out paused_pods belonging to terminal scopes/workstreams (TP8-04).
+    _term_states = frozenset({"closed", "closing", "cancelled", "canceled"})
+    if str(active_row.get("state") or "").lower() in _term_states or str(root_scope.get("state") or "").lower() in _term_states:
+        paused_pods = []
+
     opt_in = False
     for plug_mod in _plugin_modules():
         try:

@@ -155,6 +155,14 @@ const EN = {
   },
   overview: {
     detailsTitle: 'Details',
+    showMoreWs: n => (n === 1 ? 'Show 1 more workstream' : `Show ${n} more workstreams`),
+    livePaused: 'Paused',
+    liveConnected: 'Connected',
+    livePausedTip: 'Event stream connected · swarm is paused',
+    stoppedStepsCount: n => (n === 1 ? '1 stopped step' : `${n} stopped steps`),
+    pausedIdleFor: txt => `idle ${txt}`,
+    tasksRemaining: n => `${n} remaining`,
+    wsCancelledCount: n => `${n} cancelled`,
     empty: 'No goal or active workstreams in this scope yet.',
     goal: 'GOAL',
     threads: 'Workstreams',
@@ -568,6 +576,11 @@ const EN = {
     tokensTitle: 'Total tokens processed (input + cached + output)',
     costTitle: 'Estimated model cost across active and archived teammates',
     updated: ago => `updated ${ago}s ago`,
+    updatedShort: txt => `updated ${txt} ago`,
+    sAgo: n => `${n}s`,
+    mAgo: n => `${n}m`,
+    hAgo: (h, m) => (m > 0 ? `${h}h ${m}m` : `${h}h`),
+    dAgo: (d, h) => (h > 0 ? `${d}d ${h}h` : `${d}d`),
     cache: pct => `${pct}% cache saved`,
     cacheTitle: 'Prompt cache reuse rate (reduces token cost)',
     status: status => String(status),
@@ -834,6 +847,9 @@ const EN = {
     roomOn: 'Room composer is on',
     roomOff: 'Room composer is tucked in Pyramid mode'
   },
+  statusBar: {
+    cachePct: pct => `${pct}% cache`
+  },
   placement: {
     label: 'Cockpit placement',
     hint: 'Choose where the Swarm Cockpit lives. Switches live without dropping WebSocket connections.',
@@ -1014,6 +1030,14 @@ const AR = {
   },
   overview: {
     detailsTitle: 'التفاصيل',
+    showMoreWs: n => (n === 1 ? 'عرض مسار عمل إضافي واحد' : `عرض ${n} مسارات عمل إضافية`),
+    livePaused: 'متوقف مؤقتاً',
+    liveConnected: 'متصل',
+    livePausedTip: 'بث الأحداث متصل · السرب متوقف مؤقتاً',
+    stoppedStepsCount: n => (n === 1 ? 'خطوة متوقفة واحدة' : `${n} خطوات متوقفة`),
+    pausedIdleFor: txt => `خامل منذ ${txt}`,
+    tasksRemaining: n => `${n} متبقّية`,
+    wsCancelledCount: n => `${n} ملغى`,
     empty: 'لا أهداف أو مسارات عمل في هذا النطاق بعد.',
     goal: 'الهدف',
     threads: 'مسارات العمل',
@@ -1427,6 +1451,11 @@ const AR = {
     tokensTitle: 'إجمالي الرموز المعالجة (إدخال + مخبأ + إخراج)',
     costTitle: 'التكلفة التقديرية للنموذج',
     updated: ago => `حُدّث قبل ${ago} ثانية`,
+    updatedShort: txt => `حُدّث قبل ${txt}`,
+    sAgo: n => `${n} ث`,
+    mAgo: n => `${n} د`,
+    hAgo: (h, m) => (m > 0 ? `${h} س ${m} د` : `${h} س`),
+    dAgo: (d, h) => (h > 0 ? `${d} ي ${h} س` : `${d} ي`),
     cache: pct => `وفّر ${pct}%`,
     cacheTitle: 'نسبة إعادة استخدام ذاكرة التخزين المؤقت',
     status: status => String(status),
@@ -1692,6 +1721,9 @@ const AR = {
     recipePalette: 'لوحة الوصفات (Ctrl+K أو ؟)',
     roomOn: 'محرر الغرفة مُفعّل',
     roomOff: 'محرر الغرفة مخفي في وضع الهرم'
+  },
+  statusBar: {
+    cachePct: pct => `${pct}% مخبّأ`
   },
   placement: {
     label: 'موضع لوحة السرب',

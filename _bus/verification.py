@@ -1101,77 +1101,130 @@ def _inline_payload_is_trivial(payload: str) -> bool:
     return bool(statements) and all(_TRIVIAL_PRINT_RE.match(s) for s in statements)
 
 
-def is_non_evidence_cmd(cmd: str) -> bool:
-    """True when *cmd* can never be verification evidence (VER-03).
+_SETUP_PREFIX_VERBS = frozenset({
+    "rm", "rmdir", "mkdir", "md", "cp", "copy", "mv", "move", "touch", "true",
+    "del", "erase", "remove-item", "new-item", "copy-item", "move-item", "set-content",
+    "clear", "cls", "echo", "write-host", "write-output",
+})
+_VERBOSE_SUBCOMMANDS = frozenset({"test", "pytest", "run", "build", "check", "bench", "verify"})
 
-    Rejects read-only shell verbs, version/help/collection/dry-run probes and trivial
-    inline prints (``python -c "print(1)"``, ``node -e "console.log(1)"``). The post_tool
-    recorder skips these so they never become PASS evidence, and ``gate_eval`` treats any
-    that slipped into the store as invalid.
+
+def _is_version_flag_probe(verb: str, raw_args: list[str]) -> bool:
+    """True only when ``-v`` is used as a standalone/leading version probe (not verbose test output)."""
+    if verb not in _VERSION_FLAG_VERBS:
+        return False
+    args = [a.strip("\"'") for a in raw_args if a.strip("\"'")]
+    if "-v" not in args:
+        return False
+    if args == ["-v"]:
+        return True
+    first_sub_idx = next((i for i, a in enumerate(args) if not a.startswith("-")), -1)
+    if first_sub_idx < 0:
+        return True
+    v_idx = args.index("-v")
+    if v_idx < first_sub_idx:
+        return args[first_sub_idx].lower() not in _VERBOSE_SUBCOMMANDS
+    return False
+
+
+def analyze_evidence_command(cmd: str) -> dict[str, Any]:
+    """Symmetric single-pass segment analyzer for verification commands (VER-REDESIGN-04).
+
+    Pure setup prefixes (``rm -rf tmp && node --test``, ``mkdir -p qa && npx playwright test``)
+    never disqualify a later real test/build runner, while standalone shell/probe/version/trivial
+    inline commands remain rejected with an explicit reason string.
     """
     text = str(cmd or "").strip()
     if not text:
-        return True
+        return {"ok": False, "is_runner": False, "non_evidence": True, "runner": "", "reason": "empty_command", "segments": []}
     segments = _shell_segments(text)
     if not segments:
-        return True
-    # Probes and trivial inline prints disqualify the whole command, wherever they sit.
+        return {"ok": False, "is_runner": False, "non_evidence": True, "runner": "", "reason": "empty_segments", "segments": []}
+
+    parsed: list[dict[str, Any]] = []
     for seg in segments:
-        seg_toks = [t.strip("\"'") for t in _shell_tokens(seg)]
-        for tok in seg_toks:
-            if tok in NON_EVIDENCE_FLAGS:
-                return True
-    substantive: tuple[str, list[str]] | None = None
-    first_verb = ""
-    for seg in segments:
-        verb_s, args_s = _cmd_verb_and_args(_shell_tokens(seg))
-        if not verb_s:
-            continue
-        if not first_verb:
-            first_verb = verb_s
-        if verb_s in _NAVIGATION_VERBS:
-            continue
-        substantive = (verb_s, args_s)
-        break
+        raw_toks = _shell_tokens(seg)
+        toks = [t.strip("\"'") for t in raw_toks]
+        verb, args = _cmd_verb_and_args(raw_toks)
+        is_nav = verb in _NAVIGATION_VERBS or verb in ("cd", "pushd", "popd", "set-location", "export", "set", "unset")
+        is_runner = bool(verb) and _verb_is_runner(verb, args)
+        probe_flag = next((t for t in toks if t in NON_EVIDENCE_FLAGS), "")
+        parsed.append({
+            "seg": seg, "toks": toks, "verb": verb, "args": args,
+            "is_nav": is_nav, "is_runner": is_runner, "probe_flag": probe_flag,
+        })
+
+    # Prefer the LAST recognized verification runner segment (handles `rm -rf ... && node --test`).
+    runner_seg = next((p for p in reversed(parsed) if p["is_runner"]), None)
+    if runner_seg is not None:
+        if runner_seg["probe_flag"]:
+            return {
+                "ok": False, "is_runner": True, "non_evidence": True,
+                "runner": runner_seg["verb"],
+                "reason": f"probe_flag:{runner_seg['probe_flag']}",
+                "segments": [p["verb"] for p in parsed if p["verb"]],
+            }
+        # Reject trivial inline payload on runner itself if applicable.
+        payload = _inline_payload(runner_seg["verb"], runner_seg["args"])
+        if payload is not None and _inline_payload_is_trivial(payload):
+            return {
+                "ok": False, "is_runner": True, "non_evidence": True,
+                "runner": runner_seg["verb"],
+                "reason": "trivial_inline_payload",
+                "segments": [p["verb"] for p in parsed if p["verb"]],
+            }
+        # Reject version-flag probes on the runner itself (e.g. `node -v`, `python -v`)
+        # while allowing verbose flags on real test runs (`python -m pytest -v`, `go test -v ./...`, `cargo test -v`).
+        if _is_version_flag_probe(runner_seg["verb"], runner_seg["args"]):
+            return {
+                "ok": False, "is_runner": True, "non_evidence": True,
+                "runner": runner_seg["verb"],
+                "reason": "version_flag:-v",
+                "segments": [p["verb"] for p in parsed if p["verb"]],
+            }
+        return {
+            "ok": True, "is_runner": True, "non_evidence": False,
+            "runner": runner_seg["verb"],
+            "reason": "",
+            "segments": [p["verb"] for p in parsed if p["verb"]],
+        }
+
+    # No recognized runner segment: inspect the last non-navigation segment (or first non-nav for probes).
+    for p in parsed:
+        if p["probe_flag"]:
+            return {
+                "ok": False, "is_runner": False, "non_evidence": True,
+                "runner": "",
+                "reason": f"probe_flag:{p['probe_flag']}",
+                "segments": [x["verb"] for x in parsed if x["verb"]],
+            }
+    substantive = next((p for p in parsed if p["verb"] and not p["is_nav"]), None)
     if substantive is None:
-        return True
-    verb, args = substantive
+        return {"ok": False, "is_runner": False, "non_evidence": True, "runner": "", "reason": "navigation_only", "segments": [x["verb"] for x in parsed if x["verb"]]}
+    verb, args = substantive["verb"], substantive["args"]
     if verb in NON_EVIDENCE_SHELL_VERBS:
-        return True
-    if verb in ("git",) and args and args[0].strip("\"'").lower() in (
+        return {"ok": False, "is_runner": False, "non_evidence": True, "runner": "", "reason": f"non_evidence_verb:{verb}", "segments": [x["verb"] for x in parsed if x["verb"]]}
+    if verb == "git" and args and args[0].strip("\"'").lower() in (
         "status", "diff", "log", "show", "branch", "rev-parse", "config", "remote", "describe",
     ):
-        return True
-    if "-v" in [t.strip("\"'") for t in _shell_tokens(segments[0])] and first_verb in _VERSION_FLAG_VERBS:
-        return True
+        return {"ok": False, "is_runner": False, "non_evidence": True, "runner": "", "reason": f"git_readonly:{args[0].strip('\"\'').lower()}", "segments": [x["verb"] for x in parsed if x["verb"]]}
+    if _is_version_flag_probe(verb, args):
+        return {"ok": False, "is_runner": False, "non_evidence": True, "runner": "", "reason": "version_flag:-v", "segments": [x["verb"] for x in parsed if x["verb"]]}
     payload = _inline_payload(verb, args)
     if payload is not None and _inline_payload_is_trivial(payload):
-        return True
-    return False
+        return {"ok": False, "is_runner": False, "non_evidence": True, "runner": "", "reason": "trivial_inline_payload", "segments": [x["verb"] for x in parsed if x["verb"]]}
+    return {"ok": True, "is_runner": False, "non_evidence": False, "runner": verb, "reason": "unrecognized_runner", "segments": [x["verb"] for x in parsed if x["verb"]]}
+
+
+def is_non_evidence_cmd(cmd: str) -> bool:
+    """True when *cmd* can never be verification evidence (VER-03 / VER-REDESIGN-04)."""
+    return bool(analyze_evidence_command(cmd)["non_evidence"])
 
 
 def is_verification_runner_cmd(cmd: str) -> bool:
-    """True when *cmd* invokes a recognized test/build/typecheck/lint runner (VER-03).
-
-    ``cd <dir> && ...`` prefixes are honored (the last segment is the real command), so a
-    worker's ``cd packages/plugin && pytest -q`` still counts as a test run.
-    """
-    text = str(cmd or "").strip()
-    if not text:
-        return False
-    segments = _shell_segments(text)
-    if not segments:
-        return False
-    # The proof lives in the last segment that actually runs something recognizable.
-    for seg in reversed(segments):
-        verb, args = _cmd_verb_and_args(_shell_tokens(seg))
-        if not verb:
-            continue
-        if verb in ("cd", "pushd", "popd", "set-location", "export", "set", "unset"):
-            continue
-        if _verb_is_runner(verb, args):
-            return True
-    return False
+    """True when *cmd* invokes a recognized test/build/typecheck/lint runner (VER-03 / VER-REDESIGN-04)."""
+    info = analyze_evidence_command(cmd)
+    return bool(info["is_runner"] and not info["non_evidence"])
 
 
 def _verb_is_runner(verb: str, raw_args: list[str]) -> bool:
@@ -2650,9 +2703,15 @@ def obligation_audit(candidate_dir: str, source_text: Any = "", **kwargs: Any) -
 
 def obligation_falsification_gate(verdict_data: Any) -> dict[str, Any]:
     """Extract obligation falsifiers from a judge's ``verdict_data`` and decide if it can PASS."""
-    out: dict[str, Any] = {"ok": True, "findings": [], "falsifiers": [], "reason": ""}
+    out: dict[str, Any] = {"ok": True, "findings": [], "falsifiers": [], "unresolved_falsifiers": [], "resolved_falsifiers": [], "reason": ""}
     if not isinstance(verdict_data, dict):
         return out
+    resolved_set: set[str] = set()
+    raw_resolved = verdict_data.get("resolved_falsifiers") or verdict_data.get("cleared_falsifiers")
+    if isinstance(raw_resolved, (list, tuple, set)):
+        resolved_set = {str(x).strip().lower() for x in raw_resolved if str(x or "").strip()}
+    elif isinstance(raw_resolved, str) and raw_resolved.strip():
+        resolved_set = {raw_resolved.strip().lower()}
     raw = verdict_data.get("obligation_findings") or verdict_data.get("obligation_audit") or verdict_data.get("obligation_probe_failures")
     findings: list[Any] = []
     if isinstance(raw, dict):
@@ -2664,6 +2723,7 @@ def obligation_falsification_gate(verdict_data: Any) -> dict[str, Any]:
     elif raw:
         findings.append(raw)
     falsifiers: list[str] = []
+    kept_findings: list[Any] = []
     for item in findings:
         if isinstance(item, dict):
             fals = str(item.get("falsifier") or "")
@@ -2672,23 +2732,35 @@ def obligation_falsification_gate(verdict_data: Any) -> dict[str, Any]:
                 detail = str(item.get("detail") or item.get("reason") or item.get("message") or "")
                 clause = str(item.get("source_clause") or "")
                 fals = f"{loc} — {detail}" + (f" [source: {clause}]" if clause else "")
-            falsifiers.append(fals.strip())
+            fals = fals.strip()
+            item_id = str(item.get("id") or "").strip().lower()
+            if fals.lower() in resolved_set or (item_id and item_id in resolved_set):
+                continue
+            kept_findings.append(item)
+            if fals:
+                falsifiers.append(fals)
         else:
-            falsifiers.append(str(item).strip())
+            ft = str(item).strip()
+            if ft.lower() in resolved_set:
+                continue
+            kept_findings.append(item)
+            if ft:
+                falsifiers.append(ft)
     explicit_fals = verdict_data.get("obligation_falsifiers") or verdict_data.get("falsifiers") or verdict_data.get("falsifier")
     if isinstance(explicit_fals, (list, tuple)):
         for item in explicit_fals:
             text = str(item).strip()
-            if text and text not in falsifiers:
+            if text and text.lower() not in resolved_set and text not in falsifiers:
                 falsifiers.append(text)
     elif isinstance(explicit_fals, str) and explicit_fals.strip():
-        if explicit_fals.strip() not in falsifiers:
-            falsifiers.append(explicit_fals.strip())
+        text = explicit_fals.strip()
+        if text.lower() not in resolved_set and text not in falsifiers:
+            falsifiers.append(text)
     failed_checks = verdict_data.get("failed_checks")
     if isinstance(failed_checks, (list, tuple)):
         for item in failed_checks:
             text = _retry_check_text(item)
-            if text and text not in falsifiers:
+            if text and text.lower() not in resolved_set and text not in falsifiers:
                 falsifiers.append(text)
     checks_raw = verdict_data.get("checks")
     if isinstance(checks_raw, (list, tuple)):
@@ -2698,14 +2770,20 @@ def obligation_falsification_gate(verdict_data: Any) -> dict[str, Any]:
             c_status = str(item.get("status") or item.get("result") or item.get("outcome") or "").strip().lower()
             if item.get("ok") is False or item.get("passed") is False or c_status in ("fail", "failed", "error"):
                 text = _retry_check_text(item)
-                if text and text not in falsifiers:
+                if text and text.lower() not in resolved_set and text not in falsifiers:
                     falsifiers.append(text)
     falsifiers = [f for f in falsifiers if f]
-    out["findings"] = findings
+    out["findings"] = kept_findings
     out["falsifiers"] = falsifiers
-    if falsifiers or findings:
+    out["unresolved_falsifiers"] = list(falsifiers)
+    out["resolved_falsifiers"] = sorted(resolved_set)
+    if falsifiers or kept_findings:
         out["ok"] = False
-        out["reason"] = f"{len(falsifiers) or len(findings)} unresolved obligation falsifier(s)"
+        preview = "; ".join(f[:120] for f in falsifiers[:3])
+        if len(falsifiers) > 3:
+            preview += f" (+{len(falsifiers) - 3} more)"
+        base_msg = f"{len(falsifiers) or len(kept_findings)} unresolved obligation falsifier(s)"
+        out["reason"] = f"{base_msg}: {preview}" if preview else base_msg
     return out
 
 

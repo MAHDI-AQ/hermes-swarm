@@ -485,9 +485,20 @@ check(
     !settingsHtml.includes('id="hsw-adv-')
 )
 check(
-  'UI7-03 the settings page renders all six Limits & Autonomy controls with 0 = unlimited labels',
+  'UI7-03 the settings page renders all ten Limits & Autonomy controls with 0 = unlimited labels',
   settingsHtml.includes('data-hsw-settings-limits="root"') &&
-    ['max_scope_tokens_default', 'scope_max_uncached_tokens_default', 'launch_tokens_per_seat', 'budget_freeze_action', 'proactive_suggestions', 'preflight_cap_ms'].every(
+    [
+      'max_scope_tokens_default',
+      'scope_max_uncached_tokens_default',
+      'launch_tokens_per_seat',
+      'budget_freeze_action',
+      'proactive_suggestions',
+      'preflight_cap_ms',
+      'max_step_turns',
+      'verifier_green_max_tool_calls',
+      'verifier_red_max_tool_calls',
+      'maker_hard_max_tool_calls'
+    ].every(
       k => settingsHtml.includes(`id="hsw-limit-${k}`) && settingsHtml.includes(`data-hsw-setting="${k}"`)
     ) &&
     settingsHtml.includes('0 = unlimited')

@@ -105,8 +105,8 @@ __all__ = [
 SPEC_TEST_AUTHOR_LANE = "spec_test_author"
 SPEC_TEST_AUTHOR_ROLE_PROFILE = "researcher"
 OBLIGATION_PROBE_FILENAME = "obligation_probe.py"
-PROBE_MAX_TOOL_CALLS = 6
-PROBE_MIN_TOOL_CALLS = 4
+PROBE_MAX_TOOL_CALLS = 0  # 0 = unlimited (VER-REDESIGN-01; opt in explicitly via config)
+PROBE_MIN_TOOL_CALLS = 0
 
 MAX_DIFF_CHARS = 20_000
 MAX_STAT_CHARS = 4_000

@@ -159,7 +159,8 @@ def _record_audit_event(
         if conn is None:
             return
         try:
-            a_hash = _args_sha256(args_obj)
+            eff_args_ev = args_obj if args_obj is not None else getattr(_ACTIVE_HOOK_TLS, "args", None)
+            a_hash = _args_sha256(eff_args_ev)
             bus_m.audit_append(
                 conn, scope_id=scope_id, actor_session=session_id, role=role,
                 event_type=event_type, tool_name=tool_name, args_sha256=a_hash,

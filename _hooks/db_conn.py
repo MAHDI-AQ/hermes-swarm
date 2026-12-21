@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import inspect
 import contextlib
+import inspect
 import json
 import os
 import threading
@@ -475,6 +475,10 @@ class _ScopeUsageBuffer:
         return {
             "cost_usd": 0.0,
             "uncached_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0,
+            "reasoning_tokens": 0,
+            "total_tokens": 0,
             "wall_seconds": 0.0,
             "files_changed": 0,
             "loc_churn": 0,
@@ -728,6 +732,10 @@ class _ScopeUsageBuffer:
         conn: Any = None,
         cost_usd: float = 0.0,
         uncached_tokens: int = 0,
+        cache_read_tokens: int = 0,
+        cache_write_tokens: int = 0,
+        reasoning_tokens: int = 0,
+        total_tokens: int = 0,
         wall_seconds: float = 0.0,
         files_changed: int = 0,
         loc_churn: int = 0,
@@ -745,6 +753,10 @@ class _ScopeUsageBuffer:
 
         d_cost = max(0.0, float(cost_usd or 0.0))
         d_tok = max(0, int(uncached_tokens or 0))
+        d_cr = max(0, int(cache_read_tokens or 0))
+        d_cw = max(0, int(cache_write_tokens or 0))
+        d_rs = max(0, int(reasoning_tokens or 0))
+        d_tot = max(0, int(total_tokens or 0))
         d_wall = max(0.0, float(wall_seconds or 0.0))
         d_files = max(0, int(files_changed or 0))
         d_loc = max(0, int(loc_churn or 0))
@@ -770,6 +782,10 @@ class _ScopeUsageBuffer:
                 b["last_flush_ts"] = now_m
             b["cost_usd"] += d_cost
             b["uncached_tokens"] += d_tok
+            b["cache_read_tokens"] = int(b.get("cache_read_tokens") or 0) + d_cr
+            b["cache_write_tokens"] = int(b.get("cache_write_tokens") or 0) + d_cw
+            b["reasoning_tokens"] = int(b.get("reasoning_tokens") or 0) + d_rs
+            b["total_tokens"] = int(b.get("total_tokens") or 0) + d_tot
             b["wall_seconds"] += d_wall
             b["files_changed"] += d_files
             b["loc_churn"] += d_loc
@@ -853,12 +869,19 @@ class _ScopeUsageBuffer:
                 return None
             d_cost = float(b["cost_usd"])
             d_tok = int(b["uncached_tokens"])
+            d_cr = int(b.get("cache_read_tokens") or 0)
+            d_cw = int(b.get("cache_write_tokens") or 0)
+            d_rs = int(b.get("reasoning_tokens") or 0)
+            d_tot = int(b.get("total_tokens") or 0)
             d_wall = float(b["wall_seconds"])
             d_files = int(b["files_changed"])
             d_loc = int(b["loc_churn"])
             d_err = int(b["tool_errors"])
             spans = list(b["spans"])
-            has_num = bool(d_cost > 0.0 or d_tok > 0 or d_wall > 0.0 or d_files > 0 or d_loc > 0 or d_err > 0)
+            has_num = bool(
+                d_cost > 0.0 or d_tok > 0 or d_cr > 0 or d_cw > 0 or d_rs > 0 or d_tot > 0
+                or d_wall > 0.0 or d_files > 0 or d_loc > 0 or d_err > 0
+            )
             bus_m = _bus_mod()
             finops_ops: list[Any] = []
             if hasattr(bus_m, "finops_drain_pending"):
@@ -872,6 +895,10 @@ class _ScopeUsageBuffer:
             # Drain optimistically under lock
             b["cost_usd"] = 0.0
             b["uncached_tokens"] = 0
+            b["cache_read_tokens"] = 0
+            b["cache_write_tokens"] = 0
+            b["reasoning_tokens"] = 0
+            b["total_tokens"] = 0
             b["wall_seconds"] = 0.0
             b["files_changed"] = 0
             b["loc_churn"] = 0
@@ -894,6 +921,10 @@ class _ScopeUsageBuffer:
                 b_rest = self._get_or_create_locked(target_key)
                 b_rest["cost_usd"] += d_cost
                 b_rest["uncached_tokens"] += d_tok
+                b_rest["cache_read_tokens"] = int(b_rest.get("cache_read_tokens") or 0) + d_cr
+                b_rest["cache_write_tokens"] = int(b_rest.get("cache_write_tokens") or 0) + d_cw
+                b_rest["reasoning_tokens"] = int(b_rest.get("reasoning_tokens") or 0) + d_rs
+                b_rest["total_tokens"] = int(b_rest.get("total_tokens") or 0) + d_tot
                 b_rest["wall_seconds"] += d_wall
                 b_rest["files_changed"] += d_files
                 b_rest["loc_churn"] += d_loc
@@ -912,16 +943,29 @@ class _ScopeUsageBuffer:
             def _batch_tx() -> dict[str, Any] | None:
                 res_local: dict[str, Any] | None = None
                 if has_num and hasattr(bus_m, "record_usage_and_check_budget"):
-                    res_local = bus_m.record_usage_and_check_budget(
-                        c,
-                        sc,
-                        cost_usd=d_cost,
-                        uncached_tokens=d_tok,
-                        wall_seconds=d_wall,
-                        files_changed=d_files,
-                        loc_churn=d_loc,
-                        tool_errors=d_err,
-                    )
+                    rec_kw: dict[str, Any] = {
+                        "cost_usd": d_cost,
+                        "uncached_tokens": d_tok,
+                        "wall_seconds": d_wall,
+                        "files_changed": d_files,
+                        "loc_churn": d_loc,
+                        "tool_errors": d_err,
+                    }
+                    try:
+                        _sig_p = inspect.signature(bus_m.record_usage_and_check_budget).parameters
+                        _has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in _sig_p.values())
+                    except (TypeError, ValueError):
+                        _sig_p = {}
+                        _has_varkw = False
+                    for _tk, _tv in (
+                        ("cache_read_tokens", d_cr),
+                        ("cache_write_tokens", d_cw),
+                        ("reasoning_tokens", d_rs),
+                        ("total_tokens", d_tot),
+                    ):
+                        if _has_varkw or _tk in _sig_p:
+                            rec_kw[_tk] = _tv
+                    res_local = bus_m.record_usage_and_check_budget(c, sc, **rec_kw)
                     if isinstance(res_local, Mapping) and res_local.get("status") == "freeze_100":
                         self._pause_campaign_if_needed(c, sc)
                 if spans:
@@ -955,6 +999,10 @@ class _ScopeUsageBuffer:
                 b_rest = self._get_or_create_locked(target_key)
                 b_rest["cost_usd"] += d_cost
                 b_rest["uncached_tokens"] += d_tok
+                b_rest["cache_read_tokens"] = int(b_rest.get("cache_read_tokens") or 0) + d_cr
+                b_rest["cache_write_tokens"] = int(b_rest.get("cache_write_tokens") or 0) + d_cw
+                b_rest["reasoning_tokens"] = int(b_rest.get("reasoning_tokens") or 0) + d_rs
+                b_rest["total_tokens"] = int(b_rest.get("total_tokens") or 0) + d_tot
                 b_rest["wall_seconds"] += d_wall
                 b_rest["files_changed"] += d_files
                 b_rest["loc_churn"] += d_loc

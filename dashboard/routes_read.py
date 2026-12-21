@@ -524,7 +524,9 @@ def _telemetry_for_conn(
     tot_pure = int(swarm_totals.get("pure") or swarm_totals.get("input_tokens") or 0)
     tot_out = int(swarm_totals.get("out") or swarm_totals.get("output_tokens") or 0)
     tot_cached = int(swarm_totals.get("cached") or swarm_totals.get("cache_read_tokens") or 0)
-    cost_status = "priced" if tot_cost_val > 0.0 else ("unknown" if (tot_pure + tot_out + tot_cached) > 0 else "zero")
+    tot_cwrite = int(swarm_totals.get("cacheWrite") or swarm_totals.get("cache_write_tokens") or 0)
+    tot_reasoning = int(swarm_totals.get("reasoning") or swarm_totals.get("reasoning_tokens") or 0)
+    cost_status = "priced" if tot_cost_val > 0.0 else "unknown"
     budget_summary: dict[str, Any] | None = None
     try:
         from _board.steps_overview import _build_budget_summary as _ro_build_budget_summary
@@ -541,6 +543,8 @@ def _telemetry_for_conn(
                 "input_tokens": tot_pure,
                 "output_tokens": tot_out,
                 "cache_read_tokens": tot_cached,
+                "cache_write_tokens": tot_cwrite,
+                "reasoning_tokens": tot_reasoning,
                 "cost_status": cost_status,
             },
         )

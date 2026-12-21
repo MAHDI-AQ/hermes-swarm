@@ -44,6 +44,7 @@ from .watermarks import (
 from .steps_overview import (
     _build_budget_summary,
     _build_steps_slice,
+    _compute_pause_summary,
     _extract_oracle_project_root,
 )
 from .workstreams import (
@@ -818,6 +819,16 @@ def _compute_waiting_reason(
     if steps:
         detail["step_ids"] = [int(s.get("step_id") or 0) for s in steps[:5] if isinstance(s, dict)]
         detail["statuses"] = sorted({str(s.get("status") or "") for s in steps if isinstance(s, dict)})
+        detail["stopped_steps"] = [
+            {
+                "step_id": int(s.get("step_id") or 0),
+                "name": str(s.get("name") or ""),
+                "status": str(s.get("status") or ""),
+                "reason": str(s.get("stop_reason") or ""),
+            }
+            for s in steps[:8]
+            if isinstance(s, dict) and str(s.get("status") or "").lower() in ("failed", "blocked", "skipped", "cancelled", "canceled")
+        ]
         return {"code": "awaiting_verdict_on_step", "label": "Waiting for a verdict", "detail": detail}
     # 5. provider-level pauses and cooldowns (reported by the capacity governor / runtime).
     try:
@@ -1472,8 +1483,16 @@ def state_payload(
         wall_seconds=wall_s_bs,
     )
     oracle_project_root = _extract_oracle_project_root(active_row) or _extract_oracle_project_root(root_scope)
+    project_root_val = _brain_scope_root(active_row, root_scope)
+    root_mismatch = bool(
+        project_root_val
+        and oracle_project_root
+        and os.path.normcase(os.path.normpath(project_root_val)) != os.path.normcase(os.path.normpath(oracle_project_root))
+    )
     active_scope["budget_summary"] = budget_summary
+    active_scope["project_root"] = project_root_val
     active_scope["oracle_project_root"] = oracle_project_root
+    active_scope["root_mismatch"] = root_mismatch
 
     # OBS-05 / OBS-09 / SILENT-01: "why is nothing moving?", per-scope self-metrics and the config
     # warning banner are all backend facts, so every client (Desktop, /swarm status, CLI) reads one
@@ -1496,6 +1515,30 @@ def state_payload(
         if (not active_scope_id or str(active_scope_id).strip().lower() == "all")
         else str(active_scope_id).strip()
     )
+    mission_last_progress = (
+        (overview.get("mission_phase") or {}).get("last_progress_ts")
+        if isinstance(overview.get("mission_phase"), dict)
+        else None
+    )
+    pause_summary = _compute_pause_summary(
+        conn,
+        concrete_scope_id,
+        active_row=active_row,
+        root_scope=root_scope,
+        steps=steps,
+        budget_summary=budget_summary,
+        waiting_reason=waiting_reason,
+        closed=bool(closed or root_closed),
+        cancelled=bool(scope_cancelled or root_cancelled),
+        last_progress_ts=mission_last_progress,
+        now=now,
+        sc_cache=sc_cache,
+        cache_key=(wm["scopes"], wm["steps"]),
+    )
+    active_scope["pause_summary"] = pause_summary
+    active_scope["stop_reasons"] = list(pause_summary.get("stopped_steps") or [])
+    if pause_summary.get("paused") and isinstance(waiting_reason, dict) and not (waiting_reason.get("detail") or {}).get("stopped_steps") and pause_summary.get("stopped_steps"):
+        waiting_reason.setdefault("detail", {})["stopped_steps"] = list(pause_summary["stopped_steps"])
     scope_metrics_payload = _scope_metrics_payload(conn, concrete_scope_id)
     config_warnings = _config_warning_payload()
     brain_payload = _build_brain_slice(
@@ -1526,7 +1569,21 @@ def state_payload(
         active_scope["attention_zones"] = attention_zones
     active_scope["interaction_mode"] = interaction_mode
 
-    slice_revs["waiting_reason"] = _slice_hash(waiting_reason)
+    # Hash structural pause_summary fields (never ticking age_s/idle_seconds).
+    slice_revs["waiting_reason"] = _slice_hash(
+        (
+            waiting_reason,
+            bool(pause_summary.get("paused")),
+            pause_summary.get("kind"),
+            pause_summary.get("reason_code"),
+            pause_summary.get("reason"),
+            pause_summary.get("actor"),
+            pause_summary.get("since_ts"),
+            bool(pause_summary.get("primary_unlocked")),
+            bool(pause_summary.get("user_owned")),
+            pause_summary.get("stopped_steps"),
+        )
+    )
     # Key budget slice strictly on structural limit/status/oracle fields so pure telemetry
     # ticks (wall_seconds / token counters) dirty ONLY slice_revs["telemetry"].
     slice_revs["budget"] = _slice_hash(
@@ -1610,7 +1667,15 @@ def state_payload(
             "budget_frozen": bool(budget_summary.get("budget_frozen")),
             "freeze_reason": str(budget_summary.get("freeze_reason") or ""),
             "suspended": bool(active_scope.get("suspended")),
+            "suspend_reason": str(active_scope.get("suspend_reason") or ""),
+            "suspended_by": str(active_scope.get("suspended_by") or ""),
+            "suspended_ts": active_scope.get("suspended_ts"),
             "primary_unlocked": bool(active_scope.get("primary_unlocked")),
+            "pause_summary": pause_summary,
+            "pause_reason": str(pause_summary.get("reason") or ""),
+            "stop_reasons": list(pause_summary.get("stopped_steps") or []),
+            "last_progress_ts": pause_summary.get("last_progress_ts"),
+            "idle_seconds": int(pause_summary.get("idle_seconds") or 0),
             # OBS-05: structured "why is nothing moving?" (null while members are active).
             "waiting_reason": waiting_reason,
             # OBS-09: per-scope self metrics (recorded counters merged with derived truth).

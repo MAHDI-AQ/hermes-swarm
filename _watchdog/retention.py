@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import collections
+import contextlib
 import os
 import shutil
 import sqlite3
@@ -567,3 +568,57 @@ def _maybe_idle_retention_pass(db_path: str | os.PathLike[str] | None = None) ->
             ret_fn(None, max_budget_ms=50.0, bus_root=eff_root)
     except Exception as exc:
         _state._log.debug("watchdog idle retention_pass skipped: %s", exc)
+
+
+def _closing_partition_paths() -> list[str]:
+    """Every live partition DB a sweep may own, in the same order discovery would try them.
+
+    Mirrors ``discovery._sweep_once_from_disk``: lineage partitions (any state) plus an
+    explicit ``HERMES_SWARM_DB_PATH`` override. The legacy default bus DB stays excluded for
+    the same reason discovery excludes it - it is not a live partition.
+    """
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: Any) -> None:
+        p = str(raw or "").strip()
+        if not p or not os.path.isfile(p):
+            return
+        norm = os.path.normcase(os.path.abspath(p))
+        if norm in seen:
+            return
+        seen.add(norm)
+        out.append(p)
+
+    env_ov = str(os.environ.get("HERMES_SWARM_DB_PATH") or "").strip()
+    if env_ov:
+        _add(env_ov)
+    b = _state._bus()
+    lineage_fn = getattr(b, "lineage_active_roots", None) if b is not None else None
+    if callable(lineage_fn):
+        try:
+            for entry in lineage_fn(state=""):
+                _add((entry or {}).get("db_path"))
+        except Exception as exc:  # noqa: BLE001 - discovery is best effort
+            _state._log.debug("watchdog closing-partition lookup failed: %s", exc)
+    return out
+
+
+def _db_has_closing_scope(path: str) -> bool:
+    """Read-only probe: does this partition still hold a row in ``state='closing'``?"""
+    if not path or not os.path.isfile(path):
+        return False
+    conn: sqlite3.Connection | None = None
+    try:
+        uri = Path(path).resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=2.0, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        return conn.execute(
+            "SELECT 1 FROM scopes WHERE state='closing' AND closed_ts IS NULL LIMIT 1"
+        ).fetchone() is not None
+    except (sqlite3.Error, OSError, ValueError):
+        return False
+    finally:
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()

@@ -629,6 +629,50 @@ const GovernanceAndDomainStrip = memo(function GovernanceAndDomainStrip({
   })
 })
 
+const BrainLeaseRow = memo(function BrainLeaseRow({ data }) {
+  const b = data && data.brain && typeof data.brain === 'object' ? data.brain : null
+  if (!b) return null
+  const projectDir = String(b.project_dir || b.project_brain_dir || '')
+  const missionDir = String(b.mission_root || b.mission_dir || '')
+  const leases = Array.isArray(b.leases) ? b.leases : []
+  const activeLeases = leases.filter(ls => ls && !ls.released && !ls.closed && ls.active !== false).length
+  const onDisk = Number(b.leases_on_disk ?? activeLeases) || 0
+  const closedScope = Boolean(data && data.status && data.status.closed)
+  const displayLeases = closedScope ? 0 : (b.leases_on_disk != null ? onDisk : activeLeases)
+  if (!projectDir && !missionDir && !displayLeases) return null
+  const ledger = b.ledger && typeof b.ledger === 'object' ? b.ledger : {}
+  const ledgerTotal = Number(ledger.total || 0)
+  const ledgerPassed = Number(ledger.passed || 0)
+  return jsxs('div', {
+    className: 'hsw-brain-row hsw-mono',
+    'data-hsw-brain': 'row',
+    'data-hsw-brain-leases': String(displayLeases),
+    'aria-label': 'Project brain and leases',
+    style: { display: 'flex', gap: '8px', padding: '4px 10px', alignItems: 'center', flexWrap: 'wrap' },
+    children: [
+      jsx('span', { className: 'hsw-chip', children: '🧠 Brain' }, 'lbl'),
+      projectDir
+        ? jsx('span', { className: 'hsw-dim hsw-ellipsis', title: projectDir, children: ['brain: ', jsx('bdi', { dir: 'ltr', children: shortPath(projectDir) }, 'p')] }, 'pd')
+        : null,
+      displayLeases > 0
+        ? jsx(
+            'span',
+            {
+              className: 'hsw-chip is-on',
+              title: `${displayLeases} active lease(s) on disk`,
+              children: `leases ${displayLeases}`
+            },
+            'ls'
+          )
+        : null,
+      ledgerTotal > 0 ? jsx('span', { className: 'hsw-dim', children: `ledger ${ledgerPassed}/${ledgerTotal}` }, 'ld') : null,
+      missionDir
+        ? jsx('span', { className: 'hsw-dim hsw-ellipsis', title: missionDir, children: ['mission: ', jsx('bdi', { dir: 'ltr', children: shortPath(missionDir) }, 'm')] }, 'ms')
+        : null
+    ]
+  })
+})
+
 const Overview = memo(function Overview({
   t,
   ctx,
@@ -1281,10 +1325,20 @@ const Overview = memo(function Overview({
                         {
                           primary: doneTasks,
                           secondary: totalTasks,
-                          format: (d, tot) =>
-                            cancelledTasks > 0
-                              ? t('overview.tasksDoneStopped', Math.round(d), Math.round(tot), cancelledTasks)
-                              : t('overview.tasksDone', Math.round(d), Math.round(tot)),
+                          format: (d, tot) => {
+                            const dInt = Math.round(d)
+                            const tInt = Math.round(tot)
+                            if (cancelledTasks > 0) {
+                              const base = t('overview.tasksDoneStopped', dInt, tInt, cancelledTasks)
+                              const rem = Math.max(0, tInt - dInt - cancelledTasks)
+                              if (rem > 0) {
+                                const rLbl = t('overview.tasksRemaining', rem)
+                                return `${base} · ${rLbl && rLbl !== 'overview.tasksRemaining' ? rLbl : `${rem} remaining`}`
+                              }
+                              return base
+                            }
+                            return t('overview.tasksDone', dInt, tInt)
+                          },
                           tone: 'neutral',
                           primaryGainTone: 'activated',
                           secondaryGainTone: 'info',
@@ -1415,7 +1469,8 @@ const Overview = memo(function Overview({
       (() => {
         if (!workstreams.length) return null
         const wsRank = ws => {
-          const st = String((ws && (ws.state || ws.status || (ws.disp && ws.disp.state))) || '').toLowerCase()
+          const disp = resolveWorkstreamDisplay(ws, Number(ws.done_only ?? ws.done) || 0, Number(ws.total) || 0, Number(ws.cancelled ?? ws.skipped) || 0)
+          const st = String((disp && disp.state) || (ws && (ws.display_state || ws.state || ws.status)) || '').toLowerCase()
           if (ws && ws.needs_you) return 0
           if (/blocked|failed|error/.test(st)) return 0
           if (/active|working|running/.test(st)) return 1
@@ -1429,13 +1484,14 @@ const Overview = memo(function Overview({
           const d = wsRank(a) - wsRank(b)
           return d !== 0 ? d : String(a.title || a.id || '').localeCompare(String(b.title || b.id || ''))
         })
-        const wsCounts = { blocked: 0, active: 0, queued: 0, done: 0 }
+        const wsCounts = { blocked: 0, active: 0, queued: 0, cancelled: 0, done: 0 }
         for (const w of sortedWs) {
           const r = wsRank(w)
           if (r === 0) wsCounts.blocked++
           else if (r <= 2) wsCounts.active++
           else if (r <= 4) wsCounts.queued++
-          else if (r === 6) wsCounts.done++
+          else if (r === 5) wsCounts.cancelled++
+          else wsCounts.done++
         }
         const q = wsQuery.trim().toLowerCase()
         const filteredWs = q
@@ -1448,6 +1504,10 @@ const Overview = memo(function Overview({
         if (wsCounts.blocked) wsBits.push(`${wsCounts.blocked} blocked`)
         if (wsCounts.active) wsBits.push(`${wsCounts.active} active`)
         if (wsCounts.queued) wsBits.push(`${wsCounts.queued} queued`)
+        if (wsCounts.cancelled) {
+          const cLbl = t('overview.wsCancelledCount', wsCounts.cancelled)
+          wsBits.push(cLbl && cLbl !== 'overview.wsCancelledCount' ? cLbl : `${wsCounts.cancelled} cancelled`)
+        }
         if (wsCounts.done) wsBits.push(`${wsCounts.done} done`)
         return jsxs(
           'section',
@@ -1513,7 +1573,17 @@ const Overview = memo(function Overview({
                             type: 'button',
                             className: 'hsw-more-btn',
                             onClick: () => setWsLimit(hiddenWs <= 10 ? filteredWs.length : effWsCap + 6),
-                            children: hiddenWs <= 10 ? `Show ${hiddenWs} more workstreams` : 'Show 6 more'
+                            children:
+                              hiddenWs <= 10
+                                ? (() => {
+                                    const lbl = t('overview.showMoreWs', hiddenWs)
+                                    return lbl && lbl !== 'overview.showMoreWs'
+                                      ? lbl
+                                      : hiddenWs === 1
+                                        ? 'Show 1 more workstream'
+                                        : `Show ${hiddenWs} more workstreams`
+                                  })()
+                                : 'Show 6 more'
                           }, 'more')
                         : null,
                       hiddenWs > 10
@@ -1607,7 +1677,17 @@ const Overview = memo(function Overview({
               )
             : jsx(
                 TeamCard,
-                { t, tm, tel: telFor[tm.session], compact: forceCompact, onSelectMember },
+                {
+                  t,
+                  tm,
+                  tel: telFor[tm.session],
+                  compact: forceCompact,
+                  isPaused: Boolean(
+                    (data.status && (data.status.suspended || data.status.budget_frozen || String(data.status.run_status || '').toLowerCase() === 'paused')) ||
+                      (data.active_scope && data.active_scope.loop_spec && data.active_scope.loop_spec.suspended)
+                  ),
+                  onSelectMember
+                },
                 String(tm.session || tm.name || tm.role || 'Coordinator')
               )
         return jsxs(
@@ -1751,6 +1831,7 @@ const Overview = memo(function Overview({
               {
                 className: 'hsw-details-body',
                 children: [
+                  jsx(BrainLeaseRow, { data }, 'brain'),
                   jsx(CapacityStrip, { t, capacity }, 'cap-strip'),
                   jsx(GovernanceAndDomainStrip, { t, ctx, viewer, scopeId, data, onMutate, hideApprovals: true }, 'gov-v19'),
                   jsx(SeatOverheadHud, { t, telemetry }, 'finops')

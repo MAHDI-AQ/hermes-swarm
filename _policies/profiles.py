@@ -835,7 +835,7 @@ def is_leaf_role(role_profile: str) -> bool:
 RUNAWAY_LIMIT_DEFAULTS: dict[str, int] = {
     "child_response_max_tokens": 8192,
     "max_tokens_default": 8192,  # deprecated alias for child_response_max_tokens
-    "max_step_turns": 60,
+    "max_step_turns": 0,
 }
 
 #: Environment overrides let an isolated test profile (or a one-off run) tune the ceiling
@@ -933,7 +933,10 @@ def effective_max_tokens(
     answer would be a regression. A free local/custom route (or an operator who set the key
     explicitly) gets ``max_tokens_default`` so a looping lane cannot run forever at $0.00.
     """
-    cap = _coerce_limit((limits or {}).get("max_tokens_default"), RUNAWAY_LIMIT_DEFAULTS["max_tokens_default"])
+    raw_cap = (limits or {}).get("child_response_max_tokens")
+    if raw_cap is None:
+        raw_cap = (limits or {}).get("max_tokens_default")
+    cap = _coerce_limit(raw_cap, RUNAWAY_LIMIT_DEFAULTS["child_response_max_tokens"])
     if cap <= 0:
         return 0
     if explicit or is_free_endpoint(provider, model):

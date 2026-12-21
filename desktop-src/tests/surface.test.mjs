@@ -3611,5 +3611,107 @@ check('INV-S18: required dark-theme .hsw-* classes exist in 12-styles.js (zero u
   )
 }
 
+// ── v0.33.0 Iter-8B: 2-row WorkstreamCard, !canSteerPod, pause_summary, short duration, % cache ──
+{
+  const wsTermState = makeState('all')
+  wsTermState.overview = {
+    ...wsTermState.overview,
+    workstreams: [
+      { id: 'ws-act', title: 'Core Engine Runtime', state: 'active', done: 1, total: 2, progress: 0.5, member_sessions: ['s-coder'], members: wsTermState.members.slice(0, 1) },
+      { id: 'ws-can', title: 'Audio Synthesis Pipeline', state: 'cancelled', done: 0, total: 2, progress: 0, member_sessions: ['s-coder'], members: wsTermState.members.slice(0, 1) },
+      { id: 'ws-done', title: 'Core & Logic Verification', state: 'done', done: 1, total: 1, progress: 1, member_sessions: ['s-coder'], members: wsTermState.members.slice(0, 1) }
+    ]
+  }
+  queryHandler = ({ queryKey }) => {
+    if (queryKey[1] === 'telemetry') return { data: telemetryFixture, isError: false }
+    return { data: wsTermState, isError: false }
+  }
+  globalThis.__HSW_ATOM.current = { expanded: { 'stored-1': true }, tab: { 'stored-1': 'overview' }, scopeId: {}, openSteps: {}, pastSwarm: {} }
+  const wsTermHtml = renderToStaticMarkup(h(surface, { ctx }))
+  const cardBlocks = wsTermHtml.split('class="hsw-card hsw-ws-card').slice(1)
+  const actBlock = cardBlocks.find(b => b.includes('Core Engine Runtime')) || ''
+  const canBlock = cardBlocks.find(b => b.includes('Audio Synthesis Pipeline')) || ''
+  const doneBlock = cardBlocks.find(b => b.includes('Core &amp; Logic Verification')) || ''
+  check('UX8-02: active pod exposes Pause/Whisper; Cancelled and Done pods hide them',
+    Boolean(actBlock && canBlock && doneBlock) &&
+      actBlock.includes('Pause Pod') &&
+      actBlock.includes('Whisper') &&
+      !canBlock.includes('Pause Pod') &&
+      !canBlock.includes('Whisper') &&
+      !doneBlock.includes('Pause Pod') &&
+      !doneBlock.includes('Whisper'),
+    `act=${actBlock.includes('Pause Pod')}, can=${canBlock.includes('Pause Pod')}, done=${doneBlock.includes('Pause Pod')}`
+  )
+
+  // UX8-03: pause_summary reason + stopped step visible in PausedScopeCard, header shows Paused (not Live)
+  const psState = makeState('all')
+  psState.status = {
+    ...psState.status,
+    run_status: 'paused',
+    closed: false,
+    pause_summary: {
+      kind: 'paused_system',
+      reason_code: 'probe_budget_exhausted',
+      reason: 'Verifier probe cap hit on UI E2E',
+      actor: 'watchdog',
+      since_ts: Math.floor(Date.now() / 1000) - 1619,
+      age_s: 1619,
+      idle_seconds: 1619,
+      primary_unlocked: true,
+      stopped_steps: [{ step_id: 7, name: 'qa-verify', role: 'verifier', status: 'blocked', reason: 'probe budget exhausted' }]
+    }
+  }
+  psState.loop_spec = { ...(psState.loop_spec || {}), suspended: true, suspend_reason: 'Verifier probe cap hit on UI E2E', suspended_by: 'watchdog' }
+  queryHandler = ({ queryKey }) => {
+    if (queryKey[1] === 'telemetry') return { data: telemetryFixture, isError: false }
+    return { data: psState, isError: false }
+  }
+  const psHtml = renderToStaticMarkup(h(surface, { ctx }))
+  check('UX8-03: pause_summary reason & stopped step render inside PausedScopeCard; header shows Paused (not Live)',
+    psHtml.includes('Verifier probe cap hit on UI E2E') &&
+      psHtml.includes('qa-verify') &&
+      !/>\s*Live\s*</.test(psHtml),
+    `hasReason=${psHtml.includes('Verifier probe cap hit on UI E2E')}, hasStep=${psHtml.includes('qa-verify')}, hasLive=${/>\s*Live\s*</.test(psHtml)}`
+  )
+
+  // 8B-G3 i18n parity check for all #577 keys + Show 1 more workstream singular grammar
+  const i18nSrc8 = readFileSync(join(HERE, '..', 'src', '13-i18n.js'), 'utf8')
+  const arStart8 = i18nSrc8.indexOf('const AR =')
+  const enBlock8 = i18nSrc8.slice(0, arStart8)
+  const arBlock8 = i18nSrc8.slice(arStart8)
+  const v33Keys = [
+    'updatedShort',
+    'sAgo',
+    'mAgo',
+    'hAgo',
+    'dAgo',
+    'showMoreWs',
+    'livePaused',
+    'liveConnected',
+    'livePausedTip',
+    'stoppedStepsCount',
+    'pausedIdleFor',
+    'tasksRemaining',
+    'wsCancelledCount',
+    'cachePct'
+  ]
+  const mEn8 = v33Keys.filter(k => !new RegExp(`\\b${k}\\s*:`).test(enBlock8))
+  const mAr8 = v33Keys.filter(k => !new RegExp(`\\b${k}\\s*:`).test(arBlock8))
+  const singularOk = enBlock8.includes('Show 1 more workstream')
+  check('8B-G3 i18n: all Iter-8 EN/AR keys symmetric with singular "Show 1 more workstream"',
+    mEn8.length === 0 && mAr8.length === 0 && singularOk,
+    `missingEn=${mEn8.join(',')}, missingAr=${mAr8.join(',')}, singular=${singularOk}`
+  )
+
+  // 8B-G3 Settings: 4 new 0=unlimited controls added
+  const settingsSrc8 = readFileSync(join(HERE, '..', 'src', '13b-settings.js'), 'utf8')
+  const newLimitKeys = ['max_step_turns', 'verifier_green_max_tool_calls', 'verifier_red_max_tool_calls', 'maker_hard_max_tool_calls']
+  const hasNewLimitKeys = newLimitKeys.every(k => settingsSrc8.includes(`key: '${k}'`))
+  check('8B-G3 Settings: Limits & Autonomy exposes max_step_turns + verifier green/red + maker hard caps (0 = unlimited)',
+    hasNewLimitKeys,
+    `missing=${newLimitKeys.filter(k => !settingsSrc8.includes(`key: '${k}'`)).join(',')}`
+  )
+}
+
 console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`)
 process.exit(failures === 0 ? 0 : 1)

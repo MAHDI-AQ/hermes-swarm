@@ -463,7 +463,10 @@ def _should_coalesce_recent_wake(
         with contextlib.suppress(Exception):
             unread = _bus.unread_mentions_for(conn, scope_id, child_session, include_broadcast=False) or []
             max_u = max([int(m.get("id") or 0) for m in unread], default=0)
-            has_newer_unread = max_u > max(tkt, prev_tkt, 0)
+            m_row_c = _bus.member_row(conn, scope_id, child_session) or {}
+            last_deliv = int(m_row_c.get("last_wake_seq") or 0)
+            floor_seq = max(last_deliv, tkt, prev_tkt, 0) if (tkt > 0 or prev_tkt > 0) else last_deliv
+            has_newer_unread = max_u > floor_seq
     if not has_newer_unread and rsn in reactivation_reasons and (
         not norm_msg or norm_msg in _GENERIC_RESUME_TEXTS or norm_msg == prev.get("norm")
     ):
@@ -994,21 +997,17 @@ def _wake_teammate_impl(
                         sc_rc = _bus.scope_get(rc, m_scope_id) or {}
                         if sc_rc.get("state") != "open" or sc_rc.get("closed_ts"):
                             return
-                        if step_id:
-                            st_chk = _step_fetch(rc, m_scope_id, int(step_id))
-                            if st_chk is not None and str(st_chk.get("status") or "").strip().lower() in ("done", "skipped", "cancelled", "canceled", "archived"):
-                                unread_chk = _bus.unread_mentions_for(rc, m_scope_id, canon_sid, include_broadcast=False)
-                                if not unread_chk:
-                                    _clear_pending_wake_payload(rc, m_scope_id, canon_sid)
-                                    with contextlib.suppress(Exception):
-                                        _db_write(
-                                            rc,
-                                            lambda: rc.execute(
-                                                "UPDATE roster SET pending_wake = 0 WHERE scope_id = ? AND child_session = ?",
-                                                (m_scope_id, canon_sid),
-                                            ),
-                                        )
-                                    return
+                        if step_id and _should_suppress_terminal_step_wake(rc, m_scope_id, canon_sid, int(step_id), scope=sc_rc, reason=reason):
+                            _clear_pending_wake_payload(rc, m_scope_id, canon_sid)
+                            with contextlib.suppress(Exception):
+                                _db_write(
+                                    rc,
+                                    lambda: rc.execute(
+                                        "UPDATE roster SET pending_wake = 0 WHERE scope_id = ? AND child_session = ?",
+                                        (m_scope_id, canon_sid),
+                                    ),
+                                )
+                            return
                         wake_teammate(
                             root_id,
                             m_scope_id,
@@ -1047,6 +1046,9 @@ def _wake_teammate_impl(
             _record_recent_wake(
                 m_scope_id, canon_sid, ticket=int(ticket or 0), wakeup_text=wakeup_text, reason=reason
             )
+            # Do NOT advance last_wake_seq on mid-turn steer/queue enqueue: a steer queued on the
+            # final turn may go unconsumed, and drain_steer_tickets_for_session advances strictly
+            # to the last CONSUMED ticket on subagent_stop (preserving exact-once missed-steer drain).
         if (steered or queued_stashed) and is_live and not _is_runner_exiting(m_scope_id, canon_sid) and state not in ("active", "spawning", "retired"):
             try:
                 _db_write(
@@ -1180,21 +1182,17 @@ def _wake_teammate_impl(
                         or (root_chk and (root_chk.get("state") != "open" or root_chk.get("closed_ts")))
                     ):
                         return
-                    if step_id:
-                        st_chk = _step_fetch(chk_conn, m_scope_id, int(step_id))
-                        if st_chk is not None and str(st_chk.get("status") or "").strip().lower() in ("done", "skipped", "cancelled", "canceled", "archived"):
-                            unread_chk = _bus.unread_mentions_for(chk_conn, m_scope_id, canon_sid, include_broadcast=False)
-                            if not unread_chk:
-                                _clear_pending_wake_payload(chk_conn, m_scope_id, canon_sid)
-                                with contextlib.suppress(Exception):
-                                    _db_write(
-                                        chk_conn,
-                                        lambda: chk_conn.execute(
-                                            "UPDATE roster SET pending_wake = 0 WHERE scope_id = ? AND child_session = ?",
-                                            (m_scope_id, canon_sid),
-                                        ),
-                                    )
-                                return
+                    if step_id and _should_suppress_terminal_step_wake(chk_conn, m_scope_id, canon_sid, int(step_id), scope=sc_chk, reason=reason):
+                        _clear_pending_wake_payload(chk_conn, m_scope_id, canon_sid)
+                        with contextlib.suppress(Exception):
+                            _db_write(
+                                chk_conn,
+                                lambda: chk_conn.execute(
+                                    "UPDATE roster SET pending_wake = 0 WHERE scope_id = ? AND child_session = ?",
+                                    (m_scope_id, canon_sid),
+                                ),
+                            )
+                        return
                     wake_teammate(
                         root_id,
                         m_scope_id,
@@ -1466,7 +1464,7 @@ def _wake_teammate_impl(
                             steer_ids=injected_steer_ids or None,
                         )
                     except Exception as exc:
-                        logger.debug("roster_advance_wake_seq failed (%s / %s): %s", m_scope_id, canon_sid, exc)
+                        logger.warning("roster_advance_wake_seq failed on persistent_runner (%s / %s): %s", m_scope_id, canon_sid, exc)
             signal_board_event()
             return {
                 "ok": True,
@@ -1512,6 +1510,19 @@ def _wake_teammate_impl(
             _record_recent_wake(
                 m_scope_id, canon_sid, ticket=int(ticket or 0), wakeup_text=wakeup_text, reason=reason
             )
+            if max_injected_seq > 0 or injected_steer_ids:
+                adv_fn = getattr(_bus, "roster_advance_wake_seq", None)
+                if callable(adv_fn):
+                    try:
+                        adv_fn(
+                            c,
+                            m_scope_id,
+                            canon_sid,
+                            max_injected_seq,
+                            steer_ids=injected_steer_ids or None,
+                        )
+                    except Exception as exc:
+                        logger.warning("roster_advance_wake_seq failed on delegate_task.continue (%s / %s): %s", m_scope_id, canon_sid, exc)
             _publish_lifecycle_event(
                 "lifecycle.wake",
                 root_id,
@@ -1559,6 +1570,42 @@ def wake_teammate(*args: Any, **kwargs: Any) -> dict[str, Any]:
         _notify_sync_wait(scope_id, reason="wake")
 
 
+def _has_actionable_unread(unread: list[dict[str, Any]] | None, *, owners: set[str] | None = None) -> bool:
+    """True only when unread messages contain a directive (steer/need_decision/verdict/etc.), never plain peer info chatter."""
+    for m in unread or []:
+        if _is_priority_directive(m, owners=owners):
+            return True
+    return False
+
+
+def _should_suppress_terminal_step_wake(
+    conn: Any,
+    scope_id: str,
+    child_session: str,
+    step_id: int,
+    *,
+    scope: dict[str, Any] | None = None,
+    reason: str = "",
+) -> bool:
+    """WAKE8-02: Never wake a finished/skipped/cancelled builder solely for peer info chatter."""
+    if not step_id or conn is None:
+        return False
+    rsn = str(reason or "").strip().lower()
+    if rsn in ("reassigned", "retry", "reopen", "escalation_resolved", "direct_steer", "steer"):
+        return False
+    st_chk = _step_fetch(conn, scope_id, int(step_id))
+    if st_chk is None or str(st_chk.get("status") or "").strip().lower() not in ("done", "skipped", "cancelled", "canceled", "archived"):
+        return False
+    sc_obj = scope if isinstance(scope, dict) else (_bus.scope_get(conn, scope_id) or {})
+    owners = _wake_owner_sessions(sc_obj)
+    unread_chk = _bus.unread_mentions_for(conn, scope_id, child_session, include_broadcast=False) or []
+    return not _has_actionable_unread(unread_chk, owners=owners)
+
+
+def _exit_race_rewake_should_skip(conn: Any, scope_id: str, child_session: str, step_id: int, *, scope: dict[str, Any] | None = None, reason: str = "") -> bool:
+    return _should_suppress_terminal_step_wake(conn, scope_id, child_session, step_id, scope=scope, reason=reason)
+
+
 def replay_pending_wakes(conn: Any, root_swarm_id: str, *, ctx: Any = None) -> list[dict[str, Any]]:
     """Replay durable pending_wake=1 flags on waiting members after gateway restart."""
     if _SHUTTING_DOWN or not root_swarm_id:
@@ -1588,7 +1635,7 @@ def replay_pending_wakes(conn: Any, root_swarm_id: str, *, ctx: Any = None) -> l
         saved_step_id = int(saved_pw.get("step_id") or 0) if isinstance(saved_pw, dict) else 0
         saved_ticket = int(saved_pw.get("ticket") or 0) if isinstance(saved_pw, dict) else 0
         st_id = int(st_row["step_id"]) if st_row is not None else saved_step_id
-        # Suppress stale assignment replays for steps that already reached a terminal state.
+        # Suppress stale assignment / peer info replays for steps that already reached a terminal state.
         saved_step_terminal = False
         if st_row is None and saved_step_id > 0:
             sv_row = conn.execute(
@@ -1597,7 +1644,9 @@ def replay_pending_wakes(conn: Any, root_swarm_id: str, *, ctx: Any = None) -> l
             ).fetchone()
             if sv_row is not None and str(sv_row["status"] or "").strip().lower() in ("done", "skipped", "cancelled", "canceled", "archived"):
                 saved_step_terminal = True
-        if (saved_step_terminal and not unread) or (not st_id and not unread and not saved_text):
+        sc_rp = _bus.scope_get(conn, sid) or {}
+        has_actionable = _has_actionable_unread(unread, owners=_wake_owner_sessions(sc_rp))
+        if (saved_step_terminal and not has_actionable) or (not st_id and not unread and not saved_text):
             with contextlib.suppress(Exception):
                 _db_write(
                     conn,

@@ -668,7 +668,7 @@ def hive_artifact(args: dict, session_id: str = "", task_id: str = "", **kwargs:
                     out["hint"] = "Image artifact — inspect visually using vision_analyze(image_path=path)."
                 else:
                     req_chars = _t._int(args.get("max_chars"), 8000, low=200, high=64000)
-                    read_bytes = max(32768, min(131072, req_chars * 4))
+                    read_bytes = max(32768, min(262144, req_chars * 4))
                     txt = _t._read_artifact_text(
                         conn,
                         rd,

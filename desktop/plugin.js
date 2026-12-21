@@ -479,7 +479,7 @@ const STATE_API_VERSION = 3
 const MD_CACHE_MAX = 600
 const STREAM_MAX_CHARS = 64000
 const STREAM_BASE_CAP = 256
-const PLUGIN_VERSION_FALLBACK = '0.32.0'
+const PLUGIN_VERSION_FALLBACK = '0.33.0'
 const UI_KEY = 'ui.v3'
 const UI_CAP = 40
 const MIN_H = 300
@@ -8773,6 +8773,25 @@ const StatusPulse = memo(function StatusPulse({ runSt, label, title }) {
   })
 })
 
+const fmtDurationShort = (sec, isAr = false) => {
+  const s = Math.max(0, Math.floor(Number(sec) || 0))
+  if (s < 60) return isAr ? `${s} ث` : `${s}s`
+  if (s < 3600) {
+    const m = Math.floor(s / 60)
+    return isAr ? `${m} د` : `${m}m`
+  }
+  if (s < 86400) {
+    const h = Math.floor(s / 3600)
+    const m = Math.floor((s % 3600) / 60)
+    if (isAr) return m > 0 ? `${h} س ${m} د` : `${h} س`
+    return m > 0 ? `${h}h ${m}m` : `${h}h`
+  }
+  const d = Math.floor(s / 86400)
+  const h = Math.floor((s % 86400) / 3600)
+  if (isAr) return h > 0 ? `${d} ي ${h} س` : `${d} ي`
+  return h > 0 ? `${d}d ${h}h` : `${d}d`
+}
+
 const FootUpdated = memo(function FootUpdated({ t, lastSyncMs, initialNow = 0 }) {
   const [ago, setAgo] = useState(initialNow)
   useEffect(() => {
@@ -8780,29 +8799,42 @@ const FootUpdated = memo(function FootUpdated({ t, lastSyncMs, initialNow = 0 })
       setAgo(initialNow)
       return undefined
     }
-    const update = () => {
-      if (typeof document !== 'undefined' && document.hidden) return
-      setAgo(Math.max(1, Math.floor((Date.now() - lastSyncMs) / 1000)))
+    let timer = null
+    let disposed = false
+    const tick = () => {
+      if (disposed) return
+      const cur = typeof document !== 'undefined' && document.hidden
+        ? Math.max(1, Math.floor((Date.now() - lastSyncMs) / 1000))
+        : Math.max(1, Math.floor((Date.now() - lastSyncMs) / 1000))
+      if (!(typeof document !== 'undefined' && document.hidden)) setAgo(cur)
+      const nextMs = cur >= 60 ? 15000 : 1000
+      timer = setTimeout(tick, nextMs)
     }
-    update()
-    const id = setInterval(update, 1000)
-    return () => clearInterval(id)
+    tick()
+    return () => {
+      disposed = true
+      if (timer) clearTimeout(timer)
+    }
   }, [lastSyncMs, initialNow])
 
   if (ago <= 0) return null
+  const isAr = typeof t === 'function' && String(t('panel.live') || '').includes('مباشر')
+  const dur = fmtDurationShort(ago, isAr)
+  const rawShort = typeof t === 'function' ? t('foot.updatedShort', dur) : ''
+  const text = rawShort && rawShort !== 'foot.updatedShort' ? rawShort : isAr ? `حُدّث قبل ${dur}` : `updated ${dur} ago`
   return jsxs('span', {
     className: 'hsw-foot-now-wrap',
     children: [
       jsx('span', { className: 'hsw-sep hsw-foot-sep-now', 'aria-hidden': 'true', children: ' · ' }, 'sep'),
-      jsx('span', { className: 'hsw-foot-updated', children: t('foot.updated', ago) }, 'txt')
+      jsx('span', { className: 'hsw-foot-updated', 'data-updated-ago': String(ago), children: jsx('bdi', { dir: isAr ? 'rtl' : 'ltr', children: text }, 'ub') }, 'txt')
     ]
   })
 })
 
 const FootMetric = AbsorbMetric
-return { _activeChips, TONE_PALETTE, getFxLayer, trimFxLayer, disposeFxLayer, retainFxLayer, scopeMetricKey, quantizeCents, useZeroOrigin, AbsorbMetric, DualAbsorbMetric, StatusPulse, FootUpdated }
+return { _activeChips, TONE_PALETTE, getFxLayer, trimFxLayer, disposeFxLayer, retainFxLayer, scopeMetricKey, quantizeCents, useZeroOrigin, AbsorbMetric, DualAbsorbMetric, StatusPulse, fmtDurationShort, FootUpdated }
 })()
-const { _activeChips, TONE_PALETTE, getFxLayer, trimFxLayer, disposeFxLayer, retainFxLayer, scopeMetricKey, quantizeCents, useZeroOrigin, AbsorbMetric, DualAbsorbMetric, StatusPulse, FootUpdated } = __HSW_MODULE_10
+const { _activeChips, TONE_PALETTE, getFxLayer, trimFxLayer, disposeFxLayer, retainFxLayer, scopeMetricKey, quantizeCents, useZeroOrigin, AbsorbMetric, DualAbsorbMetric, StatusPulse, fmtDurationShort, FootUpdated } = __HSW_MODULE_10
 
 // ── module 06-transport.js ──────────────────────────────────────────────────────
 const __HSW_MODULE_11 = (() => {
@@ -10251,28 +10283,61 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
               ? jsx('span', { className: 'hsw-head-scope', children: activeScope.label }, 'scope')
               : null,
             jsx('span', { className: 'hsw-spacer' }, 'sp'),
-            jsxs(
-              'span',
-              {
-                className: cn(
-                  'hsw-live-badge',
-                  closed ? (scopeCancelled ? 'is-cancelled' : 'is-closed') : activeMembers > 0 ? 'is-live' : 'is-idle'
-                ),
-                title: `${t(`transport.${transport}Title`)}`,
-                children: [
-                  jsx('span', { className: 'hsw-live-dot', 'aria-hidden': 'true' }, 'dot'),
-                  jsx(
-                    'span',
-                    {
-                      className: 'hsw-live-label',
-                      children: closed ? (scopeCancelled ? t('band.cancelled') : t('band.closed')) : t('panel.live')
-                    },
-                    'lbl'
-                  )
-                ]
-              },
-              'live'
-            ),
+            (() => {
+              const scopeSpec = (activeScope.loop_spec && typeof activeScope.loop_spec === 'object' && activeScope.loop_spec) || {}
+              const stObj = (data && data.status && typeof data.status === 'object' && data.status) || {}
+              const bsObj =
+                (activeScope.budget_summary && typeof activeScope.budget_summary === 'object' && activeScope.budget_summary) ||
+                (stObj.budget_summary && typeof stObj.budget_summary === 'object' && stObj.budget_summary) ||
+                null
+              const isPausedHead =
+                !closed &&
+                Boolean(
+                  scopeSpec.suspended ||
+                    stObj.suspended ||
+                    stObj.budget_frozen ||
+                    String(stObj.run_status || '').toLowerCase() === 'paused' ||
+                    (bsObj && (bsObj.frozen || String(bsObj.status || '').toLowerCase() === 'freeze_100'))
+                )
+              const liveLbl = (k, fb) => {
+                const v = t(k)
+                return v && v !== k ? v : fb
+              }
+              const badgeCls = closed
+                ? scopeCancelled
+                  ? 'is-cancelled'
+                  : 'is-closed'
+                : isPausedHead
+                  ? 'is-paused'
+                  : activeMembers > 0
+                    ? 'is-live'
+                    : 'is-idle'
+              const badgeText = closed
+                ? scopeCancelled
+                  ? t('band.cancelled')
+                  : t('band.closed')
+                : isPausedHead
+                  ? liveLbl('overview.livePaused', 'Paused')
+                  : activeMembers > 0
+                    ? t('panel.live')
+                    : liveLbl('overview.liveConnected', 'Connected')
+              const badgeTip = isPausedHead
+                ? liveLbl('overview.livePausedTip', 'Event stream connected · swarm is paused')
+                : `${t(`transport.${transport}Title`)}`
+              return jsxs(
+                'span',
+                {
+                  className: cn('hsw-live-badge', badgeCls),
+                  'data-hsw-live-state': closed ? (scopeCancelled ? 'cancelled' : 'closed') : isPausedHead ? 'paused' : activeMembers > 0 ? 'live' : 'idle',
+                  title: badgeTip,
+                  children: [
+                    jsx('span', { className: 'hsw-live-dot', 'aria-hidden': 'true' }, 'dot'),
+                    jsx('span', { className: 'hsw-live-label', children: badgeText }, 'lbl')
+                  ]
+                },
+                'live'
+              )
+            })(),
             onOpenPalette
               ? jsxs(
                   'button',
@@ -10848,7 +10913,11 @@ function resolveWorkstreamDisplay(ws, done = 0, total = 0, cancelled = 0) {
   const workingMember = rawMembers.some(mm => !isRetiredMember(mm) && isWorkingState(mm.display_state || mm.state))
   const rawState = String((ws && ws.state) || '').toLowerCase()
   const effCancelled = Math.max(Number(cancelled) || 0, Number(ws && (ws.cancelled ?? ws.skipped)) || 0)
-  const isWorking = workingMember || rawState === 'active' || rawState === 'working'
+  const rawIsTerminal =
+    Boolean(ws && ws.is_terminal) ||
+    isCancelledState(rawState) ||
+    ['done', 'closed', 'retired', 'skipped'].includes(rawState)
+  const isWorking = !rawIsTerminal && (workingMember || rawState === 'active' || rawState === 'working')
   const isCancelled =
     !isWorking &&
     (isCancelledState(rawState) ||
@@ -11489,9 +11558,20 @@ const WorkstreamCard = memo(function WorkstreamCard({
     })
   }, [whisperKey])
   const [whisperNote, setWhisperNote] = useState('')
+  const wsCancelled = Number(ws.cancelled ?? ws.skipped) || 0
+  const done = Number(ws.done_only ?? ws.done) || 0
+  const rawTotal = Number(ws.total) || 0
+  const total = wsCancelled > 0 ? Math.max(rawTotal, done + wsCancelled) : Number(ws.active_total ?? rawTotal) || 0
+  const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0
+  const wsDisp = resolveWorkstreamDisplay(ws, done, total, wsCancelled)
+  const pTone = wsDisp.pTone
+  const wsStateLower = String(wsDisp.state || '').toLowerCase()
+  const isPodTerminal =
+    Boolean(ws.is_terminal) ||
+    ['done', 'cancelled', 'canceled', 'closed', 'retired', 'skipped'].includes(wsStateLower)
   const isPodPaused = localPaused !== null ? localPaused : Boolean(podPaused)
   const podLabel = String(ws.title || ws.id || '').trim()
-  const canSteerPod = Boolean(ctx && typeof ctx.rest === 'function' && podLabel)
+  const canSteerPod = Boolean(ctx && typeof ctx.rest === 'function' && podLabel && !isPodTerminal)
 
   const togglePodPause = async e => {
     e.stopPropagation()
@@ -11555,13 +11635,6 @@ const WorkstreamCard = memo(function WorkstreamCard({
       setPodBusy(false)
     }
   }
-  const wsCancelled = Number(ws.cancelled ?? ws.skipped) || 0
-  const done = Number(ws.done_only ?? ws.done) || 0
-  const rawTotal = Number(ws.total) || 0
-  const total = wsCancelled > 0 ? Math.max(rawTotal, done + wsCancelled) : Number(ws.active_total ?? rawTotal) || 0
-  const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0
-  const wsDisp = resolveWorkstreamDisplay(ws, done, total, wsCancelled)
-  const pTone = wsDisp.pTone
   const wsMembers = Array.isArray(ws.members) ? ws.members : []
   const isLive = wsDisp.isWorking
   let memCalls = 0
@@ -11604,143 +11677,156 @@ const WorkstreamCard = memo(function WorkstreamCard({
               className: 'hsw-ws-row-main',
               children: [
                 jsx(StateDot, { state: wsDisp.state }, 'dot'),
-                jsx('span', { className: 'hsw-ws-title', children: ws.title }, 'title'),
+                jsx('span', { className: 'hsw-ws-title', title: ws.title, children: ws.title }, 'title'),
                 jsx('span', { className: cn('hsw-ws-state', `is-${pTone}`), children: stateWord(t, { state: wsDisp.state }) }, 'st'),
                 wsCancelled > 0
                   ? jsx('span', { className: 'hsw-stopped-pill hsw-mono', children: t('overview.stoppedTag', wsCancelled) }, 'stp')
                   : null,
                 wsDisp.isWorking && wsDisp.hasIssues
                   ? jsx('span', { className: 'hsw-issue-pill', children: t('overview.issueCount', wsDisp.issueCount) }, 'iss')
-                  : null
+                  : null,
+                jsxs(
+                  'div',
+                  {
+                    className: 'hsw-prog-wrap',
+                    children: [
+                      jsx(
+                        'div',
+                        {
+                          className: 'hsw-prog-track',
+                          children: jsx('div', {
+                            className: cn('hsw-prog-fill', `is-${pTone}`),
+                            style: { transform: `scaleX(${(pct / 100).toFixed(3)})` }
+                          })
+                        },
+                        'track'
+                      ),
+                      jsx(
+                        DualAbsorbMetric,
+                        {
+                          primary: done,
+                          secondary: total,
+                          format: (d, tot) => `${Math.round(d)}/${Math.round(tot)}`,
+                          tone: 'muted',
+                          primaryGainTone: 'activated',
+                          secondaryGainTone: 'info',
+                          placement: 'compact',
+                          metricKey: `ws:${ws.scope_id || 'root'}:${ws.id}:done`,
+                          className: 'hsw-mono hsw-muted'
+                        },
+                        'cnt'
+                      ),
+                      jsx('span', { className: 'hsw-dim', 'aria-hidden': 'true', children: '›' }, 'chev')
+                    ]
+                  },
+                  'prog'
+                )
               ]
             }, 'main'),
-            jsx('span', { className: 'hsw-spacer' }, 'sp'),
-            calls || tok
+            calls || tok || canSteerPod
               ? jsxs(
-                  'span',
+                  'div',
                   {
-                    className: 'hsw-mono hsw-ws-tele',
+                    className: 'hsw-ws-row-sub',
                     children: [
-                      calls
-                        ? jsx(
-                            AbsorbMetric,
+                      calls || tok
+                        ? jsxs(
+                            'span',
                             {
-                              rawValue: calls,
-                              format: v => t('panel.callsCompact', num(Math.round(v))),
-                              deltaFormat: d => num(Math.round(d)),
-                              tone: 'muted',
-                              gainTone: 'tools',
-                              placement: 'compact',
-                              animateFrom: callsOrigin,
-                              metricKey: `ws:${ws.scope_id || 'root'}:${ws.id}:calls`,
-                              title: t('panel.callsTitle')
+                              className: 'hsw-mono hsw-ws-tele',
+                              children: [
+                                calls
+                                  ? jsx(
+                                      AbsorbMetric,
+                                      {
+                                        rawValue: calls,
+                                        format: v => t('panel.callsCompact', num(Math.round(v))),
+                                        deltaFormat: d => num(Math.round(d)),
+                                        tone: 'muted',
+                                        gainTone: 'tools',
+                                        placement: 'compact',
+                                        animateFrom: callsOrigin,
+                                        metricKey: `ws:${ws.scope_id || 'root'}:${ws.id}:calls`,
+                                        title: t('panel.callsTitle')
+                                      },
+                                      'calls'
+                                    )
+                                  : null,
+                                calls && tok ? jsx('span', { className: 'hsw-sep', 'aria-hidden': 'true', children: ' · ' }, 'sep') : null,
+                                tok
+                                  ? jsx(
+                                      AbsorbMetric,
+                                      {
+                                        rawValue: tok,
+                                        format: v => t('panel.tokensCompact', num(Math.round(v))),
+                                        deltaFormat: d => num(Math.round(d)),
+                                        tone: 'muted',
+                                        gainTone: 'tokens',
+                                        placement: 'compact',
+                                        animateFrom: tokOrigin,
+                                        metricKey: `ws:${ws.scope_id || 'root'}:${ws.id}:tok`,
+                                        title: t('foot.tokensTitle')
+                                      },
+                                      'tok'
+                                    )
+                                  : null
+                              ]
                             },
-                            'calls'
+                            'tele'
                           )
                         : null,
-                      calls && tok ? jsx('span', { className: 'hsw-sep', 'aria-hidden': 'true', children: ' · ' }, 'sep') : null,
-                      tok
+                      jsx('span', { className: 'hsw-spacer' }, 'sp'),
+                      canSteerPod
                         ? jsx(
-                            AbsorbMetric,
+                            'span',
                             {
-                              rawValue: tok,
-                              format: v => t('panel.tokensCompact', num(Math.round(v))),
-                              deltaFormat: d => num(Math.round(d)),
-                              tone: 'muted',
-                              gainTone: 'tokens',
-                              placement: 'compact',
-                              animateFrom: tokOrigin,
-                              metricKey: `ws:${ws.scope_id || 'root'}:${ws.id}:tok`,
-                              title: t('foot.tokensTitle')
+                              role: 'button',
+                              tabIndex: 0,
+                              className: cn('hsw-ws-steer-btn', isPodPaused && 'is-paused'),
+                              'data-pod-action': isPodPaused ? 'resume' : 'pause',
+                              'aria-disabled': podBusy,
+                              onClick: togglePodPause,
+                              onKeyDown: e => {
+                                if (e.key === 'Enter' || e.key === ' ') {
+                                  e.preventDefault()
+                                  togglePodPause(e)
+                                }
+                              },
+                              children: isPodPaused ? t('v20.resumePod') : t('v20.pausePod')
                             },
-                            'tok'
+                            'pod-pause'
+                          )
+                        : null,
+                      canSteerPod
+                        ? jsx(
+                            'span',
+                            {
+                              role: 'button',
+                              tabIndex: 0,
+                              className: cn('hsw-ws-steer-btn', whisperOpen && 'is-on'),
+                              'data-pod-action': 'whisper',
+                              'aria-disabled': podBusy,
+                              onClick: e => {
+                                e.stopPropagation()
+                                setWhisperOpen(v => !v)
+                                setWhisperNote('')
+                              },
+                              onKeyDown: e => {
+                                if (e.key === 'Enter' || e.key === ' ') {
+                                  e.stopPropagation()
+                                  e.preventDefault()
+                                  setWhisperOpen(v => !v)
+                                  setWhisperNote('')
+                                }
+                              },
+                              children: t('v20.whisperPod')
+                            },
+                            'pod-whisp'
                           )
                         : null
                     ]
                   },
-                  'tele'
-                )
-              : null,
-            jsxs(
-              'div',
-              {
-                className: 'hsw-prog-wrap',
-                children: [
-                  jsx(
-                    'div',
-                    {
-                      className: 'hsw-prog-track',
-                      children: jsx('div', {
-                        className: cn('hsw-prog-fill', `is-${pTone}`),
-                        style: { transform: `scaleX(${(pct / 100).toFixed(3)})` }
-                      })
-                    },
-                    'track'
-                  ),
-                  jsx(
-                    DualAbsorbMetric,
-                    {
-                      primary: done,
-                      secondary: total,
-                      format: (d, tot) => `${Math.round(d)}/${Math.round(tot)}`,
-                      tone: 'muted',
-                      primaryGainTone: 'activated',
-                      secondaryGainTone: 'info',
-                      placement: 'compact',
-                      metricKey: `ws:${ws.scope_id || 'root'}:${ws.id}:done`,
-                      className: 'hsw-mono hsw-muted'
-                    },
-                    'cnt'
-                  ),
-                  jsx('span', { className: 'hsw-dim', 'aria-hidden': 'true', children: '›' }, 'chev')
-                ]
-              },
-              'prog'
-            ),
-            canSteerPod
-              ? jsx(
-                  'span',
-                  {
-                    role: 'button',
-                    tabIndex: 0,
-                    className: cn('hsw-ws-steer-btn', isPodPaused && 'is-paused'),
-                    'aria-disabled': podBusy,
-                    onClick: togglePodPause,
-                    onKeyDown: e => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault()
-                        togglePodPause(e)
-                      }
-                    },
-                    children: isPodPaused ? t('v20.resumePod') : t('v20.pausePod')
-                  },
-                  'pod-pause'
-                )
-              : null,
-            canSteerPod
-              ? jsx(
-                  'span',
-                  {
-                    role: 'button',
-                    tabIndex: 0,
-                    className: cn('hsw-ws-steer-btn', whisperOpen && 'is-on'),
-                    'aria-disabled': podBusy,
-                    onClick: e => {
-                      e.stopPropagation()
-                      setWhisperOpen(v => !v)
-                      setWhisperNote('')
-                    },
-                    onKeyDown: e => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.stopPropagation()
-                        e.preventDefault()
-                        setWhisperOpen(v => !v)
-                        setWhisperNote('')
-                      }
-                    },
-                    children: t('v20.whisperPod')
-                  },
-                  'pod-whisp'
+                  'sub'
                 )
               : null
           ]
@@ -11755,7 +11841,8 @@ const WorkstreamCard = memo(function WorkstreamCard({
               children: [
                 ...shownMembers.map(mm => {
                   const chipName = String(mm.name || mm.role || mm.session || 'agent').trim()
-                  const chipTone = wsChipTone(mm)
+                  const rawChipTone = wsChipTone(mm)
+                  const chipTone = isPodTerminal && rawChipTone === 'working' ? (wsStateLower === 'done' ? 'done' : 'cancelled') : rawChipTone
                   const waitClean = cleanHandle(mm.waiting_on_label)
                   return jsxs(
                     'span',
@@ -11779,7 +11866,7 @@ const WorkstreamCard = memo(function WorkstreamCard({
                       },
                       children: [
                         jsx('span', { className: cn('hsw-ws-chip-dot', `is-${chipTone}`), 'aria-hidden': 'true' }, 'd'),
-                        jsx('span', { children: `@${chipName}` }, 'n')
+                        jsx('bdi', { dir: 'ltr', children: `@${chipName}` }, 'n')
                       ]
                     },
                     String(mm.session || chipName)
@@ -11898,14 +11985,19 @@ const WorkstreamCard = memo(function WorkstreamCard({
             },
             'whisper'
           )
-        : ws.description
+        : ws.description && !(() => {
+              if (!shownMembers.length) return false
+              const mNames = new Set(wsMembers.map(mm => String(mm.name || mm.role || '').trim().toLowerCase()).filter(Boolean))
+              const toks = String(ws.description || '').split(/[,;|]+/).map(x => x.trim().replace(/^@/, '').toLowerCase()).filter(Boolean)
+              return toks.length > 0 && toks.every(tok => mNames.has(tok))
+            })()
           ? jsx('div', { className: 'hsw-ws-desc', children: ws.description }, 'desc')
           : null
     ]
   })
 })
 
-const TeamCard = memo(function TeamCard({ t, tm, tel, compact = false, onSelectMember }) {
+const TeamCard = memo(function TeamCard({ t, tm, tel, compact = false, isPaused = false, onSelectMember }) {
   const name = String(tm.name || tm.role || 'Coordinator').trim()
   const actInfo = useMemberLiveActivity(tm)
   const retired = actInfo.retired
@@ -11931,11 +12023,13 @@ const TeamCard = memo(function TeamCard({ t, tm, tel, compact = false, onSelectM
         ? tm.task_history.filter(h => String((h && (h.status || h.state)) || '').toLowerCase() === 'done').length
         : 0)
   ) || 0
-  const badges = filterEarnedBadges(Array.isArray(tm.badges) ? tm.badges : [], {
-    memberDone: memberDoneCount,
-    role: tm.role_profile || tm.avatar_role || tm.role || name,
-    toolCalls: callsCount
-  })
+  const badges = isPaused
+    ? []
+    : filterEarnedBadges(Array.isArray(tm.badges) ? tm.badges : [], {
+        memberDone: memberDoneCount,
+        role: tm.role_profile || tm.avatar_role || tm.role || name,
+        toolCalls: callsCount
+      })
   const avatarRole = normalizeAvatarRole(tm.avatar_role, tm.role_profile, name)
 
   return jsxs('button', {
@@ -13559,6 +13653,50 @@ const GovernanceAndDomainStrip = memo(function GovernanceAndDomainStrip({
   })
 })
 
+const BrainLeaseRow = memo(function BrainLeaseRow({ data }) {
+  const b = data && data.brain && typeof data.brain === 'object' ? data.brain : null
+  if (!b) return null
+  const projectDir = String(b.project_dir || b.project_brain_dir || '')
+  const missionDir = String(b.mission_root || b.mission_dir || '')
+  const leases = Array.isArray(b.leases) ? b.leases : []
+  const activeLeases = leases.filter(ls => ls && !ls.released && !ls.closed && ls.active !== false).length
+  const onDisk = Number(b.leases_on_disk ?? activeLeases) || 0
+  const closedScope = Boolean(data && data.status && data.status.closed)
+  const displayLeases = closedScope ? 0 : (b.leases_on_disk != null ? onDisk : activeLeases)
+  if (!projectDir && !missionDir && !displayLeases) return null
+  const ledger = b.ledger && typeof b.ledger === 'object' ? b.ledger : {}
+  const ledgerTotal = Number(ledger.total || 0)
+  const ledgerPassed = Number(ledger.passed || 0)
+  return jsxs('div', {
+    className: 'hsw-brain-row hsw-mono',
+    'data-hsw-brain': 'row',
+    'data-hsw-brain-leases': String(displayLeases),
+    'aria-label': 'Project brain and leases',
+    style: { display: 'flex', gap: '8px', padding: '4px 10px', alignItems: 'center', flexWrap: 'wrap' },
+    children: [
+      jsx('span', { className: 'hsw-chip', children: '🧠 Brain' }, 'lbl'),
+      projectDir
+        ? jsx('span', { className: 'hsw-dim hsw-ellipsis', title: projectDir, children: ['brain: ', jsx('bdi', { dir: 'ltr', children: shortPath(projectDir) }, 'p')] }, 'pd')
+        : null,
+      displayLeases > 0
+        ? jsx(
+            'span',
+            {
+              className: 'hsw-chip is-on',
+              title: `${displayLeases} active lease(s) on disk`,
+              children: `leases ${displayLeases}`
+            },
+            'ls'
+          )
+        : null,
+      ledgerTotal > 0 ? jsx('span', { className: 'hsw-dim', children: `ledger ${ledgerPassed}/${ledgerTotal}` }, 'ld') : null,
+      missionDir
+        ? jsx('span', { className: 'hsw-dim hsw-ellipsis', title: missionDir, children: ['mission: ', jsx('bdi', { dir: 'ltr', children: shortPath(missionDir) }, 'm')] }, 'ms')
+        : null
+    ]
+  })
+})
+
 const Overview = memo(function Overview({
   t,
   ctx,
@@ -14211,10 +14349,20 @@ const Overview = memo(function Overview({
                         {
                           primary: doneTasks,
                           secondary: totalTasks,
-                          format: (d, tot) =>
-                            cancelledTasks > 0
-                              ? t('overview.tasksDoneStopped', Math.round(d), Math.round(tot), cancelledTasks)
-                              : t('overview.tasksDone', Math.round(d), Math.round(tot)),
+                          format: (d, tot) => {
+                            const dInt = Math.round(d)
+                            const tInt = Math.round(tot)
+                            if (cancelledTasks > 0) {
+                              const base = t('overview.tasksDoneStopped', dInt, tInt, cancelledTasks)
+                              const rem = Math.max(0, tInt - dInt - cancelledTasks)
+                              if (rem > 0) {
+                                const rLbl = t('overview.tasksRemaining', rem)
+                                return `${base} · ${rLbl && rLbl !== 'overview.tasksRemaining' ? rLbl : `${rem} remaining`}`
+                              }
+                              return base
+                            }
+                            return t('overview.tasksDone', dInt, tInt)
+                          },
                           tone: 'neutral',
                           primaryGainTone: 'activated',
                           secondaryGainTone: 'info',
@@ -14345,7 +14493,8 @@ const Overview = memo(function Overview({
       (() => {
         if (!workstreams.length) return null
         const wsRank = ws => {
-          const st = String((ws && (ws.state || ws.status || (ws.disp && ws.disp.state))) || '').toLowerCase()
+          const disp = resolveWorkstreamDisplay(ws, Number(ws.done_only ?? ws.done) || 0, Number(ws.total) || 0, Number(ws.cancelled ?? ws.skipped) || 0)
+          const st = String((disp && disp.state) || (ws && (ws.display_state || ws.state || ws.status)) || '').toLowerCase()
           if (ws && ws.needs_you) return 0
           if (/blocked|failed|error/.test(st)) return 0
           if (/active|working|running/.test(st)) return 1
@@ -14359,13 +14508,14 @@ const Overview = memo(function Overview({
           const d = wsRank(a) - wsRank(b)
           return d !== 0 ? d : String(a.title || a.id || '').localeCompare(String(b.title || b.id || ''))
         })
-        const wsCounts = { blocked: 0, active: 0, queued: 0, done: 0 }
+        const wsCounts = { blocked: 0, active: 0, queued: 0, cancelled: 0, done: 0 }
         for (const w of sortedWs) {
           const r = wsRank(w)
           if (r === 0) wsCounts.blocked++
           else if (r <= 2) wsCounts.active++
           else if (r <= 4) wsCounts.queued++
-          else if (r === 6) wsCounts.done++
+          else if (r === 5) wsCounts.cancelled++
+          else wsCounts.done++
         }
         const q = wsQuery.trim().toLowerCase()
         const filteredWs = q
@@ -14378,6 +14528,10 @@ const Overview = memo(function Overview({
         if (wsCounts.blocked) wsBits.push(`${wsCounts.blocked} blocked`)
         if (wsCounts.active) wsBits.push(`${wsCounts.active} active`)
         if (wsCounts.queued) wsBits.push(`${wsCounts.queued} queued`)
+        if (wsCounts.cancelled) {
+          const cLbl = t('overview.wsCancelledCount', wsCounts.cancelled)
+          wsBits.push(cLbl && cLbl !== 'overview.wsCancelledCount' ? cLbl : `${wsCounts.cancelled} cancelled`)
+        }
         if (wsCounts.done) wsBits.push(`${wsCounts.done} done`)
         return jsxs(
           'section',
@@ -14443,7 +14597,17 @@ const Overview = memo(function Overview({
                             type: 'button',
                             className: 'hsw-more-btn',
                             onClick: () => setWsLimit(hiddenWs <= 10 ? filteredWs.length : effWsCap + 6),
-                            children: hiddenWs <= 10 ? `Show ${hiddenWs} more workstreams` : 'Show 6 more'
+                            children:
+                              hiddenWs <= 10
+                                ? (() => {
+                                    const lbl = t('overview.showMoreWs', hiddenWs)
+                                    return lbl && lbl !== 'overview.showMoreWs'
+                                      ? lbl
+                                      : hiddenWs === 1
+                                        ? 'Show 1 more workstream'
+                                        : `Show ${hiddenWs} more workstreams`
+                                  })()
+                                : 'Show 6 more'
                           }, 'more')
                         : null,
                       hiddenWs > 10
@@ -14537,7 +14701,17 @@ const Overview = memo(function Overview({
               )
             : jsx(
                 TeamCard,
-                { t, tm, tel: telFor[tm.session], compact: forceCompact, onSelectMember },
+                {
+                  t,
+                  tm,
+                  tel: telFor[tm.session],
+                  compact: forceCompact,
+                  isPaused: Boolean(
+                    (data.status && (data.status.suspended || data.status.budget_frozen || String(data.status.run_status || '').toLowerCase() === 'paused')) ||
+                      (data.active_scope && data.active_scope.loop_spec && data.active_scope.loop_spec.suspended)
+                  ),
+                  onSelectMember
+                },
                 String(tm.session || tm.name || tm.role || 'Coordinator')
               )
         return jsxs(
@@ -14681,6 +14855,7 @@ const Overview = memo(function Overview({
               {
                 className: 'hsw-details-body',
                 children: [
+                  jsx(BrainLeaseRow, { data }, 'brain'),
                   jsx(CapacityStrip, { t, capacity }, 'cap-strip'),
                   jsx(GovernanceAndDomainStrip, { t, ctx, viewer, scopeId, data, onMutate, hideApprovals: true }, 'gov-v19'),
                   jsx(SeatOverheadHud, { t, telemetry }, 'finops')
@@ -15469,7 +15644,18 @@ const revScopeId = (data, scopeId) => {
 
 const revSuspended = data => {
   const active = (data && data.active_scope) || {}
-  const spec = (active.loop_spec && typeof active.loop_spec === 'object' && active.loop_spec) || {}
+  const st = (data && data.status) || {}
+  const spec =
+    (active.loop_spec && typeof active.loop_spec === 'object' && active.loop_spec) ||
+    (data && data.loop_spec && typeof data.loop_spec === 'object' && data.loop_spec) ||
+    {}
+  const ps =
+    (st.pause_summary && typeof st.pause_summary === 'object' && st.pause_summary) ||
+    (active.pause_summary && typeof active.pause_summary === 'object' && active.pause_summary) ||
+    (data && data.pause_summary && typeof data.pause_summary === 'object' && data.pause_summary) ||
+    null
+  if (ps && (ps.paused === true || (ps.kind && ps.kind !== 'none' && ps.kind !== 'running'))) return true
+  if (st.suspended || st.budget_frozen || String(st.run_status || '').toLowerCase() === 'paused') return true
   return Boolean(
     spec.suspended ??
       (data && (data.suspended ?? ((data.overview || {}).suspended)))
@@ -15564,11 +15750,29 @@ const PausedScopeCard = memo(function PausedScopeCard({ t, ctx, viewer, scopeId 
   if ((!suspended && !budgetFrozen) || closed || cancelled) return null
 
   const activeScope = (data && data.active_scope) || {}
-  const spec = (activeScope.loop_spec && typeof activeScope.loop_spec === 'object' && activeScope.loop_spec) || {}
+  const stObj = (data && data.status && typeof data.status === 'object' && data.status) || {}
+  const pauseSummary =
+    (stObj.pause_summary && typeof stObj.pause_summary === 'object' && stObj.pause_summary) ||
+    (activeScope.pause_summary && typeof activeScope.pause_summary === 'object' && activeScope.pause_summary) ||
+    (data && data.pause_summary && typeof data.pause_summary === 'object' && data.pause_summary) ||
+    null
+  const spec =
+    (activeScope.loop_spec && typeof activeScope.loop_spec === 'object' && activeScope.loop_spec) ||
+    (data && data.loop_spec && typeof data.loop_spec === 'object' && data.loop_spec) ||
+    {}
   const counts = (data && (data.tree_counts || data.counts)) || {}
   const activeCount = Number(counts.active) || 0
-  const suspendReason = String(spec.suspend_reason || (data && data.suspend_reason) || (bs && bs.freeze_reason) || '').trim()
-  const suspendedBy = String(spec.suspended_by || (data && data.suspended_by) || '').trim().toLowerCase()
+  const suspendReason = String(
+    (pauseSummary && (pauseSummary.reason || pauseSummary.reason_code)) ||
+      spec.suspend_reason ||
+      (data && data.suspend_reason) ||
+      (bs && bs.freeze_reason) ||
+      ''
+  ).trim()
+  const pauseReasonCode = String((pauseSummary && pauseSummary.reason_code) || '').trim()
+  const pauseIdleSec = Number(pauseSummary && (pauseSummary.idle_seconds ?? pauseSummary.age_s)) || 0
+  const stoppedSteps = pauseSummary && Array.isArray(pauseSummary.stopped_steps) ? pauseSummary.stopped_steps.slice(0, 3) : []
+  const suspendedBy = String((pauseSummary && pauseSummary.actor) || spec.suspended_by || (data && data.suspended_by) || '').trim().toLowerCase()
   const isBudgetPause = budgetFrozen || /budget|freeze_100|cap/i.test(suspendReason)
   const humanReason = suspendReason ? suspendReason.replace(/^paused_/i, '').replace(/_/g, ' ') : ''
   const isWatchdogActive = !isBudgetPause && activeCount > 0 && suspendedBy === 'watchdog'
@@ -15717,6 +15921,58 @@ const PausedScopeCard = memo(function PausedScopeCard({ t, ctx, viewer, scopeId 
           }, 'bsplit')
         : null,
       jsx('p', { className: 'hsw-dim', children: cardHint }, 'hint'),
+      pauseSummary && (pauseSummary.reason || pauseReasonCode || pauseIdleSec >= 60 || stoppedSteps.length > 0)
+        ? jsxs('div', {
+            className: 'hsw-paused-summary',
+            'data-pause-summary': '1',
+            children: [
+              pauseSummary.reason
+                ? jsx('p', { className: 'hsw-budget-reason', 'data-pause-reason': '1', children: String(pauseSummary.reason) }, 'pr')
+                : null,
+              jsxs('div', {
+                className: 'hsw-paused-summary-meta hsw-mono',
+                children: [
+                  pauseReasonCode
+                    ? jsx('span', { className: 'hsw-chip hsw-mono', children: jsx('bdi', { dir: 'ltr', children: pauseReasonCode }, 'rc') }, 'rcode')
+                    : null,
+                  pauseIdleSec >= 1
+                    ? jsx('span', {
+                        className: 'hsw-dim',
+                        children: (() => {
+                          const dur = fmtDurationShort(pauseIdleSec)
+                          const lbl = t('overview.pausedIdleFor', dur)
+                          return lbl && lbl !== 'overview.pausedIdleFor' ? lbl : `idle ${dur}`
+                        })()
+                      }, 'idle')
+                    : null,
+                  stoppedSteps.length > 0
+                    ? jsx('span', {
+                        className: 'hsw-stopped-pill',
+                        children: (() => {
+                          const lbl = t('overview.stoppedStepsCount', pauseSummary.stopped_steps.length)
+                          return lbl && lbl !== 'overview.stoppedStepsCount' ? lbl : `${pauseSummary.stopped_steps.length} stopped`
+                        })()
+                      }, 'stpc')
+                    : null
+                ]
+              }, 'meta'),
+              stoppedSteps.length > 0
+                ? jsx('div', {
+                    className: 'hsw-paused-steps',
+                    children: stoppedSteps.map((st, idx) =>
+                      jsxs('span', {
+                        className: 'hsw-paused-step-chip hsw-mono',
+                        children: [
+                          jsx('bdi', { dir: 'ltr', children: `@${st.name || st.role || `#${st.step_id || idx + 1}`}` }, 'sn'),
+                          st.reason ? jsx('span', { className: 'hsw-dim', children: `: ${String(st.reason).slice(0, 64)}` }, 'sr') : null
+                        ]
+                      }, String(st.step_id || idx))
+                    )
+                  }, 'steps')
+                : null
+            ]
+          }, 'psummary')
+        : null,
       jsxs('div', {
         className: 'hsw-paused-actions',
         children: [
@@ -27110,52 +27366,6 @@ const CapabilityExplorer = memo(function CapabilityExplorer({
   })
 })
 
-// ── Wave 28.4: compact Project Brain + Tier-3 Lease status row ───────────────
-
-const BrainLeaseRow = memo(function BrainLeaseRow({ data }) {
-  const b = data && data.brain && typeof data.brain === 'object' ? data.brain : null
-  if (!b) return null
-  const projectDir = String(b.project_dir || b.project_brain_dir || '')
-  const missionDir = String(b.mission_root || b.mission_dir || '')
-  const leases = Array.isArray(b.leases) ? b.leases : []
-  const activeLeases = leases.filter(ls => ls && !ls.released && !ls.closed && ls.active !== false).length
-  const onDisk = Number(b.leases_on_disk ?? activeLeases) || 0
-  const closedScope = Boolean(data && data.status && data.status.closed)
-  const displayLeases = closedScope ? 0 : (b.leases_on_disk != null ? onDisk : activeLeases)
-  if (!projectDir && !missionDir && !displayLeases) return null
-  const ledger = b.ledger && typeof b.ledger === 'object' ? b.ledger : {}
-  const ledgerTotal = Number(ledger.total || 0)
-  const ledgerPassed = Number(ledger.passed || 0)
-  return jsxs('div', {
-    className: 'hsw-brain-row hsw-mono',
-    'data-hsw-brain': 'row',
-    'data-hsw-brain-leases': String(displayLeases),
-    'aria-label': 'Project brain and leases',
-    style: { display: 'flex', gap: '8px', padding: '4px 10px', alignItems: 'center', flexWrap: 'wrap' },
-    children: [
-      jsx('span', { className: 'hsw-chip', children: '🧠 Brain' }, 'lbl'),
-      projectDir
-        ? jsx('span', { className: 'hsw-dim hsw-ellipsis', title: projectDir, children: ['brain: ', jsx('bdi', { dir: 'ltr', children: shortPath(projectDir) }, 'p')] }, 'pd')
-        : null,
-      displayLeases > 0
-        ? jsx(
-            'span',
-            {
-              className: 'hsw-chip is-on',
-              title: `${displayLeases} active lease(s) on disk`,
-              children: `leases ${displayLeases}`
-            },
-            'ls'
-          )
-        : null,
-      ledgerTotal > 0 ? jsx('span', { className: 'hsw-dim', children: `ledger ${ledgerPassed}/${ledgerTotal}` }, 'ld') : null,
-      missionDir
-        ? jsx('span', { className: 'hsw-dim hsw-ellipsis', title: missionDir, children: ['mission: ', jsx('bdi', { dir: 'ltr', children: shortPath(missionDir) }, 'm')] }, 'ms')
-        : null
-    ]
-  })
-})
-
 // ── the panel ─────────────────────────────────────────────────────────────
 
 const Panel = memo(function Panel({
@@ -27678,7 +27888,6 @@ const Panel = memo(function Panel({
         'head'
       ),
       jsx(Breadcrumbs, { t, data, onSelectScope }, 'crumbs'),
-      jsx(BrainLeaseRow, { data }, 'brain'),
       jsx(
         'div',
         {
@@ -28364,7 +28573,11 @@ function SwarmStatusBarPill({ ctx }) {
   const key = focusedStored || sid
   const parts = [`${entry.active}/${entry.total}`]
   if (entry.epoch > 0) parts.push(`E${entry.epoch}`)
-  if (entry.cachePct > 0) parts.push(`${entry.cachePct}%`)
+  if (entry.cachePct > 0) {
+    const cLbl = t('statusBar.cachePct', entry.cachePct)
+    parts.push(cLbl && cLbl !== 'statusBar.cachePct' ? cLbl : `${entry.cachePct}% cache`)
+  }
+  const isEntryPaused = Boolean(entry.paused || String(entry.runStatus || '').toLowerCase() === 'paused')
 
   return jsxs('button', {
     type: 'button',
@@ -28372,7 +28585,7 @@ function SwarmStatusBarPill({ ctx }) {
     title: t('cmd.toggle'),
     onClick: () => key && setExpanded(key, !$ui.get().expanded[key]),
     children: [
-      jsx('span', { className: 'hsw-dot-pulse', 'aria-hidden': 'true' }, 'd'),
+      jsx('span', { className: cn(isEntryPaused ? 'hsw-live-dot is-paused' : 'hsw-dot-pulse'), 'aria-hidden': 'true' }, 'd'),
       jsx('span', { children: `Swarm · ${parts.join(' · ')}` }, 'txt')
     ]
   })
@@ -28716,7 +28929,9 @@ const CSS = `
 .hsw-live-dot{width:6px;height:6px;border-radius:50%;background:var(--ui-text-quaternary)}
 .hsw-live-badge.is-live{color:var(--ui-text-secondary)}
 .hsw-live-badge.is-live .hsw-live-dot{background:var(--ui-green,rgb(31,138,101));box-shadow:0 0 6px color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 65%,transparent)}
-.hsw-live-badge.is-idle .hsw-live-dot{background:var(--ui-green,rgb(31,138,101));opacity:.75}
+.hsw-live-badge.is-idle .hsw-live-dot{background:var(--ui-text-tertiary);opacity:.75}
+.hsw-live-badge.is-paused{color:var(--hsw-warn-fg)}
+.hsw-live-badge.is-paused .hsw-live-dot,.hsw-live-dot.is-paused{background:var(--hsw-warn-fg)}
 .hsw-live-badge.is-cancelled{color:var(--ui-yellow,#d9a441)}
 .hsw-live-badge.is-cancelled .hsw-live-dot{background:var(--ui-yellow,#d9a441)}
 .hsw-band-count.is-cancelled{color:var(--ui-yellow,#d9a441)}
@@ -28802,16 +29017,16 @@ const CSS = `
 .hsw-ws-card{display:flex;flex-direction:column;gap:5px;width:100%;min-width:0;max-width:100%;text-align:start;cursor:pointer;container:hsw-card / inline-size;overflow-x:clip;overflow-y:visible;transition:background-color .12s ease,border-color .12s ease}
 .hsw-ws-card:hover{background:var(--ui-row-hover-background);border-color:var(--ui-stroke-secondary)}
 .hsw-ws-card.is-live{border-color:color-mix(in srgb,var(--ui-green,rgb(31,138,101)) 36%,var(--ui-stroke-tertiary))}
-.hsw-ws-top{display:flex;align-items:center;flex-wrap:wrap;row-gap:4px;gap:8px;width:100%;min-width:0;overflow:visible}
-.hsw-ws-title{flex:1 1 130px;min-width:0;font-size:.78rem;font-weight:600;color:var(--ui-text-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hsw-ws-top{display:flex;flex-direction:column;align-items:stretch;gap:5px;width:100%;min-width:0;overflow:visible}
+.hsw-ws-title{flex:1 1 auto;min-width:120px;font-size:.78rem;font-weight:600;color:var(--ui-text-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .hsw-ws-state{font-size:.7rem;color:var(--ui-text-tertiary);flex:none}
 .hsw-ws-state.is-good{color:var(--ui-text-tertiary)}
-.hsw-ws-state.is-active{color:var(--ui-green,rgb(31,138,101))}
-.hsw-ws-state.is-review{color:var(--ui-cyan,rgb(76,127,140))}
-.hsw-ws-state.is-warn{color:var(--ui-yellow,#d9a441)}
-.hsw-ws-state.is-cancelled{color:var(--ui-yellow,#d9a441);padding:1px 6px;border-radius:999px;background:color-mix(in srgb,var(--ui-yellow,#d9a441) 12%,transparent);border:1px solid color-mix(in srgb,var(--ui-yellow,#d9a441) 34%,transparent)}
-.hsw-ws-state.is-bad{color:var(--ui-red,rgb(207,45,86))}
-.hsw-stopped-pill{font-size:.64rem;color:var(--ui-yellow,#d9a441);flex:none}
+.hsw-ws-state.is-active{color:var(--hsw-good-fg)}
+.hsw-ws-state.is-review{color:var(--hsw-info-fg)}
+.hsw-ws-state.is-warn{color:var(--hsw-warn-fg)}
+.hsw-ws-state.is-cancelled{color:var(--hsw-warn-fg);padding:1px 6px;border-radius:999px;background:color-mix(in srgb,var(--hsw-warn-fg) 12%,transparent);border:1px solid color-mix(in srgb,var(--hsw-warn-fg) 34%,transparent)}
+.hsw-ws-state.is-bad{color:var(--hsw-bad-fg)}
+.hsw-stopped-pill{font-size:.64rem;color:var(--hsw-warn-fg);flex:none}
 .hsw-ws-tele{font-size:.66rem;color:var(--ui-text-tertiary);font-variant-numeric:tabular-nums;flex:0 1 auto;min-width:0;max-width:100%;display:inline-flex;flex-wrap:wrap;align-items:center;gap:2px}
 .hsw-ws-members{display:flex;flex-wrap:wrap;align-items:center;gap:4px;padding-inline-start:15px}
 .hsw-ws-chip{display:inline-flex;align-items:center;gap:4px;padding:1px 6px;border-radius:999px;border:1px solid var(--ui-stroke-tertiary);background:var(--hsw-sink-2);font-size:.64rem;line-height:1.35;color:var(--ui-text-secondary);cursor:pointer;transition:border-color .12s ease,background-color .12s ease}
@@ -29542,8 +29757,8 @@ const CSS = `
 }
 
 @container hsw-card (max-width: 420px){
-  .hsw-ws-top{flex-wrap:wrap;row-gap:4px;column-gap:6px}
-  .hsw-ws-title{flex:1 1 110px;min-width:0}
+  .hsw-ws-top{flex-direction:column;flex-wrap:nowrap;row-gap:4px;column-gap:6px}
+  .hsw-ws-title{flex:1 1 auto;min-width:120px}
   .hsw-ws-top>.hsw-spacer{display:none}
   .hsw-ws-tele{font-size:.64rem}
   .hsw-prog-wrap{margin-inline-start:auto;gap:6px}
@@ -30201,14 +30416,19 @@ const CSS = `
 .hsw-more-btn.hsw-more-link{border-color:transparent;background:transparent;color:var(--ui-accent)}
 .hsw-ws-filter-more{color:var(--ui-accent)}
 
-.hsw-ws-row-main{display:flex;align-items:center;gap:6px;min-width:0;flex:1 1 160px}
+.hsw-ws-row-main{display:flex;align-items:center;flex-wrap:wrap;gap:4px 6px;width:100%;min-width:0;flex:1 1 auto}
+.hsw-ws-row-sub{display:flex;align-items:center;flex-wrap:wrap;gap:4px 8px;width:100%;min-width:0;padding-inline-start:15px}
+.hsw-paused-summary{display:flex;flex-direction:column;gap:5px;padding:6px 8px;border:1px solid var(--ui-stroke-tertiary);border-radius:7px;background:var(--hsw-sink-1);min-width:0}
+.hsw-paused-summary-meta{display:flex;align-items:center;flex-wrap:wrap;gap:5px 8px;font-size:.64rem;min-width:0}
+.hsw-paused-steps{display:flex;flex-wrap:wrap;gap:4px;min-width:0}
+.hsw-paused-step-chip{display:inline-flex;align-items:center;gap:2px;max-width:100%;padding:1px 6px;border:1px solid var(--ui-stroke-tertiary);border-radius:6px;background:var(--ui-bg-secondary);font-size:.62rem;color:var(--ui-text-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
 /* ── 22rem (352px–460px) Sidecar ergonomics ──────────────────────────────── */
 @container hsw-root (max-width: 460px){
   .hsw-tabs{scrollbar-width:none;white-space:nowrap;gap:8px;padding-inline:10px}
   .hsw-tabs::-webkit-scrollbar{display:none}
-  .hsw-ws-top{flex-wrap:wrap;gap:4px 6px}
-  .hsw-ws-row-main{flex:1 1 100%;min-width:0}
+  .hsw-ws-top{flex-direction:column;flex-wrap:nowrap;gap:4px 6px}
+  .hsw-ws-row-main{flex:0 0 auto;width:100%;min-width:0}
   .hsw-ws-top>.hsw-spacer{display:none}
   .hsw-toolbar:not(.is-filters-open) .hsw-board2-tools{display:none}
   .hsw-toolbar.is-filters-open{flex-wrap:wrap;gap:6px}
@@ -30448,6 +30668,14 @@ const EN = {
   },
   overview: {
     detailsTitle: 'Details',
+    showMoreWs: n => (n === 1 ? 'Show 1 more workstream' : `Show ${n} more workstreams`),
+    livePaused: 'Paused',
+    liveConnected: 'Connected',
+    livePausedTip: 'Event stream connected · swarm is paused',
+    stoppedStepsCount: n => (n === 1 ? '1 stopped step' : `${n} stopped steps`),
+    pausedIdleFor: txt => `idle ${txt}`,
+    tasksRemaining: n => `${n} remaining`,
+    wsCancelledCount: n => `${n} cancelled`,
     empty: 'No goal or active workstreams in this scope yet.',
     goal: 'GOAL',
     threads: 'Workstreams',
@@ -30861,6 +31089,11 @@ const EN = {
     tokensTitle: 'Total tokens processed (input + cached + output)',
     costTitle: 'Estimated model cost across active and archived teammates',
     updated: ago => `updated ${ago}s ago`,
+    updatedShort: txt => `updated ${txt} ago`,
+    sAgo: n => `${n}s`,
+    mAgo: n => `${n}m`,
+    hAgo: (h, m) => (m > 0 ? `${h}h ${m}m` : `${h}h`),
+    dAgo: (d, h) => (h > 0 ? `${d}d ${h}h` : `${d}d`),
     cache: pct => `${pct}% cache saved`,
     cacheTitle: 'Prompt cache reuse rate (reduces token cost)',
     status: status => String(status),
@@ -31127,6 +31360,9 @@ const EN = {
     roomOn: 'Room composer is on',
     roomOff: 'Room composer is tucked in Pyramid mode'
   },
+  statusBar: {
+    cachePct: pct => `${pct}% cache`
+  },
   placement: {
     label: 'Cockpit placement',
     hint: 'Choose where the Swarm Cockpit lives. Switches live without dropping WebSocket connections.',
@@ -31307,6 +31543,14 @@ const AR = {
   },
   overview: {
     detailsTitle: 'التفاصيل',
+    showMoreWs: n => (n === 1 ? 'عرض مسار عمل إضافي واحد' : `عرض ${n} مسارات عمل إضافية`),
+    livePaused: 'متوقف مؤقتاً',
+    liveConnected: 'متصل',
+    livePausedTip: 'بث الأحداث متصل · السرب متوقف مؤقتاً',
+    stoppedStepsCount: n => (n === 1 ? 'خطوة متوقفة واحدة' : `${n} خطوات متوقفة`),
+    pausedIdleFor: txt => `خامل منذ ${txt}`,
+    tasksRemaining: n => `${n} متبقّية`,
+    wsCancelledCount: n => `${n} ملغى`,
     empty: 'لا أهداف أو مسارات عمل في هذا النطاق بعد.',
     goal: 'الهدف',
     threads: 'مسارات العمل',
@@ -31720,6 +31964,11 @@ const AR = {
     tokensTitle: 'إجمالي الرموز المعالجة (إدخال + مخبأ + إخراج)',
     costTitle: 'التكلفة التقديرية للنموذج',
     updated: ago => `حُدّث قبل ${ago} ثانية`,
+    updatedShort: txt => `حُدّث قبل ${txt}`,
+    sAgo: n => `${n} ث`,
+    mAgo: n => `${n} د`,
+    hAgo: (h, m) => (m > 0 ? `${h} س ${m} د` : `${h} س`),
+    dAgo: (d, h) => (h > 0 ? `${d} ي ${h} س` : `${d} ي`),
     cache: pct => `وفّر ${pct}%`,
     cacheTitle: 'نسبة إعادة استخدام ذاكرة التخزين المؤقت',
     status: status => String(status),
@@ -31985,6 +32234,9 @@ const AR = {
     recipePalette: 'لوحة الوصفات (Ctrl+K أو ؟)',
     roomOn: 'محرر الغرفة مُفعّل',
     roomOff: 'محرر الغرفة مخفي في وضع الهرم'
+  },
+  statusBar: {
+    cachePct: pct => `${pct}% مخبّأ`
   },
   placement: {
     label: 'موضع لوحة السرب',
@@ -33631,6 +33883,38 @@ const SWARM_CONTROL_LIMIT_FALLBACK = [
     type: 'number',
     min: 0,
     default: 2000
+  },
+  {
+    key: 'max_step_turns',
+    label: 'Max Step Turns',
+    description: 'Maximum model turns per delegated step (0 = unlimited).',
+    type: 'number',
+    min: 0,
+    default: 0
+  },
+  {
+    key: 'verifier_green_max_tool_calls',
+    label: 'Verifier Green Tool Cap',
+    description: 'Max probe calls for a verifier pass check (0 = unlimited).',
+    type: 'number',
+    min: 0,
+    default: 0
+  },
+  {
+    key: 'verifier_red_max_tool_calls',
+    label: 'Verifier Red Tool Cap',
+    description: 'Max probe calls for a verifier failure investigation (0 = unlimited).',
+    type: 'number',
+    min: 0,
+    default: 0
+  },
+  {
+    key: 'maker_hard_max_tool_calls',
+    label: 'Maker Hard Tool Cap',
+    description: 'Hard tool-call ceiling per maker turn (0 = unlimited).',
+    type: 'number',
+    min: 0,
+    default: 0
   }
 ]
 

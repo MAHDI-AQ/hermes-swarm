@@ -391,7 +391,7 @@ def test_rt08_allow_scratch_write_false_blocks_judge_write_and_scratch_route(hoo
     assert isinstance(res_scratch, dict) and res_scratch.get("action") == "block"
 
 
-def test_leak09_bounded_caches_and_fifo_budget_eviction():
+def test_leak09_bounded_caches_and_fifo_budget_eviction(monkeypatch):
     # 1. _BUDGET_RAM FIFO-evicts oldest 128 entries instead of clearing all 512.
     hooks_budget.reset_budget_state_for_tests()
     try:
@@ -431,14 +431,14 @@ def test_leak09_bounded_caches_and_fifo_budget_eviction():
 
     # 3. MF5-02: drive the REAL _check_seat_budgets_and_readonly path past _SEAT_BUDGET_CAP.
     hooks_pre_tool.reset_seat_budgets_for_tests()
+    monkeypatch.setitem(rs._RUNTIME_CONFIG, "maker_soft_tool_call_reminder", 25)  # noqa: SLF001
     try:
         cap = hooks_pre_tool._SEAT_BUDGET_CAP  # noqa: SLF001
         with hooks_pre_tool._SEAT_BUDGET_LOCK:  # noqa: SLF001
             for i in range(cap):
-                hooks_pre_tool._SEAT_MAKER_REMINDED.add((f"sc_{i}", f"m_{i}"))  # noqa: SLF001
-            hooks_pre_tool._SEAT_DOMAIN_CALLS[(f"sc_{cap + 1}", f"m_{cap + 1}")] = 25  # noqa: SLF001
+                hooks_pre_tool._SEAT_MAKER_REMINDED.add((f"sc_{i}", 0, 1, f"m_{i}"))  # noqa: SLF001
+            hooks_pre_tool._SEAT_DOMAIN_CALLS[(f"sc_{cap + 1}", 0, 1, f"m_{cap + 1}")] = 25  # noqa: SLF001
         coords_cap = (f"sc_{cap + 1}", f"sc_{cap + 1}")
-        from _hooks import session_maps as _sm  # noqa: PLC0415
         orig_ctx = hooks_pre_tool._resolve_seat_gate_context  # noqa: SLF001
         hooks_pre_tool._resolve_seat_gate_context = lambda *_a, **_kw: {  # noqa: SLF001
             "is_maker": True,
@@ -447,18 +447,20 @@ def test_leak09_bounded_caches_and_fifo_budget_eviction():
             "is_verifier": False,
             "is_spec_test_author": False,
             "role_profile": "coder",
+            "step_id": 0,
+            "attempt": 1,
         }
         try:
             hooks_pre_tool._check_seat_budgets_and_readonly(  # noqa: SLF001
                 f"m_{cap + 1}",
                 coords_cap,
-                [("read_file", {"path": "a.py"})],
+                [("terminal", {"command": "echo hi"})],
                 is_new_call=True,
             )
         finally:
             hooks_pre_tool._resolve_seat_gate_context = orig_ctx  # noqa: SLF001
         assert len(hooks_pre_tool._SEAT_MAKER_REMINDED) <= cap  # noqa: SLF001
-        assert (f"sc_{cap + 1}", f"m_{cap + 1}") in hooks_pre_tool._SEAT_MAKER_REMINDED  # noqa: SLF001
+        assert (f"sc_{cap + 1}", 0, 1, f"m_{cap + 1}") in hooks_pre_tool._SEAT_MAKER_REMINDED  # noqa: SLF001
     finally:
         hooks_pre_tool.reset_seat_budgets_for_tests()
 

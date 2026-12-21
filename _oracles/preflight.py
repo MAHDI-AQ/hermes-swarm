@@ -89,7 +89,7 @@ _BROWSER_PATHS: tuple[str, ...] = (
 _PYTEST_CONFIG_FILES: tuple[str, ...] = ("pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml", "conftest.py")
 _PYTHON_MARKER_FILES: tuple[str, ...] = ("setup.py", "setup.cfg", "requirements.txt", "Pipfile")
 
-_TEST_RUNNER_ORDER: tuple[str, ...] = ("npm_test", "vitest", "jest", "cargo", "go", "pytest")
+_TEST_RUNNER_ORDER: tuple[str, ...] = ("npm_test", "node_test", "vitest", "jest", "cargo", "go", "pytest")
 _OTHER_RUNNER_ORDER: tuple[str, ...] = ("tsc", "playwright", "ruff")
 
 
@@ -150,6 +150,30 @@ def _venv_pytest(root: Path) -> tuple[str, str]:
         except Exception:
             continue
     return "", ""
+
+
+def _has_node_test_files(root: Path, due: Callable[[], bool] | None = None) -> bool:
+    """Cheap 1-level scan of ``root``, ``test/``, and ``tests/`` for Node built-in test files."""
+    suffixes = (".test.js", ".test.mjs", ".test.cjs", ".test.ts")
+    for folder in (root, root / "test", root / "tests"):
+        if due is not None and not due():
+            return False
+        try:
+            if not folder.is_dir():
+                continue
+            with os.scandir(folder) as it:
+                for entry in it:
+                    if due is not None and not due():
+                        return False
+                    low = entry.name.lower()
+                    if (
+                        (low.endswith(suffixes) or (low.startswith("test_") and low.endswith((".js", ".mjs", ".cjs"))))
+                        and entry.is_file(follow_symlinks=False)
+                    ):
+                        return True
+        except Exception:
+            continue
+    return False
 
 
 def _has_any_py_files(root: Path, due: Callable[[], bool] | None = None) -> bool:
@@ -362,7 +386,7 @@ def run_preflight(
     has_tsconfig = stat_name("tsconfig.json")
     has_cargo = stat_name("Cargo.toml")
     has_go = stat_name("go.mod")
-    pw_cfg = [name for name in ("playwright.config.ts", "playwright.config.js", "playwright.config.mjs") if stat_name(name)]
+    pw_cfg = [name for name in ("playwright.config.ts", "playwright.config.js", "playwright.config.mjs", "playwright.config.cjs") if stat_name(name)]
 
     # -- python test runner (gated strictly on real Python project presence) --
     if has_python_project:
@@ -421,6 +445,21 @@ def run_preflight(
             "source": "package.json:scripts.test",
             "configured": True,
         }
+    if node_ok and due():
+        if "node --test" in test_script.lower():
+            runners["node_test"] = {
+                "available": True,
+                "command": "node --test",
+                "source": "package.json:scripts.test",
+                "configured": True,
+            }
+        elif _has_node_test_files(root, due):
+            runners["node_test"] = {
+                "available": True,
+                "command": "node --test",
+                "source": "files:node_test",
+                "configured": True,
+            }
 
     for name, cmd in (("vitest", "npx vitest run"), ("jest", "npx jest --ci")):
         local_bin = _bin_dir(root, name) if due() else ""
@@ -444,7 +483,7 @@ def run_preflight(
                 "configured": True,
             }
 
-    if pw_cfg or "playwright" in all_deps or "playwright-core" in all_deps:
+    if pw_cfg or "playwright" in all_deps or "playwright-core" in all_deps or "@playwright/test" in all_deps:
         local_pw = _bin_dir(root, "playwright") if due() else ""
         pw_bin = local_pw or (which("playwright") if due() else "") or (_find_npx_playwright() if due() else "")
         py_pw = (not pw_bin and due() and _module_available("playwright"))

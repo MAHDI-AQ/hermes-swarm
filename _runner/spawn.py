@@ -1180,11 +1180,13 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
     _scope_lp_sp = _json_loads(scope.get("loop_spec_json"), {})
     if not isinstance(_scope_lp_sp, dict):
         _scope_lp_sp = {}
+    # EL-19 / VER-REDESIGN-05: DB scope.loop_spec is authoritative over caller/packet project_root.
     wt_proj_sp = str(
-        overrides.get("project_root")
-        or packet.get("project_root")
-        or _scope_lp_sp.get("project_root")
+        _scope_lp_sp.get("project_root")
         or _scope_lp_sp.get("space_path")
+        or _scope_lp_sp.get("cwd")
+        or packet.get("project_root")
+        or overrides.get("project_root")
         or ""
     ).strip()
     wt_path_sp = str(overrides.get("worktree_path") or packet.get("worktree_path") or "").strip()

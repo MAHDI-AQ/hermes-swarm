@@ -1,5 +1,5 @@
 name: hermes-swarm
-version: "0.32.0"
+version: "0.33.0"
 # Manifest v2 (Wave 28.1A). ``manifest_version`` versions this file's format; ``api_version`` is
 # the runtime plugin-API generation the code targets. Both are additive: a v1 host ignores them.
 manifest_version: 2
@@ -237,25 +237,31 @@ config_schema:
     type: integer
     label: "Verifier Probe Cap (Green Bundle)"
     description: "Hard probe tool-call cap for verifiers when bundle tests are green (0 = unlimited)."
-    default: 3
+    default: 0
     min: 0
   verifier_red_max_tool_calls:
     type: integer
     label: "Verifier Probe Cap (Red Bundle)"
     description: "Hard probe tool-call cap for verifiers/judges when bundle tests are red or absent (0 = unlimited)."
-    default: 6
+    default: 0
     min: 0
   maker_soft_tool_call_reminder:
     type: integer
     label: "Tier-1 Maker Soft Tool-Call Reminder"
     description: "Soft wrap reminder threshold for Tier-1 makers (0 = off)."
-    default: 25
+    default: 0
     min: 0
   maker_hard_max_tool_calls:
     type: integer
     label: "Tier-1 Maker Hard Tool-Call Cap"
     description: "Hard submit gate threshold for Tier-1 makers (0 = unlimited)."
-    default: 45
+    default: 0
+    min: 0
+  max_step_turns:
+    type: integer
+    label: "Max Turns per Step"
+    description: "Optional maximum agent turns per step (0 = unlimited / host default)."
+    default: 0
     min: 0
   default_epoch_cap:
     type: integer

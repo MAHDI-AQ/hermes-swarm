@@ -577,7 +577,7 @@ def test_v7_stale_owner_res_audited_after_fenced_submit_transaction(env, monkeyp
     audited: list[tuple[str, int, str]] = []
     orig_audit = submit_mod._audit_stale_owner
 
-    def _spy_audit(conn, scope_id, step_id, canon_caller, exc):
+    def _spy_audit(conn, scope_id, step_id, canon_caller, exc, **_kw):
         audited.append((scope_id, int(step_id), str(canon_caller)))
         return orig_audit(conn, scope_id, step_id, canon_caller, exc)
 

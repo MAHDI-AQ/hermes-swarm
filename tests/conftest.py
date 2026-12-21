@@ -760,6 +760,16 @@ def _reset_runner_timer_state() -> None:
             if callable(stop_fn):
                 with contextlib.suppress(Exception):
                     stop_fn(timeout_s=2.0)
+        st = sys.modules.get(f"{pkg}._runner.state")
+        if st is not None:
+            for sem_name in ("_LEAF_CONCURRENCY_SEM", "_GLOBAL_CONCURRENCY_SEM"):
+                sem = getattr(st, sem_name, None)
+                cond = getattr(sem, "_cond", None) if sem is not None else None
+                if cond is not None:
+                    with contextlib.suppress(Exception):
+                        with cond:
+                            sem._in_use = 0
+                            cond.notify_all()
     # Also stop any bare watchdog module if imported directly.
     for mod_name in ("watchdog", "_watchdog.service"):
         wd_bare = sys.modules.get(mod_name)

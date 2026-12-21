@@ -717,6 +717,17 @@ _NEXT_HINTS: dict[str, str] = {
         "Primary tools remain unlocked. Inspect via hive_scope(action='budget'), raise/clear via "
         "hive_scope(action='unfreeze', clear_limits=true) or hive_scope(action='set_limits', max_tokens=0)."
     ),
+    "evidence_not_verification": (
+        "Run a real verification command (test suite, build/syntax check, or browser E2E) — "
+        "inspect observed_commands in this error for why the prior command did not qualify."
+    ),
+    "obligation_falsification_gate": (
+        "Resolve every item listed in unresolved_falsifiers (or pass resolved_falsifiers=[...] with proof) "
+        "before submitting PASS."
+    ),
+    "submit_stale_owner": (
+        "Re-check step ownership with hive_task(action='dag') and submit only from the step's active owner session."
+    ),
     "depth_limit": "Route the work through your parent @coordinator instead of spawning deeper.",
     "rejected": "Read the error text and resend a corrected call.",
 }
@@ -753,6 +764,9 @@ _FIX_EXAMPLES_BY_CODE: dict[str, dict[str, Any]] = {
     "verification_required": {"action": "status"},
     "budget_exceeded": {"action": "unfreeze", "clear_limits": True, "resume": True},
     "evidence_required": {"outcome": "done", "summary": "verified result", "evidence": ["<verify_cmd> (exit 0)"]},
+    "evidence_not_verification": {"outcome": "done", "summary": "verified result", "evidence": ["<test_or_build_cmd> (exit 0)"]},
+    "obligation_falsification_gate": {"outcome": "pass", "summary": "verified every falsifier", "resolved_falsifiers": ["<falsifier_id>"]},
+    "invalid_kind": {"to": "@worker", "kind": "steer", "message": "updated instruction"},
 }
 
 

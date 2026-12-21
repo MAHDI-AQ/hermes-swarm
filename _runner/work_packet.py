@@ -718,13 +718,23 @@ def _merge_base(cwd: str, rev: str) -> str:
     return _git_out(cwd, ["merge-base", "HEAD", str(rev or "HEAD")], timeout=10).strip()
 
 
-def _packet_project_root(scope: dict | None, packet: dict | None) -> str:
-    pkt = packet or {}
-    loop_spec = _json_loads((scope or {}).get("loop_spec_json"), {})
+def resolve_scope_project_root(scope: dict | None, packet: dict | None = None) -> str:
+    """Canonical scope root (EL-19): DB loop_spec is authoritative over packet payload."""
+    sc = scope if isinstance(scope, dict) else {}
+    pkt = packet if isinstance(packet, dict) else {}
+    loop_spec = _json_loads(sc.get("loop_spec_json"), {})
+    if not isinstance(loop_spec, dict):
+        loop_spec = {}
     return (
-        str(pkt.get("project_root") or "").strip()
-        or str((loop_spec or {}).get("project_root") or "").strip()
+        str(loop_spec.get("project_root") or "").strip()
+        or str(loop_spec.get("space_path") or "").strip()
+        or str(loop_spec.get("cwd") or "").strip()
+        or str(pkt.get("project_root") or "").strip()
     )
+
+
+def _packet_project_root(scope: dict | None, packet: dict | None) -> str:
+    return resolve_scope_project_root(scope, packet)
 
 
 def resolve_review_tree(
@@ -2157,8 +2167,7 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
     # Wave 1.1: the lane is never taught an absolute project_root spelling it may not write.
     # goal/assignment/constraints/acceptance and every path list are rewritten repo-relative.
     project_root_pkt = (
-        str(packet.get("project_root") or "").strip()
-        or str((_json_loads(scope.get("loop_spec_json"), {}) or {}).get("project_root") or "").strip()
+        resolve_scope_project_root(scope, packet)
         or str(packet.get("cwd") or "").strip()
     )
     if project_root_pkt:
@@ -2474,21 +2483,21 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
             _turns = int(_lim.get("max_step_turns") or 0)
             _tokens = int(_lim.get("max_tokens_default") or 0)
             _free_fn = getattr(_policies, "is_free_endpoint", None)
-            if _tokens > 0 and not (
-                callable(_free_fn) and _free_fn(packet.get("provider"), packet.get("model"))
-            ):
-                # A priced cloud model keeps the host's own token default; only a free local/custom
-                # route is told about the per-response cap actually applied to it.
+            _is_free = bool(callable(_free_fn) and _free_fn(packet.get("provider"), packet.get("model")))
+            if not _is_free:
+                # TURN-CAP: priced/cloud routes keep the host default token & turn budgets.
                 _tokens = 0
+                _turns = 0
             if _turns > 0 or _tokens > 0:
                 _parts = []
                 if _turns > 0:
-                    _parts.append(f"at most {_turns} turns")
+                    _soft_at = max(1, _turns - 3)
+                    _parts.append(f"at most {_turns} turns (wrap up by turn {_soft_at})")
                 if _tokens > 0:
                     _parts.append(f"{_tokens} tokens per response")
                 lines.append(
                     "- Runaway protection: " + " and ".join(_parts)
-                    + ". If you reach the budget, call hive_submit(outcome='blocked', summary=...) with what you have."
+                    + ". Finish current work and call hive_submit before hitting the cap."
                 )
     if acceptance_cmd:
         lines.append(f"Checks: {acceptance_cmd}")
@@ -2683,6 +2692,13 @@ def compile_work_packet(conn: Any, scope_id: str, step: dict | int) -> str:
         lines.append(
             f"Workspace root: {project_root_pkt} (exported as SWARM_WORKSPACE_ROOT). "
             "Create and edit deliverables inside this directory — never in $HOME or parent folders."
+        )
+    elif (not eff.can_write) and project_root_pkt and not _is_home_dir(project_root_pkt):
+        # VER-REDESIGN-05: judges/read-only seats MUST receive the explicit DELIVERABLE_ROOT so
+        # they never guess $HOME/<slug> when given relative review_paths.
+        lines.append(
+            f"Workspace root (DELIVERABLE_ROOT, read-only): {project_root_pkt}. "
+            f"SCRATCH_DIR / QA_OUTPUT: {scratch_dir or '<own_scratch>'}."
         )
     if profile.name in ("verifier", "critic", "auditor") and _scope_has_python_toolchain(conn, scope, scope_id):
         lines.append(f"- QA runtime: Run project .venv python/pytest with PYTHONDONTWRITEBYTECODE=1 -p no:cacheprovider -o cache_dir={scratch_dir or '<own_scratch>'}.")

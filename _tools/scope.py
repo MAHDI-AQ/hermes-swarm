@@ -1650,6 +1650,8 @@ _SCOPE_KEEP_KEYS = (
     "diff_stat", "check_summary", "needs_you", "next", "summary",
     "changed_files", "resumption_idle_gap_s", "frozen", "reused_existing",
     "completion_receipt", "sync_wait", "timeout_s", "elapsed_s",
+    "pause_reason", "stop_reason", "stop_reasons", "stopped_steps",
+    "pause_summary", "budget_summary", "telemetry", "runtime_limits",
 )
 
 
@@ -3297,6 +3299,22 @@ def _hive_scope_body(
         if not is_priv:
             return _t._fail(f"Only the swarm owner or @coordinator may {action} this swarm.", error_code="unauthorized")
         is_susp = action == "suspend"
+        if is_susp:
+            root_id_sp = str(scope.get("root_swarm_id") or scope_id)
+            root_sp = _t._bus.scope_get(conn, root_id_sp) if root_id_sp != scope_id else scope
+            is_owner_sp = bool(
+                canon_caller
+                and canon_caller
+                in {str(scope.get("owner_session") or ""), str((root_sp or {}).get("owner_session") or "")}
+            )
+            if not is_owner_sp:
+                return _t._fail(
+                    "Only Primary (the owner session) may suspend the swarm (prevents @coordinator self-pause). "
+                    "Raise a decision/blocker via hive_post(to='primary', kind='escalation', message=...) instead.",
+                    error_code="unauthorized",
+                    scope_id=scope_id,
+                    fix_example='{"to": "primary", "kind": "escalation", "message": "Blocked — need decision to continue."}',
+                )
         lp_patch: dict[str, Any] = {
             "suspended": is_susp,
             "primary_unlocked": is_susp,
@@ -3405,6 +3423,7 @@ def _hive_scope_body(
             "state": st_cur,
             "paused_step_ids": paused_steps,
             "resumed_steps": resumed_steps,
+            **({"pause_summary": _compute_scope_pause_summary(conn, scope_id, _t._bus.scope_get(conn, scope_id) or scope)} if is_susp else {}),
             **( {"worktree_rebase": worktree_rebase} if worktree_rebase else {}),
         }
         # Wave 30.1A: hive_scope(action='resume', wait=True) re-enters the in-tool baton
@@ -3805,7 +3824,8 @@ def _hive_scope_body(
             "suspended": bool(isinstance(lp_raw, dict) and lp_raw.get("suspended")),
             "interaction_mode": _scope_interaction_settings(scope, args=args).get("interaction_mode", "pyramid"),
             "proactive_suggestions": _scope_interaction_settings(scope, args=args).get("proactive_suggestions", "off"),
-            "budget_summary": _build_scope_budget_summary(scope),
+            "budget_summary": _build_scope_budget_summary(scope, conn=conn),
+            "pause_summary": _compute_scope_pause_summary(conn, scope_id, scope),
             "head_seq": _t._driver._root_board_head(conn, root_id, scope_id, raw_head),
             "goal_preview": _t._driver._clip(goal_str, 320),
             **({"vision_anchor": va_raw} if _t._parse_bool(args.get("include_vision"), False) else {}),
@@ -3952,15 +3972,169 @@ def _hooks_config_module() -> Any:
     return None
 
 
-def _build_scope_budget_summary(scope_row: Any) -> dict[str, Any]:
-    """Canonical ``budget_summary`` matching ``03_primary_control_plane_spec.md`` §3."""
+def _telemetry_shared_module() -> Any:
+    pkg_name = (__package__ or "").rpartition(".")[0]
+    with contextlib.suppress(Exception):
+        return importlib.import_module("._board.telemetry_shared", package=pkg_name) if pkg_name else importlib.import_module("_board.telemetry_shared")
+    return None
+
+
+def _compute_scope_pause_summary(conn: Any, scope_id: str, scope_row: Any = None) -> dict[str, Any]:
+    """Canonical ``pause_summary`` via ``_bus.compute_scope_stop_summary`` (Contract 1) with clean fallback."""
+    bus_fn = getattr(_t._bus, "compute_scope_stop_summary", None)
+    if callable(bus_fn) and conn is not None and scope_id:
+        with contextlib.suppress(Exception):
+            res = bus_fn(conn, scope_id)
+            if isinstance(res, dict) and "kind" in res:
+                return res
+    sc = dict(scope_row or {}) if isinstance(scope_row, dict) else {}
+    lp = _t._driver._json_loads(sc.get("loop_spec_json"), {})
+    if not isinstance(lp, dict):
+        lp = {}
+    st = str(sc.get("state") or "open").strip().lower()
+    suspended = bool(lp.get("suspended"))
+    user_stopped = bool(lp.get("user_stopped"))
+    now = time.time()
+    since_ts = float(lp.get("suspended_ts") or sc.get("closed_ts") or 0.0)
+    kind = "cancelled" if st in ("cancelled", "canceled") else ("closed" if st == "closed" else ("paused_user" if (suspended and user_stopped) else ("paused_system" if suspended else "running")))
+    reason = str(lp.get("suspend_reason") or lp.get("user_stopped_reason") or "").strip()
+    stopped_steps: list[dict[str, Any]] = []
+    if conn is not None and scope_id:
+        with contextlib.suppress(Exception):
+            for sr in conn.execute(
+                "SELECT step_id, name, role_profile, status FROM steps "
+                "WHERE scope_id = ? AND status IN ('failed', 'blocked', 'paused', 'stopped', 'cancelled', 'canceled') "
+                "ORDER BY step_id ASC LIMIT 20",
+                (scope_id,),
+            ).fetchall():
+                stopped_steps.append({
+                    "step_id": int(sr["step_id"]),
+                    "name": str(sr["name"] or ""),
+                    "role": str(sr["role_profile"] or ""),
+                    "status": str(sr["status"] or ""),
+                    "reason": "",
+                })
+    return {
+        "kind": kind,
+        "reason_code": reason or kind,
+        "reason": reason,
+        "actor": str(lp.get("suspended_by") or lp.get("closed_by") or ""),
+        "since_ts": since_ts,
+        "age_s": round(max(0.0, now - since_ts), 1) if since_ts > 0 else 0.0,
+        "primary_unlocked": bool(lp.get("primary_unlocked") or suspended),
+        "triggered_by_rule": "",
+        "primary_notified": bool(lp.get("primary_notified")),
+        "user_owned": user_stopped,
+        "stopped_steps": stopped_steps,
+        "resume_hint": (
+            "Call hive_scope(action='resume') or hive_scope(action='unfreeze', resume=True) to continue."
+            if suspended
+            else ""
+        ),
+    }
+
+
+def _extract_runtime_limits(eff_cfg: dict[str, Any]) -> dict[str, Any]:
+    """Surface active turn/probe/maker/oracle caps (0 = unlimited) in ``inspect``."""
+    keys = (
+        "verifier_green_max_tool_calls",
+        "verifier_red_max_tool_calls",
+        "maker_soft_tool_call_reminder",
+        "maker_hard_max_tool_calls",
+        "max_step_turns",
+        "auto_oracle_run_cap",
+        "child_response_max_tokens",
+        "preflight_cap_ms",
+        "budget_freeze_action",
+        "max_scope_tokens_default",
+        "scope_max_uncached_tokens_default",
+        "max_cost_usd_default",
+    )
+    out: dict[str, Any] = {}
+    for k in keys:
+        if k in eff_cfg:
+            out[k] = eff_cfg[k]
+    return out
+
+
+def _merge_live_telemetry_usage(conn: Any, scope_row: dict[str, Any], summary: dict[str, Any]) -> dict[str, Any]:
+    """Merge live ``collect_room_telemetry`` token split into ``budget_summary`` (Contract 2 / TP8-01)."""
+    if conn is None or not isinstance(summary, dict):
+        return summary
+    scope_id = str(scope_row.get("scope_id") or "").strip()
+    root_id = str(scope_row.get("root_swarm_id") or scope_id).strip()
+    if not scope_id:
+        return summary
+    ts_mod = _telemetry_shared_module()
+    collect_fn = getattr(ts_mod, "collect_room_telemetry", None) if ts_mod is not None else None
+    if not callable(collect_fn):
+        return summary
+    state_conn = None
+    try:
+        pkg_name = (__package__ or "").rpartition(".")[0]
+        compat = importlib.import_module("._host.sdk_compat", package=pkg_name) if pkg_name else importlib.import_module("_host.sdk_compat")
+        reader_cls = getattr(compat, "StateReader", None)
+        if reader_cls is not None:
+            with contextlib.suppress(Exception):
+                state_conn = reader_cls().open()
+    except Exception:
+        state_conn = None
+    try:
+        room_t = collect_fn(conn, state_conn, root_id, scope_ids=[scope_id]) or {}
+    except Exception:
+        return summary
+    finally:
+        if state_conn is not None:
+            with contextlib.suppress(Exception):
+                state_conn.close()
+    if not isinstance(room_t, dict):
+        return summary
+    tot = room_t.get("totals") if isinstance(room_t.get("totals"), dict) else room_t
+    live_in = int(tot.get("input_tokens") or tot.get("uncached_tokens") or 0)
+    live_cr = int(tot.get("cache_read_tokens") or 0)
+    live_cw = int(tot.get("cache_write_tokens") or 0)
+    live_out = int(tot.get("output_tokens") or 0)
+    live_rs = int(tot.get("reasoning_tokens") or 0)
+    live_all = int(tot.get("total_tokens") or tot.get("tokens") or (live_in + live_cr + live_cw + live_out + live_rs))
+    live_cost = float(tot.get("cost_usd") or 0.0)
+    live_cost_status = str(tot.get("cost_status") or ("priced" if live_cost > 0 else "unknown")).strip().lower()
+    if live_cost_status == "reported":
+        live_cost_status = "priced"
+    usage = dict(summary.get("usage") or {})
+    if live_all > int(usage.get("tokens") or 0) or live_cr > int(usage.get("cache_read_tokens") or 0):
+        usage["tokens"] = max(int(usage.get("tokens") or 0), live_all)
+        usage["cache_read_tokens"] = max(int(usage.get("cache_read_tokens") or 0), live_cr)
+        usage["cache_write_tokens"] = max(int(usage.get("cache_write_tokens") or 0), live_cw)
+        usage["reasoning_tokens"] = max(int(usage.get("reasoning_tokens") or 0), live_rs)
+        usage["uncached_tokens"] = max(int(usage.get("uncached_tokens") or 0), live_in + live_out)
+    else:
+        usage.setdefault("cache_write_tokens", live_cw)
+        usage.setdefault("reasoning_tokens", live_rs)
+    if live_cost > float(usage.get("cost_usd") or 0.0):
+        usage["cost_usd"] = live_cost
+    cur_cs = str(usage.get("cost_status") or "unknown").strip().lower()
+    if cur_cs == "reported":
+        cur_cs = "priced"
+    usage["cost_status"] = "priced" if (cur_cs == "priced" or live_cost_status == "priced" or float(usage.get("cost_usd") or 0.0) > 0) else "unknown"
+    merged = dict(summary)
+    merged["usage"] = usage
+    merged["cost_status"] = usage["cost_status"]
+    return merged
+
+
+def _build_scope_budget_summary(scope_row: Any, *, conn: Any = None) -> dict[str, Any]:
+    """Canonical ``budget_summary`` matching ``03_primary_control_plane_spec.md`` §3 + live telemetry merge."""
     sc = dict(scope_row or {}) if isinstance(scope_row, dict) else {}
     bus_fn = getattr(_t._bus, "build_budget_summary", None)
     if callable(bus_fn):
         with contextlib.suppress(Exception):
             res = bus_fn(sc)
             if isinstance(res, dict) and "unlimited" in res:
-                return res
+                if str(res.get("cost_status") or "").lower() == "reported":
+                    res["cost_status"] = "priced"
+                if isinstance(res.get("usage"), dict) and str(res["usage"].get("cost_status") or "").lower() == "reported":
+                    res["usage"]["cost_status"] = "priced"
+                return _merge_live_telemetry_usage(conn, sc, res)
     raw_bj = _t._driver._json_loads(sc.get("budget_json"), {})
     bj = raw_bj if isinstance(raw_bj, dict) else {}
     raw_lim = bj.get("limits") if isinstance(bj.get("limits"), dict) else {}
@@ -4154,7 +4328,7 @@ def _scope_action_sovereign_control(
 
     # 2. Read-only budget summary (owner + coordinator can view; workers redirected).
     if action in ("budget", "limits"):
-        summary = _build_scope_budget_summary(scope)
+        summary = _build_scope_budget_summary(scope, conn=conn)
         seats: list[dict[str, Any]] = []
         with contextlib.suppress(Exception):
             for mr in conn.execute(
@@ -4172,16 +4346,17 @@ def _scope_action_sovereign_control(
                 )
         return _t._ok(action="budget", scope_id=scope_id, budget_summary=summary, seats=seats)
 
-    # All mutating / diagnostic sovereign actions are strictly Primary/owner-only (EL-02!).
-    if not is_owner:
-        return _t._fail(
-            f"Only Primary (the owner session) may run hive_scope(action={action!r}).",
-            error_code="unauthorized",
-        )
+    is_owner_or_coord, _ = _t._is_task_owner_or_coord(conn, scope_id, scope, canon_caller) if canon_caller else (False, False)
 
-    # 3. Full live diagnostics in 1 call.
+    # 3. Full live diagnostics in 1 call (owner + @coordinator read-only; workers denied per EL-02).
     if action == "inspect":
-        budget_summary = _build_scope_budget_summary(scope)
+        if not (is_owner or is_owner_or_coord):
+            return _t._fail(
+                "Only Primary or @coordinator may run hive_scope(action='inspect').",
+                error_code="unauthorized",
+            )
+        budget_summary = _build_scope_budget_summary(scope, conn=conn)
+        pause_summary = _compute_scope_pause_summary(conn, scope_id, scope)
         steps_diag: list[dict[str, Any]] = []
         with contextlib.suppress(Exception):
             for sr in conn.execute(
@@ -4235,13 +4410,22 @@ def _scope_action_sovereign_control(
             scope_id=scope_id,
             state=str(scope.get("state") or "open"),
             suspended=bool(isinstance(lp_diag, dict) and lp_diag.get("suspended")),
+            pause_summary=pause_summary,
             budget_summary=budget_summary,
+            runtime_limits=_extract_runtime_limits(eff_cfg),
             steps=steps_diag,
             members=members_diag,
             active_claims=claims_diag,
             oracle_project_root=oracle_root,
             watchdog_muted=bool(scope.get("watchdog_muted")),
             effective_config=eff_cfg,
+        )
+
+    # All mutating sovereign actions are strictly Primary/owner-only (EL-02!).
+    if not is_owner:
+        return _t._fail(
+            f"Only Primary (the owner session) may run hive_scope(action={action!r}).",
+            error_code="unauthorized",
         )
 
     # 4. set_limits / unfreeze

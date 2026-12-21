@@ -563,9 +563,10 @@ def test_v16_msys_scratch_tools_dir_qa_own_scratch_and_delegate_copy(v16_env, mo
     assert policies.get_role_profile("researcher").allow_scratch_write is True
 
     own_probe = ver_scratch / "check_ui.png"
-    # v0.31.0 Cut 3: read-only verifier cannot call write_file directly.
+    # EL-02: read-only verifier IS allowed to write probes/reports inside its own scratch_dir
+    # (allow_scratch_write=True); workspace writes below remain strictly BLOCKED.
     blk_ver_wf = ctx.hooks["pre_tool_call"](tool_name="write_file", args={"path": str(own_probe), "content": "probe"}, session_id=ver)
-    assert isinstance(blk_ver_wf, dict) and blk_ver_wf.get("action") == "block"
+    assert blk_ver_wf is None, blk_ver_wf
     own_probe.write_bytes(_TINY_PNG)
     att_ok = json.loads(tools.hive_artifact({"action": "publish", "kind": "image", "path": str(own_probe)}, session_id=ver))
     assert att_ok["ok"] is True

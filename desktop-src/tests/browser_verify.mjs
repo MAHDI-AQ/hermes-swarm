@@ -5508,6 +5508,143 @@ try {
       contrast: frozenContrast
     })
   )
+
+  // ── v0.33.0 Iter-8B: 2-row WorkstreamCard title width, !canSteerPod, pause_summary, 27m ago, % cache ──
+  const iter8Workstreams = [
+    {
+      id: 'ws-i8-act',
+      title: 'Visual Gameplay & Controls Engine',
+      state: 'active',
+      done: 1,
+      total: 2,
+      progress: 0.5,
+      member_sessions: ['mega-m-1'],
+      members: [megaScaleState.members[1]],
+      step_ids: [1]
+    },
+    {
+      id: 'ws-i8-can',
+      title: 'Audio Synthesis & Mixer Pipeline',
+      state: 'cancelled',
+      done: 0,
+      total: 2,
+      progress: 0,
+      member_sessions: ['mega-m-2'],
+      members: [megaScaleState.members[2]],
+      step_ids: [2]
+    },
+    {
+      id: 'ws-i8-done',
+      title: 'Core Logic & Physics Verification',
+      state: 'done',
+      done: 1,
+      total: 1,
+      progress: 1,
+      member_sessions: ['mega-m-3'],
+      members: [megaScaleState.members[3]],
+      step_ids: [3]
+    }
+  ]
+  const iter8State = {
+    ...megaScaleState,
+    rev: 960,
+    live_rev: 960,
+    board_head_seq: 42,
+    slice_revs: { overview: 2, members: 2, board: 2, graph: 2, activity: 2 },
+    workstreams: iter8Workstreams,
+    overview: {
+      ...megaScaleState.overview,
+      workstreams: iter8Workstreams
+    },
+    loop_spec: { suspended: true, suspend_reason: 'Verifier probe cap hit on UI E2E', suspended_by: 'watchdog' },
+    status: {
+      ...megaScaleState.status,
+      run_status: 'paused',
+      closed: false,
+      last_activity_ts: Math.floor(Date.now() / 1000) - 1619,
+      pause_summary: {
+        kind: 'paused_system',
+        reason_code: 'probe_budget_exhausted',
+        reason: 'Verifier probe cap hit on UI E2E',
+        actor: 'watchdog',
+        since_ts: Math.floor(Date.now() / 1000) - 1619,
+        age_s: 1619,
+        idle_seconds: 1619,
+        primary_unlocked: true,
+        stopped_steps: [{ step_id: 7, name: 'qa-verify', role: 'verifier', status: 'blocked', reason: 'probe budget exhausted' }]
+      }
+    }
+  }
+  const measureWsTitles = async widthPx => {
+    await page.evaluate(
+      ({ st, w }) => {
+        window.__HSW_TEST.setLocale('en', 'ltr')
+        window.__HSW_TEST.setWidth(w)
+        window.__HSW_TEST.setScenario(st)
+      },
+      { st: iter8State, w: widthPx }
+    )
+    if ((await ovTab.count()) > 0) await ovTab.click()
+    await page.waitForTimeout(100)
+    return page.evaluate(() => {
+      const titles = [...document.querySelectorAll('.hsw-ws-title')].map(el => ({
+        text: (el.textContent || '').trim(),
+        w: Math.round(el.getBoundingClientRect().width)
+      }))
+      const cards = [...document.querySelectorAll('.hsw-ws-card')].map(card => ({
+        txt: (card.textContent || '').slice(0, 80),
+        hasPause: card.textContent.includes('Pause Pod'),
+        hasWhisper: card.textContent.includes('Whisper')
+      }))
+      const headerBadge = (document.querySelector('.hsw-live-badge')?.textContent || '').trim()
+      const panelText = document.querySelector('.hsw-panel')?.textContent || ''
+      const footText = document.querySelector('.hsw-foot')?.textContent || ''
+      const sbText = document.querySelector('.hsw-sb-pill')?.textContent || ''
+      return { titles, cards, headerBadge, panelText, footText, sbText }
+    })
+  }
+  const ws352 = await measureWsTitles(352)
+  const ws680 = await measureWsTitles(680)
+  const wsContrast = await measureLightContrast('.hsw-panel')
+  assertCheck(
+    'UX8-01: 2-row WorkstreamCard keeps .hsw-ws-title >= 80px wide at 352px and 680px',
+    ws352.titles.length >= 3 &&
+      ws352.titles.every(t => t.w >= 80) &&
+      ws680.titles.length >= 3 &&
+      ws680.titles.every(t => t.w >= 80),
+    JSON.stringify({ w352: ws352.titles, w680: ws680.titles })
+  )
+  const canCard = ws680.cards.find(c => c.txt.includes('Audio Synthesis'))
+  const doneCard = ws680.cards.find(c => c.txt.includes('Core Logic'))
+  const actCard = ws680.cards.find(c => c.txt.includes('Visual Gameplay'))
+  assertCheck(
+    'UX8-02: Cancelled and Done pods hide Pause Pod / Whisper in Chromium; active pod keeps them',
+    Boolean(actCard && canCard && doneCard) &&
+      actCard.hasPause &&
+      actCard.hasWhisper &&
+      !canCard.hasPause &&
+      !canCard.hasWhisper &&
+      !doneCard.hasPause &&
+      !doneCard.hasWhisper,
+    JSON.stringify({ act: actCard && { p: actCard.hasPause, w: actCard.hasWhisper }, can: canCard && { p: canCard.hasPause, w: canCard.hasWhisper }, done: doneCard && { p: doneCard.hasPause, w: doneCard.hasWhisper } })
+  )
+  assertCheck(
+    'UX8-03/04: pause_summary visible, header shows Paused (not Live), Light Mode WCAG 4.5:1 passes, no raw 1619s ago',
+    ws680.panelText.includes('Verifier probe cap hit on UI E2E') &&
+      ws680.panelText.includes('qa-verify') &&
+      !/\bLive\b/i.test(ws680.headerBadge) &&
+      !/\b\d{3,}s ago\b/.test(ws680.footText) &&
+      wsContrast.checked > 0 &&
+      wsContrast.failCount === 0,
+    JSON.stringify({
+      hasReason: ws680.panelText.includes('Verifier probe cap hit on UI E2E'),
+      hasStep: ws680.panelText.includes('qa-verify'),
+      headerBadge: ws680.headerBadge,
+      footHasRawSec: /\b\d{3,}s ago\b/.test(ws680.footText),
+      sbText: ws680.sbText,
+      contrast: wsContrast
+    })
+  )
 } finally {
   await closeBrowserSafely(browser, browserPid)
   server.close()

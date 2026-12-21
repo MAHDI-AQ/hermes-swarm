@@ -614,6 +614,7 @@ def _hive_spawn_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "",
     step_id = _t._int(args.get("step_id"), 0, low=0)
     paths_raw = args.get("paths") if args.get("paths") is not None else args.get("allowed_paths")
     allowed_paths = _t._str_list(paths_raw)
+    explicit_review_paths = _t._str_list(args.get("review_paths"))
     acceptance_cmd = _t._text(args.get("acceptance_cmd") or args.get("evidence_cmd"), "acceptance_cmd", limit=2000).strip()
     raw_deps = args.get("depends_on")
     depends_on: list[int] = []
@@ -659,7 +660,8 @@ def _hive_spawn_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "",
         if allowed_paths:
             downgraded_paths_warning = (
                 f"judge role {profile.name!r} is read-only; paths={allowed_paths!r} were "
-                "downgraded to read-only review scope (use review_paths= for judges)."
+                "downgraded to read-only review scope (use review_paths= for judges; "
+                "write verification reports inside SCRATCH_DIR / QA_OUTPUT)."
             )
             _t.logger.warning("%s", downgraded_paths_warning)
     else:
@@ -675,7 +677,25 @@ def _hive_spawn_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "",
     eff = _t._driver.resolve_effective_write_policy(profile, allowed_paths=allowed_paths, read_only=read_only)
     if race_group and eff.can_write:
         return _t._fail("race_group is only allowed for read-only steps (set read_only=true or use a read-only role)")
-    review_paths = list(eff.review_paths) if not eff.can_write else []
+    review_paths = list(dict.fromkeys([*explicit_review_paths, *(eff.review_paths if not eff.can_write else [])]))
+    if not eff.can_write and not review_paths and depends_on:
+        # Auto-inherit upstream writer roots into judge review_paths (VER-REDESIGN-05).
+        inherited_rp: list[str] = []
+        for dep_sid in depends_on:
+            dep_row = _t._driver._step_fetch(conn, scope_id, int(dep_sid))
+            if not dep_row:
+                continue
+            dep_pkt = _t._driver._json_loads(dep_row.get("work_packet_json"), {})
+            if isinstance(dep_pkt, dict):
+                for key_rp in ("allowed_paths", "paths", "files_changed"):
+                    vals_rp = dep_pkt.get(key_rp)
+                    if isinstance(vals_rp, list):
+                        for vp in vals_rp:
+                            sp = str(vp or "").strip()
+                            if sp and sp not in inherited_rp:
+                                inherited_rp.append(sp)
+        if inherited_rp:
+            review_paths = inherited_rp
     scope_row = _t._bus.scope_get(conn, scope_id) or {}
     scope_lp = _t._driver._json_loads(scope_row.get("loop_spec_json"), {})
     if not isinstance(scope_lp, dict):

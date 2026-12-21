@@ -337,30 +337,86 @@ def _dispatch_with_ladder(
 
     while True:
         if not cur_target or cur_tier == "human":
-            # Root primary exhausted nudge budget -> emit ONE human escalation, persist muted state (preserving open escalation card), NEVER wake Primary LLM!
+            # EL-22 Zero Silent Death: NEVER silently mute without building structured pause_state
+            # and attempting one concrete wake to Primary listing exact stopped steps & errors.
             b = _state._bus()
+            stop_fn = getattr(b, "compute_scope_stop_summary", None)
+            stop_sum: dict[str, Any] = {}
+            if callable(stop_fn):
+                with contextlib.suppress(Exception):
+                    stop_sum = dict(stop_fn(conn, scope_id, now=now_ts) or {})
+            stopped = list(stop_sum.get("stopped_steps") or [])
+            if stopped:
+                top_txt = ", ".join(
+                    f"@{s.get('name') or 'step'} ({s.get('status')}: {str(s.get('reason') or '')[:80]})"
+                    for s in stopped[:4]
+                )
+                more_txt = f" (+{len(stopped) - 4} more)" if len(stopped) > 4 else ""
+                summary_txt = f"{len(stopped)} stopped step(s): {top_txt}{more_txt}"
+            else:
+                summary_txt = str(stop_sum.get("reason") or "The team stopped making progress after automated nudges across all levels.")
+            q = (
+                f"[Watchdog Pause] {summary_txt} "
+                f"(rule={rule}). Primary tools remain unlocked. "
+                f"Inspect: hive_scope(action='inspect', scope_id='{scope_id}') or cancel/resume."
+            )
+
+            wd_get = getattr(b, "scope_watchdog_state_get", None)
+            wd_set = getattr(b, "scope_watchdog_state_set", None)
+            st_wd = dict(wd_get(conn, scope_id) or {}) if callable(wd_get) else {}
+            prev_ps = dict(st_wd.get("pause_state") or {}) if isinstance(st_wd.get("pause_state"), dict) else {}
+            attempts_n = int(prev_ps.get("primary_notify_attempts") or 0)
+            next_rem = float(prev_ps.get("next_reminder_ts") or 0.0)
+            already_notified = bool(prev_ps.get("primary_notified"))
+
+            esc_mid = int(st_wd.get("paused_msg_id") or 0)
             if not b.scope_has_open_human_escalation(conn, scope_id):
-                q = "[Watchdog Pause] The team stopped making progress after automated nudges across all levels. User guidance is needed to continue."
                 esc = b.escalation_open(conn, scope_id, asked_by=root_owner, question=q, audience="human")
                 esc_mid = int(esc.get("msg_id") or esc.get("message_id") or 0)
-                wd_get = getattr(b, "scope_watchdog_state_get", None)
-                wd_set = getattr(b, "scope_watchdog_state_set", None)
-                if callable(wd_get) and callable(wd_set):
-                    with contextlib.suppress(Exception):
-                        st_wd = dict(wd_get(conn, scope_id) or {})
-                        st_wd["muted"] = True
-                        st_wd["paused_msg_id"] = esc_mid
-                        wd_set(conn, scope_id, st_wd)
-                act = {
-                    "rule": f"{rule}_human_pause",
-                    "scope_id": scope_id,
-                    "target_session": "human",
-                    "tier": "human",
-                    "message_id": esc_mid,
-                }
-                _emit_hub_event(scope_id, root_id, root_owner, act, root_owner_session=root_owner)
-                return act, False
-            return None, True
+
+            primary_notified = already_notified
+            if not already_notified and root_owner and (attempts_n == 0 or now_ts >= next_rem):
+                attempts_n += 1
+                wake_res = _send_nudge_action(
+                    conn, scope, root_scope,
+                    target_session=root_owner, target_scope_id=root_id, tier="primary",
+                    rule=f"{rule}_human_pause", message=q, ctx=ctx, step_id=step_id, ticket=esc_mid,
+                )
+                primary_notified, _ = _delivery_ok(wake_res)
+                backoff_s = 30.0 if attempts_n == 1 else (60.0 if attempts_n == 2 else 300.0)
+                next_rem = now_ts + backoff_s
+
+            pause_state = {
+                "state": "paused_stalled",
+                "reason_code": "nudge_exhausted",
+                "summary": summary_txt[:400],
+                "stopped_steps": stopped[:12],
+                "triggered_by_rule": f"{rule}_human_pause",
+                "actor": "watchdog",
+                "paused_ts": float(prev_ps.get("paused_ts") or now_ts),
+                "primary_notified": primary_notified,
+                "primary_notify_attempts": attempts_n,
+                "next_reminder_ts": next_rem if not primary_notified else 0.0,
+                "user_owned": False,
+            }
+            if callable(wd_set):
+                with contextlib.suppress(Exception):
+                    st_wd["pause_state"] = pause_state
+                    st_wd["paused_msg_id"] = esc_mid
+                    # Only mute after Primary was actually notified; otherwise keep retrying on backoff.
+                    st_wd["muted"] = bool(primary_notified)
+                    wd_set(conn, scope_id, st_wd)
+            act = {
+                "rule": f"{rule}_human_pause",
+                "scope_id": scope_id,
+                "target_session": root_owner if primary_notified else "human",
+                "tier": "human",
+                "message_id": esc_mid,
+                "primary_notified": primary_notified,
+                "pause_state": pause_state,
+            }
+            _emit_hub_event(scope_id, root_id, root_owner, act, root_owner_session=root_owner)
+            return act, False
 
         visited.add(cur_target)
         entry = _state._budget_load(conn, scope_id, progress_epoch, cur_target)

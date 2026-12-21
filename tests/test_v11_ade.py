@@ -340,9 +340,10 @@ def test_v11_zombie_nudger_persisted_mute_progress_epoch_and_runtime_silence(v11
     t += watchdog.NUDGE_BACKOFF_2_TO_ESC_S + 2.0
     a_pause = watchdog.run_once(conn, ctx=ctx, now=t, runtime_snapshot=rt_idle, live_activity={})
     assert len(a_pause) == 1 and a_pause[0]["rule"].endswith("_human_pause")
-    assert a_pause[0]["target_session"] == "human"
-    # Critical #638 guarantee: Watchdog Pause MUST NOT inject a wake into Primary LLM!
-    assert len(ctx.injected) == injects_before_pause
+    # EL-22 Zero Silent Death: system Watchdog Pause wakes Primary ONCE with typed pause_state
+    # instead of silently muting forever.
+    assert a_pause[0]["target_session"] == "prim_wd"
+    assert len(ctx.injected) > injects_before_pause
     assert bus.scope_has_open_human_escalation(conn, sid) is True
     assert bus.scope_watchdog_state_get(conn, sid).get("muted") is True
 

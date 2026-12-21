@@ -40,7 +40,7 @@ EXPECTED_PROP_COUNTS = {
     "hive_task": 23,
     "hive_review": 18,
     "hive_scope": 24,  # v32.0: 9 core launch props + Sovereign Primary Control Plane props (Loose-In)
-    "hive_spawn": 19,
+    "hive_spawn": 20,  # v33.0: +review_paths
 }
 
 # Actions honoured by handlers; a trim may never drop one.

@@ -1108,52 +1108,6 @@ const CapabilityExplorer = memo(function CapabilityExplorer({
   })
 })
 
-// ── Wave 28.4: compact Project Brain + Tier-3 Lease status row ───────────────
-
-const BrainLeaseRow = memo(function BrainLeaseRow({ data }) {
-  const b = data && data.brain && typeof data.brain === 'object' ? data.brain : null
-  if (!b) return null
-  const projectDir = String(b.project_dir || b.project_brain_dir || '')
-  const missionDir = String(b.mission_root || b.mission_dir || '')
-  const leases = Array.isArray(b.leases) ? b.leases : []
-  const activeLeases = leases.filter(ls => ls && !ls.released && !ls.closed && ls.active !== false).length
-  const onDisk = Number(b.leases_on_disk ?? activeLeases) || 0
-  const closedScope = Boolean(data && data.status && data.status.closed)
-  const displayLeases = closedScope ? 0 : (b.leases_on_disk != null ? onDisk : activeLeases)
-  if (!projectDir && !missionDir && !displayLeases) return null
-  const ledger = b.ledger && typeof b.ledger === 'object' ? b.ledger : {}
-  const ledgerTotal = Number(ledger.total || 0)
-  const ledgerPassed = Number(ledger.passed || 0)
-  return jsxs('div', {
-    className: 'hsw-brain-row hsw-mono',
-    'data-hsw-brain': 'row',
-    'data-hsw-brain-leases': String(displayLeases),
-    'aria-label': 'Project brain and leases',
-    style: { display: 'flex', gap: '8px', padding: '4px 10px', alignItems: 'center', flexWrap: 'wrap' },
-    children: [
-      jsx('span', { className: 'hsw-chip', children: '🧠 Brain' }, 'lbl'),
-      projectDir
-        ? jsx('span', { className: 'hsw-dim hsw-ellipsis', title: projectDir, children: ['brain: ', jsx('bdi', { dir: 'ltr', children: shortPath(projectDir) }, 'p')] }, 'pd')
-        : null,
-      displayLeases > 0
-        ? jsx(
-            'span',
-            {
-              className: 'hsw-chip is-on',
-              title: `${displayLeases} active lease(s) on disk`,
-              children: `leases ${displayLeases}`
-            },
-            'ls'
-          )
-        : null,
-      ledgerTotal > 0 ? jsx('span', { className: 'hsw-dim', children: `ledger ${ledgerPassed}/${ledgerTotal}` }, 'ld') : null,
-      missionDir
-        ? jsx('span', { className: 'hsw-dim hsw-ellipsis', title: missionDir, children: ['mission: ', jsx('bdi', { dir: 'ltr', children: shortPath(missionDir) }, 'm')] }, 'ms')
-        : null
-    ]
-  })
-})
-
 // ── the panel ─────────────────────────────────────────────────────────────
 
 const Panel = memo(function Panel({
@@ -1676,7 +1630,6 @@ const Panel = memo(function Panel({
         'head'
       ),
       jsx(Breadcrumbs, { t, data, onSelectScope }, 'crumbs'),
-      jsx(BrainLeaseRow, { data }, 'brain'),
       jsx(
         'div',
         {
@@ -2362,7 +2315,11 @@ function SwarmStatusBarPill({ ctx }) {
   const key = focusedStored || sid
   const parts = [`${entry.active}/${entry.total}`]
   if (entry.epoch > 0) parts.push(`E${entry.epoch}`)
-  if (entry.cachePct > 0) parts.push(`${entry.cachePct}%`)
+  if (entry.cachePct > 0) {
+    const cLbl = t('statusBar.cachePct', entry.cachePct)
+    parts.push(cLbl && cLbl !== 'statusBar.cachePct' ? cLbl : `${entry.cachePct}% cache`)
+  }
+  const isEntryPaused = Boolean(entry.paused || String(entry.runStatus || '').toLowerCase() === 'paused')
 
   return jsxs('button', {
     type: 'button',
@@ -2370,7 +2327,7 @@ function SwarmStatusBarPill({ ctx }) {
     title: t('cmd.toggle'),
     onClick: () => key && setExpanded(key, !$ui.get().expanded[key]),
     children: [
-      jsx('span', { className: 'hsw-dot-pulse', 'aria-hidden': 'true' }, 'd'),
+      jsx('span', { className: cn(isEntryPaused ? 'hsw-live-dot is-paused' : 'hsw-dot-pulse'), 'aria-hidden': 'true' }, 'd'),
       jsx('span', { children: `Swarm · ${parts.join(' · ')}` }, 'txt')
     ]
   })

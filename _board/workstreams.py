@@ -230,6 +230,20 @@ def _classify_workstream(step: dict[str, Any], domain_pack: dict[str, Any] | Non
     return "general", _domain_workstream_title("general", domain_pack)
 
 
+_TERMINAL_SCOPE_STATES = frozenset({"closed", "closing", "cancelled", "canceled"})
+
+
+def _ws_stop_reason(steps_list: list[dict[str, Any]]) -> str:
+    for st in steps_list or ():
+        if st.get("superseded"):
+            continue
+        if str(st.get("status") or "").lower() in ("failed", "blocked", "skipped", "cancelled", "canceled"):
+            sr = str(st.get("stop_reason") or "").strip()
+            if sr:
+                return sr
+    return ""
+
+
 def _summarize_ws_state(
     ws_steps: list[dict[str, Any]],
     ws_members: list[dict[str, Any]] | None = None,
@@ -405,7 +419,7 @@ def _build_overview_tasks_and_threads(
             cs_mems = [m for m in members if m.get("scope_id") == cs_id]
             cs_is_canc = _is_scope_cancelled(cs)
             cs_done_t, cs_canc_t, cs_tot_t = _step_counts_honest(cs_steps, scope_cancelled=cs_is_canc)
-            if cs["state"] == "closed":
+            if str(cs.get("state") or "").lower() in _TERMINAL_SCOPE_STATES:
                 t_state = "cancelled" if (cs_is_canc or (cs_canc_t > 0 and cs_done_t < cs_tot_t)) else "done"
             else:
                 t_state = _aggregate_ws_state(cs_steps, cs_mems)
@@ -572,7 +586,7 @@ def _build_workstreams_slice(
                 ),
             )
             ws_raw_members = [member_by_session[s] for s in m_sids if s in member_by_session]
-            if cs.get("state") == "closed":
+            if str(cs.get("state") or "").lower() in _TERMINAL_SCOPE_STATES:
                 ws_state = "cancelled" if (cs_is_cancelled or (cancelled_n > 0 and done_n < tot_n)) else "done"
                 ws_has_issues, ws_issue_cnt = False, 0
             else:
@@ -583,6 +597,8 @@ def _build_workstreams_slice(
                     "title": cs["label"],
                     "description": _clean_preview(cs.get("summary") or ", ".join(x["name"] for x in cs_steps[:4]), 120),
                     "state": ws_state,
+                    "is_terminal": ws_state in ("done", "cancelled"),
+                    "stop_reason": _ws_stop_reason(cs_steps),
                     "has_issues": ws_has_issues,
                     "issue_count": ws_issue_cnt,
                     "done": done_n,
@@ -636,6 +652,8 @@ def _build_workstreams_slice(
                 "title": cs["label"],
                 "description": _clean_preview(st0.get("goal") or cs.get("summary") or "", 120),
                 "state": ws_state,
+                "is_terminal": ws_state in ("done", "cancelled"),
+                "stop_reason": _ws_stop_reason(cs_steps or steps),
                 "has_issues": ws_has_issues,
                 "issue_count": ws_issue_cnt,
                 "done": done_n,
@@ -704,6 +722,8 @@ def _build_workstreams_slice(
                     "title": b["title"],
                     "description": _clean_preview(names_preview, 120),
                     "state": ws_state,
+                    "is_terminal": ws_state in ("done", "cancelled"),
+                    "stop_reason": _ws_stop_reason(b_steps),
                     "has_issues": ws_has_issues,
                     "issue_count": ws_issue_cnt,
                     "done": done_n,

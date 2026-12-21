@@ -500,10 +500,11 @@ def _apply_config(ctx: Any) -> None:
     eff_nb_strip_bytes = _path_utils.clamp_nonneg_int(_cfg_get("notebook_output_strip_bytes", 0), 0, allow_zero_unlimited=True, max_val=None)
     eff_preflight_ms = _path_utils.clamp_nonneg_int(_cfg_get("preflight_cap_ms", 2000), 2000, allow_zero_unlimited=True, max_val=None)
     eff_auto_oracle_cap = _path_utils.clamp_nonneg_int(_cfg_get("auto_oracle_run_cap", 12), 12, allow_zero_unlimited=True, max_val=None)
-    eff_ver_green_cap = _path_utils.clamp_nonneg_int(_cfg_get("verifier_green_max_tool_calls", 3), 3, allow_zero_unlimited=True, max_val=None)
-    eff_ver_red_cap = _path_utils.clamp_nonneg_int(_cfg_get("verifier_red_max_tool_calls", 6), 6, allow_zero_unlimited=True, max_val=None)
-    eff_maker_soft_cap = _path_utils.clamp_nonneg_int(_cfg_get("maker_soft_tool_call_reminder", 25), 25, allow_zero_unlimited=True, max_val=None)
-    eff_maker_hard_cap = _path_utils.clamp_nonneg_int(_cfg_get("maker_hard_max_tool_calls", 45), 45, allow_zero_unlimited=True, max_val=None)
+    eff_ver_green_cap = _path_utils.clamp_nonneg_int(_cfg_get("verifier_green_max_tool_calls", 0), 0, allow_zero_unlimited=True, max_val=None)
+    eff_ver_red_cap = _path_utils.clamp_nonneg_int(_cfg_get("verifier_red_max_tool_calls", 0), 0, allow_zero_unlimited=True, max_val=None)
+    eff_maker_soft_cap = _path_utils.clamp_nonneg_int(_cfg_get("maker_soft_tool_call_reminder", 0), 0, allow_zero_unlimited=True, max_val=None)
+    eff_maker_hard_cap = _path_utils.clamp_nonneg_int(_cfg_get("maker_hard_max_tool_calls", 0), 0, allow_zero_unlimited=True, max_val=None)
+    eff_max_step_turns = _path_utils.clamp_nonneg_int(_cfg_get("max_step_turns", 0), 0, allow_zero_unlimited=True, max_val=None)
     # ``auto`` is a real, advertised choice: keep the literal token instead of coercing it
     # to ``PAUTO``/``P5`` so the launch path and ``/swarm status`` see elastic sizing.
     eff_profile = _profile_config_token(_cfg_get("profile", "P5"))
@@ -565,6 +566,7 @@ def _apply_config(ctx: Any) -> None:
                 "verifier_red_max_tool_calls": eff_ver_red_cap,
                 "maker_soft_tool_call_reminder": eff_maker_soft_cap,
                 "maker_hard_max_tool_calls": eff_maker_hard_cap,
+                "max_step_turns": eff_max_step_turns,
                 "default_epoch_cap": eff_epoch_cap,
                 "auto_model_routing": eff_auto_route,
                 "delegation_provider_opt_in": eff_delegation_provider_opt_in,
