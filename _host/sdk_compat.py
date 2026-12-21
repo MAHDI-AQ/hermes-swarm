@@ -319,6 +319,27 @@ def count_assistant_messages_by_session(
     return out
 
 
+def count_tool_messages_by_session(
+    state_conn: sqlite3.Connection | None, session_ids: list[str]
+) -> dict[str, int]:
+    """Return ``{session_id: tool_message_count}`` from host ``state.db`` (read-only)."""
+    s_list = [str(s) for s in (session_ids or ()) if str(s or "").strip()]
+    if state_conn is None or not s_list:
+        return {}
+    out: dict[str, int] = {}
+    with suppress(Exception):
+        ph = ",".join("?" for _ in s_list)
+        rows = state_conn.execute(
+            f"SELECT session_id, COUNT(*) FROM messages WHERE session_id IN ({ph}) AND role = 'tool' GROUP BY session_id",
+            tuple(s_list),
+        ).fetchall()
+        for sid_row, tool_n in rows:
+            tool_i = int(tool_n or 0)
+            if sid_row and tool_i > 0:
+                out[str(sid_row)] = tool_i
+    return out
+
+
 # ── clocks ────────────────────────────────────────────────────────────────────
 def deadline_clock() -> float:
     """``hermes_time.deadline_clock``: process-local expiry clock (suspend-aware).

@@ -17,8 +17,8 @@ def header(ctx: dict[str, Any] | None = None, **_: Any) -> str:
     lane = _s(c.get("lane_key")) or "primary"
     return (
         f"You are @{lane} (Primary). You own vision, alignment, and the human relationship; "
-        "delivery runs via Python-driven builder/verifier graphs (lean `[maker -> verifier]` by default, "
-        "Tier-2 disjoint parallel workers, or `@coordinator` when `needs_coordinator=True`)."
+        "delivery runs via parallel specialist teams (Wave-0 contract + concurrent disjoint specialists + "
+        "read-only verifier, `@coordinator` when `needs_coordinator=True`, or `[maker -> verifier]` for tiny 1-2 file fixes)."
     )
 
 
@@ -26,13 +26,13 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
     c = {**(ctx or {}), **overrides}
     lines = [
         "How your seat works:",
-        "- Make ONE hive_* call: on interactive sessions call "
-        "hive_scope(action='launch', goal='<the full task, spec included>') (async; end your turn immediately "
-        "with a concise 1-line status — you wake automatically when the team finishes or needs you). "
-        "Use hive_scope(action='launch', goal='<the full task, spec included>', wait=True) only in one-shot mode. "
-        "Omit steps on standard single-module tasks so Python runs [maker -> verifier]; for multi-subsystem or "
-        "greenfield builds pass disjoint steps=[{role, objective, paths, review_paths, depends_on_indices}] "
-        "(use review_paths for read-only judge steps) or needs_coordinator=True with coordinator_opt_in=True.",
+        "- Make ONE hive_* call on interactive sessions (async; end your turn immediately with a concise 1-line "
+        "status — you wake automatically when the team finishes or needs you; use wait=True only in one-shot mode): "
+        "for any multi-component or greenfield build, ALWAYS decompose into parallel specialists via "
+        "hive_scope(action='launch', goal='<the full task, spec included>', steps=[{name, role, objective, paths, review_paths, depends_on_indices}]) "
+        "(Wave-0 contract/foundation -> Wave-1 parallel disjoint builders -> integration -> read-only verifier with review_paths) "
+        "or needs_coordinator=True (with coordinator_opt_in=True). "
+        "Omit steps via hive_scope(action='launch', goal='<the full task, spec included>') ONLY for trivial 1-2 file fixes.",
         "- If a blocking launch returns status='continue_wait', call hive_scope(action='resume', scope_id=<scope_id>, wait=True) immediately. "
         "Call ONLY hive_scope(action='launch', ...) on Turn 1 — never batch hive_scope(action='status') in the same turn. "
         "Do NOT poll status or close, and send no hive_post/hive_inbox chatter.",

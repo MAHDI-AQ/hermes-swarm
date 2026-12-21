@@ -1,6 +1,6 @@
 # Support Matrix
 
-**Current tree: `0.35.2` in development** (unified Marketplace root package; previous release: `0.30.0` — annotated tag `v0.30.0` (tag object
+**Current tree: `0.35.3` in development** (unified Marketplace root package; previous release: `0.30.0` — annotated tag `v0.30.0` (tag object
 `88b90acedf09028d7fa4aa578cbdfc98e2e37182`) peeled to release commit R1
 `a9cfbd28560eec240a40f3ab4dce369d8732c421`, R1 push CI run `50490364638` 8/8 green, published
 non-draft GitHub Release (<https://github.com/MAHDI-AQ/hermes-swarm/releases/tag/v0.30.0>); R2
@@ -157,7 +157,7 @@ Suite counts are a snapshot of one recorded run, cited next to the CI run id. Th
 | Python plugin test suite on macOS / Linux | **Tested (CI)** | Tagged tree CI run `50055656162` at `405e468` (`v0.28.0`): `2224 passed, 32 skipped` on macOS, `2223 passed, 33 skipped` on each of Ubuntu 3.11/3.13/3.14. Previous: tagged `v27.0.0` run 49189565557 at `5aad76d`: `1669 passed, 28 skipped` on macOS, `1668 passed, 29 skipped` on Linux. |
 | Desktop SSR surface | **Tested** | `node desktop-src/tests/surface.test.mjs` → `ALL CHECKS PASSED` (Wave 4 Pillar 5 unified root layout). |
 | Desktop SSR on Node 20 (CI target) | **Tested (CI)** | Passed on all three OSes at R1 (run `50055656162`); earlier at `d13d2d5` (run 48961535052). |
-| Desktop bundle build | **Tested** | `node desktop-src/build.mjs` → `v0.35.2`, reads canonical version from root `plugin.yaml`, emits `desktop/plugin.js` (`node --check OK`). |
+| Desktop bundle build | **Tested** | `node desktop-src/build.mjs` → `v0.35.3`, reads canonical version from root `plugin.yaml`, emits `desktop/plugin.js` (`node --check OK`). |
 | Desktop headless Chromium suite | **Tested** | `node desktop-src/tests/browser_verify.mjs` → `ALL BROWSER VERIFICATION CHECKS PASSED` (including Pillar 5 live placement switching & WS lease preservation). |
 | Live gateway E2E (`live_gateway_e2e.py`) | **Unverified** | Not run. |
 | Installer dry-run | **Tested** | `python scripts/install.py --dry-run` → exit `0`, plan printed, no files changed. |

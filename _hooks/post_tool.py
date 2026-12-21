@@ -46,7 +46,7 @@ _POST_TOOL_TLS = threading.local()
 _POST_TOOL_LIVE_LOCK = threading.Lock()
 _POST_TOOL_DELTA_LAST_MONO: dict[tuple[str, str, str], float] = {}
 _POST_TOOL_DELTA_TIMERS: dict[tuple[str, str, str], threading.Timer] = {}
-_POST_TOOL_DELTA_MIN_INTERVAL_S = 1.5
+_POST_TOOL_DELTA_MIN_INTERVAL_S = 0.4
 _POST_TOOL_DELTA_MAP_CAP = 1024
 
 
@@ -84,12 +84,14 @@ def _record_live_tool_call_after_tool(
     tcid: str,
     *,
     saw_pre_tool: bool,
+    tool_count: int = 1,
 ) -> None:
-    """Keep live ``tool_calls`` ticking and push throttled (~1.5s) ``telemetry.delta`` events.
+    """Keep live ``tool_calls`` & ``steps`` ticking on every read/write/patch/terminal call
+    and push throttled (~0.4s) ``telemetry.delta`` events.
 
-    Deduplicates against ``_hooks/pre_tool.py`` via ``_rs._mark_tool_call_counted`` so a call
-    that already traversed ``pre_tool`` is never double-counted, while post-only / wrapped /
-    unmarked calls still increment ``LIVE_TELEMETRY[...]["tool_calls"]`` immediately.
+    Deduplicates against ``_hooks/pre_tool.py`` via ``_rs._mark_tool_call_counted`` so a single
+    call that already traversed ``pre_tool`` is never double-counted, while multi-call wrapped
+    batches add their remaining inner tool steps (``tool_count - 1``) immediately.
     """
     if not session_id or not coords or not resolved_tool:
         return
@@ -97,6 +99,7 @@ def _record_live_tool_call_after_tool(
     if not (root_id or scope_id):
         return
     canon_sid = _rs._tip_alias_get(session_id) or session_id
+    eff_count = max(1, int(tool_count or 1))
     should_bump = False
     if tcid:
         mark_fn = getattr(_rs, "_mark_tool_call_counted", None)
@@ -110,7 +113,8 @@ def _record_live_tool_call_after_tool(
     elif not saw_pre_tool:
         should_bump = True
 
-    if should_bump:
+    bump_delta = eff_count if should_bump else max(0, eff_count - 1)
+    if bump_delta > 0:
         with _rs.LIVE_TELEMETRY_LOCK:
             hit_entry = None
             for (_, _, sid_k), ent in _rs.LIVE_TELEMETRY.items():
@@ -122,7 +126,12 @@ def _record_live_tool_call_after_tool(
                 if callable(entry_fn):
                     hit_entry = entry_fn(root_id, scope_id, 0, canon_sid)
             if isinstance(hit_entry, dict):
-                hit_entry["tool_calls"] = int(hit_entry.get("tool_calls") or 0) + 1
+                hit_entry["tool_calls"] = int(hit_entry.get("tool_calls") or 0) + bump_delta
+                hit_entry["steps"] = max(
+                    int(hit_entry.get("steps") or 0),
+                    int(hit_entry["tool_calls"]),
+                    int(hit_entry.get("calls") or 0),
+                )
                 hit_entry["last_updated_ts"] = time.time()
 
     now_mono = time.monotonic()
@@ -1141,6 +1150,7 @@ def _on_post_tool_call_inner(
                     resolved_tool,
                     tcid,
                     saw_pre_tool=(t0 is not None),
+                    tool_count=max(1, len(entry_meta)),
                 )
             except Exception as exc:
                 logger.debug("hermes-swarm live tool_calls bump skipped: %s", exc)

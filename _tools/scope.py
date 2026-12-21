@@ -2006,6 +2006,40 @@ def _resolve_launch_contract(
     }
 
 
+_CANONICAL_LAUNCH_ROLES: frozenset[str] = frozenset(
+    {
+        "coordinator", "lead", "planner", "secretary", "coder", "architect", "debugger",
+        "security", "perf", "devops", "refinery", "verifier", "auditor", "breaker",
+        "critic", "researcher", "librarian", "briefer", "analyst", "strategist",
+        "synthesizer", "designer", "documenter", "editor", "chore", "spec_test_author",
+    }
+)
+_LAUNCH_JUDGE_ROLES: frozenset[str] = frozenset(
+    {"verifier", "judge", "auditor", "critic", "breaker", "reviewer", "qa"}
+)
+_LAUNCH_FOUNDATION_NAMES: frozenset[str] = frozenset(
+    {"foundation", "contract", "spec", "setup", "scaffold", "architecture", "architect"}
+)
+_LAUNCH_INTEGRATION_NAMES: frozenset[str] = frozenset(
+    {"wiring", "wire", "integrate", "integration", "integrator", "main", "assembly", "glue"}
+)
+
+
+def _normalize_launch_step_role(raw_role: str) -> tuple[str, str]:
+    """Map creative specialist role slugs (e.g. ``engine-dev``, ``audio-dev``) to a canonical
+    writable ``role_profile`` while preserving the original specialty for ``persona``."""
+    cleaned = str(raw_role or "").strip() or "coder"
+    low = cleaned.lower()
+    if low in _CANONICAL_LAUNCH_ROLES:
+        return low, ""
+    if low in ("qa", "judge", "reviewer", "tester"):
+        return "verifier", cleaned
+    if low in ("integrator", "wiring", "assembly", "merge"):
+        return "coder", cleaned
+    # Creative builder roles like engine-dev, audio-dev, render-dev, ui-dev, gameplay, frontend
+    return "coder", cleaned
+
+
 def _primary_steps_subtasks(
     raw_steps: list[Any],
     *,
@@ -2013,23 +2047,41 @@ def _primary_steps_subtasks(
     paths: list[str],
 ) -> list[dict[str, Any]]:
     """Compile Primary's structured ``steps`` into ``bus.plan_steps`` subtasks."""
+    tgate = _topology_gate_mod()
+    infer_fn = getattr(tgate, "infer_step_paths_from_objective", None) if tgate is not None else None
     out: list[dict[str, Any]] = []
     used_names: set[str] = set()
-    for idx, raw in enumerate(raw_steps or []):
-        if not isinstance(raw, dict):
-            continue
-        role = str(raw.get("role") or raw.get("role_profile") or "coder").strip() or "coder"
-        base_name = str(raw.get("name") or raw.get("lane_key") or f"{role}-{idx + 1}").strip() or f"step-{idx + 1}"
+    name_to_idx: dict[str, int] = {}
+    valid_raws: list[dict[str, Any]] = [r for r in (raw_steps or []) if isinstance(r, dict)]
+    for idx, raw in enumerate(valid_raws):
+        raw_role = str(raw.get("role") or raw.get("role_profile") or "coder").strip() or "coder"
+        role, inferred_persona = _normalize_launch_step_role(raw_role)
+        base_name = str(raw.get("name") or raw.get("lane_key") or f"{raw_role}-{idx + 1}").strip() or f"step-{idx + 1}"
         name = base_name
         suffix = 2
         while name.lower() in used_names:
             name = f"{base_name}-{suffix}"
             suffix += 1
         used_names.add(name.lower())
+        name_to_idx[name.lower()] = idx
+        if raw.get("name"):
+            name_to_idx[str(raw.get("name")).strip().lstrip("@").lower()] = idx
         objective = str(raw.get("objective") or raw.get("brief") or goal or "").strip()
+        is_judge = role in _LAUNCH_JUDGE_ROLES
+        with contextlib.suppress(Exception):
+            is_judge = is_judge or bool(_t._driver.resolve_role_profile(role).can_judge)
         step_paths = _t._str_list(raw.get("paths") if raw.get("paths") is not None else raw.get("allowed_paths"))
-        if not step_paths and paths and role != "verifier":
-            step_paths = list(paths)
+        review_paths = _t._str_list(raw.get("review_paths"))
+        if is_judge:
+            if step_paths and not review_paths:
+                review_paths = list(step_paths)
+            step_paths = []
+        else:
+            if not step_paths and callable(infer_fn):
+                with contextlib.suppress(Exception):
+                    step_paths = list(infer_fn(raw) or [])
+            if not step_paths and paths:
+                step_paths = list(paths)
         sub: dict[str, Any] = {
             "name": name,
             "role": role,
@@ -2039,17 +2091,16 @@ def _primary_steps_subtasks(
         }
         if step_paths:
             sub["allowed_paths"] = step_paths
-        if isinstance(raw.get("depends_on_indices"), list):
-            sub["depends_on_indices"] = [i for i in raw.get("depends_on_indices") or [] if isinstance(i, int) and not isinstance(i, bool)]
         evidence_cmd = str(raw.get("evidence_cmd") or raw.get("acceptance_cmd") or "").strip()
         if evidence_cmd:
             sub["evidence_cmd"] = evidence_cmd
         pkt: dict[str, Any] = {}
         if objective:
             pkt["objective"] = objective
-        if raw.get("persona"):
-            pkt["persona"] = str(raw.get("persona"))
-            sub["persona"] = str(raw.get("persona"))
+        persona_val = str(raw.get("persona") or inferred_persona or "").strip()
+        if persona_val:
+            pkt["persona"] = persona_val
+            sub["persona"] = persona_val
         if raw.get("spec_sections"):
             pkt["spec_sections"] = _t._str_list(raw.get("spec_sections"))
             sub["spec_sections"] = pkt["spec_sections"]
@@ -2057,11 +2108,87 @@ def _primary_steps_subtasks(
             pkt["acceptance_cmd"] = evidence_cmd
         if raw.get("workstream"):
             pkt["workstream"] = str(raw.get("workstream"))
-        if raw.get("read_only") is not None:
+        if review_paths:
+            pkt["review_paths"] = list(review_paths)
+            sub["review_paths"] = list(review_paths)
+        if is_judge:
+            pkt["read_only"] = True
+            pkt["allowed_paths"] = []
+        elif raw.get("read_only") is not None:
             pkt["read_only"] = bool(_t._parse_bool(raw.get("read_only"), False))
         if pkt:
             sub["work_packet"] = pkt
         out.append(sub)
+
+    # Resolve explicit depends_on_indices AND depends_on (by step name or index).
+    any_explicit_dep = False
+    for idx, raw in enumerate(valid_raws):
+        deps: list[int] = []
+        if isinstance(raw.get("depends_on_indices"), list):
+            for d in raw.get("depends_on_indices") or []:
+                if isinstance(d, int) and not isinstance(d, bool) and 0 <= d < len(out) and d != idx and d not in deps:
+                    deps.append(d)
+        if isinstance(raw.get("depends_on"), list):
+            for d in raw.get("depends_on") or []:
+                if isinstance(d, int) and not isinstance(d, bool) and 0 <= d < len(out) and d != idx and d not in deps:
+                    deps.append(d)
+                elif isinstance(d, str):
+                    ref = d.strip().lstrip("@").lower()
+                    if ref in name_to_idx and name_to_idx[ref] != idx and name_to_idx[ref] not in deps:
+                        deps.append(name_to_idx[ref])
+        if deps:
+            out[idx]["depends_on_indices"] = deps
+            any_explicit_dep = True
+
+    # Defensive wave auto-wiring:
+    # 1) Read-only judge/verifier steps lacking explicit deps wait for all preceding builders (EL-02).
+    # 2) If Primary omitted ALL depends_on_indices across a multi-wave plan (foundation -> parallel
+    #    specialists -> wiring/integration -> qa), infer clean wave edges so foundation lands before
+    #    specialists, specialists run IN PARALLEL, wiring waits for specialists, and qa waits for all.
+    builder_indices: list[int] = []
+    for idx, sub in enumerate(out):
+        r = str(sub.get("role") or "coder").strip().lower()
+        is_j = r in _LAUNCH_JUDGE_ROLES
+        with contextlib.suppress(Exception):
+            is_j = is_j or bool(_t._driver.resolve_role_profile(r).can_judge)
+        if not is_j:
+            builder_indices.append(idx)
+    if not any_explicit_dep and len(builder_indices) >= 3:
+        first_b = builder_indices[0]
+        first_name = str(out[first_b].get("name") or "").strip().lower()
+        first_role = str(out[first_b].get("role") or "").strip().lower()
+        first_obj_low = str(out[first_b].get("objective") or "").lower()
+        is_foundation = (
+            first_role == "architect"
+            or first_name in _LAUNCH_FOUNDATION_NAMES
+            or "contract.md" in first_obj_low
+            or "shared foundation" in first_obj_low
+        )
+        middle_builders: list[int] = []
+        integrator_indices: list[int] = []
+        for idx in builder_indices[1:]:
+            nm_l = str(out[idx].get("name") or "").strip().lower()
+            raw_role_l = str(valid_raws[idx].get("role") or "").strip().lower()
+            if nm_l in _LAUNCH_INTEGRATION_NAMES or raw_role_l in _LAUNCH_INTEGRATION_NAMES:
+                integrator_indices.append(idx)
+            else:
+                middle_builders.append(idx)
+        if is_foundation:
+            for idx in middle_builders:
+                out[idx]["depends_on_indices"] = [first_b]
+        for idx in integrator_indices:
+            upstream = [b for b in builder_indices if b < idx and b not in integrator_indices]
+            if upstream:
+                out[idx]["depends_on_indices"] = upstream
+    for idx, sub in enumerate(out):
+        r = str(sub.get("role") or "coder").strip().lower()
+        is_j = r in _LAUNCH_JUDGE_ROLES
+        with contextlib.suppress(Exception):
+            is_j = is_j or bool(_t._driver.resolve_role_profile(r).can_judge)
+        if is_j and not sub.get("depends_on_indices"):
+            upstream = [b for b in builder_indices if b < idx]
+            if upstream:
+                sub["depends_on_indices"] = upstream
     return out
 
 

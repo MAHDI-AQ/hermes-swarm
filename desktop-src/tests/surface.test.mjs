@@ -3802,6 +3802,37 @@ check('INV-S18: required dark-theme .hsw-* classes exist in 12-styles.js (zero u
       shippedSrc.includes('data-hsw-continue-iterate'),
     `hasBtn=${closedShippedHtml.includes('data-hsw-continue-iterate="1"')}, hasCmd=${closedShippedHtml.includes('node scripts/serve.mjs')}, hasShipped=${closedShippedHtml.includes('data-hsw-shipped')}, hasOv=${closedShippedHtml.includes('hsw-overview')}, hasErr=${closedShippedHtml.includes('hsw-error-boundary')}, snip=${closedShippedHtml.slice(0, 220)}`
   )
+
+  // v0.35.3 (EL-27): memberStepsCount never masks tool_calls behind api_call_count/calls
+  const fmtSrc = readFileSync(join(HERE, '..', 'src', '02-formatters.js'), 'utf8')
+  check('v0.35.3 (EL-27): memberStepsCount uses Math.max(steps, toolCalls, calls) so every read/write counts',
+    fmtSrc.includes('return Math.max(steps, toolCalls, calls)'),
+    '02-formatters.js memberStepsCount still masks tool_calls behind steps/calls'
+  )
+  const stepCountState = makeState('all')
+  stepCountState.members[0] = {
+    ...stepCountState.members[0],
+    telemetry: { calls: 7, steps: 7, tool_calls: 23, tokens: 12000, cost_usd: 0.05 }
+  }
+  const stepTeleFixture = {
+    ...telemetryFixture,
+    by_session: {
+      ...(telemetryFixture.by_session || {}),
+      [stepCountState.members[0].session]: { calls: 7, steps: 7, tool_calls: 23, proc: 12000, pure: 4000, cached: 8000, out: 500 }
+    }
+  }
+  const prevAtomSteps = globalThis.__HSW_ATOM.current
+  globalThis.__HSW_ATOM.current = { expanded: { 'stored-1': true }, tab: { 'stored-1': 'members' }, scopeId: {}, openSteps: {}, pastSwarm: {} }
+  queryHandler = ({ queryKey }) => {
+    if (queryKey[1] === 'telemetry') return { data: stepTeleFixture, isError: false }
+    return { data: stepCountState, isError: false }
+  }
+  const membersStepsHtml = renderToStaticMarkup(h(surface, { ctx }))
+  globalThis.__HSW_ATOM.current = prevAtomSteps
+  check('v0.35.3 (EL-27): Members tab displays 23 steps when agent has 7 LLM turns and 23 tool calls',
+    membersStepsHtml.includes('23 steps') && !membersStepsHtml.includes('7 steps'),
+    `has23=${membersStepsHtml.includes('23 steps')}, has7=${membersStepsHtml.includes('7 steps')}`
+  )
 }
 
 console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`)

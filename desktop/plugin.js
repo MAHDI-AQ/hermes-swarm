@@ -497,7 +497,7 @@ const STATE_API_VERSION = 3
 const MD_CACHE_MAX = 600
 const STREAM_MAX_CHARS = 64000
 const STREAM_BASE_CAP = 256
-const PLUGIN_VERSION_FALLBACK = '0.35.2'
+const PLUGIN_VERSION_FALLBACK = '0.35.3'
 const UI_KEY = 'ui.v3'
 const UI_CAP = 40
 const MIN_H = 300
@@ -2621,9 +2621,10 @@ const label = m => String((m && (m.name || m.role || m.child || m.session)) || '
 
 const memberStepsCount = tel => {
   if (!tel || typeof tel !== 'object') return 0
-  const steps = Number(tel.steps ?? tel.calls ?? tel.api_calls) || 0
-  if (steps > 0) return steps
-  return Number(tel.tool_calls) || 0
+  const steps = Number(tel.steps) || 0
+  const toolCalls = Number(tel.tool_calls) || 0
+  const calls = Number(tel.calls ?? tel.api_calls) || 0
+  return Math.max(steps, toolCalls, calls)
 }
 
 const memberToolCallsCount = tel => {

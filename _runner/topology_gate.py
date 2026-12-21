@@ -24,6 +24,7 @@ from __future__ import annotations
 import dataclasses
 import os
 import posixpath
+import re
 import stat
 import time
 from pathlib import Path
@@ -39,6 +40,7 @@ __all__ = [
     "WorkspaceSizeReport",
     "TopologyAdmission",
     "measure_workspace_workload",
+    "infer_step_paths_from_objective",
     "disjoint_write_roots",
     "has_operator_tier3_opt_in",
     "has_adversarial_posture",
@@ -48,7 +50,7 @@ __all__ = [
 ]
 
 DEFAULT_TIER1_TOKEN_CAP = 120_000
-DEFAULT_MAX_TIER2_WORKERS = 4
+DEFAULT_MAX_TIER2_WORKERS = 8
 DEFAULT_MAX_SCAN_FILES = 5_000
 DEFAULT_MAX_SCAN_BYTES = 16 * 1024 * 1024  # 16 MiB cap keeps scan well under 10ms
 DEFAULT_MAX_FILE_BYTES = 2 * 1024 * 1024   # skip >2 MB blobs
@@ -244,21 +246,76 @@ def measure_workspace_workload(
     )
 
 
-def _step_paths(step: Mapping[str, Any]) -> list[str]:
+_OWNED_PATHS_LINE_RE = re.compile(
+    r"(?:own\s+only\s+(?:these\s+)?paths?|owned\s+paths?|files?\s+owned)\s*:\s*([^\n]+)",
+    re.IGNORECASE,
+)
+_IMPLEMENT_ONLY_RE = re.compile(
+    r"\b(?:implement|create|build|write|edit|author|deliver)\s+([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.[A-Za-z0-9]{1,8})\s+only\b",
+    re.IGNORECASE,
+)
+_REL_CODE_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_:/.-])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.(?:html|css|js|mjs|cjs|ts|tsx|jsx|py|rs|go|java|rb|php|md|json|yaml|yml|toml|sql|sh|ps1|c|cc|cpp|h|hpp|svg|txt))\b",
+    re.IGNORECASE,
+)
+
+
+def infer_step_paths_from_objective(step: Mapping[str, Any]) -> list[str]:
+    """Best-effort extraction of explicitly owned relative file paths from step objective prose.
+
+    Triggered only when the caller omitted structured ``paths`` / ``allowed_paths``. Ignores
+    parenthetical ``(after reading ...)`` dependency mentions so read references are never
+    mistaken for owned write targets.
+    """
+    obj = str(step.get("objective") or step.get("brief") or "").strip()
+    if not obj:
+        return []
+    found: list[str] = []
+
+    def _add(raw_p: str) -> None:
+        norm = _norm_rel(raw_p.strip("`\"'.,;:()[]{}"))
+        if norm and "/" in norm and not norm.startswith(("http:", "https:", "file:")):
+            if norm not in found:
+                found.append(norm)
+
+    # 1. Explicit ownership clauses: "Own ONLY these paths: a/b.html, a/c.css, ..."
+    for m in _OWNED_PATHS_LINE_RE.finditer(obj):
+        seg = m.group(1).split(".", 1)[0] if ". " in m.group(1) else m.group(1)
+        for pm in _REL_CODE_PATH_RE.finditer(seg):
+            _add(pm.group(1))
+    if found:
+        return found
+
+    # 2. Explicit single-file ownership: "Implement foo/js/engine.js ONLY (...)"
+    for m in _IMPLEMENT_ONLY_RE.finditer(obj):
+        _add(m.group(1))
+    if found:
+        return found
+
+    # 3. Lead clause before any "(after reading ...)" / "read ..." clause
+    lead = re.split(r"\(\s*after\s+reading|\bafter\s+reading\b|\bread\s+", obj[:320], maxsplit=1, flags=re.IGNORECASE)[0]
+    for pm in _REL_CODE_PATH_RE.finditer(lead):
+        _add(pm.group(1))
+    return found
+
+
+def _step_paths(step: Mapping[str, Any], *, infer_from_objective: bool = False) -> list[str]:
     raw = step.get("paths") if step.get("paths") is not None else step.get("allowed_paths")
     if raw is None:
-        return []
+        return infer_step_paths_from_objective(step) if infer_from_objective else []
     if isinstance(raw, str):
         items = [raw]
     elif isinstance(raw, (list, tuple, set)):
         items = list(raw)
     else:
-        return []
+        return infer_step_paths_from_objective(step) if infer_from_objective else []
     out: list[str] = []
     for item in items:
         norm = _norm_rel(item)
         if norm:
             out.append(norm)
+    if not out and infer_from_objective:
+        return infer_step_paths_from_objective(step)
     return out
 
 
@@ -294,34 +351,108 @@ def _is_builder_step(step: Mapping[str, Any]) -> bool:
     return role not in _JUDGE_ROLES and role not in _MANAGER_ROLES and role not in _SPEC_TESTER_ROLES
 
 
-def disjoint_write_roots(steps: Sequence[Any] | None) -> tuple[str, ...]:
-    """Return genuinely disjoint directory write-roots across builder steps (``()`` on overlap).
+def _step_dep_index_graph(steps: Sequence[Any]) -> dict[int, set[int]]:
+    """Return transitive dependency index sets for ``steps`` (supporting indices and step names)."""
+    name_to_idx: dict[str, int] = {}
+    for idx, raw in enumerate(steps):
+        if isinstance(raw, Mapping):
+            nm = str(raw.get("name") or raw.get("lane_key") or "").strip().lstrip("@").lower()
+            if nm and nm not in name_to_idx:
+                name_to_idx[nm] = idx
+    direct: dict[int, set[int]] = {i: set() for i in range(len(steps))}
+    for idx, raw in enumerate(steps):
+        if not isinstance(raw, Mapping):
+            continue
+        raw_idx = raw.get("depends_on_indices")
+        if isinstance(raw_idx, (list, tuple)):
+            for d in raw_idx:
+                if isinstance(d, int) and not isinstance(d, bool) and 0 <= d < len(steps) and d != idx:
+                    direct[idx].add(d)
+        raw_dep = raw.get("depends_on")
+        if isinstance(raw_dep, (list, tuple)):
+            for d in raw_dep:
+                if isinstance(d, int) and not isinstance(d, bool) and 0 <= d < len(steps) and d != idx:
+                    direct[idx].add(d)
+                elif isinstance(d, str):
+                    key = d.strip().lstrip("@").lower()
+                    if key in name_to_idx and name_to_idx[key] != idx:
+                        direct[idx].add(name_to_idx[key])
+    # Transitive closure (small DAG, N <= 64)
+    reach: dict[int, set[int]] = {}
+    for i in range(len(steps)):
+        seen: set[int] = set()
+        stack = list(direct[i])
+        while stack:
+            cur = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            stack.extend(direct.get(cur, ()))
+        reach[i] = seen
+    return reach
 
-    A root only qualifies when every builder step owns explicit, non-overlapping
-    directory/file prefixes with zero shared-file collision.
+
+def _has_concurrent_path_overlap(steps: Sequence[Any] | None) -> bool:
+    """True when two concurrent (non-dependent) builder steps explicitly claim overlapping paths."""
+    items = list(steps or ())
+    if len(items) < 2:
+        return False
+    reach = _step_dep_index_graph(items)
+    builders: list[tuple[int, list[str]]] = []
+    for idx, raw in enumerate(items):
+        if not isinstance(raw, Mapping) or not _is_builder_step(raw):
+            continue
+        ps = _step_paths(raw, infer_from_objective=True)
+        if ps:
+            builders.append((idx, ps))
+    for a_i in range(len(builders)):
+        idx_a, ps_a = builders[a_i]
+        for b_i in range(a_i + 1, len(builders)):
+            idx_b, ps_b = builders[b_i]
+            if idx_a in reach.get(idx_b, ()) or idx_b in reach.get(idx_a, ()):
+                continue
+            for pa in ps_a:
+                for pb in ps_b:
+                    if _paths_overlap(pa, pb):
+                        return True
+    return False
+
+
+def disjoint_write_roots(steps: Sequence[Any] | None) -> tuple[str, ...]:
+    """Return genuinely disjoint file/directory write-roots across builder steps (``()`` on concurrent overlap).
+
+    Supports explicit ``paths`` / ``allowed_paths`` and falls back to explicitly owned file
+    paths stated in ``objective`` prose. Pairwise overlap is only flagged between concurrent
+    builders (never between sequential waves linked by ``depends_on_indices`` / ``depends_on``).
     """
-    builder_sets: list[list[str]] = []
-    for raw in steps or ():
+    items = list(steps or ())
+    reach = _step_dep_index_graph(items)
+    builder_sets: list[tuple[int, list[str]]] = []
+    for idx, raw in enumerate(items):
         if not isinstance(raw, Mapping):
             continue
         if not _is_builder_step(raw):
             continue
-        ps = _step_paths(raw)
+        ps = _step_paths(raw, infer_from_objective=True)
         if not ps:
             # Unscoped builder can touch anything -> no disjoint guarantee.
             return ()
-        builder_sets.append(ps)
+        builder_sets.append((idx, ps))
     if len(builder_sets) < 2:
         return ()
-    # Verify zero pairwise overlap across distinct builders.
+    # Verify zero pairwise overlap across concurrent (non-dependent) builders.
     for i in range(len(builder_sets)):
+        idx_a, ps_a = builder_sets[i]
         for j in range(i + 1, len(builder_sets)):
-            for pa in builder_sets[i]:
-                for pb in builder_sets[j]:
+            idx_b, ps_b = builder_sets[j]
+            if idx_a in reach.get(idx_b, ()) or idx_b in reach.get(idx_a, ()):
+                continue
+            for pa in ps_a:
+                for pb in ps_b:
                     if _paths_overlap(pa, pb):
                         return ()
     roots: list[str] = []
-    for ps in builder_sets:
+    for _, ps in builder_sets:
         first_root = _root_of_path(ps[0])
         if first_root and first_root not in roots:
             roots.append(first_root)
@@ -435,27 +566,33 @@ def admit_topology(
             elapsed_ms=(time.perf_counter() - t0) * 1000.0,
         )
 
-    # Tier-2 check: requires zero shared-file overlap AND any of:
-    # (a) est_tokens > cap across >= 2 disjoint write roots,
-    # (b) >= 3 genuinely disjoint write roots, OR
-    # (c) greenfield workspace (file_count == 0) with >= 2 builder steps on disjoint write roots.
+    # Tier-2 parallel specialist swarm admission:
+    # A swarm exists to decompose work across parallel specialists — never silently collapse
+    # Primary's multi-specialist DAG into a single solo @maker unless two concurrent builders
+    # explicitly collide on the exact same file.
     d_roots = disjoint_write_roots(raw_steps)
     builder_count = sum(1 for s in raw_steps if isinstance(s, Mapping) and _is_builder_step(s))
+    has_manager_step = any(
+        isinstance(s, Mapping) and str(s.get("role") or s.get("role_profile") or "").strip().lower() in _MANAGER_ROLES
+        for s in raw_steps
+    )
+    concurrent_overlap = _has_concurrent_path_overlap(raw_steps)
     over_token_cap = eff_token_cap > 0 and report.est_tokens > eff_token_cap
-    enough_disjoint_roots = len(d_roots) >= 3
-    greenfield_disjoint = report.file_count == 0 and builder_count >= 2 and len(d_roots) >= 2
-    if (over_token_cap and len(d_roots) >= 2) or enough_disjoint_roots or greenfield_disjoint:
+    enough_disjoint_roots = len(d_roots) >= 2
+    explicit_multi_specialists = builder_count >= 2 and not concurrent_overlap and not has_manager_step
+    if (over_token_cap and len(d_roots) >= 2) or enough_disjoint_roots or explicit_multi_specialists:
         if over_token_cap:
             reasons.append(f"est_tokens={report.est_tokens}>{eff_token_cap} across {len(d_roots)} disjoint roots")
         if enough_disjoint_roots:
-            reasons.append(f"disjoint_write_roots={len(d_roots)}>=3")
-        if greenfield_disjoint:
-            reasons.append(f"greenfield_disjoint_builders={len(d_roots)}>=2")
+            reasons.append(f"disjoint_write_roots={len(d_roots)}>=2")
+        elif explicit_multi_specialists:
+            reasons.append(f"explicit_multi_specialists={builder_count}>=2")
+        desired_w = max(2, len(d_roots), builder_count)
         if eff_max_t2 > 0:
-            max_w = max(2, min(eff_max_t2, max(len(d_roots), 2)))
+            max_w = max(2, min(eff_max_t2, desired_w))
         else:
             # 0 = unlimited: never silently clamp fan-out below the requested disjoint roots/builders.
-            max_w = max(2, len(d_roots), builder_count)
+            max_w = desired_w
         return TopologyAdmission(
             tier="tier_2",
             needs_coordinator=False,

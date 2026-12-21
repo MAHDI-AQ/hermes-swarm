@@ -512,6 +512,19 @@ Rules for maintaining this file:
 
 ---
 
+### EL-27 — Product-Truth Audits, Parallel Specialist Preservation & Live Step-Count Integrity
+
+- **Symptom:** A real `/swarm` launch where Primary designed a 7-specialist DAG (`foundation`, `engine`, `audio`, `render`, `ui`, `wiring`, `qa`) with owned paths in prose was silently collapsed by `admit_topology()` (`admission:collapsed_tier1_pair`) into ONE monolithic `@maker` solo hero, while `memberStepsCount` returned `api_call_count` (`7`) and masked `tool_calls` (`10+` read/write/patch/terminal actions) so the UI step counter appeared stuck. Earlier 30-agent subsystem audits missed both defects because existing unit tests asserted the bad behavior as "working as designed".
+- **Systemic Root Cause:** (1) `schemas.py` omitted `steps.items.properties`, `topology_gate.py` treated missing structured `paths` and wave-linked shared files as an excuse to collapse multi-specialist DAGs into `[maker -> verifier]`, and `SKILL.md` pushed solo `[maker -> verifier]` as default; (2) `steps` only tracked `api_call_count` instead of `max(steps, tool_calls, calls)` across live hooks, `state.db`, and the Desktop UI; (3) audits tested synthetic fixtures against module internals instead of replaying messy real LLM transcripts against the core product promise.
+- **Generalized Engineering Rule:**
+  1. Never silently collapse Primary's multi-specialist `steps` (`>= 2` builders) into a single `@maker` solo hero (`EL-02`); infer explicitly owned prose paths when `paths` is omitted, check overlap only between concurrent (non-dependent) builders, declare explicit `steps.items.properties` in `schemas.py`, normalize custom specialist role slugs cleanly, auto-wire missing wave edges (`foundation -> parallel specialists -> wiring -> read-only verifier`), and make parallel specialist decomposition the default in `SKILL.md`/`commands.py`/`primary.py`.
+  2. Count EVERY executed tool call (`read_file`, `write_file`, `patch`, `terminal`, including every inner call of wrapped batches) as a real live step (`steps = max(steps, tool_calls, calls)`) across `_hooks/telemetry_store.py`, `_hooks/post_tool.py`, `_host/sdk_compat.py`, `_board/telemetry_shared.py`, and `desktop-src/src/02-formatters.js` — never mask `tool_calls` behind `api_call_count`.
+  3. Include a **First-Principles Product Critic** in audits that challenges "working as designed" policies/tests against user intent, and gate regressions with real-transcript replay tests (`Gate R7`).
+- **Verification / CI Gate:**
+  - `tests/test_v35_3_parallel_swarm_and_steps_reality.py` (Gate `R7`) replaying a real 7-step specialist launch payload through `admit_topology` → `hive_scope(launch)` → Wave-1 parallel `_drive_ready_pending` dispatch, plus real multi-tool + wrapped-batch telemetry through backend & `desktop-src/tests/surface.test.mjs`.
+
+---
+
 ## Template for New Lessons (`EL-XX`)
 
 Append new failure classes below using this exact structure (and add a one-line durable rule to `AGENTS.md` if it applies across sessions):

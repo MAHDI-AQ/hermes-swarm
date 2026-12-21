@@ -144,14 +144,25 @@ def test_admit_topology_tier2_by_token_cap_and_tier3_opt_in(tmp_path):
     assert adm_t2.tier == "tier_2"
     assert adm_t2.needs_coordinator is False
 
-    # 0 = unlimited disables the token cap trigger unless operator explicitly opts in.
+    # EL-27: 2 genuinely disjoint specialists (pkg_a/, pkg_b/) MUST stay tier_2 parallel swarm
+    # even when tier1_token_cap=0 (unlimited) — never silently collapse multi-specialist teams.
     adm_unlim = topology_gate.admit_topology(
         project_root=proj,
         steps=steps_2,
         size_report=big_report,
         prefs={"tier1_token_cap": 0},
     )
-    assert adm_unlim.tier == "tier_1"
+    assert adm_unlim.tier == "tier_2"
+    assert adm_unlim.collapse_to_pair is False
+
+    # A single-builder launch (1 coder, no disjoint peers) still stays lean tier_1.
+    adm_solo = topology_gate.admit_topology(
+        project_root=proj,
+        steps=[{"role": "coder", "paths": ["pkg_a/"], "objective": "single fix"}],
+        size_report=big_report,
+        prefs={"tier1_token_cap": 0},
+    )
+    assert adm_solo.tier == "tier_1"
 
     adm_t3 = topology_gate.admit_topology(
         project_root=proj,

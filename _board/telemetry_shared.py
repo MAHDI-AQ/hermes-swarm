@@ -240,9 +240,12 @@ def _finalize_tele_entry(entry: dict[str, Any]) -> dict[str, Any]:
     proc = max(int(entry.get("proc") or 0), pure + cached + cwrite + out_t)
     entry["proc"] = proc
     entry["tokens"] = proc
-    steps_n = max(int(entry.get("steps") or 0), int(entry.get("calls") or 0))
+    calls_n = max(0, int(entry.get("calls") or 0))
+    tc_n = max(0, int(entry.get("tool_calls") or 0))
+    steps_n = max(int(entry.get("steps") or 0), tc_n, calls_n)
+    entry["calls"] = calls_n
+    entry["tool_calls"] = tc_n
     entry["steps"] = steps_n
-    entry["calls"] = steps_n
     cost = round(float(entry.get("cost") or 0.0), 6)
     entry["cost"] = cost
     entry["cost_usd"] = cost
@@ -384,7 +387,10 @@ def _merge_live_entry_into(target: dict[str, Any], live_entry: dict[str, Any]) -
         if val is None and k_dst in ("calls", "steps"):
             val = live_entry.get("api_calls", live_entry.get("api_call_count", 0))
         if k_dst == "steps" and not val:
-            val = live_entry.get("calls") or live_entry.get("api_calls") or live_entry.get("api_call_count") or 0
+            val = max(
+                int(live_entry.get("tool_calls") or 0),
+                int(live_entry.get("calls") or live_entry.get("api_calls") or live_entry.get("api_call_count") or 0),
+            )
         if val is None and k_dst == "cost":
             val = live_entry.get("estimated_cost_usd", 0.0)
         val = val or 0
@@ -524,8 +530,8 @@ def collect_room_telemetry(
                 ):
                     if k_col in row:
                         entry[k_dst] = max(int(entry.get(k_dst) or 0), int(row.get(k_col) or 0))
-            # Trajectory step count floor: every assistant response turn in state.db is an agent step
-            # even if session_model_usage has not flushed yet for the current turn.
+            # Trajectory step count floor: every executed tool call (read/write/patch/terminal)
+            # and every assistant turn in state.db counts as a real agent step.
             if state_conn is not None and s_list:
                 try:
                     sdk_m = _sdk_module()
@@ -538,7 +544,15 @@ def collect_room_telemetry(
                         if sid_row and asst_i > 0:
                             ent = db_by_raw.setdefault(str(sid_row), _new_tele_entry(str(sid_row)))
                             ent["calls"] = max(int(ent.get("calls") or 0), asst_i)
-                            ent["steps"] = max(int(ent.get("steps") or 0), ent["calls"])
+                    tool_counts = (
+                        sdk_m.count_tool_messages_by_session(state_conn, s_list)
+                        if sdk_m is not None and callable(getattr(sdk_m, "count_tool_messages_by_session", None))
+                        else {}
+                    )
+                    for sid_row, tool_i in tool_counts.items():
+                        if sid_row and tool_i > 0:
+                            ent = db_by_raw.setdefault(str(sid_row), _new_tele_entry(str(sid_row)))
+                            ent["tool_calls"] = max(int(ent.get("tool_calls") or 0), tool_i)
                 except Exception:
                     pass
             for entry in db_by_raw.values():

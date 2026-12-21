@@ -300,10 +300,10 @@ def test_trajectory_steps_floor_from_assistant_messages_and_ws_signature() -> No
     bus_conn.close()
 
     ent = res["by_canonical"]["w-steps"]
-    assert ent["steps"] == 11
+    assert ent["steps"] == 19  # EL-27: every executed tool call (read/write/patch/terminal) counts as a step
     assert ent["calls"] == 11
     assert ent["tool_calls"] == 19
 
-    sig1 = _ws._tele_signature({"ok": True, "totals": {"calls": 11, "steps": 11, "tool_calls": 19}, "members": [{"session": "w-steps", "telemetry": {"calls": 11, "steps": 11, "tool_calls": 19}}]})
-    sig2 = _ws._tele_signature({"ok": True, "totals": {"calls": 12, "steps": 12, "tool_calls": 19}, "members": [{"session": "w-steps", "telemetry": {"calls": 12, "steps": 12, "tool_calls": 19}}]})
+    sig1 = _ws._tele_signature({"ok": True, "totals": {"calls": 11, "steps": 19, "tool_calls": 19}, "members": [{"session": "w-steps", "telemetry": {"calls": 11, "steps": 19, "tool_calls": 19}}]})
+    sig2 = _ws._tele_signature({"ok": True, "totals": {"calls": 11, "steps": 20, "tool_calls": 20}, "members": [{"session": "w-steps", "telemetry": {"calls": 11, "steps": 20, "tool_calls": 20}}]})
     assert sig1 != sig2

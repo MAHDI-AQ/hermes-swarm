@@ -275,7 +275,7 @@ def test_launch_respects_tier2_max_workers_and_zero_unlimited(env, monkeypatch):
         for i in range(5)
     ]
 
-    # Case A: Real Tier-2 admission default (max_workers=4) caps 5 ready roots to 4
+    # Case A: Real Tier-2 admission default (DEFAULT_MAX_TIER2_WORKERS=8) dispatches all 5 ready roots in parallel
     sid_def = f"sw-def-{uuid.uuid4().hex[:8]}"
     res_def = json.loads(
         tools.hive_scope(
@@ -293,8 +293,9 @@ def test_launch_respects_tier2_max_workers_and_zero_unlimited(env, monkeypatch):
         )
     )
     assert res_def.get("ok") is True, res_def
-    assert len(spawned_ids) == 4
-    assert len(res_def.get("dispatch", {}).get("dispatched_step_ids") or []) == 4
+    expected_def = min(len(raw_steps), topology_gate.DEFAULT_MAX_TIER2_WORKERS)
+    assert len(spawned_ids) == expected_def
+    assert len(res_def.get("dispatch", {}).get("dispatched_step_ids") or []) == expected_def
 
     # Case B: Tier-2 max_workers=2 -> caps initial ready spawns to 2
     orig_admit = topology_gate.admit_topology

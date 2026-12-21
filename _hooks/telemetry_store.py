@@ -150,20 +150,26 @@ def _telemetry_entry(
     return entry
 
 
-def _telemetry_bump_tool_call(session_id: str, *, tool_kind: str = "") -> None:
+def _telemetry_bump_tool_call(session_id: str, *, tool_kind: str = "", count: int = 1) -> None:
     if not session_id:
         return
+    step_inc = max(1, int(count or 1))
     canon_hint = _tip_alias_get(session_id) or session_id
     kind_key = str(tool_kind or "").strip().lower()
     hit_coords: tuple[str, str, int, str] | None = None
     with LIVE_TELEMETRY_LOCK:
         for (_, _, sid), entry in LIVE_TELEMETRY.items():
             if sid in (session_id, canon_hint):
-                entry["tool_calls"] = int(entry.get("tool_calls") or 0) + 1
+                entry["tool_calls"] = int(entry.get("tool_calls") or 0) + step_inc
+                entry["steps"] = max(
+                    int(entry.get("steps") or 0),
+                    int(entry["tool_calls"]),
+                    int(entry.get("calls") or 0),
+                )
                 if kind_key:
                     tbk = entry.setdefault("tools_by_kind", {})
                     if isinstance(tbk, dict):
-                        tbk[kind_key] = int(tbk.get(kind_key) or 0) + 1
+                        tbk[kind_key] = int(tbk.get(kind_key) or 0) + step_inc
                 entry["last_updated_ts"] = time.time()
                 hit_coords = (
                     str(entry.get("root_swarm_id") or ""),
@@ -181,11 +187,16 @@ def _telemetry_bump_tool_call(session_id: str, *, tool_kind: str = "") -> None:
         return
     with LIVE_TELEMETRY_LOCK:
         created = _telemetry_entry(root_id, scope_id, step_id, canon_sid or canon_hint)
-        created["tool_calls"] = int(created.get("tool_calls") or 0) + 1
+        created["tool_calls"] = int(created.get("tool_calls") or 0) + step_inc
+        created["steps"] = max(
+            int(created.get("steps") or 0),
+            int(created["tool_calls"]),
+            int(created.get("calls") or 0),
+        )
         if kind_key:
             tbk = created.setdefault("tools_by_kind", {})
             if isinstance(tbk, dict):
-                tbk[kind_key] = int(tbk.get(kind_key) or 0) + 1
+                tbk[kind_key] = int(tbk.get(kind_key) or 0) + step_inc
     rev = _bump_live_rev()
     _publish_telemetry_delta(root_id, scope_id, step_id, canon_sid or canon_hint, rev)
 
@@ -387,6 +398,12 @@ def get_live_telemetry(root_swarm_id: str = "") -> dict[str, Any]:
             totals[ck] = round(float(totals.get(ck) or 0.0) + cv, 6)
             scope_bucket[ck] = round(float(scope_bucket.get(ck) or 0.0) + cv, 6)
 
+    for bucket in (totals, *by_session.values(), *by_scope.values()):
+        bucket["steps"] = max(
+            int(bucket.get("steps") or 0),
+            int(bucket.get("tool_calls") or 0),
+            int(bucket.get("calls") or 0),
+        )
     return {
         "root_swarm_id": root_swarm_id,
         "totals": totals,
