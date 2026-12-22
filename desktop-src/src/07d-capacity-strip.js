@@ -113,7 +113,21 @@ function CapacityStrip({ t, capacity }) {
         item(
           'latency_class',
           t('capacity.latency'),
-          capacity.latency,
+          (() => {
+            if (!capacity.latency) return ''
+            const key = capacity.latency === 'degraded'
+              ? 'capacity.latencyDegraded'
+              : capacity.latency === 'normal' || capacity.latency === 'ok' || capacity.latency === 'healthy'
+                ? 'capacity.latencyNormal'
+                : ''
+            if (key) {
+              const v = t(key)
+              if (v && v !== key) return v
+              return capacity.latency === 'degraded' ? 'Degraded' : 'Normal'
+            }
+            const clean = capacity.latency.replace(/[_-]+/g, ' ').trim()
+            return clean ? clean.charAt(0).toUpperCase() + clean.slice(1) : ''
+          })(),
           t('capacity.latencyTitle'),
           capacity.degraded ? 'warn' : ''
         ),

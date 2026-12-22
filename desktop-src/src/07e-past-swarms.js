@@ -105,15 +105,20 @@ function usePastDetail(ctx, viewer, storedSession, swarmId) {
   return { loading: Boolean(q.isLoading) || (!payload && !q.isError), data, error }
 }
 
-const PastSwarmDetail = memo(function PastSwarmDetail({ t, ctx, viewer, storedSession, row, onClose, onPinned, onMutate }) {
+const PastSwarmDetail = memo(function PastSwarmDetail({ t, ctx, viewer, storedSession, row, onClose, onPinned, onMutate, onOpenForked = null }) {
   const swarmId = pastRowId(row)
   const detail = usePastDetail(ctx, viewer, storedSession, swarmId)
   const [forkBusy, setForkBusy] = useState(false)
   const [forkNote, setForkNote] = useState('')
+  const [forkedScopeId, setForkedScopeId] = useState('')
   const [pinBusy, setPinBusy] = useState(false)
+  const [pinErr, setPinErr] = useState('')
   const [pinnedLocal, setPinnedLocal] = useState(null)
   useEffect(() => {
     setPinnedLocal(null)
+    setPinErr('')
+    setForkedScopeId('')
+    setForkNote('')
   }, [swarmId])
   const data = detail.data || null
   const swarm = (data && data.swarm) || row || {}
@@ -134,6 +139,11 @@ const PastSwarmDetail = memo(function PastSwarmDetail({ t, ctx, viewer, storedSe
   const togglePin = useCallback(async () => {
     if (!ctx || typeof ctx.rest !== 'function' || pinBusy || !swarmId) return
     setPinBusy(true)
+    setPinErr('')
+    const pinFailMsg = () => {
+      const v = t('past.pinError')
+      return v && v !== 'past.pinError' ? v : 'Could not update pin.'
+    }
     try {
       const res = await ctx.rest('/swarms/pin', {
         method: 'POST',
@@ -142,36 +152,41 @@ const PastSwarmDetail = memo(function PastSwarmDetail({ t, ctx, viewer, storedSe
       if (res && res.ok !== false) {
         setPinnedLocal(Boolean(res.pinned))
         if (typeof onPinned === 'function') onPinned(swarmId, Boolean(res.pinned))
+      } else {
+        setPinErr(pinFailMsg())
       }
     } catch {
-      /* the row keeps its last known pin state; the next load is authoritative */
+      setPinErr(pinFailMsg())
     } finally {
       setPinBusy(false)
     }
-  }, [ctx, viewer, storedSession, swarmId, pinned, pinBusy, onPinned])
+  }, [ctx, viewer, storedSession, swarmId, pinned, pinBusy, onPinned, t])
 
   const forkContinue = useCallback(async () => {
     if (!ctx || typeof ctx.rest !== 'function' || forkBusy || !swarmId) return
     setForkBusy(true)
     setForkNote('')
+    setForkedScopeId('')
     try {
+      const headSeq = Number((data && data.head_seq) || row.head_seq || 0)
+      const forkBody = {
+        viewer,
+        stored_session: storedSession || '',
+        swarm: swarmId,
+        scope_id: swarmId,
+        override_goal: String((data && data.goal) || row.goal || '').slice(0, 500) || undefined,
+        steer_note: t('past.forkSteer')
+      }
+      if (Number.isFinite(headSeq) && headSeq > 0) forkBody.at_seq = Math.floor(headSeq)
       const res = await ctx.rest('/fork', {
         method: 'POST',
-        body: {
-          viewer,
-          stored_session: storedSession || '',
-          swarm: swarmId,
-          scope_id: swarmId,
-          // Fork at the archived head: the archive's own board sequence is preserved, and a
-          // missing/unknown head still replays the whole record instead of an empty prefix.
-          at_seq: Number((data && data.head_seq) || row.head_seq || 0) || 2147483647,
-          override_goal: String((data && data.goal) || row.goal || '').slice(0, 500) || undefined,
-          steer_note: t('past.forkSteer')
-        }
+        body: forkBody
       })
       const forked = res && (res.forked_scope_id || res.scope_id || res.fork_scope_id)
       if (res && res.ok !== false && forked) {
-        setForkNote(t('past.forkOk', String(forked)))
+        const fid = String(forked)
+        setForkedScopeId(fid)
+        setForkNote(t('past.forkOk', fid))
         if (typeof onMutate === 'function') onMutate()
       } else {
         const err = String((res && (res.error || res.message)) || '')
@@ -214,6 +229,7 @@ const PastSwarmDetail = memo(function PastSwarmDetail({ t, ctx, viewer, storedSe
           }, 'pin')
         ]
       }, 'head'),
+      pinErr ? jsx('div', { className: 'hsw-inline-error', role: 'alert', 'data-past-pin-err': '1', children: pinErr }, 'pin-err') : null,
       detail.loading && !data ? jsx('div', { className: 'hsw-past-empty', children: t('past.loading') }, 'load') : null,
       detail.error ? jsx('div', { className: 'hsw-past-empty is-error', children: detail.error }, 'err') : null,
       jsxs('div', {
@@ -235,32 +251,48 @@ const PastSwarmDetail = memo(function PastSwarmDetail({ t, ctx, viewer, storedSe
       Object.keys(steps).length
         ? jsxs('div', { className: 'hsw-past-block', children: [
             jsx('div', { className: 'hsw-past-block-title', children: t('past.steps') }, 't'),
-            jsx('div', { className: 'hsw-past-chips', children: Object.keys(steps).map(k =>
-              jsx('span', { className: 'hsw-past-chip', children: `${k} ${steps[k]}` }, k)
-            ) }, 'c')
+            jsx('div', { className: 'hsw-past-chips', children: Object.keys(steps).map(k => {
+              const stepLbl = String(k || '').replace(/[_-]+/g, ' ').replace(/\b\w/g, c => c.toUpperCase())
+              return jsx('span', { className: 'hsw-past-chip', children: `${stepLbl} ${steps[k]}` }, k)
+            }) }, 'c')
           ] }, 'steps')
         : null,
       scopes.length
         ? jsxs('div', { className: 'hsw-past-block', children: [
             jsx('div', { className: 'hsw-past-block-title', children: t('past.board') }, 't'),
-            jsx('div', { className: 'hsw-past-chips', children: scopes.slice(0, 16).map((sc, i) =>
-              jsx('span', {
+            jsx('div', { className: 'hsw-past-chips', children: scopes.slice(0, 16).map((sc, i) => {
+              const rootLblRaw = t('past.rootScope')
+              const rootLbl = rootLblRaw && rootLblRaw !== 'past.rootScope' ? rootLblRaw : 'Main'
+              const stRaw = String(sc.state || '').trim().toLowerCase()
+              const stLbl =
+                stRaw === 'open'
+                  ? t('past.stateOpen')
+                  : stRaw === 'closed'
+                    ? t('past.stateClosed')
+                    : stRaw === 'cancelled' || stRaw === 'canceled' || stRaw === 'stopped' || stRaw === 'failed'
+                      ? t('past.stateStopped')
+                      : stRaw.replace(/[_-]+/g, ' ').replace(/\b\w/g, c => c.toUpperCase())
+              return jsx('span', {
                 className: 'hsw-past-chip',
-                children: `${sc.depth ? '↳'.repeat(Math.min(Number(sc.depth) || 0, 3)) : 'Root'} ${sc.state || ''}`.trim()
+                children: `${sc.depth ? '↳'.repeat(Math.min(Number(sc.depth) || 0, 3)) : rootLbl} ${stLbl}`.trim()
               }, String(sc.scope_id || i))
-            ) }, 'c')
+            }) }, 'c')
           ] }, 'board')
         : null,
       verdicts.length
         ? jsxs('div', { className: 'hsw-past-block', children: [
             jsx('div', { className: 'hsw-past-block-title', children: t('past.verdicts', verdicts.length) }, 't'),
-            jsx('div', { className: 'hsw-past-rows', children: verdicts.slice(0, 12).map((v, i) =>
-              jsxs('div', { className: 'hsw-past-verdict', children: [
+            jsx('div', { className: 'hsw-past-rows', children: verdicts.slice(0, 12).map((v, i) => {
+              const isSelf = Boolean(v && v.self_verdict)
+              const exactV = String((v && v.verdict) || '').trim().toUpperCase()
+              const vCls = !isSelf && exactV === 'PASS' ? 'hsw-pill-ok' : exactV === 'FAIL' ? 'is-kind-fail' : ''
+              const vLbl = exactV === 'PASS' ? t('v20.rubricPass') : exactV === 'FAIL' ? t('v20.rubricFail') : exactV ? exactV.replace(/[_-]+/g, ' ') : t('past.recorded')
+              return jsxs('div', { className: 'hsw-past-verdict', children: [
                 jsx('span', { className: 'hsw-mono hsw-dim', children: `#${v.step_id || '?'}` }, 's'),
-                jsx('span', { className: 'hsw-past-verdict-word', children: String(v.verdict || t('past.recorded')) }, 'v'),
+                jsx('span', { className: cn('hsw-chip hsw-past-verdict-word', vCls), children: vLbl }, 'v'),
                 jsx('span', { className: 'hsw-dim', children: `@${v.judge || '?'}` }, 'j')
               ] }, `${v.artifact_id || i}`)
-            ) }, 'l')
+            }) }, 'l')
           ] }, 'verdicts')
         : null,
       diffs.length || artifacts.length
@@ -291,6 +323,24 @@ const PastSwarmDetail = memo(function PastSwarmDetail({ t, ctx, viewer, storedSe
             title: t('past.forkTitle'),
             children: forkBusy ? t('past.forking') : `⑂ ${t('past.fork')}`
           }, 'fork'),
+          forkedScopeId
+            ? jsx('button', {
+                type: 'button',
+                className: 'hsw-btn hsw-btn-primary',
+                'data-past-open-forked': forkedScopeId,
+                onClick: () => {
+                  if (typeof onOpenForked === 'function') onOpenForked(forkedScopeId)
+                  else {
+                    if (typeof onMutate === 'function') onMutate()
+                    if (typeof onClose === 'function') onClose()
+                  }
+                },
+                children: (() => {
+                  const v = t('past.openForked')
+                  return v && v !== 'past.openForked' ? v : 'Open forked swarm'
+                })()
+              }, 'open-forked')
+            : null,
           forkNote ? jsx('span', { className: 'hsw-past-note', role: 'status', children: forkNote }, 'note') : null
         ]
       }, 'actions')
@@ -307,7 +357,8 @@ const PastSwarmsPanel = memo(function PastSwarmsPanel({
   initialRepo = 'current',
   initialSelectedId = '',
   selectedId,
-  onSelect = null
+  onSelect = null,
+  onOpenForked = null
 }) {
   const [repo, setRepo] = useState(initialRepo === 'all' ? 'all' : 'current')
   const [query, setQuery] = useState('')
@@ -380,7 +431,8 @@ const PastSwarmsPanel = memo(function PastSwarmsPanel({
       row: selectedRow,
       onClose: () => pick(''),
       onPinned: (id, flag) => setPinOverrides(prev => ({ ...prev, [id]: Boolean(flag) })),
-      onMutate
+      onMutate,
+      onOpenForked
     })
   }
 
@@ -518,7 +570,7 @@ const PastSwarmsPanel = memo(function PastSwarmsPanel({
   })
 })
 
-function PastSwarmsDrawer({ t, ctx, viewer, storedSession, onClose, onMutate, initialRepo = 'current' }) {
+function PastSwarmsDrawer({ t, ctx, viewer, storedSession, onClose, onMutate, initialRepo = 'current', onOpenForked = null }) {
   const drawerRef = useRef(null)
   useModalFocusTrap(drawerRef, true, onClose)
   return jsxs('div', {
@@ -550,7 +602,7 @@ function PastSwarmsDrawer({ t, ctx, viewer, storedSession, onClose, onMutate, in
               }, 'x')
             ]
           }, 'head'),
-          jsx(PastSwarmsPanel, { t, ctx, viewer, storedSession, onMutate, initialRepo }, 'body')
+          jsx(PastSwarmsPanel, { t, ctx, viewer, storedSession, onMutate, initialRepo, onOpenForked }, 'body')
         ]
       }, 'drawer')
     ]
@@ -569,9 +621,10 @@ function SwarmPastAction({ ctx }) {
     (viewer && swarmStatusMap && swarmStatusMap[viewer]) ||
     (storedSession && swarmStatusMap && swarmStatusMap[storedSession]) ||
     null
+  const hasRoom = Boolean(activeEntry && activeEntry.hasRoom)
   const hasOpenSwarm = Boolean(activeEntry && activeEntry.known && activeEntry.open)
   const [open, setOpen] = useState(false)
-  if (!viewer || hasOpenSwarm) return null
+  if (!viewer || hasRoom || hasOpenSwarm) return null
   return jsxs('span', {
     className: 'hsw-past-action',
     children: [

@@ -364,6 +364,15 @@ export function SwarmComposerSurface({ ctx, controller = null }) {
 }
 
 // ── 2. Full-height Sidecar surface (Portal tool-panel beside Overview / Classic right pane) ──
+let _activePlacementController = null
+
+function setPlacementViaController(next, ctx = null, opts = { persist: true, syncGateway: true }) {
+  if (_activePlacementController && typeof _activePlacementController.setPlacement === 'function') {
+    return _activePlacementController.setPlacement(next, opts)
+  }
+  return applyPlacementChoice(next, ctx, opts)
+}
+
 export function SwarmSidecarSurface({ ctx, controller = null }) {
   const hostT = usePluginI18n(ID)
   const localeState = useCockpitLocale(ctx)
@@ -378,6 +387,27 @@ export function SwarmSidecarSurface({ ctx, controller = null }) {
   const storedSessionId = focusedStored || standaloneCfg.storedSessionId || ''
   const uiKey = storedSessionId || viewer
   const fxMode = useFxMode()
+  const [emptyExplorerOpen, setEmptyExplorerOpen] = useState(false)
+  const [emptyPastOpen, setEmptyPastOpen] = useState(false)
+
+  const insertEmptyCommand = useCallback(
+    command => {
+      const text = String(command || '').trim()
+      if (!text) return
+      try {
+        if (viewer && host && host.composer && typeof host.composer.insertText === 'function') {
+          const res = host.composer.insertText(viewer, `${text} `, { mode: 'prefix' })
+          if (res && typeof res.catch === 'function') res.catch(() => {})
+        }
+        if (viewer && host && host.composer && typeof host.composer.focus === 'function') {
+          host.composer.focus(viewer)
+        }
+      } catch {
+        /* composer unavailable in stub/SSR */
+      }
+    },
+    [viewer]
+  )
 
   const s = useCockpitSessionData({ ctx, viewer, storedSessionId, uiKey, expanded: true })
   useRootSwarmNotifications(ctx, s.data, t)
@@ -405,6 +435,10 @@ export function SwarmSidecarSurface({ ctx, controller = null }) {
   }
 
   if (!viewer || (!s.data && isNoRoomQuery(s.query))) {
+    const trEmpty = (k, fb) => {
+      const v = t(k)
+      return v && v !== k ? v : fb
+    }
     return jsxs('div', {
       className: 'hsw-root hsw-sidecar-root',
       dir,
@@ -416,7 +450,58 @@ export function SwarmSidecarSurface({ ctx, controller = null }) {
         jsx(PanelEmpty, {
           title: t('placement.emptyTitle'),
           description: t('placement.emptyDesc')
-        }, 'empty')
+        }, 'empty'),
+        jsxs('div', {
+          className: 'hsw-empty-actions',
+          children: [
+            jsx('button', {
+              type: 'button',
+              className: 'hsw-btn hsw-btn-primary',
+              'data-hsw-empty-action': 'start',
+              onClick: () => insertEmptyCommand('/swarm'),
+              children: trEmpty('placement.startSwarm', 'Start a swarm')
+            }, 'start'),
+            typeof CapabilityExplorer === 'function'
+              ? jsx('button', {
+                  type: 'button',
+                  className: 'hsw-btn',
+                  'data-hsw-empty-action': 'recipes',
+                  onClick: () => setEmptyExplorerOpen(true),
+                  children: trEmpty('placement.recipes', 'Recipes')
+                }, 'recipes')
+              : null,
+            viewer && typeof PastSwarmsDrawer === 'function'
+              ? jsx('button', {
+                  type: 'button',
+                  className: 'hsw-btn',
+                  'data-hsw-empty-action': 'past',
+                  onClick: () => setEmptyPastOpen(true),
+                  children: t('placement.viewPast')
+                }, 'past')
+              : null
+          ]
+        }, 'empty-actions'),
+        emptyExplorerOpen && typeof CapabilityExplorer === 'function'
+          ? jsx(CapabilityExplorer, {
+              dir,
+              open: emptyExplorerOpen,
+              onClose: () => setEmptyExplorerOpen(false),
+              onInsertCommand: insertEmptyCommand
+            }, 'empty-explorer')
+          : null,
+        emptyPastOpen && viewer && typeof PastSwarmsDrawer === 'function'
+          ? jsx(PastSwarmsDrawer, {
+              t,
+              ctx,
+              viewer,
+              storedSession: storedSessionId,
+              onClose: () => setEmptyPastOpen(false),
+              onOpenForked: () => {
+                setEmptyPastOpen(false)
+                if (typeof s.refetchRef.current === 'function') s.refetchRef.current()
+              }
+            }, 'empty-past')
+          : null
       ]
     })
   }
@@ -889,6 +974,7 @@ export function createPlacementController({ ctx, getTitle = () => 'Swarm' }) {
     isOpen: () => Boolean(paneDisposer),
     dispose: () => {
       disposed = true
+      if (_activePlacementController === controller) _activePlacementController = null
       try {
         unsubPlacement()
       } catch {
@@ -906,5 +992,6 @@ export function createPlacementController({ ctx, getTitle = () => 'Swarm' }) {
     }
   }
 
+  _activePlacementController = controller
   return controller
 }

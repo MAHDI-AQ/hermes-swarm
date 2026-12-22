@@ -1886,21 +1886,29 @@ const FirstClassWorkstreamsPanel = memo(function FirstClassWorkstreamsPanel({
     try {
       const out = await ctx.rest('/say', {
         method: 'POST',
-        body: {
+        body: withStoredSessionBody(viewer, {
           viewer,
           scope_id: String((rec && rec.scope_id) || fallbackScope || '').trim(),
           action: 'land_workstream',
           workstream: slug
-        }
+        })
       })
       if (out && out.ok) {
-        setNote(`Landed ${slug}${out.landed_count ? ` · ${out.landed_count} branch(es)` : ''}`)
+        const landedLbl = t('overview.landSuccess', slug, out.landed_count || 0)
+        setNote(
+          landedLbl && landedLbl !== 'overview.landSuccess'
+            ? landedLbl
+            : `Landed ${slug}${out.landed_count ? ` · ${out.landed_count} branch(es)` : ''}`
+        )
         if (typeof onMutate === 'function') onMutate()
       } else {
-        setNote(`Land failed for ${slug}: ${(out && out.error) || 'blocked'}`)
+        const errText = (out && out.error) || 'blocked'
+        const failLbl = t('overview.landFailed', slug, errText)
+        setNote(failLbl && failLbl !== 'overview.landFailed' ? failLbl : `Could not land ${slug}: ${errText}`)
       }
-    } catch (err) {
-      setNote(`Land failed for ${slug}`)
+    } catch {
+      const failLbl = t('overview.landFailed', slug, '')
+      setNote(failLbl && failLbl !== 'overview.landFailed' ? failLbl : `Could not land ${slug}.`)
     } finally {
       setBusySlug('')
     }
@@ -1909,7 +1917,13 @@ const FirstClassWorkstreamsPanel = memo(function FirstClassWorkstreamsPanel({
     className: 'hsw-section hsw-ws-firstclass',
     'data-ws-firstclass': '1',
     children: [
-      jsx('div', { className: 'hsw-section-label', children: 'Workstreams · Land now' }, 'lbl'),
+      jsx('div', {
+        className: 'hsw-section-label',
+        children: (() => {
+          const v = t('overview.wsHarvestTitle')
+          return v && v !== 'overview.wsHarvestTitle' ? v : 'Ready to land'
+        })()
+      }, 'lbl'),
       note
         ? jsx('div', { className: 'hsw-ws-fc-note hsw-dim', role: 'status', children: note }, 'note')
         : null,
@@ -1947,7 +1961,7 @@ const FirstClassWorkstreamsPanel = memo(function FirstClassWorkstreamsPanel({
                     className: 'hsw-ws-fc-top',
                     children: [
                       jsx('span', { className: 'hsw-ws-fc-title', children: String((rec && rec.title) || slug) }, 'title'),
-                      jsx('span', { className: 'hsw-pill hsw-ws-fc-state', 'data-ws-state-pill': state, children: state }, 'state'),
+                      jsx('span', { className: 'hsw-pill hsw-ws-fc-state', 'data-ws-state-pill': state, children: state.replace(/[_-]+/g, ' ').replace(/\b\w/g, c => c.toUpperCase()) }, 'state'),
                       jsx('span', {
                         className: cn('hsw-pill hsw-ws-fc-verified', verified ? 'is-ok' : 'is-muted'),
                         'data-ws-verified': verified ? '1' : '0',
@@ -1959,14 +1973,14 @@ const FirstClassWorkstreamsPanel = memo(function FirstClassWorkstreamsPanel({
                     className: 'hsw-ws-fc-meta',
                     children: [
                       jsx('span', { className: 'hsw-mono', 'data-ws-channel': channel, children: channel }, 'ch'),
-                      branch ? jsx('span', { className: 'hsw-mono hsw-muted', 'data-ws-branch': branch, children: `staging ${branch}` }, 'br') : null,
-                      jsx('span', { className: 'hsw-muted', children: `${Number(steps.done || 0)}/${Number(steps.total || 0)} steps` }, 'st')
+                      branch ? jsx('span', { className: 'hsw-mono hsw-muted', 'data-ws-branch': branch, children: t('overview.stagingBranch', branch) }, 'br') : null,
+                      jsx('span', { className: 'hsw-muted', children: t('overview.stepsRatio', Number(steps.done || 0), Number(steps.total || 0)) }, 'st')
                     ]
                   }, 'meta'),
                   globs.length
                     ? jsx('div', {
                         className: 'hsw-ws-fc-globs',
-                        children: jsx('span', { className: 'hsw-muted', children: `owned: ${globs.slice(0, 4).join(', ')}${globs.length > 4 ? '…' : ''}` }, 'g')
+                        children: jsx('span', { className: 'hsw-muted', children: t('overview.ownedGlobs', `${globs.slice(0, 4).join(', ')}${globs.length > 4 ? '…' : ''}`) }, 'g')
                       }, 'globs')
                     : null,
                   jsxs('div', {
@@ -1976,11 +1990,11 @@ const FirstClassWorkstreamsPanel = memo(function FirstClassWorkstreamsPanel({
                       jsx('span', {
                         className: cn('hsw-pill', unlocked ? 'hsw-pill-ok' : 'hsw-pill-wait'),
                         children: unlocked
-                          ? `Contracts approved (${approved}/${required || approved})`
-                          : `Contract gate locked (${pending} pending)`
+                          ? t('overview.contractsApproved', approved, required || approved)
+                          : t('overview.contractsLocked', pending)
                       }, 'gate'),
                       health.progress !== undefined
-                        ? jsx('span', { className: 'hsw-muted', children: `health ${Math.round(Number(health.progress || 0) * 100)}%` }, 'hp')
+                        ? jsx('span', { className: 'hsw-muted', children: t('overview.healthPct', Math.round(Number(health.progress || 0) * 100)) }, 'hp')
                         : null
                     ]
                   }, 'gate'),
@@ -1992,18 +2006,15 @@ const FirstClassWorkstreamsPanel = memo(function FirstClassWorkstreamsPanel({
                         className: 'hsw-btn hsw-ws-land-now',
                         'data-ws-land': '1',
                         'data-ws-land-slug': slug,
-                        'data-ws-land-command': `/swarm land --workstream ${slug}`,
+                        'data-ws-land-command': landAction.command || `/swarm land --workstream ${slug}`,
+                        title: landAction.command || `/swarm land --workstream ${slug}`,
                         disabled,
                         onClick: ev => {
                           ev.stopPropagation()
                           landNow(rec)
                         },
-                        children: busy ? 'Landing…' : 'Land Workstream Now'
-                      }, 'land'),
-                      jsx('span', {
-                        className: 'hsw-muted hsw-mono',
-                        children: landAction.command || `/swarm land --workstream ${slug}`
-                      }, 'cmd')
+                        children: busy ? t('overview.landingBusy') : t('overview.landWorkstreamNow')
+                      }, 'land')
                     ]
                   }, 'actions')
                 ]
@@ -2023,7 +2034,7 @@ const FirstClassWorkstreamsPanel = memo(function FirstClassWorkstreamsPanel({
                     type: 'button',
                     className: 'hsw-more-btn',
                     onClick: () => setFcLimit(v => v + 6),
-                    children: `Show ${Math.min(6, hiddenCount)} more`
+                    children: t('overview.showMorePlus', Math.min(6, hiddenCount))
                   }, 'more')
                 : null,
               fcLimit > 4
@@ -2041,7 +2052,7 @@ const FirstClassWorkstreamsPanel = memo(function FirstClassWorkstreamsPanel({
         ? jsxs('details', {
             className: 'hsw-ws-fc-landed',
             children: [
-              jsx('summary', { className: 'hsw-dim', children: `${landedRecords.length} landed workstream${landedRecords.length === 1 ? '' : 's'}` }, 'sum'),
+              jsx('summary', { className: 'hsw-dim', children: t('overview.landedWorkstreams', landedRecords.length) }, 'sum'),
               jsx('div', { className: 'hsw-dim hsw-mono', children: landedRecords.map(r => String(r.title || r.slug || '')).join(' · ') }, 'list')
             ]
           }, 'fc-landed')
@@ -2056,6 +2067,7 @@ export const ShippedSummaryCard = memo(function ShippedSummaryCard({
   viewer = '',
   scopeId = '',
   data,
+  telemetry = null,
   onOpenFiles = null
 }) {
   const [copied, setCopied] = useState(false)
@@ -2092,7 +2104,8 @@ export const ShippedSummaryCard = memo(function ShippedSummaryCard({
         data.budget_summary)) ||
     {}
   const usage = budget && budget.usage && typeof budget.usage === 'object' ? budget.usage : {}
-  const teleTotals = (data && data.telemetry && data.telemetry.totals) || {}
+  const liveTeleTotals = (telemetry && telemetry.totals) || null
+  const teleTotals = liveTeleTotals || (data && data.telemetry && data.telemetry.totals) || {}
   const teleSum = (data && data.telemetry_summary) || {}
   const totalTok =
     Number(

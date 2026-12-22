@@ -320,7 +320,12 @@ const stateWord = (t, m) => {
   if (state === 'failed') return t('state.failed')
   if (state === 'review') return t('state.review')
   if (state === 'queued' || state === 'pending') return t('state.queued')
-  return status || state || t('state.unknown')
+  const rawFallback = String(status || state || '').trim()
+  if (rawFallback) {
+    const clean = rawFallback.replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim()
+    return clean ? clean.charAt(0).toUpperCase() + clean.slice(1) : t('state.unknown')
+  }
+  return t('state.unknown')
 }
 
 const label = m => String((m && (m.name || m.role || m.child || m.session)) || '').trim()

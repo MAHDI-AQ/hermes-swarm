@@ -189,11 +189,18 @@ const PausedScopeCard = memo(function PausedScopeCard({ t, ctx, viewer, scopeId 
   const limits = (bs && bs.limits && typeof bs.limits === 'object' && bs.limits) || {}
   const bindingDim = String((bs && (bs.binding_dim || bs.binding_limit)) || '').trim()
   const bindingUsed =
-    bindingDim === 'max_uncached_tokens' || bindingDim === 'max_tokens'
+    bindingDim === 'max_uncached_tokens'
       ? Number(usage.uncached_tokens ?? usage.spent_uncached_tokens) || 0
       : bindingDim === 'max_cost_usd'
         ? Number(usage.cost_usd ?? usage.spent_cost_usd) || 0
         : Number(usage.tokens ?? usage.spent_tokens) || 0
+  const bindingDimLabel = (() => {
+    const dim = bindingDim || 'max_tokens'
+    const key = dim === 'max_uncached_tokens' ? 'overview.budgetDimFresh' : dim === 'max_cost_usd' ? 'overview.budgetDimCost' : 'overview.budgetDimTotal'
+    const v = t(key)
+    if (v && v !== key) return v
+    return dim === 'max_uncached_tokens' ? 'Fresh token limit' : dim === 'max_cost_usd' ? 'Cost limit' : 'Total token limit'
+  })()
   const bindingCap =
     bindingDim && limits[bindingDim] !== undefined
       ? Number(limits[bindingDim]) || 0
@@ -306,7 +313,7 @@ const PausedScopeCard = memo(function PausedScopeCard({ t, ctx, viewer, scopeId 
             'data-budget-reason': '1',
             children: jsx('bdi', {
               dir: 'ltr',
-              children: t('budget.freezeReasonLine', bindingDim || 'max_tokens', revFormatCap(bindingDim, bindingUsed), revFormatCap(bindingDim, bindingCap), srcLabel)
+              children: t('budget.freezeReasonLine', bindingDimLabel, revFormatCap(bindingDim, bindingUsed), revFormatCap(bindingDim, bindingCap), srcLabel)
             }, 'br')
           }, 'breason')
         : null,
@@ -332,7 +339,7 @@ const PausedScopeCard = memo(function PausedScopeCard({ t, ctx, viewer, scopeId 
                 className: 'hsw-paused-summary-meta hsw-mono',
                 children: [
                   pauseReasonCode
-                    ? jsx('span', { className: 'hsw-chip hsw-mono', children: jsx('bdi', { dir: 'ltr', children: pauseReasonCode }, 'rc') }, 'rcode')
+                    ? jsx('span', { className: 'hsw-chip', title: pauseReasonCode, children: humanReason || t('overview.pauseReasons.unknown') }, 'rcode')
                     : null,
                   pauseIdleSec >= 1
                     ? jsx('span', {
@@ -804,9 +811,21 @@ const AttentionZoneReceipt = memo(function AttentionZoneReceipt({
       'data-attention-zones': '1',
       'data-attention-cancelled': '1',
       children: [
-        jsx('span', { className: 'hsw-dim', children: `Stopped summary · ${touched} item${touched === 1 ? '' : 's'}` }, 'txt'),
+        jsx('span', {
+          className: 'hsw-dim',
+          children: (() => {
+            const v = t('overview.rev.stoppedSummary', touched)
+            return v && v !== 'overview.rev.stoppedSummary' ? v : `Stopped summary · ${touched} item${touched === 1 ? '' : 's'}`
+          })()
+        }, 'txt'),
         parkedList.length
-          ? jsx('span', { className: 'hsw-chip hsw-mono', children: `${parkedList.length} follow-up${parkedList.length === 1 ? '' : 's'}` }, 'pf')
+          ? jsx('span', {
+              className: 'hsw-chip hsw-mono',
+              children: (() => {
+                const v = t('overview.rev.followupsCount', parkedList.length)
+                return v && v !== 'overview.rev.followupsCount' ? v : `${parkedList.length} follow-up${parkedList.length === 1 ? '' : 's'}`
+              })()
+            }, 'pf')
           : null
       ]
     })
@@ -940,7 +959,7 @@ const AttentionZoneReceipt = memo(function AttentionZoneReceipt({
                 type: 'button',
                 className: 'hsw-more-btn',
                 onClick: () => setZoneLimits(prev => ({ ...prev, [key]: (prev[key] || ATTN_ZONE_CAP) + 5 })),
-                children: `Show ${remaining} more`
+                children: t('overview.showMore', remaining)
               }, 'more')
             : null
         ]
@@ -972,7 +991,7 @@ const AttentionZoneReceipt = memo(function AttentionZoneReceipt({
                   type: 'button',
                   className: 'hsw-more-btn',
                   onClick: () => setZoneLimits(prev => ({ ...prev, parked: (prev.parked || ATTN_ZONE_CAP) + 5 })),
-                  children: `Show ${parkedList.length - (zoneLimits.parked || ATTN_ZONE_CAP)} more`
+                  children: t('overview.showMore', parkedList.length - (zoneLimits.parked || ATTN_ZONE_CAP))
                 }, 'pmore')
               : null
           ]
@@ -1008,9 +1027,9 @@ const AttentionZoneReceipt = memo(function AttentionZoneReceipt({
     className: 'hsw-attn-summary-bar',
     children: [
       jsx('span', { className: 'hsw-attn-title', children: t('overview.rev.attnTitle') }, 'title'),
-      redCount > 0 ? jsx('span', { className: 'hsw-attn-count-pill is-red', children: `● ${redCount} Red` }, 'rc') : null,
-      yellowCount > 0 ? jsx('span', { className: 'hsw-attn-count-pill is-yellow', children: `● ${yellowCount} Yellow` }, 'yc') : null,
-      greenCount > 0 ? jsx('span', { className: 'hsw-attn-count-pill is-green', children: `● ${greenCount} Green` }, 'gc') : null
+      redCount > 0 ? jsx('span', { className: 'hsw-attn-count-pill is-red', children: t('overview.rev.zoneRedCount', redCount) }, 'rc') : null,
+      yellowCount > 0 ? jsx('span', { className: 'hsw-attn-count-pill is-yellow', children: t('overview.rev.zoneYellowCount', yellowCount) }, 'yc') : null,
+      greenCount > 0 ? jsx('span', { className: 'hsw-attn-count-pill is-green', children: t('overview.rev.zoneGreenCount', greenCount) }, 'gc') : null
     ]
   }, 'sbar')
 

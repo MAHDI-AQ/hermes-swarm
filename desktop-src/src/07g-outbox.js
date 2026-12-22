@@ -277,7 +277,14 @@ const OutboxTray = memo(function OutboxTray({
         children: [
           jsx('strong', { children: t('outbox.title') }, 'title'),
           jsx('span', { className: 'hsw-pill hsw-pill-wait', 'data-outbox-count': String(pendingKeys.length), children: t('outbox.pendingCount', pendingKeys.length) }, 'cnt'),
-          jsx('span', { className: 'hsw-dim hsw-mono', children: '.swarm/outbox/' }, 'dir'),
+          jsx('span', {
+            className: 'hsw-dim',
+            title: '.swarm/outbox/',
+            children: (() => {
+              const v = t('outbox.locationHint')
+              return v && v !== 'outbox.locationHint' ? v : 'Staged actions'
+            })()
+          }, 'dir'),
           jsx('span', { className: 'hsw-spacer' }, 'sp'),
           pendingKeys.length
             ? jsx(
@@ -418,7 +425,7 @@ const OutboxTray = memo(function OutboxTray({
                     type: 'button',
                     className: 'hsw-more-btn',
                     onClick: () => setOutboxLimit(v => v + 5),
-                    children: `Show ${cards.length - outboxLimit} more`
+                    children: t('overview.showMore', cards.length - outboxLimit)
                   }, 'more')
                 : null,
               outboxLimit > 5

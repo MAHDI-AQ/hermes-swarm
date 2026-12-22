@@ -254,7 +254,10 @@ const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, on
         {
           className: 'hsw-files-tier-bar',
           role: 'tablist',
-          'aria-label': t('files.title'),
+          'aria-label': (() => {
+            const v = t('files.tierAria')
+            return v && v !== 'files.tierAria' ? v : 'Artifact category'
+          })(),
           children: [
             jsxs(
               'button',
@@ -325,7 +328,10 @@ const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, on
               {
                 className: 'hsw-triage-bar',
                 role: 'tablist',
-                'aria-label': t('files.title'),
+                'aria-label': (() => {
+                  const v = t('files.filterAria')
+                  return v && v !== 'files.filterAria' ? v : 'Artifact type filter'
+                })(),
                 children: filterOptions.map(opt => {
                   const isEmpty = opt.id !== 'all' && opt.count === 0
                   return jsxs(
@@ -407,7 +413,7 @@ const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, on
                               type: 'button',
                               className: 'hsw-btn hsw-more-btn',
                               onClick: () => setLocksExpanded(true),
-                              children: `+${hiddenLocks} more`
+                              children: t('overview.plusMore', hiddenLocks)
                             },
                             'lk-more'
                           )
@@ -446,7 +452,7 @@ const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, on
                           {
                             className: 'hsw-files-verdict-row',
                             children: [
-                              jsx('span', { className: cn('hsw-chip hsw-mono', isPass && 'hsw-pill-ok', isFail && 'is-kind-fail'), children: isPass ? 'PASS' : isFail ? 'FAIL' : vd.friendly_kind || t('files.typeCheck') }, 'st'),
+                              jsx('span', { className: cn('hsw-chip hsw-mono', isPass && 'hsw-pill-ok', isFail && 'is-kind-fail'), children: isPass ? t('v20.rubricPass') : isFail ? t('v20.rubricFail') : vd.friendly_kind || t('files.typeCheck') }, 'st'),
                               vProd ? jsx('span', { className: 'hsw-mono hsw-muted', children: jsx('bdi', { dir: 'ltr', children: `@${vProd}` }) }, 'pr') : null,
                               vd.step_id ? jsx('span', { className: 'hsw-mono hsw-dim', children: jsx('bdi', { dir: 'ltr', children: `#${vd.step_id}` }) }, 'sid') : null,
                               vd.body ? jsx('span', { className: 'hsw-dim hsw-ellipsis', children: cleanUiText(String(vd.body)).slice(0, 140) }, 'bd') : null
@@ -528,7 +534,7 @@ const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, on
                                   type: 'button',
                                   className: 'hsw-btn hsw-more-btn',
                                   onClick: () => setImagesCap(c => c + FILES_IMAGES_PAGE),
-                                  children: `Show ${Math.min(FILES_IMAGES_PAGE, hiddenImages)} more images (${filteredImages.length} total)`
+                                  children: t('overview.showMore', Math.min(FILES_IMAGES_PAGE, hiddenImages))
                                 },
                                 'im-more'
                               )
@@ -584,7 +590,11 @@ const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, on
                                     'fc'
                                   ),
                                   item.lock_holder
-                                    ? jsx('span', { className: 'hsw-chip', title: `Locked by @${cleanHandle(item.lock_holder)}`, children: `🔒 @${cleanHandle(item.lock_holder)}` }, 'lk')
+                                    ? jsx('span', {
+                                        className: 'hsw-chip',
+                                        title: `${t('files.locksTitle', 1)} · @${cleanHandle(item.lock_holder)}`,
+                                        children: `🔒 @${cleanHandle(item.lock_holder)}`
+                                      }, 'lk')
                                     : null,
                                   Number(item.annotations_count) > 0
                                     ? jsx('span', { className: 'hsw-chip hsw-mono', title: t('files.annotations'), children: `💬 ${Number(item.annotations_count)}` }, 'ac')
@@ -1643,7 +1653,12 @@ const Panel = memo(function Panel({
                   storedSession,
                   onMutate,
                   selectedId: uiAt(ui, uiKey, 'pastSwarm') || '',
-                  onSelect: id => setPastSwarm(uiKey, id)
+                  onSelect: id => setPastSwarm(uiKey, id),
+                  onOpenForked: fid => {
+                    if (fid && typeof onSelectScope === 'function') onSelectScope(fid)
+                    if (typeof onMutate === 'function') onMutate()
+                    onTab('overview')
+                  }
                 })
               : jsx(SwarmSection, {
                 id: 'canvas:graph',
@@ -1729,7 +1744,10 @@ const Panel = memo(function Panel({
           onClose,
           onOpenPalette: () => setPaletteOpen(true),
           onExportBundle: handleExportBundle,
-          onOpenPast: () => setPastOpen(true),
+          onSetPlacement: next =>
+            typeof setPlacementViaController === 'function'
+              ? setPlacementViaController(next, ctx, { persist: true, syncGateway: true })
+              : setUiPlacement(next, { persist: true, storage: ctx && ctx.storage ? ctx.storage : null }),
           dir,
           locale,
           onToggleLocale
@@ -1761,7 +1779,6 @@ const Panel = memo(function Panel({
         },
         'body'
       ),
-      jsx(OutboxTray, { t, ctx, viewer, scopeId, data, onMutate }, 'outbox-tray'),
       jsx(Foot, { t, data, telemetry, now: 0, lastSyncMs }, 'foot'),
       jsx(
         SwarmSection,
@@ -1828,7 +1845,13 @@ const Panel = memo(function Panel({
                 viewer,
                 storedSession,
                 onMutate,
-                onClose: () => setPastOpen(false)
+                onClose: () => setPastOpen(false),
+                onOpenForked: fid => {
+                  setPastOpen(false)
+                  if (fid && typeof onSelectScope === 'function') onSelectScope(fid)
+                  if (typeof onMutate === 'function') onMutate()
+                  onTab('overview')
+                }
               })
             },
             'past'

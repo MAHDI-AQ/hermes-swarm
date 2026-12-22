@@ -147,6 +147,7 @@ function StatusPillBand({ t, data, expanded, onToggle }) {
   const active = Number(counts.active) || 0
   const total = Number(counts.members) || 0
   const closed = Boolean((data.status || {}).closed)
+  const scopeCancelled = isSwarmCancelled(data)
   const needsYou = !closed && Boolean((data.awaiting || {}).needs_you ?? (data.overview || {}).needs_you)
   const avatars = statusPillAvatars(data)
   const overflow = Math.max(0, total - avatars.length)
@@ -211,7 +212,15 @@ function StatusPillBand({ t, data, expanded, onToggle }) {
         'diff'
       ),
       closed
-        ? jsx('span', { className: 'hsw-band-count', children: t('band.closed') }, 'closed')
+        ? jsx(
+            'span',
+            {
+              className: cn('hsw-band-count', scopeCancelled && 'is-cancelled'),
+              'data-hsw-cancelled': scopeCancelled ? '1' : '0',
+              children: scopeCancelled ? t('band.cancelled') : t('band.closed')
+            },
+            scopeCancelled ? 'cancelled' : 'closed'
+          )
         : needsYou
           ? jsx(
               'span',
@@ -283,16 +292,26 @@ function Band({ t, data, telemetry, expanded, onToggle, offline }) {
         },
         'dot'
       ),
-      jsx(
-        'span',
-        {
-          className: cn('hsw-band-transport', `is-${channel}`),
-          'data-transport': channel,
-          title: t(`transport.${channel}Title`),
-          children: t(`transport.${channel}`)
-        },
-        'transport'
-      ),
+      offline || channel !== 'ws'
+        ? jsx(
+            'span',
+            {
+              className: cn('hsw-band-transport', `is-${channel}`),
+              'data-transport': channel,
+              title: t(`transport.${channel}Title`),
+              children: t(`transport.${channel}`)
+            },
+            'transport'
+          )
+        : jsx(
+            'span',
+            {
+              'data-transport': channel,
+              title: t(`transport.${channel}Title`),
+              'aria-hidden': 'true'
+            },
+            'transport-tip'
+          ),
       jsx('span', { className: 'hsw-band-title', children: t('band.title') }, 'title'),
       jsx('span', { className: 'hsw-mono hsw-band-room', children: short }, 'room'),
       closed
@@ -681,8 +700,7 @@ function DiagnosticsBanner({ t, data }) {
 }
 
 // ── panel chrome & scope selector ──────────────────────────────────────────
-const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = null, onExportBundle = null, onOpenPast = null, dir = 'ltr', locale = 'en', onToggleLocale = null, onSetPlacement = null }) {
-  void onOpenPast
+const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = null, onExportBundle = null, dir = 'ltr', locale = 'en', onToggleLocale = null, onSetPlacement = null }) {
   const isRtlLocale = String(locale || '').toLowerCase().startsWith('ar')
   const counts = data.counts || {}
   const headerCounts = data.tree_counts || counts
@@ -699,6 +717,7 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
   const isLite = fxMode === 'lite'
   const transport = useSyncExternalStore($transport.subscribe, $transport.get, $transport.get)
   const placement = useUiPlacement()
+  const effectivePlacement = resolveEffectivePlacement(placement)
   const [menuOpen, setMenuOpen] = useState(false)
   const menuWrapRef = useRef(null)
   const moreBtnRef = useRef(null)
@@ -734,9 +753,9 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
   }
 
   const placementOptions = [
-    { id: 'sidecar', label: 'Sidecar (Right Panel)' },
-    { id: 'composer', label: 'Composer' },
-    { id: 'chat', label: 'In-Chat Overlay' }
+    { id: 'sidecar', label: t('placement.sidecar') },
+    { id: 'composer', label: t('placement.composer') },
+    { id: 'chat', label: t('placement.chat') }
   ]
 
   const boardCnt = Number(counts.messages) || (data.messages || []).length || 0
@@ -887,12 +906,12 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
                                       {
                                         type: 'button',
                                         role: 'menuitemradio',
-                                        'aria-checked': placement === opt.id,
+                                        'aria-checked': effectivePlacement === opt.id,
                                         'data-hsw-placement-opt': opt.id,
-                                        className: cn('hsw-head-menu-item', placement === opt.id && 'is-active'),
+                                        className: cn('hsw-head-menu-item', effectivePlacement === opt.id && 'is-active'),
                                         onClick: () => choosePlacement(opt.id),
                                         children: [
-                                          jsx('span', { className: 'hsw-head-menu-check', 'aria-hidden': 'true', children: placement === opt.id ? '✓' : '' }, 'chk'),
+                                          jsx('span', { className: 'hsw-head-menu-check', 'aria-hidden': 'true', children: effectivePlacement === opt.id ? '✓' : '' }, 'chk'),
                                           jsx('span', { children: opt.label }, 'txt')
                                         ]
                                       },
@@ -963,25 +982,6 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
                                     ]
                                   },
                                   'locale'
-                                )
-                              : null,
-                            onOpenPalette
-                              ? jsxs(
-                                  'button',
-                                  {
-                                    type: 'button',
-                                    role: 'menuitem',
-                                    className: 'hsw-head-menu-item',
-                                    onClick: () => {
-                                      setMenuOpen(false)
-                                      onOpenPalette()
-                                    },
-                                    children: [
-                                      jsx('span', { children: t('panel.paletteBtn') }, 'txt'),
-                                      jsx('kbd', { className: 'hsw-kbd', children: '⌘K' }, 'kbd')
-                                    ]
-                                  },
-                                  'pal'
                                 )
                               : null,
                             jsxs(
@@ -1058,6 +1058,17 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
           },
           children: TABS.map((name, idx) => {
             const cnt = tabCount(name)
+            const outboxPendingCnt = (() => {
+              if (name !== 'overview') return 0
+              const raw = Number(
+                (data && (data.outbox_pending_count ?? (data.active_scope && data.active_scope.outbox_pending_count) ?? (data.counts && data.counts.outbox_pending))) ?? 0
+              )
+              if (Number.isFinite(raw) && raw > 0) return raw
+              if (typeof outboxCardsFromData === 'function' && typeof outboxIsPending === 'function') {
+                return outboxCardsFromData(data).filter(outboxIsPending).length
+              }
+              return 0
+            })()
             const origin = name === 'board' ? boardOrigin : name === 'members' ? membersOrigin : name === 'files' ? filesOrigin : null
             const dpVocab = (data && data.domain_pack && data.domain_pack.ui_vocabulary && typeof data.domain_pack.ui_vocabulary === 'object') ? data.domain_pack.ui_vocabulary : null
             const tabLabel = (dpVocab && typeof dpVocab[name] === 'string' && dpVocab[name].trim()) ? dpVocab[name].trim() : t(`tab.${name}`)
@@ -1072,12 +1083,23 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
                 'aria-keyshortcuts': idx < 6 ? String(idx + 1) : undefined,
                 tabIndex: tab === name ? 0 : -1,
                 'data-hsw-tab-index': idx + 1,
-                className: cn('hsw-tab', tab === name && 'is-on', name === 'overview' && needsYou && 'has-alert'),
+                className: cn('hsw-tab', tab === name && 'is-on', name === 'overview' && (needsYou || outboxPendingCnt > 0) && 'has-alert'),
                 onClick: () => onTab(name),
                 children: [
                   jsx('span', { children: tabLabel }, 'lbl'),
                   name === 'overview' && needsYou
                     ? jsxs('span', { className: 'hsw-tab-alert', children: [jsx('span', { 'aria-hidden': 'true', children: '!' }, 'g'), jsx('span', { className: 'hsw-sr', children: t('overview.needsYouBadge') }, 'sr')] }, 'alert')
+                    : name === 'overview' && outboxPendingCnt > 0
+                      ? jsx(
+                          'span',
+                          {
+                            className: 'hsw-tab-n hsw-pill-wait',
+                            'data-outbox-tab-badge': String(outboxPendingCnt),
+                            title: t('outbox.pendingCount', outboxPendingCnt),
+                            children: num(outboxPendingCnt)
+                          },
+                          'ob-cnt'
+                        )
                     : cnt > 0
                       ? jsx(
                           AbsorbMetric,
@@ -1398,11 +1420,11 @@ function deriveWorkstreamsFallback(data) {
   return [
     {
       id: 'all-work',
-      title: 'Swarm workstream',
+      title: t('overview.defaultWorkstream'),
       description:
         cancelled > 0
-          ? `${done} of ${steps.length} done · ${cancelled} stopped`
-          : `${done} of ${steps.length} steps completed`,
+          ? t('overview.tasksDoneStopped', done, steps.length, cancelled)
+          : t('overview.stepsCompleted', done, steps.length),
       state: active ? 'active' : blocked ? 'blocked' : allStopped ? 'cancelled' : done === steps.length ? 'done' : 'queued',
       has_issues: blocked,
       issue_count: blocked ? steps.filter(s => ['failed', 'blocked', 'error'].includes(String(s.status || s.state || '').toLowerCase())).length : 0,
@@ -1569,7 +1591,7 @@ const WorkstreamFilterBar = memo(function WorkstreamFilterBar({ t, wsIndex, valu
             type: 'button',
             className: 'hsw-filter-pill hsw-ws-filter-more',
             onClick: () => setShowAll(true),
-            children: `+${hidden} more`
+            children: t('overview.plusMore', hidden)
           }, 'more')
         : wsIndex.list.length > cap
           ? jsx('button', {

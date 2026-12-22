@@ -710,6 +710,8 @@ const Overview = memo(function Overview({
   const [escReplySeq, setEscReplySeq] = useState(null)
   const [escReplyDraft, setEscReplyDraft] = useState('')
   const [escSending, setEscSending] = useState(null)
+  const [wdCancelConfirmSeq, setWdCancelConfirmSeq] = useState(null)
+  const escReplyInputRef = useRef(null)
   const [skipConfirmId, setSkipConfirmId] = useState('')
   const [skipBusyId, setSkipBusyId] = useState('')
   const [taskErr, setTaskErr] = useState('')
@@ -718,6 +720,27 @@ const Overview = memo(function Overview({
   const [wsQuery, setWsQuery] = useState('')
   const [teamLimit, setTeamLimit] = useState(0)
   const [settledLimit, setSettledLimit] = useState(10)
+
+  useEffect(() => {
+    if (wdCancelConfirmSeq === null) return undefined
+    const timer = setTimeout(() => setWdCancelConfirmSeq(null), 6000)
+    return () => clearTimeout(timer)
+  }, [wdCancelConfirmSeq])
+
+  useEffect(() => {
+    if (escReplySeq === null) return undefined
+    const id =
+      typeof requestAnimationFrame === 'function'
+        ? requestAnimationFrame(() => {
+            if (escReplyInputRef.current && typeof escReplyInputRef.current.focus === 'function') {
+              try { escReplyInputRef.current.focus() } catch { /* ignore */ }
+            }
+          })
+        : null
+    return () => {
+      if (id && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(id)
+    }
+  }, [escReplySeq])
 
   const overview = data.overview || {}
   const isClosed = Boolean((data.status || {}).closed)
@@ -729,15 +752,27 @@ const Overview = memo(function Overview({
   }, [isClosed])
   const awaiting = data.awaiting || {}
   const needsYou = !isClosed && Boolean(awaiting.needs_you ?? overview.needs_you)
-  const humanEscalations = useMemo(() => {
+  const allHumanEscalations = useMemo(() => {
     if (isClosed) return []
     const explicit = Array.isArray(awaiting.human_escalations) ? awaiting.human_escalations : []
-    if (explicit.length) return explicit.slice(-2).reverse()
+    if (explicit.length) return explicit.slice().reverse()
     return (awaiting.escalations_resolved || [])
       .filter(e => e.audience === 'human' && !e.resolved)
-      .slice(-2)
+      .slice()
       .reverse()
   }, [isClosed, awaiting.human_escalations, awaiting.escalations_resolved])
+  const humanEscalations = useMemo(() => allHumanEscalations.slice(0, 2), [allHumanEscalations])
+  const hiddenHumanEscalations = Math.max(0, allHumanEscalations.length - humanEscalations.length)
+  const isApprovalEscalation = esc => {
+    if (!esc || typeof esc !== 'object') return false
+    if (esc.is_approval === true || esc.requires_approval === true) return true
+    const k = String(esc.kind || esc.decision_type || esc.escalation_type || '').toLowerCase()
+    if (k === 'approval' || k === 'permission' || k === 'confirm') return true
+    if (k === 'question' || k === 'open_question' || k === 'clarification') return false
+    const txt = String(esc.summary || esc.body || '').trim()
+    if (/\?\s*$/.test(txt) && !/\b(approve|approval|confirm|allow|authorize)\b/i.test(txt)) return false
+    return true
+  }
   const internalEscalations = useMemo(() => {
     if (isClosed) return []
     return Array.isArray(awaiting.internal_escalations) ? awaiting.internal_escalations.slice(-3).reverse() : []
@@ -990,16 +1025,20 @@ const Overview = memo(function Overview({
       ? Math.round(Math.max(0, Number(fxTotals.orchestration_overhead_ratio) || 0) * 1000) / 10
       : null
   const drawerBits = []
+  const trOv = (k, fb, ...args) => {
+    const v = t(k, ...args)
+    return v && v !== k ? v : fb
+  }
   if (capacity && capacity.profile) drawerBits.push(String(capacity.profile))
-  if (auditBase) drawerBits.push(auditAnomaly ? 'audit !' : 'audit ✓')
-  if (overheadPct !== null && Number.isFinite(overheadPct)) drawerBits.push(`${overheadPct}% overhead`)
+  if (auditBase) drawerBits.push(auditAnomaly ? trOv('overview.auditWarning', 'Checks need attention') : trOv('overview.auditOk', 'Checks verified'))
+  if (overheadPct !== null && Number.isFinite(overheadPct)) drawerBits.push(trOv('overview.overheadPct', `${overheadPct}% coordination`, overheadPct))
 
   return jsxs('div', {
     className: 'hsw-rows hsw-overview',
     children: [
       jsx(PausedScopeCard, { t, ctx, viewer, scopeId, data, onMutate }, 'paused-scope'),
       isClosed && !scopeCancelled && ShippedSummaryCard
-        ? jsx(ShippedSummaryCard, { t, ctx, viewer, scopeId, data, onOpenFiles }, 'shipped-summary')
+        ? jsx(ShippedSummaryCard, { t, ctx, viewer, scopeId, data, telemetry, onOpenFiles }, 'shipped-summary')
         : null,
       (() => {
         const bs =
@@ -1023,11 +1062,22 @@ const Overview = memo(function Overview({
           }, 'budget-summary')
         }
         const bDim = String(bs.binding_dim || bs.binding_limit || 'max_tokens')
-        const bUsed = bDim === 'max_uncached_tokens' || bDim === 'max_tokens' ? freshTok : bDim === 'max_cost_usd' ? Number(usage.cost_usd || 0) : totTok
+        const bUsed =
+          bDim === 'max_uncached_tokens'
+            ? freshTok
+            : bDim === 'max_cost_usd'
+              ? Number(usage.cost_usd ?? usage.spent_cost_usd ?? 0)
+              : totTok
         const bCap = Number(limits[bDim] || 0) || 0
         const pctRaw = bs.pct_used !== null && bs.pct_used !== undefined ? Math.min(100, Math.round(Number(bs.pct_used))) : bCap > 0 ? Math.min(100, Math.round((bUsed / bCap) * 100)) : 0
         const usedStr = bDim === 'max_cost_usd' ? `$${bUsed.toFixed(2)}` : fmtK(bUsed)
         const capStr = bDim === 'max_cost_usd' ? `$${bCap.toFixed(2)}` : fmtK(bCap)
+        const bDimLabel =
+          bDim === 'max_uncached_tokens'
+            ? trOv('overview.budgetDimFresh', 'Fresh token limit')
+            : bDim === 'max_cost_usd'
+              ? trOv('overview.budgetDimCost', 'Cost limit')
+              : trOv('overview.budgetDimTotal', 'Total token limit')
         const warn = String(bs.status || '').toLowerCase() === 'warn_80'
         return jsxs('div', {
           className: cn('hsw-budget-summary', warn && 'is-warn'),
@@ -1039,7 +1089,7 @@ const Overview = memo(function Overview({
             }, 't'),
             jsx('span', {
               className: 'hsw-mono hsw-dim',
-              children: jsx('bdi', { dir: 'ltr', children: t('budget.capReadout', pctRaw, bDim, usedStr, capStr) }, 'cb')
+              children: jsx('bdi', { dir: 'ltr', children: t('budget.capReadout', pctRaw, bDimLabel, usedStr, capStr) }, 'cb')
             }, 'lbl'),
             usage.cost_status === 'unknown'
               ? jsx('span', { className: 'hsw-chip hsw-mono', children: t('budget.costUnknown') }, 'cu')
@@ -1098,69 +1148,100 @@ const Overview = memo(function Overview({
                                               },
                                               'chip'
                                             ),
-                                            ctx && viewer
-                                              ? jsxs(
-                                                  'div',
-                                                  {
-                                                    className: 'hsw-esc-actions',
-                                                    children: [
-                                                      jsx(
-                                                        'button',
-                                                        {
-                                                          type: 'button',
-                                                          className: cn('hsw-esc-btn is-approve', handled === 'approved' && 'is-done'),
-                                                          disabled: Boolean(handled || sending),
-                                                          onClick: () =>
-                                                            submitEscalationDecision(esc, t('overview.approveBody', esc.seq), 'approved'),
-                                                          children: handled === 'approved' ? t('overview.approved') : t('overview.approve')
-                                                        },
-                                                        'app'
-                                                      ),
-                                                      jsx(
-                                                        'button',
-                                                        {
-                                                          type: 'button',
-                                                          className: cn('hsw-esc-btn', replyOpen && 'is-open', handled === 'replied' && 'is-done'),
-                                                          disabled: Boolean(handled || sending),
-                                                          onClick: () => {
-                                                            setEscReplySeq(cur => (cur === esc.seq ? null : esc.seq))
-                                                            setEscReplyDraft('')
+                                              ctx && viewer
+                                                ? jsxs(
+                                                    'div',
+                                                    {
+                                                      className: 'hsw-esc-actions',
+                                                      children: [
+                                                        isApprovalEscalation(esc)
+                                                          ? jsx(
+                                                              'button',
+                                                              {
+                                                                type: 'button',
+                                                                className: cn('hsw-esc-btn is-approve', handled === 'approved' && 'is-done'),
+                                                                disabled: Boolean(handled || sending),
+                                                                onClick: () =>
+                                                                  submitEscalationDecision(esc, t('overview.approveBody', esc.seq), 'approved'),
+                                                                children: handled === 'approved' ? t('overview.approved') : t('overview.approve')
+                                                              },
+                                                              'app'
+                                                            )
+                                                          : null,
+                                                        jsx(
+                                                          'button',
+                                                          {
+                                                            type: 'button',
+                                                            className: cn(
+                                                              'hsw-esc-btn',
+                                                              !isApprovalEscalation(esc) && 'is-approve',
+                                                              replyOpen && 'is-open',
+                                                              handled === 'replied' && 'is-done'
+                                                            ),
+                                                            disabled: Boolean(handled || sending),
+                                                            onClick: () => {
+                                                              setEscReplySeq(cur => (cur === esc.seq ? null : esc.seq))
+                                                              setEscReplyDraft('')
+                                                            },
+                                                            children:
+                                                              handled === 'replied'
+                                                                ? t('overview.replied')
+                                                                : isApprovalEscalation(esc)
+                                                                  ? t('feed.reply')
+                                                                  : trOv('overview.answerQuestion', 'Answer')
                                                           },
-                                                          children: handled === 'replied' ? t('overview.replied') : t('feed.reply')
-                                                        },
-                                                        'rep'
-                                                      ),
-                                                      isWatchdogEscalation(esc)
-                                                        ? jsx(
-                                                            'button',
-                                                            {
-                                                              type: 'button',
-                                                              className: cn('hsw-esc-btn is-dismiss', handled === 'dismissed' && 'is-done'),
-                                                              disabled: Boolean(handled || sending),
-                                                              onClick: () => submitWatchdogAction(esc, 'dismiss_watchdog', 'dismissed'),
-                                                              children: handled === 'dismissed' ? t('overview.dismissed') : t('overview.dismissWatchdog')
-                                                            },
-                                                            'wd-dismiss'
-                                                          )
-                                                        : null,
-                                                      isWatchdogEscalation(esc)
-                                                        ? jsx(
-                                                            'button',
-                                                            {
-                                                              type: 'button',
-                                                              className: cn('hsw-esc-btn is-cancel', handled === 'cancelled' && 'is-done'),
-                                                              disabled: Boolean(handled || sending),
-                                                              onClick: () => submitWatchdogAction(esc, 'cancel_scope', 'cancelled'),
-                                                              children: handled === 'cancelled' ? t('overview.cancelled') : t('overview.cancelSwarm')
-                                                            },
-                                                            'wd-cancel'
-                                                          )
-                                                        : null
-                                                    ]
-                                                  },
-                                                  'acts'
-                                                )
-                                              : null
+                                                          'rep'
+                                                        ),
+                                                        isWatchdogEscalation(esc)
+                                                          ? jsx(
+                                                              'button',
+                                                              {
+                                                                type: 'button',
+                                                                className: cn('hsw-esc-btn is-dismiss', handled === 'dismissed' && 'is-done'),
+                                                                disabled: Boolean(handled || sending),
+                                                                onClick: () => submitWatchdogAction(esc, 'dismiss_watchdog', 'dismissed'),
+                                                                children: handled === 'dismissed' ? t('overview.dismissed') : t('overview.dismissWatchdog')
+                                                              },
+                                                              'wd-dismiss'
+                                                            )
+                                                          : null,
+                                                        isWatchdogEscalation(esc)
+                                                          ? jsx(
+                                                              'button',
+                                                              {
+                                                                type: 'button',
+                                                                className: cn('hsw-esc-btn is-cancel', wdCancelConfirmSeq === esc.seq && 'is-confirm', handled === 'cancelled' && 'is-done'),
+                                                                'data-wd-cancel-confirm': wdCancelConfirmSeq === esc.seq ? '1' : '0',
+                                                                disabled: Boolean(handled || sending),
+                                                                onClick: () => {
+                                                                  if (wdCancelConfirmSeq !== esc.seq) {
+                                                                    setWdCancelConfirmSeq(esc.seq)
+                                                                    return
+                                                                  }
+                                                                  setWdCancelConfirmSeq(null)
+                                                                  submitWatchdogAction(esc, 'cancel_scope', 'cancelled')
+                                                                },
+                                                                onKeyDown: ev => {
+                                                                  if (ev.key === 'Escape' && wdCancelConfirmSeq === esc.seq) {
+                                                                    ev.stopPropagation()
+                                                                    setWdCancelConfirmSeq(null)
+                                                                  }
+                                                                },
+                                                                children:
+                                                                  handled === 'cancelled'
+                                                                    ? t('overview.cancelled')
+                                                                    : wdCancelConfirmSeq === esc.seq
+                                                                      ? trOv('overview.confirmCancel', t('budget.confirmCancel'))
+                                                                      : t('overview.cancelSwarm')
+                                                              },
+                                                              'wd-cancel'
+                                                            )
+                                                          : null
+                                                      ]
+                                                    },
+                                                    'acts'
+                                                  )
+                                                : null
                                           ]
                                         },
                                         'row'
@@ -1171,25 +1252,26 @@ const Overview = memo(function Overview({
                                             {
                                               className: 'hsw-esc-reply-row',
                                               children: [
-                                                jsx(
-                                                  'input',
-                                                  {
-                                                    type: 'text',
-                                                    className: 'hsw-say-input',
-                                                    value: escReplyDraft,
-                                                    placeholder: t('overview.replyPlaceholder', esc.seq),
-                                                    'aria-label': t('overview.replyPlaceholder', esc.seq),
-                                                    onChange: ev => setEscReplyDraft(ev.target.value),
-                                                    onKeyDown: ev => {
-                                                      if (isImeComposing(ev)) return
-                                                      if (ev.key === 'Enter' && escReplyDraft.trim()) {
-                                                        ev.preventDefault()
-                                                        submitEscalationDecision(esc, escReplyDraft, 'replied')
+                                                  jsx(
+                                                    'input',
+                                                    {
+                                                      ref: escReplyInputRef,
+                                                      type: 'text',
+                                                      className: 'hsw-say-input',
+                                                      value: escReplyDraft,
+                                                      placeholder: t('overview.replyPlaceholder', esc.seq),
+                                                      'aria-label': t('overview.replyPlaceholder', esc.seq),
+                                                      onChange: ev => setEscReplyDraft(ev.target.value),
+                                                      onKeyDown: ev => {
+                                                        if (isImeComposing(ev)) return
+                                                        if (ev.key === 'Enter' && escReplyDraft.trim()) {
+                                                          ev.preventDefault()
+                                                          submitEscalationDecision(esc, escReplyDraft, 'replied')
+                                                        }
                                                       }
-                                                    }
-                                                  },
-                                                  'inp'
-                                                ),
+                                                    },
+                                                    'inp'
+                                                  ),
                                                 jsx(
                                                   'button',
                                                   {
@@ -1217,7 +1299,20 @@ const Overview = memo(function Overview({
                             },
                             'list'
                           )
-                        : jsx('span', { className: 'hsw-muted', children: t('overview.needsYouHint') }, 'hint')
+                        : jsx('span', { className: 'hsw-muted', children: t('overview.needsYouHint') }, 'hint'),
+                      hiddenHumanEscalations > 0
+                        ? jsx(
+                            'button',
+                            {
+                              type: 'button',
+                              className: 'hsw-link-btn',
+                              'data-hsw-more-waiting': String(hiddenHumanEscalations),
+                              onClick: () => onOpenBoardSeq(allHumanEscalations[2] ? allHumanEscalations[2].seq : null),
+                              children: trOv('overview.moreWaiting', `+${hiddenHumanEscalations} more waiting`, hiddenHumanEscalations)
+                            },
+                            'more-waiting'
+                          )
+                        : null
                     ]
                   },
                   'body'
@@ -1509,6 +1604,23 @@ const Overview = memo(function Overview({
 
       (() => {
         if (!workstreams.length) return null
+        const fcActiveKeys = new Set()
+        if (typeof wsFirstClassRecords === 'function') {
+          for (const rec of wsFirstClassRecords(data)) {
+            if (!rec || String(rec.state || '').toLowerCase() === 'landed') continue
+            for (const k of [rec.slug, rec.workstream, rec.id, rec.title]) {
+              const s = String(k || '').trim().toLowerCase()
+              if (s) fcActiveKeys.add(s)
+            }
+          }
+        }
+        const dedupedWs = fcActiveKeys.size
+          ? workstreams.filter(w => {
+              const candidates = [w && w.slug, w && w.workstream, w && w.id, w && w.title].map(x => String(x || '').trim().toLowerCase()).filter(Boolean)
+              return !candidates.some(c => fcActiveKeys.has(c))
+            })
+          : workstreams
+        if (!dedupedWs.length) return null
         const wsRank = ws => {
           const disp = resolveWorkstreamDisplay(ws, Number(ws.done_only ?? ws.done) || 0, Number(ws.total) || 0, Number(ws.cancelled ?? ws.skipped) || 0)
           const st = String((disp && disp.state) || (ws && (ws.display_state || ws.state || ws.status)) || '').toLowerCase()
@@ -1521,7 +1633,7 @@ const Overview = memo(function Overview({
           if (/cancel|stop/.test(st)) return 5
           return 6
         }
-        const sortedWs = workstreams.slice().sort((a, b) => {
+        const sortedWs = dedupedWs.slice().sort((a, b) => {
           const d = wsRank(a) - wsRank(b)
           return d !== 0 ? d : String(a.title || a.id || '').localeCompare(String(b.title || b.id || ''))
         })
@@ -1542,14 +1654,13 @@ const Overview = memo(function Overview({
         const shownWs = filteredWs.slice(0, effWsCap)
         const hiddenWs = Math.max(0, filteredWs.length - shownWs.length)
         const wsBits = []
-        if (wsCounts.blocked) wsBits.push(`${wsCounts.blocked} blocked`)
-        if (wsCounts.active) wsBits.push(`${wsCounts.active} active`)
-        if (wsCounts.queued) wsBits.push(`${wsCounts.queued} queued`)
+        if (wsCounts.blocked) wsBits.push(trOv('overview.wsBlockedCount', `${wsCounts.blocked} blocked`, wsCounts.blocked))
+        if (wsCounts.active) wsBits.push(trOv('overview.wsActiveCount', `${wsCounts.active} active`, wsCounts.active))
+        if (wsCounts.queued) wsBits.push(trOv('overview.wsQueuedCount', `${wsCounts.queued} queued`, wsCounts.queued))
         if (wsCounts.cancelled) {
-          const cLbl = t('overview.wsCancelledCount', wsCounts.cancelled)
-          wsBits.push(cLbl && cLbl !== 'overview.wsCancelledCount' ? cLbl : `${wsCounts.cancelled} cancelled`)
+          wsBits.push(trOv('overview.wsCancelledCount', `${wsCounts.cancelled} cancelled`, wsCounts.cancelled))
         }
-        if (wsCounts.done) wsBits.push(`${wsCounts.done} done`)
+        if (wsCounts.done) wsBits.push(trOv('overview.wsDoneCount', `${wsCounts.done} done`, wsCounts.done))
         return jsxs(
           'section',
           {
@@ -1631,7 +1742,7 @@ const Overview = memo(function Overview({
                                         ? 'Show 1 more workstream'
                                         : `Show ${hiddenWs} more workstreams`
                                   })()
-                                : 'Show 6 more'
+                                : t('overview.showMorePlus', 6)
                           }, 'more')
                         : null,
                       hiddenWs > 10
@@ -1639,7 +1750,7 @@ const Overview = memo(function Overview({
                             type: 'button',
                             className: 'hsw-more-btn',
                             onClick: () => setWsLimit(filteredWs.length),
-                            children: `Show all ${filteredWs.length}`
+                            children: t('overview.teamShowAll', filteredWs.length)
                           }, 'all')
                         : null,
                       wsLimit > wsDefaultCap
@@ -1703,10 +1814,10 @@ const Overview = memo(function Overview({
           else teamStats.done++
         }
         const teamBits = []
-        if (teamStats.running) teamBits.push(`${teamStats.running} running`)
-        if (teamStats.queued) teamBits.push(`${teamStats.queued} queued`)
-        if (teamStats.done) teamBits.push(`${teamStats.done} done`)
-        if (teamStats.cancelled) teamBits.push(`${teamStats.cancelled} cancelled`)
+        if (teamStats.running) teamBits.push(t('overview.teamRunning', teamStats.running))
+        if (teamStats.queued) teamBits.push(t('overview.teamQueued', teamStats.queued))
+        if (teamStats.done) teamBits.push(t('overview.teamDone', teamStats.done))
+        if (teamStats.cancelled) teamBits.push(t('overview.teamCancelled', teamStats.cancelled))
         const effTeamCap = teamLimit > 0 ? teamLimit : teamDefaultCap
         const useSplit = totalSwarmMembers > collapseThreshold && teamGrouped.settled.length > 0
         const primaryList = (useSplit ? teamGrouped.active : teamPreview)
@@ -1774,7 +1885,7 @@ const Overview = memo(function Overview({
                             type: 'button',
                             className: 'hsw-more-btn',
                             onClick: () => setTeamLimit(v => (v > 0 ? v : teamDefaultCap) + 10),
-                            children: `Show more (+${Math.min(10, hiddenPrimary)})`
+                            children: t('overview.showMorePlus', Math.min(10, hiddenPrimary))
                           }, 'more')
                         : null,
                       allTeamCount <= 30 && hiddenPrimary > 0
@@ -1782,7 +1893,7 @@ const Overview = memo(function Overview({
                             type: 'button',
                             className: 'hsw-more-btn',
                             onClick: () => setTeamLimit(primaryList.length),
-                            children: `Show all ${primaryList.length} agents`
+                            children: t('overview.showAllAgents', primaryList.length)
                           }, 'all')
                         : null,
                       teamLimit > teamDefaultCap
@@ -1798,7 +1909,7 @@ const Overview = memo(function Overview({
                             type: 'button',
                             className: 'hsw-more-btn hsw-more-link',
                             onClick: () => onFilterMembers('all'),
-                            children: `View all ${allTeamCount} in Members →`
+                            children: t('overview.viewAllMembers', allTeamCount)
                           }, 'jump')
                         : null
                     ]
@@ -1841,7 +1952,7 @@ const Overview = memo(function Overview({
                             type: 'button',
                             className: 'hsw-more-btn',
                             onClick: () => setSettledLimit(v => v + 10),
-                            children: `Show more (+${Math.min(10, hiddenSettled)})`
+                            children: t('overview.showMorePlus', Math.min(10, hiddenSettled))
                           }, 'smore')
                         }, 'settled-more')
                       : null
@@ -1853,6 +1964,7 @@ const Overview = memo(function Overview({
         )
       })(),
 
+      jsx(OutboxTray, { t, ctx, viewer, scopeId, data, onMutate }, 'outbox-tray'),
       jsx(ReversibilityStrip, { t, ctx, viewer, scopeId, data, onMutate }, 'rev-strip'),
       jsxs(
         'details',
