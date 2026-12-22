@@ -4020,11 +4020,20 @@ def _check_seat_budgets_and_readonly(
             if _judge_report_write_eligible(cn, raw_wa, ctx_info):
                 continue
             role_lbl = "test-author (read-only on repo)" if ctx_info.get("is_spec_test_author") else (ctx_info.get("role_profile") or "verifier")
+            _ro_scratch = str(ctx_info.get("scratch_dir") or "") or (
+                str(ctx_info["own_scratch_dirs"][0]) if ctx_info.get("own_scratch_dirs") else ""
+            )
+            _ro_alt = (
+                f"Write probes/reports under `{_ro_scratch}` or publish via `hive_artifact(action='publish', ...)`"
+                if _ro_scratch
+                else "Publish via `hive_artifact(action='publish', ...)`"
+            )
             return _block_pre_tool_call(
                 session_id,
                 coords,
                 cn,
                 f"[swarm] Read-only role '{role_lbl}' cannot call `{cn}`. "
+                f"{_ro_alt}, or request write access via `hive_post(to='@coordinator', message='Request write path ...', decision=True)`. "
                 "Review read-only against the diff/precomputed checks and submit your verdict via `hive_submit`.",
                 role=str(ctx_info.get("role_profile") or "verifier"),
             )
@@ -5031,14 +5040,22 @@ def _on_pre_tool_call_inner(
                         # so refuse them outright instead of chasing per-dialect spellings.
                         opaque = e.get("opaque_shell") or _ig._opaque_shell_reason(str(e["cmd"] or ""))
                         if opaque:
+                            _opaque_script_dir = (
+                                (str(own_scratch_dirs[0]) if own_scratch_dirs else "")
+                                or scratch_dir
+                                or wt_raw
+                                or "<scratch_dir>"
+                            )
+                            _opaque_script_path = f"{_opaque_script_dir.rstrip('/\\\\')}/script.py"
                             return _block_pre_tool_call(
                                 session_id, coords, wn,
                                 f"[swarm] Opaque shell execution is refused for a worktree/path-clamped "
                                 f"caller: {opaque}. Shell grouping, control forms, eval/source/exec, "
                                 "stdin interpreters and inline -c/-e code cannot be verified against the "
-                                "clamp. Run a simple, fully parsed command instead (for example "
-                                f"`git -C {wt_raw or '<worktree>'} commit -am msg`, "
-                                f"`git -C {project_root or '<root>'} status`, or literal file commands).",
+                                f"clamp. Instead, save a script with `write_file` to `{_opaque_script_path}` "
+                                f"and run `python {_opaque_script_path}`, or run a simple parsed command "
+                                f"like `git -C {wt_raw or '<worktree>'} commit -am msg` or "
+                                f"`git -C {project_root or '<root>'} status`.",
                             )
                     if e["is_shell"]:
                         # GIT-02: resolve `-C/--git-dir/--work-tree`, the git environment
@@ -5247,16 +5264,33 @@ def _on_pre_tool_call_inner(
                             return _block_pre_tool_call(session_id, coords, wn, oracle_err)
                     if e["is_write"] and not eff.can_write:
                         if not e.get("scratch_routed"):
+                            _wr_scratch = (str(own_scratch_dirs[0]) if own_scratch_dirs else "") or scratch_dir
+                            _wr_alt = (
+                                f"write under `{_wr_scratch}` or publish via `hive_artifact(action='publish', ...)`"
+                                if _wr_scratch
+                                else "publish via `hive_artifact(action='publish', ...)`"
+                            )
                             return _block_pre_tool_call(
                                 session_id, coords, wn,
                                 f"[swarm] Role '{role_profile}' cannot run `{wn}` under its current read-only / path policy. "
-                                "Share findings via `hive_post` or `hive_submit`, or request writable paths via `hive_post(message=..., decision=True)`.",
+                                f"Instead, {_wr_alt}, share findings via `hive_post` or `hive_submit`, "
+                                "or request writable paths via `hive_post(to='@coordinator', message='Request write path ...', decision=True)`.",
                             )
                     if e["is_mut_shell"] and not eff.can_mutating_shell:
                         if role_profile in ("coordinator", "lead") or _policies.is_coordinator_role(canon_role):
                             mut_msg = f"[swarm] Role '{role_profile}' stays out of implementation/mutating commands. Use read-only commands, or delegate mutating build/test commands to a specialist via `hive_spawn` / `hive_post`."
                         else:
-                            mut_msg = f"[swarm] Role '{role_profile}' cannot run mutating shell commands here. Use read-only commands, or ask `@coordinator` via `hive_post(message=..., decision=True)`."
+                            _ms_scratch = (str(own_scratch_dirs[0]) if own_scratch_dirs else "") or scratch_dir
+                            _ms_alt = (
+                                f"write probes under `{_ms_scratch}` or publish via `hive_artifact(action='publish', ...)`"
+                                if _ms_scratch
+                                else "publish via `hive_artifact(action='publish', ...)`"
+                            )
+                            mut_msg = (
+                                f"[swarm] Role '{role_profile}' cannot run mutating shell commands here. "
+                                f"Use read-only commands, {_ms_alt}, or ask `@coordinator` via "
+                                "`hive_post(to='@coordinator', message='Request write path ...', decision=True)`."
+                            )
                         return _block_pre_tool_call(session_id, coords, wn, mut_msg)
                     if (
                         e["script_dispatch"]
@@ -5325,7 +5359,8 @@ def _on_pre_tool_call_inner(
                             if not any(_ig._matches_allowed_target(target, pat, base_cwd, eff_root, target_cwd=cd_target) for pat in eff_pats):
                                 return _block_pre_tool_call(
                                     session_id, coords, wn,
-                                    f"[swarm] Path {target!r} is outside assigned writable paths {list(eff.write_paths)} for role '{role_profile}'.",
+                                    f"[swarm] Path {target!r} is outside assigned writable paths {list(eff.write_paths)} for role '{role_profile}'. "
+                                    f"To request access, call: hive_post(to='@coordinator', message='Request write path {target}', decision=True)",
                                 )
 
                 if virtual_rewrites:
