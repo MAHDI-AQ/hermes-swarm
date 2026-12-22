@@ -3926,6 +3926,64 @@ def get_seat_domain_calls(scope_id: str, session_id: str) -> int:
         return total
 
 
+def _enrich_storage_block_message(
+    msg: str,
+    session_id: str,
+    coords: tuple[str, str] | None,
+) -> str:
+    """Append the caller's exact assigned workspace root & scratch dir to a storage block message.
+
+    Preserves the block security invariant untouched while eliminating wasted Turn-1
+    ``$ROOT`` / ``plugin-data`` discovery loops for bash workers in ``swarm-spaces``.
+    """
+    if not msg or not session_id or not coords:
+        return msg
+    conn = None
+    must_close = False
+    root_hint = ""
+    scratch_hint = ""
+    try:
+        conn, must_close = _open_gate_conn(session_id)
+        if conn is None:
+            return msg
+        scope_id = str(coords[1] or "").strip()
+        if not scope_id:
+            return msg
+        scope = _rs._scope_get(conn, scope_id) or {}
+        member = _rs._roster_row(conn, scope_id, session_id) or {}
+        canon_sid = str(member.get("child_session") or session_id).strip()
+        step = _rs._step_for_session(conn, scope_id, canon_sid) or {}
+        pkt_raw = step.get("work_packet_json")
+        pkt = json.loads(pkt_raw) if isinstance(pkt_raw, str) and pkt_raw.strip().startswith("{") else (pkt_raw if isinstance(pkt_raw, dict) else {})
+        ls_raw = scope.get("loop_spec_json")
+        ls = json.loads(ls_raw) if isinstance(ls_raw, str) and ls_raw.strip().startswith("{") else (ls_raw if isinstance(ls_raw, dict) else {})
+        root_hint = str(
+            member.get("worktree_path")
+            or pkt.get("worktree_path")
+            or pkt.get("workspace_root")
+            or pkt.get("project_root")
+            or ls.get("project_root")
+            or scope.get("project_root")
+            or ""
+        ).strip()
+        allowed = _rs._step_allowed_paths(step) or _rs._roster_allowed_paths(member) or ()
+        scratch_hint = str(_rs._step_scratch_dir(step, allowed) or pkt.get("scratch_dir") or "").strip()
+    except Exception:
+        return msg
+    finally:
+        if conn is not None and must_close:
+            with contextlib.suppress(Exception):
+                _rs._close_conn(conn)
+    hints: list[str] = []
+    if root_hint:
+        hints.append(f"Assigned workspace root: {root_hint} (SWARM_WORKSPACE_ROOT).")
+    if scratch_hint:
+        hints.append(f"Assigned scratch dir: {scratch_hint}.")
+    if not hints:
+        return msg
+    return f"{msg} {' '.join(hints)} Do not probe empty $ROOT or parent plugin-data/swarm-bus directories."
+
+
 def _check_seat_budgets_and_readonly(
     session_id: str,
     coords: tuple[str, str] | None,
@@ -4479,7 +4537,12 @@ def _on_pre_tool_call_inner(
                     w_name, w_args, w_args, is_write_tool=w_write, is_shell=w_shell, is_exec_code=w_exec, session_id=session_id,
                 )
                 if storage_err:
-                    return _block_pre_tool_call(session_id, coords, w_name, storage_err)
+                    return _block_pre_tool_call(
+                        session_id,
+                        coords,
+                        w_name,
+                        _enrich_storage_block_message(storage_err, session_id, coords),
+                    )
                 if _ig._is_memory_tool_swarm_pollution(
                     w_name, w_args, is_write_tool=w_write, is_shell=w_shell, is_exec_code=w_exec, write_targets=w_targets, shell_cmd=w_cmd,
                 ):

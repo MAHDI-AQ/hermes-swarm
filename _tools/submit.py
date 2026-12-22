@@ -1074,6 +1074,8 @@ def _record_inline_facts(
         if isinstance(val, str) and val.strip().startswith(("{", "[")):
             with contextlib.suppress(Exception):
                 val = json.loads(val)
+        if kind == "fact":
+            kind = "contract"
         if kind not in valid_kinds:
             kind = "convention"
         try:
@@ -2810,19 +2812,20 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
             vr_kwargs["verdict_data"] = eff_verdict_data
         # v0.36.1 (Bug #5A): attach current git_tree_sha (or non-git content_sha256 fallback)
         # so independent verdicts bind to the exact deliverable snapshot verified.
-        _v_cwd = ""
+        _v_session_cwd = ""
         if ctx is not None and hasattr(ctx, "session_cwd"):
             with contextlib.suppress(Exception):
-                _v_cwd = str(ctx.session_cwd() or "")
+                _v_session_cwd = str(ctx.session_cwd() or "")
         _t_pkt = _t._driver._json_loads((target_step or {}).get("work_packet_json"), {})
         if not isinstance(_t_pkt, dict):
             _t_pkt = {}
+        _v_cwd = ""
         for _cand_dir in (
             str(_t_pkt.get("worktree_path") or "").strip(),
-            _v_cwd,
             str(packet.get("project_root") or "").strip(),
             str(_t_pkt.get("project_root") or "").strip(),
             str(_t._scope_project_root(conn, scope_id) or "").strip(),
+            _v_session_cwd,
         ):
             if _cand_dir and os.path.isdir(_cand_dir):
                 _v_cwd = _cand_dir

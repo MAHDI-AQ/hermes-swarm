@@ -36,6 +36,7 @@ Everything here is stdlib-only and fail-safe: public entry points never raise.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import importlib
 import importlib.util
 import json
@@ -1327,6 +1328,196 @@ def _resolve_test_cmd(conn: Any, scope_id: str, scope: dict[str, Any], target: d
     return ""
 
 
+WEB_UI_EXTENSIONS: frozenset[str] = frozenset({".html", ".htm", ".jsx", ".tsx", ".vue", ".svelte", ".css"})
+HTML_EXTENSIONS: frozenset[str] = frozenset({".html", ".htm"})
+_DIFF_FILE_RE = re.compile(r"^diff --git a/(.+?) b/(.+?)$", re.MULTILINE)
+
+
+@dataclasses.dataclass(frozen=True)
+class _BundleWithVisualQA(PrecomputedVerifyBundle):
+    """Frozen PrecomputedVerifyBundle carrying optional web-UI visual QA results."""
+
+    visual_qa: dict[str, Any] | None = None
+
+
+def _load_oracles_builtins() -> Any:
+    """Lazy-load ``_oracles.builtins`` without breaking stdlib-only imports."""
+    with contextlib.suppress(Exception):
+        from .._oracles import builtins as mod  # type: ignore
+
+        return mod
+    with contextlib.suppress(Exception):
+        return importlib.import_module("_oracles.builtins")
+    for name, mod in list(sys.modules.items()):
+        if (name.endswith("._oracles.builtins") or name == "_oracles.builtins") and str(
+            getattr(mod, "__file__", "")
+        ).replace("\\", "/").endswith("/_oracles/builtins.py"):
+            return mod
+    return None
+
+
+def _is_non_code_scope(scope: dict[str, Any] | None) -> bool:
+    """True when *scope* is a non-code / knowledge-work / folderless scope."""
+    if not isinstance(scope, dict):
+        return False
+    ls = _scope_spec(scope)
+    if ls.get("is_non_code") or ls.get("folderless"):
+        return True
+    dom = str(ls.get("domain") or ls.get("domain_pack") or scope.get("domain_profile") or "").strip().lower()
+    if not dom or dom == "auto":
+        return False
+    bus = _load_bus()
+    pol = getattr(bus, "_policies", None) if bus is not None else None
+    fn = getattr(pol, "is_non_code_domain", None) if pol is not None else None
+    if callable(fn):
+        with contextlib.suppress(Exception):
+            return bool(fn(dom))
+    return dom in ("research", "writing", "planning", "design", "docs", "ops")
+
+
+def _candidate_web_ui_files(
+    candidate_dir: str,
+    diff_text: str,
+    target_step: dict[str, Any] | None,
+    builders: Any,
+) -> dict[str, list[str]]:
+    """Collect existing web/HTML UI deliverable paths from diff, step packets, or candidate dir."""
+    raw_paths: list[str] = []
+    for _a, b in _DIFF_FILE_RE.findall(str(diff_text or "")):
+        raw_paths.append(b.strip())
+    steps_to_scan: list[dict[str, Any]] = []
+    if isinstance(target_step, dict):
+        steps_to_scan.append(target_step)
+    if isinstance(builders, (list, tuple)):
+        for b in builders:
+            if isinstance(b, dict):
+                steps_to_scan.append(b)
+    for st in steps_to_scan:
+        pkt = _jload(st.get("work_packet_json"), {})
+        if not isinstance(pkt, dict):
+            continue
+        for key in ("allowed_paths", "review_paths", "files_changed"):
+            vals = pkt.get(key)
+            if isinstance(vals, (list, tuple)):
+                raw_paths.extend(str(v).strip() for v in vals if str(v or "").strip())
+    base = Path(candidate_dir) if candidate_dir and os.path.isdir(candidate_dir) else None
+    if not raw_paths and base is not None:
+        skip_dirs = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist"}
+        with contextlib.suppress(OSError):
+            for child in list(base.iterdir())[:60]:
+                if child.is_file() and child.suffix.lower() in HTML_EXTENSIONS:
+                    raw_paths.append(child.name)
+                elif child.is_dir() and child.name not in skip_dirs:
+                    for sub in list(child.iterdir())[:40]:
+                        if sub.is_file() and sub.suffix.lower() in HTML_EXTENSIONS:
+                            raw_paths.append(f"{child.name}/{sub.name}")
+    html_files: list[str] = []
+    ui_files: list[str] = []
+    seen: set[str] = set()
+    for rel in raw_paths:
+        clean = str(rel or "").strip().replace("\\", "/")
+        if not clean or clean in seen:
+            continue
+        ext = os.path.splitext(clean)[1].lower()
+        if ext not in WEB_UI_EXTENSIONS:
+            continue
+        seen.add(clean)
+        abs_p = (base / clean) if (base is not None and not os.path.isabs(clean)) else Path(clean)
+        if ext in HTML_EXTENSIONS:
+            html_files.append(str(abs_p) if abs_p.is_file() else clean)
+        else:
+            ui_files.append(clean)
+    return {"html": html_files, "ui": ui_files}
+
+
+def _maybe_run_visual_qa(
+    scope: dict[str, Any],
+    scope_id: str,
+    candidate_dir: str,
+    diff_text: str,
+    target_step: dict[str, Any] | None,
+    builders: Any,
+    *,
+    timeout_s: float = 25.0,
+) -> dict[str, Any] | None:
+    """Run ``_oracles.builtins.run_visual_check`` when web UI deliverables apply and gate is on."""
+    if _is_non_code_scope(scope) or not candidate_dir or not os.path.isdir(candidate_dir):
+        return None
+    found = _candidate_web_ui_files(candidate_dir, diff_text, target_step, builders)
+    html_files = found.get("html") or []
+    ui_files = found.get("ui") or []
+    if not html_files and not ui_files:
+        return None
+    builtins_mod = _load_oracles_builtins()
+    if builtins_mod is None:
+        return None
+    manifest = _jload(scope.get("oracle_manifest_json"), None)
+    gate_fn = getattr(builtins_mod, "visual_qa_gate", None)
+    if callable(gate_fn):
+        try:
+            if not bool(gate_fn(manifest)):
+                return None
+        except Exception:
+            return None
+    run_fn = getattr(builtins_mod, "run_visual_check", None)
+    if not callable(run_fn):
+        return None
+    existing_html = [p for p in html_files if os.path.isfile(p)]
+    if not existing_html:
+        return {
+            "required": True,
+            "has_ui_files": True,
+            "html_files": [],
+            "ui_files": ui_files[:12],
+            "ok": True,
+            "skipped": True,
+            "degraded": False,
+            "reason": "no static HTML entrypoint; verify via headless browser render check",
+            "errors": [],
+            "resource_errors": [],
+            "screenshots": {},
+        }
+    try:
+        v_res = run_fn(
+            {},
+            manifest,
+            {"html": existing_html},
+            Path(candidate_dir),
+            timeout_s=max(8.0, float(timeout_s)),
+            require=True,
+            options={"scope_id": scope_id},
+        )
+    except Exception as exc:
+        return {
+            "required": True,
+            "has_ui_files": True,
+            "html_files": [os.path.basename(p) for p in existing_html[:8]],
+            "ui_files": ui_files[:12],
+            "ok": True,
+            "skipped": True,
+            "degraded": True,
+            "reason": f"visual_qa error: {type(exc).__name__}: {exc}"[:240],
+            "errors": [],
+            "resource_errors": [],
+            "screenshots": {},
+        }
+    meta = dict((v_res or {}).get("meta") or {})
+    return {
+        "required": True,
+        "has_ui_files": True,
+        "html_files": [os.path.basename(p) for p in existing_html[:8]],
+        "ui_files": ui_files[:12],
+        "ok": bool(meta.get("ok", True)),
+        "skipped": bool(meta.get("skipped")),
+        "degraded": bool(meta.get("degraded") or (v_res or {}).get("degraded")),
+        "backend": str(meta.get("backend") or ""),
+        "reason": str(meta.get("reason") or "")[:240],
+        "errors": list(meta.get("errors") or [])[:5],
+        "resource_errors": list(meta.get("resource_errors") or [])[:5],
+        "screenshots": dict(meta.get("screenshots") or {}),
+    }
+
+
 def _resolve_verify_timeout(ctx: Any, scope: dict[str, Any] | None, key: str, default: float) -> float:
     """Resolve optional verifier timeout from ctx/config or scope loop_spec (<=0 falls back to default)."""
     raw = None
@@ -1402,6 +1593,29 @@ def precompute_verify_bundle(
         else:
             probe_rc, probe_output, obligation_script = None, "", ""
 
+        visual_qa = _maybe_run_visual_qa(
+            sc,
+            sid,
+            candidate_dir,
+            scan_diff or unified_diff,
+            target,
+            builders,
+            timeout_s=probe_timeout,
+        )
+        if visual_qa is not None:
+            return _BundleWithVisualQA(
+                diff_stat=str(diff_stat or "")[:MAX_STAT_CHARS],
+                unified_diff=str(unified_diff or "")[:MAX_DIFF_CHARS],
+                builder_test_cmd=str(test_cmd or ""),
+                builder_test_rc=int(test_rc),
+                builder_test_output=str(test_output or "")[:MAX_TEST_OUTPUT_CHARS],
+                obligation_script_path=str(obligation_script or ""),
+                obligation_rc=(int(probe_rc) if probe_rc is not None else None),
+                obligation_output=str(probe_output or "")[:MAX_PROBE_OUTPUT_CHARS],
+                tamper_warnings=tuple(tamper),
+                visual_qa=visual_qa,
+            )
+
         return PrecomputedVerifyBundle(
             diff_stat=str(diff_stat or "")[:MAX_STAT_CHARS],
             unified_diff=str(unified_diff or "")[:MAX_DIFF_CHARS],
@@ -1469,6 +1683,21 @@ def bundle_from_packet_fields(fields: Any) -> PrecomputedVerifyBundle:
         if isinstance(raw_warnings, str):
             raw_warnings = [raw_warnings] if raw_warnings.strip() else []
         warnings = tuple(str(w).strip() for w in raw_warnings if str(w or "").strip())
+        raw_vqa = fields.get("visual_qa")
+        vqa = dict(raw_vqa) if isinstance(raw_vqa, dict) else None
+        if vqa is not None:
+            return _BundleWithVisualQA(
+                diff_stat=_s("diff_stat"),
+                unified_diff=_s("unified_diff"),
+                builder_test_cmd=_s("builder_test_cmd"),
+                builder_test_rc=_i("builder_test_rc", -1),
+                builder_test_output=_s("builder_test_output"),
+                obligation_script_path=_s("obligation_script_path"),
+                obligation_rc=obligation_rc,
+                obligation_output=_s("obligation_output"),
+                tamper_warnings=warnings,
+                visual_qa=vqa,
+            )
         return PrecomputedVerifyBundle(
             diff_stat=_s("diff_stat"),
             unified_diff=_s("unified_diff"),
@@ -1486,7 +1715,7 @@ def bundle_from_packet_fields(fields: Any) -> PrecomputedVerifyBundle:
 def bundle_to_packet_fields(bundle: Any) -> dict[str, Any]:
     """JSON-safe field dict for the ``precomputed_verify_bundle`` step packet key."""
     b = bundle_from_packet_fields(bundle)
-    return {
+    out: dict[str, Any] = {
         "diff_stat": str(b.diff_stat or ""),
         "unified_diff": str(b.unified_diff or ""),
         "builder_test_cmd": str(b.builder_test_cmd or ""),
@@ -1497,12 +1726,18 @@ def bundle_to_packet_fields(bundle: Any) -> dict[str, Any]:
         "obligation_output": str(b.obligation_output or ""),
         "tamper_warnings": [str(w) for w in (b.tamper_warnings or ())],
     }
+    vqa = getattr(b, "visual_qa", None)
+    if isinstance(vqa, dict) and vqa:
+        out["visual_qa"] = dict(vqa)
+    return out
 
 
 def render_verify_bundle(bundle: Any) -> str:
     """Compact judge prompt section carrying the already-executed deterministic bundle."""
     try:
         b = bundle_from_packet_fields(bundle)
+        vqa = getattr(b, "visual_qa", None)
+        has_vqa = isinstance(vqa, dict) and bool(vqa)
         if not any(
             [
                 str(b.diff_stat or "").strip(),
@@ -1510,6 +1745,7 @@ def render_verify_bundle(bundle: Any) -> str:
                 str(b.builder_test_cmd or "").strip(),
                 str(b.obligation_script_path or "").strip(),
                 tuple(b.tamper_warnings or ()),
+                has_vqa,
             ]
         ):
             return ""
@@ -1554,6 +1790,27 @@ def render_verify_bundle(bundle: Any) -> str:
             lines.append(
                 "[TEST-TAMPER ALERT] test integrity scan findings (ALREADY EXECUTED IN PYTHON):\n"
                 + "\n".join(f"- {w}" for w in list(b.tamper_warnings)[:8])
+            )
+        if has_vqa and isinstance(vqa, dict):
+            status = (
+                "SKIPPED"
+                if vqa.get("skipped")
+                else ("GREEN" if vqa.get("ok") else "FAILED")
+            )
+            detail_bits: list[str] = []
+            if vqa.get("backend"):
+                detail_bits.append(f"backend={vqa['backend']}")
+            if vqa.get("reason"):
+                detail_bits.append(str(vqa["reason"]))
+            shots = vqa.get("screenshots") or {}
+            if isinstance(shots, dict) and shots:
+                detail_bits.append("screenshots=" + ", ".join(f"{k}:{v}" for k, v in list(shots.items())[:4]))
+            errs = list(vqa.get("errors") or []) + list(vqa.get("resource_errors") or [])
+            if errs:
+                detail_bits.append("errors=" + "; ".join(str(e)[:120] for e in errs[:3]))
+            lines.append(
+                f"Visual QA (ALREADY EXECUTED IN PYTHON): {status}"
+                + (f"\n" + " | ".join(detail_bits) if detail_bits else "")
             )
         failures = b.failures()
         if failures:

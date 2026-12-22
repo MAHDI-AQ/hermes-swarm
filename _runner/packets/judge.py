@@ -253,6 +253,34 @@ def _bundle_has_unified_diff(raw: Any) -> bool:
         return False
 
 
+_WEB_UI_EXTS = frozenset({".html", ".htm", ".jsx", ".tsx", ".vue", ".svelte", ".css"})
+
+
+def _has_web_ui_deliverable(ctx: dict[str, Any], raw_bundle: Any, diff_text: str) -> bool:
+    """True when a code scope carries web/HTML UI deliverables requiring a headless render check."""
+    if bool(ctx.get("has_web_ui")):
+        return True
+    vqa = ctx.get("visual_qa")
+    if isinstance(vqa, dict) and vqa.get("has_ui_files"):
+        return True
+    if isinstance(raw_bundle, dict) and isinstance(raw_bundle.get("visual_qa"), dict) and raw_bundle["visual_qa"].get("has_ui_files"):
+        return True
+    if isinstance(getattr(raw_bundle, "visual_qa", None), dict) and raw_bundle.visual_qa.get("has_ui_files"):
+        return True
+    for key in ("review_paths", "allowed_paths", "files_changed"):
+        for item in _listify(ctx.get(key)):
+            low = item.strip().lower()
+            if any(low.endswith(ext) for ext in _WEB_UI_EXTS):
+                return True
+    if diff_text:
+        for line in diff_text.splitlines():
+            if line.startswith("diff --git "):
+                low = line.lower()
+                if any(f"{ext}" in low for ext in _WEB_UI_EXTS):
+                    return True
+    return False
+
+
 def review_sections(ctx: dict[str, Any] | None = None, **overrides: Any) -> list[str]:
     """Render review-brief sections from structured context (cwd, diff, tamper, rubric, oracle)."""
     c = {**(ctx or {}), **overrides}
@@ -389,6 +417,10 @@ def review_sections(ctx: dict[str, Any] | None = None, **overrides: Any) -> list
     # Wave 30.1B — dynamic pre-computed verify bundle, appended AFTER the static gates.
     if bundle_section:
         sections.append(bundle_section)
+    if not non_code and _has_web_ui_deliverable(c, raw_bundle, diff_text):
+        sections.append(
+            "Web UI Visual Check: run 1 headless browser render check (DOM state + console errors + screenshot artifact saved in scratch_dir / hive_artifact) before PASS."
+        )
     return sections
 
 

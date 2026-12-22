@@ -111,7 +111,7 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
         lines.append("- Pushed context: do not poll the board; hive_post only for blockers.")
     else:
         lines.append(
-            "- Query facts via hive_memory(action='query'), message via hive_post(to='@name', ...), "
+            "- Query facts via hive_memory(action='query'), emit canonical numbers/contracts via facts=[...] (or subscribe_facts / depends_on producer), message via hive_post(to='@name', ...), "
             "and set decision=True if blocked."
         )
     lines.append("- End turn to pause.")
@@ -142,6 +142,16 @@ def compose(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
         label = "Outputs" if non_code else "Editable paths"
         parts.append(f"{label}: {', '.join(allowed_paths[:16])}")
     scratch_dir = _s(c.get("scratch_dir"))
+    root_dir = _s(c.get("worktree_path") or c.get("workspace_root") or c.get("deliverable_root") or c.get("project_root"))
+    has_root_extra = any("workspace root" in str(e).lower() for e in (c.get("extra_sections") or ()))
+    if root_dir and root_dir != scratch_dir and not has_root_extra:
+        can_write = bool(c.get("can_write", True))
+        if non_code and not can_write:
+            parts.append(f"Workspace root (read-only): {root_dir}")
+        elif not can_write:
+            parts.append(f"Workspace root (DELIVERABLE_ROOT, read-only): {root_dir}")
+        else:
+            parts.append(f"Workspace root: {root_dir} (SWARM_WORKSPACE_ROOT)")
     if scratch_dir:
         parts.append(f"Working directory: {scratch_dir}")
     out_of_scope = _s(c.get("out_of_scope"))

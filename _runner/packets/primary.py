@@ -39,6 +39,7 @@ def primary_turn1_launch_instructions(*, composer_paste: bool = False, pref_line
         "- Parallel specialists by default (software or knowledge-work: research, analysis, audit, docs): `steps=[{name, role, objective, paths, review_paths, depends_on_indices}]` "
         "(Wave-0 contract -> Wave-1 disjoint specialists -> integration/synthesis -> read-only verifier with `review_paths`) or `needs_coordinator=True` (`coordinator_opt_in=True`). "
         "Omit `steps` only for tiny 1-2 file/single-unit tasks.\n"
+        "- Fact SSOT: consumers of canonical prices/numbers/contracts MUST `depends_on` the producer (or `subscribe_facts`); producers emit them via `facts=[...]`.\n"
         f"{extra}"
     )
 
