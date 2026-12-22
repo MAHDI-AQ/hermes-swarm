@@ -57,7 +57,7 @@ def test_schemas_de_slop_and_hard_budgets() -> None:
     for sc in schemas.ALL_SCHEMAS:
         assert "loose-in" not in sc["description"].lower(), sc["name"]
     assert "also accepts:" in schemas.HIVE_SUBMIT["description"].lower()
-    assert "metadata flags" in schemas.HIVE_SUBMIT["description"]
+    assert "partial" in schemas.HIVE_SUBMIT["description"] and "blocker" in schemas.HIVE_SUBMIT["description"]
     assert "also accepts:" in schemas.HIVE_TASK["description"].lower()
 
     # HIVE_MEMORY mentions dispute

@@ -337,7 +337,7 @@ HIVE_REVIEW = {
 HIVE_SCOPE = {
     "name": "hive_scope",
     "description": (
-        "Launch/control swarms: launch(goal,pin_sources,steps), 0=unlimited. "
+        "Launch/control swarms: action='launch' (goal,pin_sources,steps), 0=unlimited. "
         "Opt: coordinator_opt_in,domain_pack,max_members,max_epochs,campaign_id,force_new."
     ),
     "parameters": {

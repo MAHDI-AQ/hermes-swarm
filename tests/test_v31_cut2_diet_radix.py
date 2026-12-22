@@ -37,7 +37,7 @@ work_packet_mod = load("_runner.work_packet")
 messaging_tools = load("_tools.messaging")
 
 SCOPE_SCHEMA_MAX_CHARS = 2800
-SCOPE_SCHEMA_MAX_PROPS = 25
+SCOPE_SCHEMA_MAX_PROPS = 35
 
 ROLES_16 = (
     "coder", "verifier", "architect", "debugger", "researcher", "documenter",

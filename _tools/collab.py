@@ -78,7 +78,7 @@ def hive_claim(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
                     res,
                     scope_id=scope_id,
                     default_error=f"release failed for {item!r}",
-                    default_next="Call hive_claim(action='list') and release only items you hold.",
+                    default_next="Call hive_task(action='lease', op='history') and release only items you hold.",
                     fallback_ok={"scope_id": scope_id, "item": item, "released": True},
                 )
             return _t._fail("action must be one of: claim, release, list")

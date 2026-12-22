@@ -66,7 +66,7 @@ def test_schema_launch_micro_and_grant_paths_within_budgets() -> None:
     for required_action in ("step_control", "member_control", "launch"):
         assert required_action in scope_actions
     assert "pin_sources" in schemas.HIVE_SCOPE["parameters"]["properties"]
-    assert "reason" in scope_desc.lower()
+    assert "reason" in schemas.HIVE_SCOPE["parameters"]["properties"]
 
     all_chars = len(json.dumps(schemas.ALL_SCHEMAS))
     assert all_chars <= 14_000, f"ALL_SCHEMAS={all_chars} > 14000"

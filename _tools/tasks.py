@@ -1622,7 +1622,7 @@ def _hive_task_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "", 
             return _t._fail(
                 f"task #{target_sid} is already terminal ({cur_st}); pass force=true to requeue explicitly.",
                 error_code="conflict",
-                next=f"Call hive_task(action='requeue', task={target_sid}, force=true) to intentionally re-run this {cur_st} step.",
+                next=f"Call hive_scope(action='step_control', op='reset', target='{target_sid}', force=true) to intentionally re-run this {cur_st} step.",
             )
         old_child_rq = str(target_step.get("child_session") or "").strip()
         cur_att = max(0, int(target_step.get("attempt") or 0))

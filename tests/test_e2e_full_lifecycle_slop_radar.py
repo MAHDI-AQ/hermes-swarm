@@ -137,7 +137,7 @@ def test_e2e_full_lifecycle_slop_radar(tmp_path: Path, monkeypatch: pytest.Monke
     goal = "Build orbital demo with unit tests"
     dispatch = commands._primary_dispatch_content(goal, "")
     assert "mode='coordinator'" not in dispatch
-    assert "coordinator_opt_in=True" in dispatch
+    assert "needs_coordinator=True" in dispatch
     assert "hive_scope(action='launch'" in dispatch
     extracted = hooks_opt_in._extract_swarm_goal_for_title(dispatch)
     assert goal in extracted and "[System note:" not in extracted

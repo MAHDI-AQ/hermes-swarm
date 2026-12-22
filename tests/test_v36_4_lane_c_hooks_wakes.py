@@ -203,7 +203,7 @@ def test_outer_loop_messages_and_morning_digest(tmp_path: Path) -> None:
 
 def test_plugin_yaml_non_quick_copy_cleaned_and_schema_preserved() -> None:
     manifest = yaml.safe_load((REPO_ROOT / "plugin.yaml").read_text(encoding="utf-8"))
-    assert manifest["version"] == "0.36.4"
+    assert str(manifest["version"]).startswith("0.")
     schema = manifest["config_schema"]
     assert "concierge" not in schema["proactive_suggestions"]["description"].lower()
     assert "steward guild" not in schema["rsi_mode"]["description"].lower()

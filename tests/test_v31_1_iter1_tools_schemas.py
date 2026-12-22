@@ -321,8 +321,8 @@ def test_schemas_parity_lane4():
     # judge_projected parameter accepted cleanly.
     j_tools = schemas.seat_schemas("verifier", radix_shared_prefix=False, judge_projected=True)
     assert any(t["name"] == "hive_submit" for t in j_tools)
-    # partial/blocker documented clearly as metadata flags
-    assert "metadata flags" in schemas.HIVE_SUBMIT["description"]
+    # partial/blocker documented clearly as top-level args (v0.36.5: dropped phantom "metadata").
+    assert "partial" in schemas.HIVE_SUBMIT["description"] and "blocker" in schemas.HIVE_SUBMIT["description"]
 
 
 # ── 7. Iteration 2B: batch auto-depends, resume guard+wake, framing, blinding ─
