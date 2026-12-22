@@ -32,16 +32,26 @@ _LOCALIZATION_GLOBS: tuple[str, ...] = (
     "**/*.ftl",
 )
 
+_DOC_EXT_GLOBS: tuple[str, ...] = (
+    "*.docx",
+    "**/*.docx",
+    "*.pptx",
+    "**/*.pptx",
+    "*.csv",
+    "**/*.csv",
+    "*.rst",
+    "**/*.rst",
+    "*.tex",
+    "**/*.tex",
+)
+
 # Canonical role-name SSOTs (ZS-W1 Lock 5 / SB-04) — imported by schemas.py,
 # _runner/packets/__init__.py, and _runner/parallel_verify.py.
 MANAGER_ROLE_NAMES: frozenset[str] = frozenset({"coordinator", "lead"})
 _MANAGER_ROLE_NAMES = MANAGER_ROLE_NAMES
 COORDINATOR_ROLE_NAMES: frozenset[str] = frozenset({"coordinator", "orchestrator", "manager"})
 _COORDINATOR_ROLE_NAMES = COORDINATOR_ROLE_NAMES
-JUDGE_ROLE_NAMES: frozenset[str] = frozenset(
-    {"verifier", "critic", "breaker", "auditor", "security", "judge", "reviewer", "perf"}
-)
-_JUDGE_ROLE_NAMES = JUDGE_ROLE_NAMES
+# JUDGE_ROLE_NAMES is derived from ROLE_PROFILES below so capability flags stay single-SSOT.
 HELPER_ROLE_NAMES: frozenset[str] = frozenset(
     {"briefer", "chore", "toolsmith", "secretary", "refinery", "steward", "stewards", "helper"}
 )
@@ -384,7 +394,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
         can_judge=False,
         needs_refinery=False,
         requires_evidence_by_default=False,
-        default_path_globs=("docs/**", "*.md", "**/*.md", *_LOCALIZATION_GLOBS),
+        default_path_globs=("docs/**", "*.md", "**/*.md", *_DOC_EXT_GLOBS, *_LOCALIZATION_GLOBS),
         allowed_toolsets=("swarm-leaf", "swarm-collab", "skills", "file", "terminal"),
         default_model_tier="fast",
         default_reasoning_effort="medium",
@@ -403,7 +413,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
         can_judge=False,
         needs_refinery=False,
         requires_evidence_by_default=False,
-        default_path_globs=("docs/**", "*.md", "**/*.md", "**/*.txt", *_LOCALIZATION_GLOBS),
+        default_path_globs=("docs/**", "*.md", "**/*.md", "**/*.txt", *_DOC_EXT_GLOBS, *_LOCALIZATION_GLOBS),
         allowed_toolsets=("swarm-leaf", "swarm-collab", "skills", "file", "terminal", "web"),
         default_model_tier="reasoning",
         default_reasoning_effort="medium",
@@ -485,7 +495,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
         requires_evidence_by_default=False,
         default_path_globs=(),
         allowed_toolsets=("swarm-leaf", "swarm-collab", "skills", "file", "terminal", "browser", "vision"),
-        default_model_tier="vision",
+        default_model_tier="reasoning",
         default_reasoning_effort="high",
         max_attempts=2,
         ephemeral=False,
@@ -598,7 +608,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
         can_judge=False,
         needs_refinery=False,
         requires_evidence_by_default=False,
-        default_path_globs=("docs/**", "*.md", "**/*.md"),
+        default_path_globs=("docs/**", "*.md", "**/*.md", *_DOC_EXT_GLOBS),
         allowed_toolsets=("swarm-leaf", "swarm-collab", "skills", "file", "terminal", "web"),
         default_model_tier="reasoning",
         default_reasoning_effort="medium",
@@ -744,6 +754,18 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
     ),
 }
 
+
+#: Canonical judge role names derived strictly from ``ROLE_PROFILES`` (``can_judge=True``)
+#: plus pure judge aliases (``judge``, ``reviewer``). Never includes writable builders like ``perf``.
+JUDGE_ROLE_NAMES: frozenset[str] = frozenset(
+    {name for name, prof in ROLE_PROFILES.items() if prof.can_judge}
+    | {
+        alias
+        for alias in ("judge", "reviewer")
+        if ROLE_PROFILES.get(_aliases.ROLE_ALIASES.get(alias, ""), RoleProfile(name="")).can_judge
+    }
+)
+_JUDGE_ROLE_NAMES = JUDGE_ROLE_NAMES
 
 #: Wave 28.16 — canonical Steward Guild role names (all six share ``steward=True``).
 STEWARD_ROLE_NAMES: tuple[str, ...] = (

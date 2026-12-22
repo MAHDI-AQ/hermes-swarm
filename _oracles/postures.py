@@ -109,25 +109,34 @@ POSTURE_ALIASES: dict[str, str] = {
 _EXECUTABLE_EXTS = frozenset({
     ".py", ".pyi", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx",
     ".json", ".yaml", ".yml", ".toml", ".html", ".htm", ".svg",
-    ".xlsx", ".xlsm", ".docx", ".pptx", ".csv",
+})
+_OFFICE_DOC_EXTS = frozenset({
+    ".xlsx", ".xlsm", ".docx", ".pptx", ".csv", ".pdf", ".rst", ".tex", ".md", ".txt",
 })
 
 _FACT_WORDS = re.compile(
     r"\b(?:research|cite|citation|citations|sources?|references?|fact[- ]?check|"
     r"verify\s+(?:the\s+)?(?:facts?|claims?|stats?|quotes?)|urls?|statistics?|stats?|"
-    r"literature|survey|evidence|quote|quotes|provenance)\b",
+    r"literature|survey|evidence|quote|quotes|provenance|"
+    r"audit|policy|policies|compliance|vendor)\b",
     re.IGNORECASE,
 )
+_CODE_EXEC_WORDS = re.compile(
+    r"\b(?:implement|code|coding|script|tests?|pytest|unit test|compile|"
+    r"refactor|bug|debug|fix|api|endpoint|cli|function|module|validate)\b",
+    re.IGNORECASE,
+)
+_BUILD_WORD = re.compile(r"\bbuild\b", re.IGNORECASE)
 _EXEC_WORDS = re.compile(
     r"\b(?:implement|code|coding|script|tests?|pytest|unit test|build|compile|"
-    r"refactor|bug|debug|fix|api|endpoint|cli|function|module|spreadsheet|"
-    r"workbook|xlsx|docx|pptx|slides?|csv|audit|validate)\b",
+    r"refactor|bug|debug|fix|api|endpoint|cli|function|module|validate)\b",
     re.IGNORECASE,
 )
 _DOC_WORDS = re.compile(
     r"\b(?:write|draft|essay|article|report|prose|document|docs?|plan|memo|"
     r"letter|copy|blog|newsletter|summary|outline|style|tone|voice|edit|rewrite|"
-    r"polish|headline|story|chapter)\b",
+    r"polish|headline|story|chapter|deck|presentation|slides?|strategy|roadmap|"
+    r"spreadsheet|workbook|xlsx|docx|pptx|csv)\b",
     re.IGNORECASE,
 )
 _FLOW_WORDS = re.compile(
@@ -218,14 +227,16 @@ def auto_select(task: Any = "", files: Iterable[Any] = ()) -> str:
     exts = {Path(str(f or "")).suffix.lower() for f in (files or ()) if str(f or "").strip()}
     if exts & _EXECUTABLE_EXTS:
         return "executable_oracle"
-    if task_text.strip() and _EXEC_WORDS.search(task_text):
+    if task_text.strip() and _CODE_EXEC_WORDS.search(task_text):
         return "executable_oracle"
     if _FACT_WORDS.search(task_text):
         return "fact_source_check"
     if _DOC_WORDS.search(task_text):
         return "dynamic_rubric"
+    if task_text.strip() and _BUILD_WORD.search(task_text) and not (exts & _OFFICE_DOC_EXTS):
+        return "executable_oracle"
     if not task_text.strip() and exts:
-        # Touched docs with no task hint: still rubric-shaped, not flow-off.
+        # Touched docs/office files with no task hint: rubric-shaped, not flow-off or code oracle.
         return "dynamic_rubric"
     if _FLOW_WORDS.search(task_text) or not task_text.strip():
         return "flow_off"

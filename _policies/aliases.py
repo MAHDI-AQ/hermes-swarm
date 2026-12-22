@@ -132,6 +132,66 @@ ROLE_ALIASES: dict[str, str] = {
 
 _ROLE_TOKEN_RE = re.compile(r"[a-z0-9]+")
 
+# Generic/unspecialized slugs that should resolve domain-neutrally on non-code scopes
+# while preserving backward-compatible ROLE_ALIASES count and software defaults.
+GENERIC_ROLE_SLUGS: frozenset[str] = frozenset(
+    {
+        "specialist",
+        "worker",
+        "leaf",
+        "helper",
+        "teammate",
+        "peer",
+        "agent",
+        "default",
+        "general",
+        "child",
+        "subagent",
+        "sub-agent",
+    }
+)
+
+_NON_CODE_DOMAINS: frozenset[str] = frozenset(
+    {
+        "research",
+        "planning",
+        "writing",
+        "design",
+        "ops",
+        "docs",
+        "documentation",
+        "knowledge",
+        "analysis",
+        "analytics",
+        "business",
+        "legal",
+        "finance",
+        "marketing",
+        "strategy",
+    }
+)
+
+
+def is_non_code_domain(domain: str = "") -> bool:
+    """Return True when *domain* names a non-software knowledge-work domain."""
+    return str(domain or "").strip().lower() in _NON_CODE_DOMAINS
+
+
+def default_role_for_domain(domain: str = "") -> str:
+    """Return the domain-appropriate fallback role for generic or unknown slugs."""
+    d = str(domain or "").strip().lower()
+    if d in ("writing", "docs", "documentation"):
+        return "documenter"
+    if d in ("planning", "strategy"):
+        return "planner"
+    if d in ("research", "analysis", "analytics"):
+        return "researcher"
+    if d == "design":
+        return "designer"
+    if is_non_code_domain(d):
+        return "researcher"
+    return "coder"
+
 
 _PROFILES_MOD = None
 
@@ -146,15 +206,19 @@ def _role_profiles_mod():
     return _PROFILES_MOD
 
 
-def normalize_avatar_role(role_name: str = "", role_profile: str = "") -> str:
+def normalize_avatar_role(role_name: str = "", role_profile: str = "", *, domain: str = "") -> str:
     """Map role_name / role_profile cleanly to one of the canonical UI/bus roles via declarative lookup."""
     role_profiles = _role_profiles_mod().ROLE_PROFILES
+    non_code = is_non_code_domain(domain)
+    fallback = default_role_for_domain(domain)
     for candidate in (role_profile, role_name):
         raw = str(candidate or "").strip().lower()
         if not raw:
             continue
         if raw == "primary":
             return "primary"
+        if non_code and raw in GENERIC_ROLE_SLUGS:
+            return fallback
         if raw in role_profiles:
             return raw
         if raw in ROLE_ALIASES:
@@ -163,9 +227,13 @@ def normalize_avatar_role(role_name: str = "", role_profile: str = "") -> str:
     for tok in reversed(tokens):
         if tok == "primary":
             return "primary"
+        if non_code and tok in GENERIC_ROLE_SLUGS:
+            continue
         if tok in role_profiles:
             return tok
     for tok in reversed(tokens):
+        if non_code and tok in GENERIC_ROLE_SLUGS:
+            continue
         if tok in ROLE_ALIASES:
             return ROLE_ALIASES[tok]
-    return "coder"
+    return fallback
