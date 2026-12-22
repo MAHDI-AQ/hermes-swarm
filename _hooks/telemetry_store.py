@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import sqlite3
 import time
+from collections import OrderedDict
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -33,6 +33,52 @@ _TELEMETRY_INT_KEYS = (
     "api_errors",
 )
 
+# Bounded O(1) index mapping session_id -> its active (scope_id, step_id, session_id) bucket.
+# Protected by LIVE_TELEMETRY_LOCK and bounded by _TELEMETRY_CAP (EL-17).
+_SESSION_LATEST_KEY: OrderedDict[str, tuple[str, int, str]] = OrderedDict()
+
+
+def _record_latest_key_locked(session_id: str, key: tuple[str, int, str]) -> None:
+    if not session_id:
+        return
+    prev = _SESSION_LATEST_KEY.get(session_id)
+    if (
+        prev is not None
+        and prev[0] == key[0]
+        and int(prev[1] or 0) > 0
+        and int(key[1] or 0) == 0
+        and prev in LIVE_TELEMETRY
+    ):
+        _SESSION_LATEST_KEY.move_to_end(session_id)
+        return
+    _SESSION_LATEST_KEY[session_id] = key
+    _SESSION_LATEST_KEY.move_to_end(session_id)
+    while len(_SESSION_LATEST_KEY) > _TELEMETRY_CAP:
+        _SESSION_LATEST_KEY.popitem(last=False)
+
+
+def _lookup_latest_entry_locked(
+    session_id: str,
+    canon_hint: str,
+) -> tuple[tuple[str, int, str], dict[str, Any]] | None:
+    if not LIVE_TELEMETRY:
+        if _SESSION_LATEST_KEY:
+            _SESSION_LATEST_KEY.clear()
+        return None
+    for cand in dict.fromkeys((canon_hint, session_id)):
+        if not cand:
+            continue
+        key = _SESSION_LATEST_KEY.get(cand)
+        if key is None:
+            continue
+        entry = LIVE_TELEMETRY.get(key)
+        if entry is None:
+            _SESSION_LATEST_KEY.pop(cand, None)
+            continue
+        _SESSION_LATEST_KEY.move_to_end(cand)
+        return key, entry
+    return None
+
 
 def _empty_telemetry_bucket() -> dict[str, Any]:
     bucket: dict[str, Any] = {k: 0 for k in _TELEMETRY_INT_KEYS}
@@ -50,14 +96,22 @@ def _resolve_telemetry_target(session_id: str) -> tuple[str, str, int, str]:
     canon = _tip_alias_get(sid) or sid
     cached = _session_coords_get(canon) or _session_coords_get(sid)
     if cached is not None:
-        # B11: reuse any existing non-zero step_id bucket for (scope_id, canon) instead of
+        # B11: reuse any existing non-zero step_id bucket for (scope_id, canon) in O(1) instead of
         # splitting one worker's telemetry across (scope, step_id=N) and (scope, step_id=0).
         existing_step = 0
         with LIVE_TELEMETRY_LOCK:
-            for (sc_k, st_k, s_k) in LIVE_TELEMETRY:
-                if sc_k == cached[1] and s_k == canon and int(st_k or 0) > 0:
+            hit = _lookup_latest_entry_locked(sid, canon)
+            if hit is not None:
+                sc_k, st_k, _ = hit[0]
+                if sc_k == cached[1] and int(st_k or 0) > 0:
                     existing_step = int(st_k)
-                    break
+            else:
+                # One-shot backfill for entries inserted into LIVE_TELEMETRY directly.
+                for (sc_k, st_k, s_k) in LIVE_TELEMETRY:
+                    if sc_k == cached[1] and s_k == canon and int(st_k or 0) > 0:
+                        existing_step = int(st_k)
+                        _record_latest_key_locked(canon, (sc_k, int(st_k), s_k))
+                        break
         return cached[0], cached[1], existing_step, canon
     if not _is_in_ram_swarm_maps(sid) and (_is_known_cold_session(sid) or _is_non_swarm_seen(sid)):
         return "", "", 0, canon
@@ -109,6 +163,8 @@ def _telemetry_entry(
         if len(LIVE_TELEMETRY) >= _TELEMETRY_CAP:
             oldest_key = min(LIVE_TELEMETRY.items(), key=lambda kv: kv[1].get("last_updated_ts", 0.0))[0]
             LIVE_TELEMETRY.pop(oldest_key, None)
+            if _SESSION_LATEST_KEY.get(oldest_key[2]) == oldest_key:
+                _SESSION_LATEST_KEY.pop(oldest_key[2], None)
         entry = {
             "root_swarm_id": root_swarm_id,
             "scope_id": scope_id,
@@ -147,6 +203,7 @@ def _telemetry_entry(
     if provider:
         entry["provider"] = provider
     entry["last_updated_ts"] = time.time()
+    _record_latest_key_locked(session_id, key)
     return entry
 
 
@@ -158,26 +215,26 @@ def _telemetry_bump_tool_call(session_id: str, *, tool_kind: str = "", count: in
     kind_key = str(tool_kind or "").strip().lower()
     hit_coords: tuple[str, str, int, str] | None = None
     with LIVE_TELEMETRY_LOCK:
-        for (_, _, sid), entry in LIVE_TELEMETRY.items():
-            if sid in (session_id, canon_hint):
-                entry["tool_calls"] = int(entry.get("tool_calls") or 0) + step_inc
-                entry["steps"] = max(
-                    int(entry.get("steps") or 0),
-                    int(entry["tool_calls"]),
-                    int(entry.get("calls") or 0),
-                )
-                if kind_key:
-                    tbk = entry.setdefault("tools_by_kind", {})
-                    if isinstance(tbk, dict):
-                        tbk[kind_key] = int(tbk.get(kind_key) or 0) + step_inc
-                entry["last_updated_ts"] = time.time()
-                hit_coords = (
-                    str(entry.get("root_swarm_id") or ""),
-                    str(entry.get("scope_id") or ""),
-                    int(entry.get("step_id") or 0),
-                    str(entry.get("session_id") or canon_hint),
-                )
-                break
+        hit = _lookup_latest_entry_locked(session_id, canon_hint)
+        if hit is not None:
+            _, entry = hit
+            entry["tool_calls"] = int(entry.get("tool_calls") or 0) + step_inc
+            entry["steps"] = max(
+                int(entry.get("steps") or 0),
+                int(entry["tool_calls"]),
+                int(entry.get("calls") or 0),
+            )
+            if kind_key:
+                tbk = entry.setdefault("tools_by_kind", {})
+                if isinstance(tbk, dict):
+                    tbk[kind_key] = int(tbk.get(kind_key) or 0) + step_inc
+            entry["last_updated_ts"] = time.time()
+            hit_coords = (
+                str(entry.get("root_swarm_id") or ""),
+                str(entry.get("scope_id") or ""),
+                int(entry.get("step_id") or 0),
+                str(entry.get("session_id") or canon_hint),
+            )
     if hit_coords is not None:
         rev = _bump_live_rev()
         _publish_telemetry_delta(hit_coords[0], hit_coords[1], hit_coords[2], hit_coords[3], rev)
@@ -207,17 +264,17 @@ def _telemetry_bump_tool_error(session_id: str) -> None:
     canon_hint = _tip_alias_get(session_id) or session_id
     hit_coords: tuple[str, str, int, str] | None = None
     with LIVE_TELEMETRY_LOCK:
-        for (_, _, sid), entry in LIVE_TELEMETRY.items():
-            if sid in (session_id, canon_hint):
-                entry["tool_errors"] = int(entry.get("tool_errors") or 0) + 1
-                entry["last_updated_ts"] = time.time()
-                hit_coords = (
-                    str(entry.get("root_swarm_id") or ""),
-                    str(entry.get("scope_id") or ""),
-                    int(entry.get("step_id") or 0),
-                    str(entry.get("session_id") or canon_hint),
-                )
-                break
+        hit = _lookup_latest_entry_locked(session_id, canon_hint)
+        if hit is not None:
+            _, entry = hit
+            entry["tool_errors"] = int(entry.get("tool_errors") or 0) + 1
+            entry["last_updated_ts"] = time.time()
+            hit_coords = (
+                str(entry.get("root_swarm_id") or ""),
+                str(entry.get("scope_id") or ""),
+                int(entry.get("step_id") or 0),
+                str(entry.get("session_id") or canon_hint),
+            )
     if hit_coords is not None:
         rev = _bump_live_rev()
         _publish_telemetry_delta(hit_coords[0], hit_coords[1], hit_coords[2], hit_coords[3], rev)
@@ -244,28 +301,34 @@ def _state_db_session_cost(session_ids: tuple[str, ...]) -> float | None:
     state_file = next((p for p in candidates if p.is_file()), None)
     if state_file is None:
         return None
-    ro = None
     try:
-        uri = state_file.resolve().as_uri() + "?mode=ro"
-        ro = sqlite3.connect(uri, uri=True, timeout=5.0, check_same_thread=False)
-        ro.execute("PRAGMA busy_timeout=5000")
-        marks = ",".join("?" * len(sids))
-        row = ro.execute(
-            f"SELECT COALESCE(estimated_cost_usd, 0.0) FROM sessions WHERE id IN ({marks}) "
-            "ORDER BY started_at DESC LIMIT 1",
-            sids,
-        ).fetchone()
-        if row is not None and row[0] is not None:
-            return float(row[0])
+        from .config import _sdk_module
+
+        sdk = _sdk_module()
+    except Exception:
+        sdk = None
+    state_reader_fn = getattr(sdk, "state_reader", None) if sdk is not None else None
+    if not callable(state_reader_fn):
+        return None
+    try:
+        with state_reader_fn(state_file) as reader:
+            rows = reader.session_rows(sids) or {}
     except Exception:
         return None
-    finally:
-        if ro is not None:
-            try:
-                ro.close()
-            except Exception:
-                pass
-    return None
+    first_val: float | None = None
+    for sid in sids:
+        row = rows.get(sid)
+        if not isinstance(row, Mapping) or row.get("estimated_cost_usd") is None:
+            continue
+        try:
+            val = float(row["estimated_cost_usd"])
+        except (TypeError, ValueError):
+            continue
+        if first_val is None:
+            first_val = val
+        if val > 0.0:
+            return val
+    return first_val
 
 
 def _compute_api_request_cost_usd(

@@ -958,6 +958,26 @@ def step_down_effort(
     return target
 
 
+def _normalize_input_tokens(
+    in_tok: int,
+    cr_tok: int,
+    *,
+    model: str = "",
+    provider: str = "",
+    api_mode: str = "",
+) -> int:
+    """Return uncached input tokens, subtracting ``cache_read_tokens`` for non-Anthropic payloads."""
+    i_tok = max(0, int(in_tok or 0))
+    c_tok = max(0, int(cr_tok or 0))
+    prov_low = str(provider or "").strip().lower()
+    mode_low = str(api_mode or "").strip().lower()
+    model_low = str(model or "").strip().lower()
+    is_anthropic = "anthropic" in prov_low or "anthropic" in mode_low or "claude" in model_low
+    if is_anthropic:
+        return i_tok
+    return max(0, (i_tok - c_tok) if i_tok >= c_tok else i_tok)
+
+
 def price_usage_via_host(
     usage_dict: Mapping[str, Any],
     *,
@@ -2089,42 +2109,49 @@ def _on_post_api_request_inner(
             with contextlib.suppress(TypeError, ValueError):
                 cost_info = ("delta", max(0.0, float(est_delta)))
         else:
-            cost_info = _rs._compute_api_request_cost_usd(
-                u, model=str(model or ""), response_model=str(kwargs.get("response_model") or ""),
-                provider=str(provider or ""), base_url=str(kwargs.get("base_url") or ""),
-                api_mode=str(kwargs.get("api_mode") or ""), session_ids=(sid_str, canon_sid),
-            )
+            db_cost_fn = getattr(_rs, "_state_db_session_cost", None)
+            if callable(db_cost_fn):
+                db_total = db_cost_fn((sid_str, canon_sid))
+                if db_total is not None:
+                    with contextlib.suppress(TypeError, ValueError):
+                        cost_info = ("total", max(0.0, float(db_total)))
         eff_sid = canon_sid or sid_str
         in_tok = max(0, int(u.get("input_tokens") or 0))
         out_tok = max(0, int(u.get("output_tokens") or 0))
         cr_tok = max(0, int(u.get("cache_read_tokens") or 0))
         cw_tok = max(0, int(u.get("cache_write_tokens") or 0))
         rs_tok = max(0, int(u.get("reasoning_tokens") or 0))
-        prov_low = str(provider or "").strip().lower()
-        mode_low = str(kwargs.get("api_mode") or "").strip().lower()
-        is_anthropic_usage = "anthropic" in prov_low or "anthropic" in mode_low or "claude" in str(model or "").strip().lower()
+        base_in = _normalize_input_tokens(
+            in_tok,
+            cr_tok,
+            model=str(model or ""),
+            provider=str(provider or ""),
+            api_mode=str(kwargs.get("api_mode") or ""),
+        )
         if u.get("uncached_tokens") is not None:
             try:
                 uncached_tok = max(0, int(u.get("uncached_tokens") or 0))
             except (TypeError, ValueError):
-                base_in = in_tok if is_anthropic_usage else max(0, (in_tok - cr_tok) if in_tok >= cr_tok else in_tok)
                 uncached_tok = base_in + out_tok + cw_tok
         else:
-            base_in = in_tok if is_anthropic_usage else max(0, (in_tok - cr_tok) if in_tok >= cr_tok else in_tok)
             uncached_tok = base_in + out_tok + cw_tok
 
         cost_delta = 0.0
         with _rs.LIVE_TELEMETRY_LOCK:
             entry = _rs._telemetry_entry(root_id, scope_id, step_id, eff_sid, str(model or ""), str(provider or ""))
             prev_cost = float(entry.get("cost_usd") or 0.0)
-            entry["input_tokens"] += in_tok
+            entry["input_tokens"] += base_in
             entry["output_tokens"] += out_tok
             entry["cache_read_tokens"] += cr_tok
             entry["cache_write_tokens"] += cw_tok
             entry["reasoning_tokens"] += rs_tok
             entry["api_calls"] += 1
             entry["calls"] = entry["api_calls"]
-            entry["steps"] = entry["api_calls"]
+            entry["steps"] = max(
+                int(entry.get("steps") or 0),
+                int(entry.get("tool_calls") or 0),
+                int(entry["api_calls"]),
+            )
             entry["reported_cost_usd"] = round(float(entry.get("reported_cost_usd") or 0.0) + float(rep_delta or 0.0), 6)
             entry["estimated_api_equiv_usd"] = round(
                 float(entry.get("estimated_api_equiv_usd") or 0.0) + float(est_delta or 0.0), 6
@@ -2160,10 +2187,10 @@ def _on_post_api_request_inner(
         wall_s = (time.monotonic() - t0) if t0 is not None else 0.0
         if scope_id:
             _record_finops_request_usage(
-                sid_str, eff_sid, scope_id, in_tok, out_tok, cr_tok, cw_tok, rs_tok, wall_s, cost_breakdown
+                sid_str, eff_sid, scope_id, base_in, out_tok, cr_tok, cw_tok, rs_tok, wall_s, cost_breakdown
             )
         if t0 is not None or cost_delta > 0.0 or uncached_tok > 0 or cr_tok > 0 or cw_tok > 0 or rs_tok > 0:
-            total_tok = max(0, base_in + cr_tok + out_tok + cw_tok + rs_tok)
+            total_tok = max(0, base_in + cr_tok + out_tok + cw_tok)
             _check_budget_and_record_span(
                 eff_sid,
                 (root_id, scope_id),

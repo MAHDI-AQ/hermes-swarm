@@ -1402,20 +1402,6 @@ def _capsule_totals(conn: sqlite3.Connection, scope_id: str) -> tuple[float, int
     return max(0.0, cost), max(0, tokens)
 
 
-def _audit_cost(conn: sqlite3.Connection, root_swarm_id: str) -> float:
-    try:
-        row = conn.execute(
-            "SELECT COALESCE(SUM(cost_usd), 0.0) FROM audit_chain"
-            " WHERE scope_id IN (SELECT scope_id FROM scopes WHERE root_swarm_id=?)",
-            (root_swarm_id,),
-        ).fetchone()
-    except sqlite3.Error:
-        return 0.0
-    with contextlib.suppress(TypeError, ValueError):
-        return max(0.0, float(row[0] if row is not None else 0.0))
-    return 0.0
-
-
 def _landed_sha(conn: sqlite3.Connection, root_swarm_id: str) -> str:
     for key in ("landed_sha", "git_landed_sha", "integrate_head"):
         val = runtime_kv_get(conn, root_swarm_id, key, default="")
@@ -1524,7 +1510,7 @@ def catalog_sync_scope(
         "verified": verified,
         "steps_done": steps_done,
         "steps_total": steps_total,
-        "cost_usd": cap_cost or _audit_cost(conn, root_id),
+        "cost_usd": cap_cost,
         "total_tokens": cap_tokens,
         "git_base_sha": base_sha,
         "git_landed_sha": _landed_sha(conn, root_id),
