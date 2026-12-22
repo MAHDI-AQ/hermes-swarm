@@ -2873,11 +2873,14 @@ def _scope_action_launch(
     if wait_flag and dispatch.get("ok"):
         next_txt = "Team is running in-tool; wait for the settled/blocked payload."
     elif wait_flag:
-        next_txt = "The DAG is planned and the profile is recorded; act on dispatch.next to start the first turn."
-    elif dispatch.get("ok") or interactive_async:
+        next_txt = "Launch did not start a live lane (wait=true had nothing to block on); inspect dispatch and act on dispatch.next."
+    elif dispatch.get("ok"):
         next_txt = _ASYNC_TURN_PARK_NEXT
-    else:
+    elif plan.get("planned"):
         next_txt = "The DAG is planned and the profile is recorded; act on dispatch.next to start the first turn."
+    else:
+        next_txt = "Launch did not start a live lane; inspect dispatch and act on dispatch.next."
+    _deferred_to_coord = bool(plan.get("deferred_to_coordinator"))
     _raw_goal_echo = str((va or {}).get("goal") or goal)
     _goal_echo = _raw_goal_echo if len(_raw_goal_echo) <= 240 else (_raw_goal_echo[:237] + "...")
     launch_payload: dict[str, Any] = {
@@ -2894,14 +2897,13 @@ def _scope_action_launch(
         "preflight": preflight,
         "interaction_mode": iv_launch.get("interaction_mode", "pyramid"),
         "proactive_suggestions": iv_launch.get("proactive_suggestions", "off"),
-        "interaction_mode_contract": iv_launch.get("interaction_mode_contract") or {},
-        "proactive_suggestions_contract": iv_launch.get("proactive_suggestions_contract") or {},
         "team": {
             "profile": (team or {}).get("profile"),
             "topology": (team or {}).get("topology"),
             "seats": (team or {}).get("seats"),
-            "lanes": [lane.get("name") for lane in (team or {}).get("lanes") or []],
-            "judges": [judge.get("name") for judge in (team or {}).get("judges") or []],
+            "lanes": [] if _deferred_to_coord else [lane.get("name") for lane in (team or {}).get("lanes") or []],
+            "judges": [] if _deferred_to_coord else [judge.get("name") for judge in (team or {}).get("judges") or []],
+            **({"planned_by": "coordinator"} if _deferred_to_coord else {}),
         },
         "plan": plan,
         "dispatch": dispatch,
@@ -2945,6 +2947,8 @@ def _scope_action_launch(
             merged.setdefault("action", "launch")
             merged.setdefault("scope_id", scope_id)
             return json.dumps(merged, ensure_ascii=False)
+        if dispatch.get("ok") and not _has_live_or_ready:
+            launch_payload["next"] = "Dispatch reported ok but no live/ready step was found yet; check hive_scope(action='status')."
     return _t._ok(**launch_payload)
 
 
