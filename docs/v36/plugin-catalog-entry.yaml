@@ -24,6 +24,8 @@ host_capabilities:
   - conversation.cards
 config_keys:
   - delegation.backends
+  - delegation.backends.model_map.options
+  - delegation.max_concurrent_children
 provides_locales:
   - id: en
     endonym: English

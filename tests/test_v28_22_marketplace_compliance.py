@@ -96,8 +96,8 @@ def test_manifest_v2_declares_registered_middleware():
     assert manifest["kind"] == "standalone"
     assert manifest["license"] == "MIT"
     assert manifest["requires_hermes"].strip()
-    # [HSW-01] Ignored provides_middleware was removed from plugin.yaml in v0.32.0.
-    assert "provides_middleware" not in manifest
+    # tool_request middleware is declared in plugin.yaml and registered in init.register().
+    assert manifest["provides_middleware"] == ["tool_request"]
     assert manifest["requires_env"] == []
     # Manifest v2 stays complete: every unified Marketplace key is present,
     # and obsolete/unknown fields (provides_commands, provides_skills, requires_plugins) are dropped.
@@ -196,7 +196,7 @@ def test_registration_is_network_free_and_matches_declared_capabilities(clean_ho
     manifest = _manifest()
     assert {t["name"] for t in ctx.tools} == set(manifest["provides_tools"])
     assert set(ctx.hooks) == set(manifest["provides_hooks"])
-    assert "provides_middleware" not in manifest
+    assert manifest["provides_middleware"] == ["tool_request"]
     assert set(ctx.middlewares) == {"tool_request"}
     assert "hermes-swarm:swarm" in ctx.skills and "hermes-swarm:swarm-cooperation" in ctx.skills
 

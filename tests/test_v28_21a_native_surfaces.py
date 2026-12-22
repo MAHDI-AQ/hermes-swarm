@@ -69,9 +69,9 @@ def _host(session_id: str = "owner_1", *, locale: str = "", headers: dict | None
 
 # ── 1. retired standalone GET /ui shell (v31 Phase C/D) ──────────────────────
 def test_ui_route_serves_authenticated_shell_with_rtl_locale(env):
-    # Standalone GET /ui was retired in favor of the native Hermes Desktop plugin cockpit.
+    # Lightweight static landing route (/ui) backs `hermes swarm open-ui`; legacy standalone_ui.py stays retired.
     routes = {r.path for r in plugin_api.router.routes}
-    assert "/ui" not in routes
+    assert "/ui" in routes
     assert "/outbox" in routes and "/room-settings" in routes
     assert not hasattr(plugin_api, "ui")
     assert not (PLUGIN_DIR / "dashboard" / "standalone_ui.py").exists()
@@ -300,7 +300,7 @@ def test_register_wires_rpc_cli_messaging_blueprints(env):
     assert "gateway_platform_event" in ctx.hooks
 
     assert [b["key"] for b in ctx.blueprints] == ["watchtower", "standup"]
-    assert init._NATIVE_SURFACES["rpc"] == ["state", "surfaces"]  # noqa: SLF001
+    assert init._NATIVE_SURFACES["rpc"] == ["state", "surfaces", "delegation_routes"]  # noqa: SLF001
     assert init._NATIVE_SURFACES["automation"] == ["watchtower", "standup"]  # noqa: SLF001
 
 
