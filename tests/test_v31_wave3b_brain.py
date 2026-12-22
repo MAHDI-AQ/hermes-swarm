@@ -70,7 +70,7 @@ def test_shift_start_packet_empty_on_template_brain(env):
     pkt = shift_ritual.shift_start_packet_for_session(
         "sess-turn1", project_root=project, is_subagent=False
     )
-    assert "[SHIFT-START ORIENTATION" in pkt
+    assert "[Resume summary]" in pkt
     assert "REQ-1" in pkt
     assert "Persist session checkpoints atomically" in pkt
     assert "(the milestone horizon" not in pkt.lower()

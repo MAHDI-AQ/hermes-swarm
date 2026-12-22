@@ -147,7 +147,7 @@ def test_six_steward_profiles_are_distinct_and_off_critical_path():
         assert policies.resolve_role_profile(name, strict=True).can_judge is False
     assert policies.is_steward_role("coder") is False
     # Existing alias behaviour is untouched.
-    assert policies.resolve_role_profile("steward", strict=True).name == "chore"
+    assert policies.resolve_role_profile("steward", strict=True).name == "warden"
 
 
 # ── schema v12 ──────────────────────────────────────────────────────────────

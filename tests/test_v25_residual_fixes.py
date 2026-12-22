@@ -287,7 +287,7 @@ def _armed_then_off(env: dict[str, Any], sid: str, scope_id: str) -> _DummyCtx:
         platform="desktop",
         user_message="The user has invoked the 'swarm' skill\nDelegate this.",
     )
-    assert _section(ctx, sid).startswith("You are the Vision-Only Primary")
+    assert _section(ctx, sid).startswith("You are Primary (orchestrator)")
     msg = ctx.commands["swarm"]("off", session_id=sid)
     assert "disarmed" in msg
     return ctx
@@ -322,15 +322,15 @@ def test_cold03_r1_slash_rearm_restores_suspended_scope_atomically(cold_env):
     assert not rs._SUSPENDED_SCOPES.get(scope_id)
 
     # Prompt restored: the section renders the Primary prefix again.
-    assert _section(ctx, sid).startswith("You are the Vision-Only Primary")
+    assert _section(ctx, sid).startswith("You are Primary (orchestrator)")
     queued = str(rs._ROLE_HINT_QUEUE.get(sid) or "")
     assert _SWARM_HINT(rs) in queued  # one-shot armed hint still delivered
-    assert "You are the Vision-Only Primary" in queued  # plus the prompt for frozen-section hosts
+    assert "You are Primary (orchestrator)" in queued  # plus the prompt for frozen-section hosts
 
     # Gates restored: writes are Vision-Only Primary blocks again.
     blocked = ctx.hooks["pre_tool_call"](tool_name="write_file", args=write_args, session_id=sid)
     assert isinstance(blocked, dict) and blocked.get("action") == "block", blocked
-    assert "Vision-Only Primary" in blocked["message"]
+    assert "Primary (orchestrator)" in blocked["message"]
 
     # A following plain turn keeps the re-armed scope (no oscillation back to suspended).
     ctx.hooks["pre_llm_call"](session_id=sid, platform="desktop", user_message="Continue.")
@@ -359,9 +359,9 @@ def test_cold03_r1_injected_launch_rearms_suspended_scope(cold_env):
         ),
     )
     assert isinstance(out, dict), out
-    assert "Vision-Only Primary" in str(out.get("context") or "")
+    assert "Primary (orchestrator)" in str(out.get("context") or "")
     assert _scope_spec(cold_env, sid, scope_id).get("suspended") is False
-    assert _section(ctx, sid).startswith("You are the Vision-Only Primary")
+    assert _section(ctx, sid).startswith("You are Primary (orchestrator)")
     blocked = ctx.hooks["pre_tool_call"](
         tool_name="write_file",
         args={"path": str(cold_env["ws"] / "leak2.py"), "content": "x=1\n"},
@@ -412,7 +412,7 @@ def test_cold03_r1_rearm_then_off_round_trip(cold_env):
         session_id=sid, platform="desktop", user_message="/swarm retry the pricing page"
     ) is None
     assert _scope_spec(cold_env, sid, scope_id).get("suspended") is False
-    assert _section(ctx, sid).startswith("You are the Vision-Only Primary")
+    assert _section(ctx, sid).startswith("You are Primary (orchestrator)")
 
     again = ctx.commands["swarm"]("off", session_id=sid)
     assert "disarmed" in again

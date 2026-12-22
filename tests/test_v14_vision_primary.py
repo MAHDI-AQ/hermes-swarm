@@ -407,7 +407,7 @@ def test_v14_stage0_vs_stage1_anti_solo_hero_discovery_lock(v14_env):
     ):
         blk = ctx.hooks["pre_tool_call"](tool_name=bad_tool, args=bad_args, session_id=locked_sid)
         assert isinstance(blk, dict) and blk.get("action") == "block", (bad_tool, bad_args, blk)
-        assert "Vision-Only Primary" in blk["message"] and "hive_scope(action='launch'" in blk["message"]
+        assert "Primary (orchestrator)" in blk["message"] and "hive_scope(action='launch'" in blk["message"]
 
     for ok_tool, ok_args in (
         ("read_file", {"path": str(ws_dir / "README.md")}),
@@ -997,7 +997,7 @@ def test_v14_coordinator_helpers_policies_and_packet_split(v14_env):
     assert policies.COORDINATOR_HELPER_ROLES == frozenset({"lead", "planner", "secretary"})
     for alias in ("domain-lead", "sub-lead", "sublead", "domain_lead", "sub_lead"):
         assert policies.resolve_role_profile(alias, strict=True).name == "lead"
-    assert policies.resolve_role_profile("helper", strict=True).name == "coder"
+    assert policies.resolve_role_profile("helper", strict=True).name == "researcher"
 
     pl = policies.resolve_role_profile("planner", strict=True)
     assert pl.default_path_globs == policies._COORDINATOR_COORD_GLOBS  # noqa: SLF001

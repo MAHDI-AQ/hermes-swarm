@@ -165,7 +165,7 @@ def test_single_wave_creates_zero_disk_brain_files_until_promotion(env):
         step=bus.step_get(conn, sid, step_id),
         member=bus.member_row(conn, sid, "w-ram"),
     )
-    assert "[COMPASS & FOCUS PULSE] Worker" in pulse
+    assert "[Task reminder] Worker" in pulse
     assert "Create app.py with a focused CLI" in pulse
     assert "RAM-first" in pulse
     assert "Read COMPASS.md" not in pulse

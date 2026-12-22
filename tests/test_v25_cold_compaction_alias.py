@@ -222,7 +222,7 @@ def test_rotated_primary_compaction_keeps_scope_and_gates(cold_env, monkeypatch)
     ):
         blocked = ctx.hooks["pre_tool_call"](tool_name=tool_name, args=tool_args, session_id=new_sid)
         assert isinstance(blocked, dict) and blocked.get("action") == "block", (tool_name, blocked)
-        assert "Vision-Only Primary" in blocked["message"]
+        assert "Primary (orchestrator)" in blocked["message"]
 
     # Read-only inspection stays available to the rotated Primary.
     assert (
@@ -279,7 +279,7 @@ def test_armed_session_without_scope_fails_closed_and_unblocks_after_close(cold_
     ):
         blocked = ctx.hooks["pre_tool_call"](tool_name=tool_name, args=tool_args, session_id=sid)
         assert isinstance(blocked, dict) and blocked.get("action") == "block", (tool_name, blocked)
-        assert "Vision-Only Primary" in blocked["message"]
+        assert "Primary (orchestrator)" in blocked["message"]
         assert "fail-closed" in blocked["message"]
 
     # Reads and read-only shells are not collateral damage.

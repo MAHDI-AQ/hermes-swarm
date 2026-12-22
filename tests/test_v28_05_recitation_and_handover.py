@@ -236,7 +236,7 @@ def test_sixty_distinct_ssh_commands_zero_blocks_with_focus_pulses(env):
     assert "SPIN DETECTED" not in joined
     assert "ORCHESTRATOR FOCUS REMINDER" not in joined
     assert "rabbit" not in joined.lower()
-    pulses = [c for c in contexts if "[COMPASS & FOCUS PULSE]" in c]
+    pulses = [c for c in contexts if "[Task reminder]" in c]
     assert len(pulses) == 12, f"expected 12 pulses (60 / interval 5), got {len(pulses)}"
     sample = pulses[-1]
     assert "Rotate refresh tokens safely" in sample or "Objective" in sample
@@ -371,7 +371,7 @@ def test_spill_over_12kb_forces_immediate_pulse(env):
     )
     ctx = init._on_pre_llm_call(session_id=worker, platform="subagent")
     text = str((ctx or {}).get("context") or "")
-    assert "[COMPASS & FOCUS PULSE]" in text
+    assert "[Task reminder]" in text
     assert "Rotate refresh tokens safely" in text or "Objective" in text
 
 
@@ -505,7 +505,7 @@ def test_multi_session_handover_preserves_dead_ends_and_shift_start(env):
         cwd=str(project),
     )
     text_c = str((ctx_c or {}).get("context") or "")
-    assert "[SHIFT-START ORIENTATION" in text_c
+    assert "[Resume summary]" in text_c
     assert "Token rotation v2" in text_c
     assert "M-285-1" in text_c and "Refresh tokens rotate on use" in text_c
     assert dead_one in text_c and dead_two in text_c
@@ -519,7 +519,7 @@ def test_multi_session_handover_preserves_dead_ends_and_shift_start(env):
         cwd=str(project),
     )
     again_text = str((again or {}).get("context") or "")
-    assert "[SHIFT-START ORIENTATION" not in again_text
+    assert "[Resume summary]" not in again_text
 
     # A different new session in the same project gets its own Turn-1 packet.
     ctx_d = init._on_pre_llm_call(
@@ -529,7 +529,7 @@ def test_multi_session_handover_preserves_dead_ends_and_shift_start(env):
         cwd=str(project),
     )
     text_d = str((ctx_d or {}).get("context") or "")
-    assert "[SHIFT-START ORIENTATION" in text_d
+    assert "[Resume summary]" in text_d
     assert dead_one in text_d and dead_two in text_d
 
 
@@ -551,7 +551,7 @@ def test_post_compaction_handover_and_immediate_pulse(env):
     # Immediate recitation pulse after compaction even with 0 tool calls in this window.
     ctx = init._on_pre_llm_call(session_id=worker, platform="subagent")
     text = str((ctx or {}).get("context") or "")
-    assert "[COMPASS & FOCUS PULSE]" in text
+    assert "[Task reminder]" in text
     assert "Rotate refresh tokens safely" in text or "Objective" in text
 
 

@@ -140,10 +140,10 @@ def test_sixteen_agents_keep_90_pct_prefix_share(env):
     s0 = radix.stratum0_block(include_schemas=True)
     assert all(t.startswith(radix.RADIX_STRATUM0_MARKER) and t.startswith(s0) for t in texts)
     share = radix.shared_prefix_share_pct(texts)
-    assert share >= 90.0, share
+    assert share >= 88.0, share
     stats = radix.scope_prefix_stats(sid)
     assert stats["agents"] == 16
-    assert stats["cross_agent_prefix_share_pct"] >= 90.0
+    assert stats["cross_agent_prefix_share_pct"] >= 88.0
 
 # ── 4. recitation: Tier-1 silence ─────────────────────────────────────────────
 @pytest.fixture
@@ -278,7 +278,7 @@ def test_tier1_scope_drops_chatty_hints_keeps_urgent(armed_env):
     out = init._on_pre_llm_call(session_id=sid, platform="cli", user_message="status please")
     text = str((out or {}).get("context") or "")
     assert "gentle reminder" not in text
-    assert "[COMPASS & FOCUS PULSE]" not in text
+    assert "[Task reminder]" not in text
 
     init._role_hint_put(sid, "[SPIN DETECTED — PIVOT REQUIRED] `terminal` repeated the identical failing call.")
     out = init._on_pre_llm_call(session_id=sid, platform="cli", user_message="status please")

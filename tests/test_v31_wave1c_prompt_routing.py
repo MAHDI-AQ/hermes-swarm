@@ -118,7 +118,7 @@ def test_system_prompt_section_fits_registered_max_chars_with_headroom(tmp_path)
     init.mark_swarm_opt_in(sid, slash_or_skill=True, user_armed=True)
     rendered = main_sec["fn"]({"platform": "desktop", "session_id": sid})
     assert 0 < len(rendered.strip()) <= 1080 < main_sec["max_chars"]
-    assert "Vision-Only Primary" in rendered
+    assert "Primary (orchestrator)" in rendered
     assert "hive_scope(action='launch'" in rendered
     assert "end your turn" in rendered.lower()
     assert "User <-> Primary <-> @coordinator" in rendered
@@ -250,7 +250,7 @@ def test_launch_ack_is_honest_and_never_leaks_zero_metrics_or_tool_syntax(tmp_pa
     # Injected Primary dispatch teaches async launch + greenfield/multi-subsystem routing.
     dispatched = ctx_gf.injected[-1][1]
     assert "empty/greenfield -> isolated Topic Space" in dispatched
-    assert 'hive_scope(action="launch"' in dispatched and "pin_sources" in dispatched
+    assert "hive_scope(action='launch'" in dispatched and "pin_sources" in dispatched
     assert "end your turn" in dispatched.lower() or "and wait" in dispatched.lower()
     assert "Parallel specialists by default" in dispatched
     assert "needs_coordinator=True" in dispatched

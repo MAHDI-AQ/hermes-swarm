@@ -114,13 +114,13 @@ def test_generic_and_unknown_slugs_stay_domain_neutral_on_non_code_scopes(slug: 
     role_p, persona_p = scope_mod._normalize_launch_step_role(slug, domain="planning")
     assert role_p == "planner" and persona_p == slug
 
-    # Software domain keeps coder default
+    # Software domain keeps coder default (except read-only helper alias -> researcher).
     role_s, _ = scope_mod._normalize_launch_step_role(slug, domain="software")
-    assert role_s == "coder"
+    assert role_s == ("researcher" if slug == "helper" else "coder")
 
 
 def test_role_aliases_count_invariant_preserved() -> None:
-    assert len(aliases.ROLE_ALIASES) == 117
+    assert len(aliases.ROLE_ALIASES) == 125
 
 
 # ── 3. Oracle postures avoid non-code over-triggering ────────────────────────

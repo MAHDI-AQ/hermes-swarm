@@ -586,8 +586,8 @@ def test_pre_llm_kv_cache_immutability_tail_ordering_and_zero_rw_when_idle_or_un
 
     # Stable orientation precedes volatile per-turn role_hint (volatile strictly in trailing tail).
     ctx_txt = str((out or {}).get("context") or "")
-    assert "[SHIFT-START ORIENTATION" in ctx_txt and "volatile hint tail" in ctx_txt
-    assert ctx_txt.index("[SHIFT-START ORIENTATION") < ctx_txt.index("volatile hint tail")
+    assert "[Resume summary]" in ctx_txt and "volatile hint tail" in ctx_txt
+    assert ctx_txt.index("[Resume summary]") < ctx_txt.index("volatile hint tail")
 
     # System prompt section remains byte-identical after Turn 0 across subsequent turns.
     for idx in range(4):

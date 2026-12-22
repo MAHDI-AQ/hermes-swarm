@@ -531,7 +531,7 @@ def test_v13_unconditional_storage_and_foreign_scratch_blocks(v13_env):
     assert ctx.hooks["pre_tool_call"](tool_name="vision_analyze", args={"path": blob_rec["uri"]}, session_id=owner_a) is None
     assert ctx.hooks["pre_tool_call"](tool_name="read_file", args={"path": str(own_scr_file)}, session_id=owner_a) is None
     blk_owner_w = ctx.hooks["pre_tool_call"](tool_name="write_file", args={"path": str(own_scratch / "new.md"), "content": "ok"}, session_id=owner_a)
-    assert isinstance(blk_owner_w, dict) and blk_owner_w.get("action") == "block" and "Vision-Only Primary" in blk_owner_w["message"]
+    assert isinstance(blk_owner_w, dict) and blk_owner_w.get("action") == "block" and "Primary (orchestrator)" in blk_owner_w["message"]
     assert ctx.hooks["pre_tool_call"](tool_name="write_file", args={"path": str(own_scratch / "new.md"), "content": "ok"}, session_id="worker_a") is None
     assert json.loads(tools.hive_artifact({"action": "publish", "scope_id": "sw-store-a", "kind": "report", "path": str(legacy_file)}, session_id=owner_a))["ok"] is False
 
@@ -911,7 +911,7 @@ def test_v13_wave35_p0_2_raw_storage_bypass_vectors_blocked(v13_env):
         assert ctx.hooks["pre_tool_call"](tool_name="read_file", args={"path": str(config_yaml)}, session_id=owner_a) is None
         assert ctx.hooks["pre_tool_call"](tool_name="search_files", args={"target": "print", "path": str(ws_dir)}, session_id=owner_a) is None
         blk_owner_exec = ctx.hooks["pre_tool_call"](tool_name="execute_code", args={"code": "import os; print(list(os.walk('.')))"}, session_id=owner_a)
-        assert isinstance(blk_owner_exec, dict) and blk_owner_exec.get("action") == "block" and "Vision-Only Primary" in blk_owner_exec["message"]
+        assert isinstance(blk_owner_exec, dict) and blk_owner_exec.get("action") == "block" and "Primary (orchestrator)" in blk_owner_exec["message"]
 
         b64_bus = base64.b64encode(b"swarm-bus").decode("ascii")
         hex_bus = b"swarm-bus".hex()

@@ -242,7 +242,7 @@ def test_tier3_audit_event_uses_tls_args_for_submit_stale_owner(iter8_env):
 
 def test_root_prompt_budget_and_skill_mentions_review_paths():
     assert len(hooks_pre_llm._ROOT_PROMPT_PREFIX) <= 1080  # noqa: SLF001
-    assert hooks_pre_llm._ROOT_PROMPT_PREFIX.startswith("You are the Vision-Only Primary")  # noqa: SLF001
+    assert hooks_pre_llm._ROOT_PROMPT_PREFIX.startswith("You are Primary (orchestrator)")  # noqa: SLF001
     skill = (REPO_ROOT / "skills" / "swarm" / "SKILL.md").read_text(encoding="utf-8")
     assert "review_paths" in skill
     assert "action='config'" in skill

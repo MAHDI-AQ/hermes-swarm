@@ -336,7 +336,7 @@ def test_e2e_full_lifecycle_slop_radar(tmp_path: Path, monkeypatch: pytest.Monke
             for pname, pspec in s["parameters"]["properties"].items():
                 assert ("type" in pspec or "anyOf" in pspec or "description" in pspec), f"{s['name']}.{pname}"
         assert len(json.dumps(schemas.ALL_SCHEMAS, separators=(",", ":"))) <= 14_000
-        assert hooks_pre_llm._ROOT_PROMPT_PREFIX.startswith("You are the Vision-Only Primary")
+        assert hooks_pre_llm._ROOT_PROMPT_PREFIX.startswith("You are Primary (orchestrator)")
         assert len(hooks_pre_llm._ROOT_PROMPT_PREFIX) <= 1080
     finally:
         hooks_pre_tool.reset_seat_budgets_for_tests()

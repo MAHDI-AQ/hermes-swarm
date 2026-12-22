@@ -1961,7 +1961,7 @@ def _on_session_reset(*, session_id: str = "", old_session_id: str = "", session
 # ledger, invoke the cartographer hook when present, and garbage-collect the mission tree.
 
 _HELPER_ROLE_NAMES = frozenset(
-    {"briefer", "chore", "toolsmith", "secretary", "refinery", "steward", "stewards", "helper"}
+    {"briefer", "chore", "toolsmith", "secretary", "steward", "stewards", "helper"}
 )
 _BRAIN_SUBMODULES = ("", "layout", "lease_desk", "fold_up", "ledger", "recitation", "shift_ritual")
 _BRAIN_MODS_CACHE: dict[str, tuple[tuple[str, ...], list[Any]]] = {}

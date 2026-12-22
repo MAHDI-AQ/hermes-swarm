@@ -295,7 +295,7 @@ def test_pre_llm_cold_chat_never_bypasses_dormancy_on_parent_handover(
         cwd=str(parent),
     )
     assert out_resume is not None
-    assert "[SHIFT-START ORIENTATION" in str(out_resume.get("context") or "")
+    assert "[Resume summary]" in str(out_resume.get("context") or "")
     assert "OVERCLOCK PINBALL" in str(out_resume.get("context") or "")
 
 

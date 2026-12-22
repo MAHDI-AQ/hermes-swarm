@@ -148,7 +148,7 @@ def test_aba_expired_lease_peer_take_and_release_blocks_stale_write(env):
     res = _write(conn, "cs_a", app)
     assert isinstance(res, dict) and res.get("action") == "block", res
     text = json.dumps(res).lower()
-    assert "stale_lease_gen" in text, res
+    assert "outdated file claim" in text and "superseded" in text, res
     assert "re-read" in text or "re-claim" in text, res
 
 
@@ -169,8 +169,8 @@ def test_claim_not_held_blocks_a_writer_that_never_held_the_path(env):
     res = _write(conn, "cs_a", app)
     assert isinstance(res, dict) and res.get("action") == "block", res
     text = json.dumps(res).lower()
-    assert "claim_not_held" in text, res
-    assert "stale_lease_gen" not in text, res
+    assert "do not hold a claim" in text, res
+    assert "superseded" not in text, res
 
 
 def test_released_history_before_attempt_start_does_not_block(env):

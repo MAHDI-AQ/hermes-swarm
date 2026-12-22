@@ -139,7 +139,7 @@ def test_cold03_no_scope_off_clears_hint_and_sticky(cold_env):
     assert first is None  # fresh Turn-1 arm: hint queued for the next turn
     assert rs._is_user_armed(sid) is True
     assert rs._SWARM_ARMED_HINT in str(rs._ROLE_HINT_QUEUE.get(sid) or "")
-    assert _section(ctx, sid).startswith("You are the Vision-Only Primary")
+    assert _section(ctx, sid).startswith("You are Primary (orchestrator)")
 
     msg = ctx.commands["swarm"]("off", session_id=sid)
     assert "disarmed" in msg
@@ -172,7 +172,7 @@ def test_cold03_open_scope_off_survives_next_plain_turn(cold_env):
         user_message="The user has invoked the 'swarm' skill\nDelegate this.",
     )
     assert rs._is_user_armed(sid) is True
-    assert _section(ctx, sid).startswith("You are the Vision-Only Primary")
+    assert _section(ctx, sid).startswith("You are Primary (orchestrator)")
 
     msg = ctx.commands["swarm"]("off", session_id=sid)
     assert "disarmed" in msg
@@ -267,7 +267,7 @@ def test_cold03_off_survives_restart(cold_env):
         platform="desktop",
         user_message="The user has invoked the 'swarm' skill\nDelegate this.",
     )
-    assert _section(ctx, sid).startswith("You are the Vision-Only Primary")
+    assert _section(ctx, sid).startswith("You are Primary (orchestrator)")
 
     ctx.commands["swarm"]("off", session_id=sid)
     assert rs._is_opted_out_ram(sid) is True

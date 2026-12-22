@@ -80,7 +80,7 @@ from . import proc_tree as _proc_tree
 # Lazy, fail-safe adapter over ``_brain`` (sibling Wave 28.4 package). Helpers are
 # stateless; Workers and Judges get a Tier-3 lease exposed via SWARM_LEASE_DIR.
 _HELPER_ROLE_NAMES = frozenset(
-    {"briefer", "chore", "toolsmith", "secretary", "refinery", "steward", "stewards", "helper"}
+    {"briefer", "chore", "toolsmith", "secretary", "steward", "stewards", "helper"}
 )
 _BRAIN_SUBMODULES = ("", "layout", "lease_desk", "fold_up", "ledger")
 _BRAIN_MODS_CACHE: dict[str, tuple[tuple[str, ...], list[Any]]] = {}
