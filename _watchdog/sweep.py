@@ -675,6 +675,9 @@ def _run_scope(
         q_txt = str(esc.get("question") or "")[:1000]
         asker_lbl = str(st.get("name") or "a teammate")
         resolve_hint = f"resolves={esc_mid}" if esc_mid > 0 else "your response"
+        _is_res_fn = getattr(b, "is_ticket_resolved", None)
+        if callable(_is_res_fn) and _is_res_fn(conn, scope_id, ticket=esc_mid, step_id=st_id):
+            continue
         msg = f"A question from {asker_lbl} is waiting on a decision: {q_txt}. Reply via hive_post ({resolve_hint})."
         act, blocked = _nudges._dispatch_with_ladder(
             conn, scope, root_scope, epoch,
@@ -743,6 +746,9 @@ def _run_scope(
         elif _discovery._is_fresh_activity(act_map.get(holder), now_ts, ctx=ctx) or _discovery._has_live_stream_activity(holder, now_ts, ctx=ctx) or holder in (rt.get("active_sessions") or ()):
             continue
         sender_lbl = str(r["sender_name"] or "a teammate")
+        _is_res_fn2 = getattr(b, "is_ticket_resolved", None)
+        if callable(_is_res_fn2) and _is_res_fn2(conn, scope_id, ticket=mid, step_id=0):
+            continue
         msg = f"Unresolved decision from {sender_lbl}: {body_s[:1000]} (reply via hive_post with resolves={mid})."
         act, blocked = _nudges._dispatch_with_ladder(
             conn, scope, root_scope, epoch,

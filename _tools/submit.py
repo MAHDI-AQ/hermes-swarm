@@ -66,6 +66,81 @@ def _brain_shift_module():
     return None
 
 
+_DIGEST_SKIP_DIRS = frozenset({".git", ".swarm", "__pycache__", "node_modules", ".venv", "venv", ".pytest_cache"})
+
+
+def _compute_content_sha256_digest(
+    root: str,
+    *,
+    files: list[str] | None = None,
+    limit: int = 200,
+) -> str:
+    """Compute a deterministic sorted deliverable content-hash digest for non-git/shadow-git folders."""
+    if not root or not os.path.isdir(root):
+        return ""
+    base = Path(root).resolve()
+    candidates: list[tuple[str, Path]] = []
+    if files:
+        seen_rel: set[str] = set()
+        for raw_f in files:
+            txt = str(raw_f or "").strip()
+            if not txt:
+                continue
+            try:
+                p = Path(txt)
+                fp = p.resolve() if p.is_absolute() else (base / txt).resolve()
+                if fp != base and base not in fp.parents:
+                    continue
+                if not fp.is_file():
+                    continue
+                rel = fp.relative_to(base).as_posix()
+            except Exception:
+                continue
+            if rel in seen_rel:
+                continue
+            seen_rel.add(rel)
+            candidates.append((rel, fp))
+    else:
+        count = 0
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames[:] = sorted(d for d in dirnames if d not in _DIGEST_SKIP_DIRS)
+            for fn in sorted(filenames):
+                if fn.endswith((".pyc", ".pyo")):
+                    continue
+                fp = Path(dirpath) / fn
+                try:
+                    if not fp.is_file():
+                        continue
+                    rel = fp.relative_to(base).as_posix()
+                except Exception:
+                    continue
+                candidates.append((rel, fp))
+                count += 1
+                if count >= max(1, int(limit)):
+                    break
+            if count >= max(1, int(limit)):
+                break
+    if not candidates:
+        return ""
+    candidates.sort(key=lambda item: item[0])
+    h = hashlib.sha256()
+    hashed_any = False
+    for rel, fp in candidates:
+        try:
+            fh = hashlib.sha256()
+            with fp.open("rb") as fobj:
+                for chunk in iter(lambda: fobj.read(65536), b""):
+                    fh.update(chunk)
+            h.update(rel.encode("utf-8", errors="replace"))
+            h.update(b"\x00")
+            h.update(fh.hexdigest().encode("ascii"))
+            h.update(b"\n")
+            hashed_any = True
+        except OSError:
+            continue
+    return h.hexdigest() if hashed_any else ""
+
+
 # ── Wave 29.2 — Silent Craftsman: frictionless 1-shot submit + turn-end auto-harvest ──
 def _shadow_git_module() -> Any:
     """Resolve ``_runner.shadow_git`` lazily (works for package and bare-test loads)."""
@@ -2488,6 +2563,11 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                     writer_deps.append(dep_id)
             if len(writer_deps) == 1:
                 explicit_target = int(writer_deps[0])
+            elif len(writer_deps) > 1:
+                # v0.36.1 (Bug #5A): multi-writer audit/integration judge expands across ALL
+                # writer_deps instead of falling back to self_verdict=True on its own step.
+                explicit_targets = list(writer_deps)
+                explicit_target = int(writer_deps[0])
             elif len(dep_ids) == 1:
                 explicit_target = int(dep_ids[0])
         if explicit_target > 0:
@@ -2728,6 +2808,33 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
             eff_verdict_data["checks"] = list(checks_list)
         if verdict_val in ("PASS", "FAIL") and eff_verdict_data and _t._BUS_CAPS.has(_t._bus.verdict_record, "verdict_data"):
             vr_kwargs["verdict_data"] = eff_verdict_data
+        # v0.36.1 (Bug #5A): attach current git_tree_sha (or non-git content_sha256 fallback)
+        # so independent verdicts bind to the exact deliverable snapshot verified.
+        _v_cwd = ""
+        if ctx is not None and hasattr(ctx, "session_cwd"):
+            with contextlib.suppress(Exception):
+                _v_cwd = str(ctx.session_cwd() or "")
+        _t_pkt = _t._driver._json_loads((target_step or {}).get("work_packet_json"), {})
+        if not isinstance(_t_pkt, dict):
+            _t_pkt = {}
+        for _cand_dir in (
+            str(_t_pkt.get("worktree_path") or "").strip(),
+            _v_cwd,
+            str(packet.get("project_root") or "").strip(),
+            str(_t_pkt.get("project_root") or "").strip(),
+            str(_t._scope_project_root(conn, scope_id) or "").strip(),
+        ):
+            if _cand_dir and os.path.isdir(_cand_dir):
+                _v_cwd = _cand_dir
+                break
+        _v_tree_sha = _t._git_tree_sha(_v_cwd) if _v_cwd else ""
+        _v_content_sha = ""
+        if not _v_tree_sha and _v_cwd:
+            _v_content_sha = _compute_content_sha256_digest(_v_cwd)
+        if _v_tree_sha and _t._BUS_CAPS.has(_t._bus.verdict_record, "git_tree_sha"):
+            vr_kwargs["git_tree_sha"] = _v_tree_sha
+        if _v_content_sha and _t._BUS_CAPS.has(_t._bus.verdict_record, "content_sha256"):
+            vr_kwargs["content_sha256"] = _v_content_sha
         all_targets = explicit_targets if explicit_targets else [target_step_id]
         vres: dict[str, Any] | Any = None
         sup_fn = getattr(_t._bus, "step_supersede_lane_failures", None)
@@ -3412,6 +3519,40 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                 conn, scope_id, step, step_id, canon_caller or session_id, attempt_cur, sres["gate"]
             )
         return json.dumps({**sres, "scope_id": scope_id, "step_id": step_id})
+    # v0.36.1 (Bug #5A): for non-git/shadow-git workspaces (empty git_tree_sha), stamp a
+    # deterministic content_sha256 digest onto the delta artifact's meta_json so close-gate
+    # verdicts can match the exact deliverable state without mutating evidence git_tree_sha.
+    if (
+        status_norm == "done"
+        and not submit_tree_sha
+        and cwd
+        and os.path.isdir(cwd)
+        and isinstance(sres, dict)
+        and sres.get("ok")
+        and int(sres.get("artifact_id") or 0) > 0
+    ):
+        _w_csha = _compute_content_sha256_digest(cwd, files=files_changed or None)
+        if not _w_csha:
+            _w_csha = _compute_content_sha256_digest(cwd)
+        if _w_csha:
+            _art_id_w = int(sres["artifact_id"])
+            with contextlib.suppress(Exception):
+                def _stamp_delta_csha() -> None:
+                    ar = conn.execute(
+                        "SELECT meta_json FROM artifacts WHERE id=? AND scope_id=? AND type='delta'",
+                        (_art_id_w, scope_id),
+                    ).fetchone()
+                    if ar is None:
+                        return
+                    am = _t._driver._json_loads(ar["meta_json"], {})
+                    if not isinstance(am, dict):
+                        am = {}
+                    am["content_sha256"] = _w_csha
+                    conn.execute(
+                        "UPDATE artifacts SET meta_json=? WHERE id=? AND scope_id=?",
+                        (json.dumps(am, ensure_ascii=False), _art_id_w, scope_id),
+                    )
+                _t._bus._run_immediate(conn, _stamp_delta_csha)
     if status_norm == "done" and structured_bundle:
         with contextlib.suppress(Exception):
             _t._bus.artifact_add(

@@ -103,6 +103,39 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
     )
 
 
+def format_initial_plan(initial_plan: Any, *, max_steps: int = 24) -> str:
+    """Render Primary's initial_plan specs for @coordinator with constraint preservation."""
+    if not isinstance(initial_plan, (list, tuple)) or not initial_plan:
+        return ""
+    lines = [
+        "Initial plan from Primary (initial_plan):",
+        "Preserve concrete constraints from initial_plan (endpoints, entities, port/env vars, output folder) unless you escalate a trade-off or blocker.",
+    ]
+    for idx, raw in enumerate(initial_plan[:max_steps]):
+        if not isinstance(raw, dict):
+            continue
+        name = _s(raw.get("name") or raw.get("lane_key") or f"step-{idx + 1}", 80)
+        role = _s(raw.get("role") or raw.get("role_profile") or "coder", 48)
+        obj = " ".join(_s(raw.get("objective") or raw.get("brief") or "", 400).split())
+        paths_v = raw.get("allowed_paths") or raw.get("paths") or []
+        deps_v = raw.get("depends_on_indices") or raw.get("depends_on") or []
+        ev_v = _s(raw.get("evidence_cmd") or raw.get("acceptance_cmd") or "", 160)
+        parts = [f"- [{idx}] @{name} ({role})"]
+        if paths_v and isinstance(paths_v, (list, tuple)):
+            parts.append("paths=" + ",".join(str(p) for p in paths_v[:8]))
+        if deps_v and isinstance(deps_v, (list, tuple)):
+            parts.append("deps=" + ",".join(str(d) for d in deps_v[:8]))
+        if ev_v:
+            parts.append(f"check={ev_v}")
+        if obj:
+            parts.append(f"— {obj}")
+        lines.append(" ".join(parts))
+    extra = len(initial_plan) - max_steps
+    if extra > 0:
+        lines.append(f"- ... (+{extra} more steps in loop_spec.initial_plan)")
+    return "\n".join(lines)
+
+
 def compose(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
     """Render a coordinator/composer packet body (header + guidance + optional extras)."""
     c = {**(ctx or {}), **overrides}
@@ -113,6 +146,9 @@ def compose(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
         parts.append(f"Goal:\n{goal}")
     if objective:
         parts.append(f"Assignment:\n{objective}")
+    ip_block = format_initial_plan(c.get("initial_plan"))
+    if ip_block:
+        parts.append(ip_block)
     for extra in c.get("extra_sections") or []:
         if str(extra or "").strip():
             parts.append(str(extra).strip())
@@ -120,4 +156,4 @@ def compose(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
     return "\n\n".join(p for p in parts if p)
 
 
-__all__ = ["SEAT", "compose", "guidance", "header"]
+__all__ = ["SEAT", "compose", "format_initial_plan", "guidance", "header"]

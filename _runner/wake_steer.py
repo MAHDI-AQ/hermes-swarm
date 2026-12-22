@@ -681,6 +681,9 @@ def _is_priority_directive(msg: Any, *, owners: frozenset[str] = frozenset()) ->
     if msg.get("wake_exempt"):
         return False
     kind = str(msg.get("kind") or "").strip().lower()
+    # v0.36.1 (Bug #5B): resolved need_decision tickets are no longer priority directives.
+    if kind == "need_decision" and msg.get("resolved_ts"):
+        return False
     if kind in _DIRECTIVE_KINDS:
         return True
     if not str(msg.get("to_session") or "").strip():
@@ -1017,6 +1020,9 @@ def _wake_teammate_impl(
                         sc_rc = _bus.scope_get(rc, m_scope_id) or {}
                         if sc_rc.get("state") != "open" or sc_rc.get("closed_ts"):
                             return
+                        if ticket and reason != "escalation_resolved" and _ticket_is_resolved(rc, m_scope_id, ticket=int(ticket), step_id=int(step_id or 0)):
+                            _clear_pending_wake_payload(rc, m_scope_id, canon_sid)
+                            return
                         if step_id and _should_suppress_terminal_step_wake(rc, m_scope_id, canon_sid, int(step_id), scope=sc_rc, reason=reason):
                             _clear_pending_wake_payload(rc, m_scope_id, canon_sid)
                             with contextlib.suppress(Exception):
@@ -1201,6 +1207,9 @@ def _wake_teammate_impl(
                         or sc_chk.get("closed_ts")
                         or (root_chk and (root_chk.get("state") != "open" or root_chk.get("closed_ts")))
                     ):
+                        return
+                    if ticket and reason != "escalation_resolved" and _ticket_is_resolved(chk_conn, m_scope_id, ticket=int(ticket), step_id=int(step_id or 0)):
+                        _clear_pending_wake_payload(chk_conn, m_scope_id, canon_sid)
                         return
                     if step_id and _should_suppress_terminal_step_wake(chk_conn, m_scope_id, canon_sid, int(step_id), scope=sc_chk, reason=reason):
                         _clear_pending_wake_payload(chk_conn, m_scope_id, canon_sid)
@@ -1695,6 +1704,17 @@ def _should_suppress_terminal_step_wake(
     return not _has_actionable_unread(unread_chk, owners=owners)
 
 
+def _ticket_is_resolved(conn: Any, scope_id: str, *, ticket: int = 0, step_id: int = 0) -> bool:
+    """Best-effort check via bus.is_ticket_resolved (returns False when unavailable)."""
+    fn = getattr(_bus, "is_ticket_resolved", None)
+    if not callable(fn):
+        return False
+    try:
+        return bool(fn(conn, scope_id, ticket=int(ticket or 0), step_id=int(step_id or 0)))
+    except Exception:
+        return False
+
+
 def replay_pending_wakes(conn: Any, root_swarm_id: str, *, ctx: Any = None) -> list[dict[str, Any]]:
     """Replay durable pending_wake=1 flags on waiting members after gateway restart."""
     if _SHUTTING_DOWN or not root_swarm_id:
@@ -1723,7 +1743,20 @@ def replay_pending_wakes(conn: Any, root_swarm_id: str, *, ctx: Any = None) -> l
         saved_text = str(saved_pw.get("wakeup_text") or "").strip() if isinstance(saved_pw, dict) else ""
         saved_step_id = int(saved_pw.get("step_id") or 0) if isinstance(saved_pw, dict) else 0
         saved_ticket = int(saved_pw.get("ticket") or 0) if isinstance(saved_pw, dict) else 0
+        saved_reason = str(saved_pw.get("reason") or "") if isinstance(saved_pw, dict) else ""
         st_id = int(st_row["step_id"]) if st_row is not None else saved_step_id
+        # v0.36.1 (Bug #5B): suppress replay of already-resolved escalation tickets.
+        if saved_ticket > 0 and saved_reason != "escalation_resolved" and _ticket_is_resolved(conn, sid, ticket=saved_ticket, step_id=st_id):
+            with contextlib.suppress(Exception):
+                _db_write(
+                    conn,
+                    lambda _sid=sid, _cs=cs: conn.execute(
+                        "UPDATE roster SET pending_wake = 0 WHERE scope_id = ? AND child_session = ?",
+                        (_sid, _cs),
+                    ),
+                )
+            _clear_pending_wake_payload(conn, sid, cs)
+            continue
         # Suppress stale assignment / peer info replays for steps that already reached a terminal state.
         saved_step_terminal = False
         if st_row is None and saved_step_id > 0:
@@ -2007,7 +2040,16 @@ def _attempt_resumption_delivery(conn: Any, entry: dict[str, Any], *, ctx: Any =
     sc = str(entry.get("scope_id") or "")
     target = str(entry.get("target") or "")
     message = str(entry.get("message") or "")
+    e_ticket = int(entry.get("ticket") or 0)
+    e_step_id = int(entry.get("step_id") or 0)
+    e_aud = str(entry.get("audience") or "")
     ctx_use = ctx if ctx is not None else entry.get("ctx")
+    # v0.36.1 (Bug #5B): drop stale escalation resumptions once the ticket/step escalation is resolved.
+    if (
+        (e_ticket > 0 and e_aud != "escalation_resolved")
+        or (e_step_id > 0 and "escalation" in e_aud.lower() and e_aud != "escalation_resolved")
+    ) and _ticket_is_resolved(conn, sc, ticket=e_ticket, step_id=e_step_id):
+        return {"delivered": False, "skipped": "ticket_resolved", "mode": "suppressed", "target": target}
     member = None
     with contextlib.suppress(Exception):
         member = (
@@ -2065,6 +2107,17 @@ def _run_resumption_retry(key: str) -> None:
             return
         if not entry.get("allow_closed") and (str(sc_row.get("state") or "") != "open" or sc_row.get("closed_ts")):
             with _RESUMPTION_LOCK:
+                _RESUMPTION_RETRIES.pop(key, None)
+            return
+        _r_ticket = int(entry.get("ticket") or 0)
+        _r_step = int(entry.get("step_id") or 0)
+        _r_aud = str(entry.get("audience") or "")
+        if (
+            (_r_ticket > 0 and _r_aud != "escalation_resolved")
+            or (_r_step > 0 and "escalation" in _r_aud.lower() and _r_aud != "escalation_resolved")
+        ) and _ticket_is_resolved(rc, str(entry.get("scope_id") or ""), ticket=_r_ticket, step_id=_r_step):
+            with _RESUMPTION_LOCK:
+                _cancel_resumption_timer_locked(key)
                 _RESUMPTION_RETRIES.pop(key, None)
             return
         attempt = _attempt_resumption_delivery(rc, entry)
@@ -2137,6 +2190,31 @@ def flush_resumption_retries(
     if any(r["delivered"] for r in results):
         signal_board_event()
     return results
+
+
+def cancel_resumption_retries_for_ticket(scope_id: str, *, ticket: int = 0, step_id: int = 0) -> int:
+    """Drop pending resumption retries tied to a resolved escalation ticket or step."""
+    sc = str(scope_id or "").strip()
+    tid = int(ticket or 0)
+    sid = int(step_id or 0)
+    if not sc or (tid <= 0 and sid <= 0):
+        return 0
+    with _RESUMPTION_LOCK:
+        keys: list[str] = []
+        for k, e in _RESUMPTION_RETRIES.items():
+            if str(e.get("scope_id") or "") != sc:
+                continue
+            et = int(e.get("ticket") or 0)
+            es = int(e.get("step_id") or 0)
+            ea = str(e.get("audience") or "").lower()
+            if tid > 0 and et == tid:
+                keys.append(k)
+            elif sid > 0 and es == sid and (et > 0 or "escalation" in ea):
+                keys.append(k)
+        for key in keys:
+            _cancel_resumption_timer_locked(key)
+            _RESUMPTION_RETRIES.pop(key, None)
+        return len(keys)
 
 
 def cancel_resumption_retries(scope_id: str = "", root_swarm_id: str = "") -> int:

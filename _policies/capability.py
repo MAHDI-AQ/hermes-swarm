@@ -316,10 +316,14 @@ def resolve_effective_write_policy(
             clamped=True,
         )
     explicit_write_unlock = (read_only is False) or (can_write is True)
+    # v0.36.1 (Bug #2): analyst stays read-only by default when NO paths are given
+    # (allow_write_by_default=False), but unlocks scoped writes ONLY when explicit
+    # deliverable paths=[...] are supplied and read_only is not True.
+    analyst_path_unlock = bool(paths) and prof.name == "analyst" and prof.allow_scoped_write and (read_only is not True)
     can_scoped = (
         bool(paths)
         and (prof.allow_write_by_default or prof.allow_scoped_write or explicit_write_unlock)
-        and (not eff_ro_default or explicit_write_unlock)
+        and (not eff_ro_default or explicit_write_unlock or analyst_path_unlock)
     )
     if can_scoped:
         eff_shell = bool(prof.allow_mutating_shell_by_default or prof.allow_scoped_shell) if can_shell is None else bool(can_shell)

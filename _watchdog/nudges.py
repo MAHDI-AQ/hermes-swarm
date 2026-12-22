@@ -224,6 +224,7 @@ def _send_nudge_action(
     step_id: int = 0,
     ticket: int = 0,
     use_replay: bool = False,
+    bypass_dedup: bool = False,
 ) -> dict[str, Any]:
     ld = _state._loop_driver()
     b = _state._bus()
@@ -251,12 +252,12 @@ def _send_nudge_action(
         kw: dict[str, Any] = {
             "ctx": ctx,
             "audience": aud,
-            "ticket": 0,
+            "ticket": int(ticket or 0),
             "step_id": int(step_id or 0),
         }
         try:
             if "bypass_dedup" in inspect.signature(fn).parameters:
-                kw["bypass_dedup"] = True
+                kw["bypass_dedup"] = bool(bypass_dedup)
         except Exception:
             pass
         res = fn(conn, root_id, target_scope_id or scope_id, target_session, message, **kw)
@@ -436,6 +437,7 @@ def _dispatch_with_ladder(
                 target_session=cur_target, target_scope_id=cur_scope, tier=cur_tier,
                 rule=rule, message=msg, ctx=ctx, step_id=step_id, ticket=ticket,
                 use_replay=use_replay and not was_escalated,
+                bypass_dedup=bool(was_escalated),
             )
 
         def _record_undelivered(res: dict[str, Any], why: str) -> tuple[dict[str, Any], bool]:

@@ -311,6 +311,10 @@ def _resolve_escalation_msg_impl(
         return json.dumps(typed)
     if isinstance(res, dict) and res.get("ok") is False:
         return json.dumps({**res, "scope_id": scope_id, "message_id": raw_msg_id})
+    cancel_fn = getattr(_t._driver, "cancel_resumption_retries_for_ticket", None)
+    if callable(cancel_fn):
+        with contextlib.suppress(Exception):
+            cancel_fn(scope_id, ticket=raw_msg_id)
     resolver_ids = {s for s in (canon_resolver, session_id) if s}
     if asked_sid and asked_sid not in resolver_ids:
         _t._driver.wake_teammate(
@@ -497,6 +501,10 @@ def hive_escalate(args: dict, session_id: str = "", task_id: str = "", **kwargs:
                         return json.dumps(typed)
                     if isinstance(res, dict) and res.get("ok") is False:
                         return json.dumps({**res, "scope_id": scope_id, "step_id": step_id})
+                    cancel_fn = getattr(_t._driver, "cancel_resumption_retries_for_ticket", None)
+                    if callable(cancel_fn):
+                        with contextlib.suppress(Exception):
+                            cancel_fn(scope_id, ticket=int(esc_before.get("msg_id") or 0), step_id=step_id)
                     blocked_sid = str(esc_before.get("asked_by") or step_before.get("child_session") or "")
                     if blocked_sid and blocked_sid != session_id:
                         _t._driver.wake_teammate(
@@ -1203,10 +1211,9 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
             if urgency == "blocking" and "blocking" not in set(getattr(_t._bus, "URGENCIES", ("low", "normal", "high", "urgent"))):
                 urgency = "urgent"
             pin = bool(_t._parse_bool(args.get("pin"), False))
-            if grant_paths and (is_decision or resolves_ref):
-                return _t._fail("grant_paths cannot be combined with decision or resolves")
+            grant_conflict_decision = bool(grant_paths and (is_decision or resolves_ref))
 
-            if resolves_ref and hasattr(_t._bus, "escalation_resolve_msg"):
+            if resolves_ref and not grant_paths and hasattr(_t._bus, "escalation_resolve_msg"):
                 return _resolve_escalation_msg_impl(
                     conn,
                     scope,
@@ -1221,7 +1228,7 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
             # Board 2.0 zero-token reactions: react_to=<msg id|board_seq> reaction=<ack|eyes|approved|veto|hold>.
             reaction_val = _t._text(args.get("reaction"), "reaction", limit=32).strip().lower()
             react_to_ref = _t._int(args.get("react_to") or args.get("reaction_to") or args.get("message_id"), 0, low=0)
-            if reaction_val and react_to_ref > 0:
+            if reaction_val and react_to_ref > 0 and not grant_conflict_decision:
                 react_fn = getattr(_t._bus, "react_to_message", None)
                 if callable(react_fn):
                     try:
@@ -1233,18 +1240,22 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
             caller_step = _t._active_step_for_session(conn, scope_id, session_id)
             caller_step_id = int((caller_step or {}).get("step_id") or 0)
             caller_attempt = max(1, int((caller_step or {}).get("attempt") or 1))
-            stored_atts = _t._ingest_attachments(
-                conn,
-                scope,
-                scope_id,
-                args.get("attachments"),
-                producer_session=canon_sender or session_id or "owner",
-                step_id=caller_step_id,
-                attempt=caller_attempt,
-                ctx=ctx,
+            stored_atts = (
+                []
+                if grant_conflict_decision
+                else _t._ingest_attachments(
+                    conn,
+                    scope,
+                    scope_id,
+                    args.get("attachments"),
+                    producer_session=canon_sender or session_id or "owner",
+                    step_id=caller_step_id,
+                    attempt=caller_attempt,
+                    ctx=ctx,
+                )
             )
 
-            if is_decision:
+            if is_decision and not grant_paths:
                 return _open_decision_escalation_impl(
                     conn,
                     scope,
@@ -1542,7 +1553,7 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
                 else:
                     targets = [None]
 
-            if kind == "steer" and (len(targets) != 1 or targets[0] is None):
+            if kind == "steer" and not grant_paths and (len(targets) != 1 or targets[0] is None):
                 return _t._fail("steering/grant_paths requires a single addressee (pass 'to' or @name)")
             if kind == "ping" and (len(targets) != 1 or targets[0] is None):
                 return _t._fail("ping requires a single addressee (pass 'to' or @name)")
@@ -1557,21 +1568,59 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
             granted_paths: list[str] = []
             post_body = body
             if grant_paths:
+                # v0.36.1 (Bug #7A): collect ALL violated grant_paths preconditions into ONE
+                # structured payload instead of failing one precondition per retry.
+                grant_errors: list[str] = []
+                grant_conflicts: list[Any] = []
+                grant_required: dict[str, Any] = {
+                    "kind": "steer",
+                    "single_live_teammate": True,
+                    "authority_sender": True,
+                    "disallow_with": ["decision", "resolves", "cross_scope_parent"],
+                    "writable_role": True,
+                    "within_workspace_root": True,
+                    "no_claim_conflicts": True,
+                }
+                if is_decision or resolves_ref:
+                    grant_errors.append("grant_paths cannot be combined with decision or resolves")
                 if cross_scope_parent:
-                    return _t._fail("grant_paths is not allowed on cross-scope @parent posts")
+                    grant_errors.append("grant_paths is not allowed on cross-scope @parent posts")
                 if not is_authority_sender:
-                    return _t._fail("only scope owner or coordinator may pass grant_paths")
+                    grant_errors.append("only scope owner or coordinator may pass grant_paths")
                 if kind != "steer":
-                    return _t._fail("grant_paths requires kind='steer'")
+                    grant_errors.append("grant_paths requires kind='steer'")
                 concrete_targets = [t for t in targets if t and t not in self_sids]
                 if len(concrete_targets) != 1:
-                    return _t._fail("grant_paths requires a single live teammate addressee (pass 'to' or single @name)")
-                t_sess = concrete_targets[0]
+                    grant_errors.append("grant_paths requires a single live teammate addressee (pass 'to' or single @name)")
                 grant_fn = getattr(_t._bus, "grant_member_paths", None)
-                if callable(grant_fn):
+                gres: dict[str, Any] | None = None
+                if len(concrete_targets) == 1 and callable(grant_fn):
+                    t_sess = concrete_targets[0]
                     gres = grant_fn(conn, scope_id, t_sess, grant_paths)
                     if isinstance(gres, dict) and gres.get("ok") is False:
-                        return json.dumps({**gres, "scope_id": scope_id})
+                        if isinstance(gres.get("errors"), list) and gres["errors"]:
+                            grant_errors.extend(str(e) for e in gres["errors"] if str(e).strip())
+                        elif gres.get("error"):
+                            grant_errors.append(str(gres["error"]))
+                        if isinstance(gres.get("conflicts"), list):
+                            grant_conflicts.extend(gres["conflicts"])
+                        if isinstance(gres.get("required"), dict):
+                            grant_required = {**grant_required, **gres["required"]}
+                if grant_errors:
+                    dedup_errs = list(dict.fromkeys(e.strip() for e in grant_errors if e and e.strip()))
+                    payload_gp: dict[str, Any] = {
+                        "ok": False,
+                        "error_code": "grant_paths_invalid",
+                        "error": "; ".join(dedup_errs),
+                        "errors": dedup_errs,
+                        "required": grant_required,
+                        "scope_id": scope_id,
+                    }
+                    if grant_conflicts:
+                        payload_gp["conflicts"] = grant_conflicts
+                    return json.dumps(payload_gp)
+                t_sess = concrete_targets[0]
+                if callable(grant_fn):
                     if isinstance(gres, dict) and gres.get("allowed_paths"):
                         granted_paths = list(gres["allowed_paths"])
                     else:
