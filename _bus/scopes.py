@@ -10,7 +10,7 @@ from ._ref import bus_ref as _b
 
 _scopes_log = logging.getLogger("hermes_swarm.bus.scopes")
 
-_SCOPE_HOOK_EVENTS: tuple[str, ...] = ("post_open", "post_close", "post_cancel")
+_SCOPE_HOOK_EVENTS: tuple[str, ...] = ("post_open", "post_close", "post_cancel", "post_resume", "post_reopen")
 _SCOPE_HOOKS_LOCK = threading.Lock()
 _SCOPE_HOOKS: dict[str, list[tuple[str, Any]]] = {ev: [] for ev in _SCOPE_HOOK_EVENTS}
 

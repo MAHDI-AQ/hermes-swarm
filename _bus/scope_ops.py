@@ -197,6 +197,9 @@ def scope_reopen(
                 "coordinator": str(res.get("coordinator_name") or ""),
             },
         )
+        _fire = getattr(_b, "_fire_scope_hooks", None)
+        if callable(_fire):
+            _fire("post_reopen", conn, scope_id=scope_id, result=res)
         # LIFE2-03/LIFE2-08: a reopen resumes warm worktrees whose base branch may have moved while
         # the scope was closed. Clean lanes are rebased immediately; dirty/conflicting lanes are
         # reported and left untouched so no work is destroyed.
@@ -773,6 +776,9 @@ def scope_resume(
             session_id=str(actor_session or ""),
             payload={"resumed_steps": resumed},
         )
+        _fire = getattr(_b, "_fire_scope_hooks", None)
+        if callable(_fire):
+            _fire("post_resume", conn, scope_id=scope_id, result=res)
     res.pop("root_swarm_id", None)
     return res
 

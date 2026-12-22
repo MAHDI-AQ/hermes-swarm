@@ -2661,58 +2661,43 @@ def _brain_on_subagent_start(conn: Any, scope_id: str, scope: Any, role_profile:
 
 
 def _install_brain_scope_lifecycle_hooks() -> bool:
-    """Wrap ``bus.scope_open`` / ``scope_close`` / ``scope_cancel`` to wire the brain.
+    """Register Brain lifecycle callbacks on the explicit ``bus.register_scope_hook`` registry.
 
-    Mirrors the session-delete wrapper above: the scope tool handlers keep their own
-    module, and the wrapper is transparent (``functools.wraps`` keeps signatures that
-    ``_BusCaps.has`` reflects on). Fail-safe and idempotent.
+    Idempotent by name and zero ``setattr`` monkey-patching of ``bus.scope_*``.
     """
     try:
         bus_mod = _rs._bus_mod()
     except Exception:
         return False
-    if bus_mod is None or getattr(bus_mod, "_brain_scope_hooks_installed", False):
-        return bool(bus_mod is not None)
+    reg = getattr(bus_mod, "register_scope_hook", None) if bus_mod is not None else None
+    if not callable(reg):
+        return False
+
+    def _on_brain_open(conn: Any, *, scope_id: str = "", result: Any = None, kwargs: Any = None, **_: Any) -> None:
+        scope_obj = result if isinstance(result, Mapping) else (kwargs if isinstance(kwargs, Mapping) else {})
+        if not scope_obj and scope_id:
+            scope_obj = {"scope_id": scope_id}
+        brain_on_scope_open(conn, scope_obj)
+
+    def _on_brain_close(conn: Any, *, scope_id: str = "", result: Any = None, kwargs: Any = None, **_: Any) -> None:
+        sid = str(scope_id or "").strip()
+        if sid and not (isinstance(result, Mapping) and result.get("ok") is False):
+            kw = dict(kwargs) if isinstance(kwargs, Mapping) else {}
+            brain_on_scope_close(conn, sid, result=result, **kw)
+
+    def _on_brain_cancel(conn: Any, *, scope_id: str = "", result: Any = None, kwargs: Any = None, **_: Any) -> None:
+        sid = str(scope_id or "").strip()
+        if sid:
+            kw = dict(kwargs) if isinstance(kwargs, Mapping) else {}
+            brain_on_scope_close(conn, sid, result=result, cancelled=True, **kw)
+
     try:
-        orig_open = getattr(bus_mod, "scope_open", None)
-        orig_close = getattr(bus_mod, "scope_close", None)
-        orig_cancel = getattr(bus_mod, "scope_cancel", None)
-        if callable(orig_open):
-            @functools.wraps(orig_open)
-            def _wrapped_scope_open(conn: Any, *args: Any, **kwargs: Any) -> Any:
-                result = orig_open(conn, *args, **kwargs)
-                with contextlib.suppress(Exception):
-                    scope_obj = result if isinstance(result, Mapping) else (kwargs if not args else {})
-                    brain_on_scope_open(conn, scope_obj)
-                return result
-
-            setattr(bus_mod, "scope_open", _wrapped_scope_open)
-        if callable(orig_close):
-            @functools.wraps(orig_close)
-            def _wrapped_scope_close(conn: Any, *args: Any, **kwargs: Any) -> Any:
-                result = orig_close(conn, *args, **kwargs)
-                with contextlib.suppress(Exception):
-                    scope_id = str(args[0] if args else kwargs.get("scope_id") or "").strip()
-                    if scope_id and not (isinstance(result, Mapping) and result.get("ok") is False):
-                        brain_on_scope_close(conn, scope_id, result=result, **kwargs)
-                return result
-
-            setattr(bus_mod, "scope_close", _wrapped_scope_close)
-        if callable(orig_cancel):
-            @functools.wraps(orig_cancel)
-            def _wrapped_scope_cancel(conn: Any, *args: Any, **kwargs: Any) -> Any:
-                result = orig_cancel(conn, *args, **kwargs)
-                with contextlib.suppress(Exception):
-                    scope_id = str(args[0] if args else kwargs.get("scope_id") or "").strip()
-                    if scope_id:
-                        brain_on_scope_close(conn, scope_id, result=result, cancelled=True, **kwargs)
-                return result
-
-            setattr(bus_mod, "scope_cancel", _wrapped_scope_cancel)
-        setattr(bus_mod, "_brain_scope_hooks_installed", True)
+        reg("post_open", _on_brain_open, name="brain_scope_open")
+        reg("post_close", _on_brain_close, name="brain_scope_close")
+        reg("post_cancel", _on_brain_cancel, name="brain_scope_cancel")
         return True
     except Exception as exc:
-        logger.debug("brain scope hook install skipped: %s", exc)
+        logger.warning("brain scope hook registration failed: %s", exc)
         return False
 
 
@@ -2907,38 +2892,32 @@ except Exception as exc:  # pragma: no cover - hooks must never fail plugin load
 
 
 def _install_user_stop_clear_hooks() -> bool:
-    """Wrap ``bus.scope_resume`` / ``bus.scope_reopen`` so explicit user resume clears STOP fence."""
+    """Register user-stop fence clearing on explicit ``bus.register_scope_hook`` events."""
     try:
         bus_mod = _rs._bus_mod()
     except Exception:
         return False
-    if bus_mod is None or getattr(bus_mod, "_user_stop_clear_hooks_installed", False):
-        return bool(bus_mod is not None)
+    reg = getattr(bus_mod, "register_scope_hook", None) if bus_mod is not None else None
+    if not callable(reg):
+        return False
+
+    def _on_resume_or_reopen(conn: Any, *, scope_id: str = "", result: Any = None, **_: Any) -> None:
+        sid = str(scope_id or "").strip()
+        if not sid or (isinstance(result, Mapping) and result.get("ok") is False):
+            return
+        clear_scope_user_stopped(sid)
+        patch_fn = getattr(bus_mod, "scope_patch_loop_spec", None)
+        if callable(patch_fn) and conn is not None:
+            sc_row = _rs._scope_get(conn, sid)
+            if _scope_is_user_stopped_row(sc_row):
+                patch_fn(conn, sid, {"user_stopped": False, "suspended": False})
+
     try:
-        for fn_name in ("scope_resume", "scope_reopen"):
-            orig = getattr(bus_mod, fn_name, None)
-            if not callable(orig):
-                continue
-
-            @functools.wraps(orig)
-            def _wrapped_resume_or_reopen(conn: Any, *args: Any, _orig=orig, **kwargs: Any) -> Any:
-                result = _orig(conn, *args, **kwargs)
-                with contextlib.suppress(Exception):
-                    sid = str(args[0] if args else kwargs.get("scope_id") or "").strip()
-                    if sid and not (isinstance(result, Mapping) and result.get("ok") is False):
-                        clear_scope_user_stopped(sid)
-                        patch_fn = getattr(bus_mod, "scope_patch_loop_spec", None)
-                        if callable(patch_fn) and conn is not None:
-                            sc_row = _rs._scope_get(conn, sid)
-                            if _scope_is_user_stopped_row(sc_row):
-                                patch_fn(conn, sid, {"user_stopped": False, "suspended": False})
-                return result
-
-            setattr(bus_mod, fn_name, _wrapped_resume_or_reopen)
-        setattr(bus_mod, "_user_stop_clear_hooks_installed", True)
+        reg("post_resume", _on_resume_or_reopen, name="user_stop_clear_resume")
+        reg("post_reopen", _on_resume_or_reopen, name="user_stop_clear_reopen")
         return True
     except Exception as exc:
-        logger.debug("user-stop clear hook install skipped: %s", exc)
+        logger.warning("user-stop clear hook registration failed: %s", exc)
         return False
 
 
