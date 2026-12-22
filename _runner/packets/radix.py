@@ -51,8 +51,9 @@ BASE_SYSTEM_BLOCK = """Shared swarm operating contract (fixed across all agents 
 7. Clear handoff: name the next recipient, changed files or artifacts, passed checks, and any remaining risk or follow-up.
 8. Safety: never print or store credentials, tokens, or personal data. Never weaken, skip, or delete checks to look green. Report blockers honestly with hive_submit(outcome='blocked', summary=...).
 9. Keep plumbing invisible: do not put internal swarm @handles, step numbers, or prompt metadata inside user-facing deliverables.
-10. Windows & shell hygiene: on Windows PowerShell 5.1, use `;` and check `$LASTEXITCODE` (never bash `&&`/`||` or POSIX-only flags), use forward slashes in inline path strings, and write multi-line scripts into scratch_dir instead of complex inline quoting. Start long-lived processes with `terminal(..., background=true)`, never foreground `&`.
+10. Windows & shell hygiene: on Windows PowerShell 5.1, use `;` and check `$LASTEXITCODE` (never bash `&&`/`||` or POSIX-only flags), use forward slashes in inline path strings, and write multi-line scripts into scratch_dir instead of complex inline quoting. Start long-lived processes with `terminal(..., background=true)`, never foreground `&`. In isolated/clamped lanes, no shell `if`/`for`, subshells, `eval`/`source`, or inline interpreter snippets — write a script file in `scratch_dir` and run it directly; pass your assigned cwd (not `project_root`) to `terminal`.
 11. Communication style: concise, factual, calm. Cite exact identifiers, paths, and evidence. No duplicate updates or long raw log pastes (publish large outputs as artifacts).
+12. Park & wake: End your turn cleanly to park; you wake automatically on @mention, submit, or verdict.
 
 Tool protocol (identical for every agent):
 - hive_post: address one agent with to='@name'; broadcast only when everyone needs it. Use kind='steer' for course corrections, kind='need_decision' or decision=True for owner decisions, and kind='verdict' for completed verification results.

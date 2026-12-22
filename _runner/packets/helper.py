@@ -48,10 +48,12 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
     c = {**(ctx or {}), **overrides}
     label = _s(c.get("helper_label")) or _s(c.get("role")) or "helper"
     can_write = bool(c.get("can_write", False))
+    shape_hint = "Shapes: facts=[{key, value, kind?}], artifacts=[{name, kind, text}] (or existing file path)."
     if not can_write:
         lines = [
             "Read-only helper: do not modify files; return findings through hive_submit.",
             "Finish in one call: hive_submit(outcome='done'|'blocked', summary=..., artifacts=[...], facts=[...]).",
+            shape_hint,
             f"Helper kind: {label} · stateless (no lease, no folder of your own).",
             "Read shared facts first with hive_memory(action='query'); ask via hive_post(to='@coordinator', message=...).",
         ]
@@ -59,6 +61,7 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
         lines = [
             f"Helper kind: {label} · stateless (no lease directory of your own).",
             "Finish in one call: hive_submit(outcome='done'|'blocked', summary=..., files=[...], artifacts=[...], facts=[...]).",
+            shape_hint,
             "Read shared facts first with hive_memory(action='query'); ask via hive_post(to='@coordinator', message=...).",
         ]
     return "\n".join(lines)

@@ -71,9 +71,11 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
             "record shared contracts in hive_memory and deliverables in hive_artifact.\n"
             + contract_line
             + convergence_line
-            + f"- {cleanup_phrase}, retire finished specialists via hive_scope(action='retire', target='@name'), "
+            + f"- {cleanup_phrase}, retire finished specialists via hive_scope(action='retire', target='all_settled') (or single '@name'), "
             "and call hive_scope(action='close', summary=..., attachments=[...]) to roll verified proof up to parent @coordinator.\n"
-            "- Read recent messages with hive_inbox(). If blocked on cross-domain scope or trade-offs, escalate to parent via hive_post(to='@coordinator', decision=True, message=...).\n"
+            "- Widen a live writer's paths mid-flight with hive_post(to='@name', kind='steer', grant_paths=[...]).\n"
+            "- Use hive_inbox() only in peer/group_chat modes; in structured scopes skip polling and wait for wakes. "
+            "If blocked on cross-domain scope or trade-offs, escalate to parent via hive_post(to='@coordinator', decision=True, message=...).\n"
             + lean_line
         )
     return (
@@ -96,9 +98,11 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
         "store verified contracts in hive_memory and deliverables in hive_artifact.\n"
         + contract_line
         + convergence_line
-        + f"- {cleanup_phrase} started for checks, retire finished agents via hive_scope(action='retire', target='@name'), "
+        + f"- {cleanup_phrase} started for checks, retire finished agents via hive_scope(action='retire', target='all_settled') (or single '@name'), "
         "and close via hive_scope(action='close', summary=..., attachments=[...]) with complete proof. If Primary pushes back gaps via hive_post, the scope reopens and wakes you cleanly.\n"
-        "- Read recent messages with hive_inbox(). If blocked on a product trade-off, escalate via hive_post(to='@primary', decision=True, message=...).\n"
+        "- Widen a live writer's paths mid-flight with hive_post(to='@name', kind='steer', grant_paths=[...]).\n"
+        "- Use hive_inbox() only in peer/group_chat modes; in structured scopes skip polling and wait for wakes. "
+        "If blocked on a product trade-off, escalate via hive_post(to='@primary', decision=True, message=...).\n"
         + lean_line
     )
 

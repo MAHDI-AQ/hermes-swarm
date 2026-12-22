@@ -2447,6 +2447,10 @@ def compile_work_packet(
         "brain_storage_mode": brain_mode,
         "ram_brain": ram_brain_view,
         "precomputed_verify_bundle": packet.get("precomputed_verify_bundle"),
+        "required_fields": packet.get("required_fields") or step_dict.get("required_fields"),
+        "contract_schema": packet.get("contract_schema") or step_dict.get("contract_schema"),
+        "oracle_type": str((_json_loads(scope.get("oracle_manifest_json"), {}) or {}).get("oracle_type") or packet.get("oracle_type") or ""),
+        "lease_dir": _lease_dir_pkt,
     }
     if _packets is not None:
         _seat_composer = _packets.get_composer(seat)
@@ -2640,6 +2644,7 @@ def compile_work_packet(
                         "obligations": packet.get("obligations"),
                         "untested_obligations": packet.get("untested_obligations"),
                         "obligation_findings": packet.get("obligation_findings"),
+                        "unresolved_falsifiers": packet.get("unresolved_falsifiers"),
                         "builders_in_round": packet.get("builders_in_round"),
                         "cohesion_finisher": packet.get("cohesion_finisher"),
                         "cohesion": packet.get("cohesion"),
@@ -2653,6 +2658,8 @@ def compile_work_packet(
                     if str(_blk).startswith((
                         "Rubric:",
                         "Obligation Falsification",
+                        "Requirement Checks",
+                        "Unresolved falsifiers",
                         "Cohesion & Operability",
                         "Precomputed Verify Bundle",
                     )):
@@ -2811,11 +2818,11 @@ def compile_work_packet(
                 lines.append(_ip_text)
         _coord_rules = [
             "Coordinator scaling & lifecycle rules:",
-            "- Follow the QA taxonomy below (it is the single gate ladder); pre-wire edges_json for QA->Fix cycles, and advance epochs via campaign_next_epoch.",
+            "- Follow the QA taxonomy below (it is the single gate ladder); wire QA->Fix cycles via depends_on / hive_task(action='plan_steps', ...), and advance epochs via campaign_next_epoch.",
         ]
         if not is_non_code:
             _coord_rules.append(
-                "- On Wave 1, record discovered host toolchain/runtime paths (runtime, test runner, browser if UI) via hive_memory(action='set', key='env_runtime', ...) so QA never wastes turns probing environments."
+                "- On Wave 1, record discovered host toolchain/runtime paths (runtime, test runner, browser if UI) via hive_memory(action='put', key='env_runtime', ...) so QA never wastes turns probing environments."
             )
         _coord_rules.extend(
             [

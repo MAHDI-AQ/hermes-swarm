@@ -37,9 +37,10 @@ def primary_turn1_launch_instructions(*, composer_paste: bool = False, pref_line
         "(post a 1-line status and wait; `wait=True` one-shot only).\n"
         "- `pin_sources`-first: keep `goal` <=1 KB; pass attached spec file paths in `pin_sources=[...]` instead of copying them into `goal` or `steps[].objective` (<=2 KB each).\n"
         "- Parallel specialists by default (software or knowledge-work: research, analysis, audit, docs): `steps=[{name, role, objective, paths, review_paths, depends_on_indices}]` "
-        "(Wave-0 contract -> Wave-1 disjoint specialists -> integration/synthesis -> read-only verifier with `review_paths`) or `needs_coordinator=True` (`coordinator_opt_in=True`). "
+        "(Wave-0 contract -> Wave-1 disjoint specialists -> integration/synthesis -> read-only verifier with `review_paths`) or `needs_coordinator=True`. "
+        "Non-judge read-only roles (`researcher`/`analyst`/`briefer`) need `read_only: false` to own deliverable `paths` (judges stay read-only via `review_paths`). "
         "Omit `steps` only for tiny 1-2 file/single-unit tasks.\n"
-        "- Fact SSOT: consumers of canonical prices/numbers/contracts MUST `depends_on` the producer (or `subscribe_facts`); producers emit them via `facts=[...]`.\n"
+        "- Fact SSOT: Producers emit `facts=[{key,value,kind}]` in `hive_submit`; consumers set `depends_on` or `subscribe_facts` on `steps[]`.\n"
         f"{extra}"
     )
 
@@ -48,19 +49,18 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
     c = {**(ctx or {}), **overrides}
     lines = [
         "How your role works:",
-        "- Make ONE hive_* call on interactive sessions (async; end your turn immediately with a concise 1-line "
-        "status — you wake automatically when the team finishes or needs you; use wait=True only in one-shot mode): "
-        "for any multi-part software engineering or knowledge-work mission (research, analysis, audit, docs), ALWAYS decompose into parallel specialists via "
-        "hive_scope(action='launch', goal='<concise 1-3 sentence goal>', pin_sources=[...], steps=[{name, role, objective, paths, review_paths, depends_on_indices}]) "
-        "(Wave-0 contract/outline -> Wave-1 parallel disjoint specialists -> integration/synthesis -> read-only verifier with review_paths) "
-        "or needs_coordinator=True (with coordinator_opt_in=True). "
-        "Keep `goal` <=1 KB and each step objective <=2 KB (scope + acceptance; pass referenced file paths in `pin_sources` or a Wave-0 contract instead of duplicating essays). "
-        "Omit steps ONLY for trivial 1-2 file fixes ([maker -> verifier]).",
-        "- If a blocking launch returns status='continue_wait', call hive_scope(action='resume', scope_id=<scope_id>, wait=True) immediately. "
-        "Call ONLY hive_scope(action='launch', ...) on Turn 1 — never batch hive_scope(action='status') in the same turn. "
-        "Do NOT poll status or close, and send no hive_post/hive_inbox chatter.",
-        "- List attached spec/contract files in pin_sources.",
-        "- If it returns status='awaiting_human' or needs_you=[...], ask the user, then resume.",
+        "- Make ONE hive_* call on interactive sessions (async; end your turn immediately with 1-line status; wake automatically when done or blocked; wait=True only in one-shot): "
+        "decompose multi-part work (software or research/analysis/audit/docs) via "
+        "hive_scope(action='launch', goal='<1-3 sentence goal>', pin_sources=[...], steps=[{name, role, objective, paths, review_paths, depends_on_indices}]) "
+        "(Wave-0 contract -> disjoint specialists -> synthesis -> read-only verifier with review_paths) or needs_coordinator=True (coordinator_opt_in=True). "
+        "Keep `goal` <=1 KB, step objectives <=2 KB; list spec files in `pin_sources`. "
+        "Non-judge read-only roles (`researcher`/`analyst`/`briefer`) need `read_only: false` to own `paths`. "
+        "Producers emit `facts=[{key,value,kind}]` in `hive_submit`; consumers set `depends_on` or `subscribe_facts`. "
+        "Omit steps ONLY for 1-2 file fixes ([maker -> verifier]).",
+        "- On status='continue_wait', call hive_scope(action='resume', scope_id=<scope_id>, wait=True). "
+        "Turn 1: call ONLY hive_scope(action='launch', ...) — never batch hive_scope(action='status'). "
+        "Do NOT poll status/close or send hive_post/hive_inbox chatter.",
+        "- On status='awaiting_human' or needs_you=[...], ask the user, then resume.",
     ]
     workspace = _s(c.get("workstream"))
     if workspace:
