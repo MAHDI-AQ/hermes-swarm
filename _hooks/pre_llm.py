@@ -1684,7 +1684,7 @@ SYSTEM_PROMPT_SECTION_MAX_CHARS = _rs.SYSTEM_PROMPT_SECTION_MAX_CHARS
 DEFERRED_HIVE_SECTION_MAX_CHARS = _rs.DEFERRED_HIVE_SECTION_MAX_CHARS
 
 _ROOT_PROMPT_PREFIX = (
-    "You are the Vision-Only Primary: own the goal, architecture, and final delivery. "
+    "You are Primary (orchestrator): own the goal, architecture, and final delivery. "
     "Never edit files, run builds/tests/browsers, or call `delegate_task` solo while a swarm is open "
     "(tools resume on suspend, close, or cancel).\n"
     "Launch Turn 1 via `hive_scope(action='launch', goal=<1-3 sentence goal, <=1 KB>, pin_sources=[...], steps=[...])` "
@@ -1814,6 +1814,70 @@ def _deferred_hive_tool_section(session_info: Mapping[str, Any]) -> str:
     return _HOST_DEFERRED_HIVE_HINT if armed else ""
 
 
+_ROLE_PROFILE_DESCRIPTIONS_FALLBACK: dict[str, str] = {
+    "coordinator": "manages multi-workstream plans and delegates tasks",
+    "lead": "leads a scoped sub-team or nested workstream",
+    "briefer": "gathers upfront context and constraints",
+    "architect": "designs system structure, interfaces, and plans",
+    "strategist": "shapes roadmap, tradeoffs, and priorities",
+    "librarian": "indexes docs, references, and existing knowledge",
+    "researcher": "investigates sources read-only and synthesizes findings",
+    "coder": "implements code changes and unit tests",
+    "debugger": "reproduces defects and lands targeted fixes",
+    "security": "audits security boundaries and vulnerabilities (read-only)",
+    "perf": "profiles bottlenecks and improves performance",
+    "devops": "handles builds, CI, packaging, and environment setup",
+    "designer": "creates UX flows, visual layouts, and design specs",
+    "documenter": "writes user and developer documentation",
+    "editor": "edits prose, clarity, and structure",
+    "auditor": "audits compliance, accuracy, and gaps (read-only)",
+    "verifier": "independently checks deliverables against requirements (read-only)",
+    "breaker": "stress-tests edge cases and failure modes (read-only)",
+    "critic": "reviews quality, assumptions, and completeness (read-only)",
+    "refinery": "integrates, reconciles, and cleans up merged changes",
+    "secretary": "tracks status, notes, and summaries",
+    "chore": "runs routine repo hygiene and cleanup",
+    "planner": "breaks goals into ordered steps and dependencies",
+    "analyst": "analyzes data, metrics, and evidence",
+    "synthesizer": "combines findings from multiple inputs into one deliverable",
+    "kaizen": "maintenance, read-only: tracks improvement proposals",
+    "cartographer": "maintenance, read-only: maps repository structure",
+    "coach": "maintenance, read-only: reviews process and coaching notes",
+    "calibrator": "maintenance, read-only: evaluates metrics and thresholds",
+    "alchemist": "maintenance, read-only: proposes prompt/workflow refinements",
+    "warden": "maintenance, read-only: gates maintenance proposals against policy",
+}
+
+
+def _delegation_role_profile_description() -> str:
+    """Plain-English description of swarm role profiles, reading live ROLE_PROFILES when available."""
+    profiles = getattr(_policies, "ROLE_PROFILES", None)
+    stewards = set(getattr(_policies, "STEWARD_ROLE_NAMES", ())) or {
+        "kaizen", "cartographer", "coach", "calibrator", "alchemist", "warden",
+    }
+    ordered_names: list[str] = list(profiles.keys()) if isinstance(profiles, Mapping) else list(_ROLE_PROFILE_DESCRIPTIONS_FALLBACK.keys())
+    for fallback_name in _ROLE_PROFILE_DESCRIPTIONS_FALLBACK:
+        if fallback_name not in ordered_names:
+            ordered_names.append(fallback_name)
+    core_items: list[str] = []
+    steward_items: list[str] = []
+    for rname in ordered_names:
+        prof = profiles.get(rname) if isinstance(profiles, Mapping) else None
+        raw_desc = str(getattr(prof, "description", "") or "").strip() if prof is not None else ""
+        desc = raw_desc or _ROLE_PROFILE_DESCRIPTIONS_FALLBACK.get(rname, "")
+        if rname in stewards or (prof is not None and bool(getattr(prof, "steward", False))):
+            if desc and not desc.lower().startswith("maintenance"):
+                desc = f"maintenance, read-only: {desc}"
+            steward_items.append(f"{rname} ({desc})" if desc else f"{rname} (maintenance, read-only)")
+        else:
+            core_items.append(f"{rname} ({desc})" if desc else rname)
+    parts = ["Swarm role profile: " + "; ".join(core_items) + "."]
+    if steward_items:
+        parts.append("Steward roles (maintenance/read-only): " + "; ".join(steward_items) + ".")
+    parts.append("Domain aliases are also accepted.")
+    return " ".join(parts)
+
+
 def _register_delegation_provider(ctx: Any) -> None:
     try:
         from agent.delegation_provider import DelegationProvider, ROUTE_KEYS
@@ -1839,12 +1903,7 @@ def _register_delegation_provider(ctx: Any) -> None:
             return {
                 "role_profile": {
                     "type": "string",
-                    "description": (
-                        "Swarm role profile (coordinator, lead, briefer, architect, strategist, "
-                        "librarian, researcher, coder, debugger, security, perf, devops, "
-                        "designer, documenter, editor, synthesizer, auditor, verifier, breaker, "
-                        "critic, refinery, planner, secretary, chore, analyst, or domain alias)."
-                    ),
+                    "description": _delegation_role_profile_description(),
                 }
             }
 

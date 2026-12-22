@@ -1117,8 +1117,8 @@ def _retry_or_freeze_coder(
         if is_resumable:
             next_att = int(retry_res.get("attempt") or 2)
             conv_note = (
-                f"\n[Convergence check — review pass #{next_att}: fix only the reported blocking defects "
-                "and re-run affected checks + smoke; do not churn on unrelated polish.]"
+                f"\n[Review pass #{next_att}: fix only the reported blocking defects "
+                "and re-run affected checks.]"
                 if next_att >= 2
                 else ""
             )
@@ -1293,7 +1293,7 @@ def _promotion_notes(
             "## Coordinator instructions",
             "- Re-plan the remaining work, divide coupled slices into clear owned steps, and resolve the blocker.",
             "- Preserve any already-verified builder work; spawn or reassign specialists as needed.",
-            "- The Python baton continues driving routine step handoffs once the DAG is stable.",
+            "- Automatic orchestration continues driving routine step handoffs once the plan is stable.",
             "",
         ]
     )
@@ -1810,7 +1810,7 @@ def _p3_finalize_verified_close(
         # TOPO-07 precedence: a suspended scope is not closed by a verdict that landed before the
         # pause was applied — the resume decides, so operator intent always outranks the loop.
         return None
-    summary = f"P3 pocket verified: step #{verified_step_id} passed independent verification."
+    summary = f"Verified close: step #{verified_step_id} passed independent verification."
     if verdict_text:
         summary = f"{summary} {_clip(verdict_text, 200)}"
     try:
@@ -2552,7 +2552,7 @@ def _baton_record_completion_receipt(
                 "completion-receipt.json",
                 "report",
                 body,
-                meta={"kind": "completion_receipt", "verified": True},
+                meta={"kind": "completion_receipt", "verified": bool(verified)},
             )
             if isinstance(art, dict):
                 art_id = int(art.get("id") or 0)
@@ -2772,7 +2772,7 @@ def _baton_verified_close(
                 str(scope.get("root_swarm_id") or scope_id),
                 scope_id,
                 target,
-                f"[Baton] Integration blocked scope {scope_id}: "
+                f"[Integration blocked] Scope {scope_id}: "
                 f"{integration.get('apply_error') or integration.get('error') or 'merge conflict'}",
                 ctx=ctx,
                 audience="coordinator" if target != str(scope.get("owner_session") or "") else "primary",
@@ -2805,7 +2805,7 @@ def _baton_verified_close(
         f"Verified close: {_range_txt} passed independent verification{_ver_txt}"
         + (f". {verdict_text}" if verdict_text else ""),
         400,
-    ) or "Verified close by Python baton engine."
+    ) or "Swarm verified and closed."
     # Route active multi-epoch campaigns through _campaign_round_complete BEFORE closing scope.
     campaign_res: dict[str, Any] | None = None
     with contextlib.suppress(Exception):
@@ -2941,7 +2941,7 @@ def _baton_verified_close(
     _ws_block = ("\n\n" + "\n".join(_ws_lines)) if _ws_lines else ""
     primary_message = (
         f"[System note: swarm {' '.join(_hdr_parts)}]\n"
-        f"Swarm completed, verified, and closed by the Python baton engine.\n\n"
+        f"Swarm completed, verified, and closed.\n\n"
         f"Summary:\n{summary_txt}{_ws_block}\n\n"
         f"Receipt: completion-receipt.json (artifact #{int(receipt.get('receipt_artifact_id') or 0)})"
     )
@@ -3117,12 +3117,17 @@ def _campaign_round_digest(
     cap_label = "unlimited" if max_ep <= 0 else str(max_ep)
     total_cost = float(camp.get("total_cost_usd") or 0.0)
     max_cost = float(camp.get("max_cost_usd") or 0.0)
-    cost_budget = f"${max_cost:.2f}" if max_cost > 0 else "uncapped"
+    if max_cost > 0:
+        cost_line = f"- **Cost:** ${total_cost:.2f} / ${max_cost:.2f}"
+    elif total_cost > 0:
+        cost_line = f"- **Cost:** ${total_cost:.2f}"
+    else:
+        cost_line = "- **Cost:** unpriced"
     lines = [
         f"# Campaign round {max(1, int(epoch_num or 0))} — {goal or cid}",
         f"- **Campaign:** `{cid}` | **Mode:** `{camp.get('mode') or 'bounded'}` | "
         f"**Epochs:** {max(0, int(epoch_num or 0))} / {cap_label}",
-        f"- **Cost:** ${total_cost:.2f} / {cost_budget}",
+        cost_line,
         f"- **Outcome:** {headline}" + (f" — {_clip(str(reason), 400)}" if reason else ""),
     ]
     if int(next_epoch or 0) > int(epoch_num or 0):
@@ -3606,7 +3611,7 @@ def _campaign_round_complete(
         if fh:
             line += f" [files: {fh}]"
         slice_lines.append(line)
-    msg_parts = [f"[Campaign epoch rollover: {cid} E{cur_ep} -> E{next_ep}]"]
+    msg_parts = [f"[Campaign epoch {cur_ep} -> {next_ep} ({cid})]"]
     if slice_lines:
         msg_parts.append("Activated backlog slice:\n" + "\n".join(slice_lines))
     else:
