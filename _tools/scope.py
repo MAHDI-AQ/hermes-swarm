@@ -2093,6 +2093,12 @@ def _primary_steps_subtasks(
         step_paths = _t._str_list(raw.get("paths") if raw.get("paths") is not None else raw.get("allowed_paths"))
         review_paths = _t._str_list(raw.get("review_paths"))
         if is_judge:
+            if raw.get("read_only") is not None and not bool(_t._parse_bool(raw.get("read_only"), True)):
+                raise ValueError(
+                    f"role {role!r} is a verifier/judge role and must remain read-only; "
+                    "explicit read_only=false is forbidden on verifier/judge steps (zero silent override per EL-02). "
+                    "Pass read_only=false ONLY on writer/researcher steps, never on verifier/judge."
+                )
             if step_paths and not review_paths:
                 review_paths = list(step_paths)
             step_paths = []
@@ -2107,8 +2113,8 @@ def _primary_steps_subtasks(
                         raise ValueError(
                             f"role {_s_prof.name!r} is read-only by default; paths={step_paths!r} cannot be assigned "
                             "as writable paths without read_only=false (zero silent strip per EL-02). "
-                            "Pass read_only=false to explicitly grant scoped writes, use review_paths=[...], "
-                            "or choose a writable role."
+                            "Pass read_only=false ONLY on writer/researcher steps, never on verifier/judge; "
+                            "use review_paths=[...], or choose a writable role."
                         )
             if not step_paths and callable(infer_fn):
                 with contextlib.suppress(Exception):
@@ -2141,6 +2147,18 @@ def _primary_steps_subtasks(
             pkt["acceptance_cmd"] = evidence_cmd
         if raw.get("workstream"):
             pkt["workstream"] = str(raw.get("workstream"))
+        sub_facts_raw = raw.get("subscribe_facts")
+        if sub_facts_raw is not None:
+            sub_facts_norm = list(
+                dict.fromkeys(
+                    s.strip().lower()
+                    for s in _t._str_list(sub_facts_raw)
+                    if str(s or "").strip()
+                )
+            )
+            if sub_facts_norm:
+                sub["subscribe_facts"] = sub_facts_norm
+                pkt["subscribe_facts"] = sub_facts_norm
         if review_paths:
             pkt["review_paths"] = list(review_paths)
             sub["review_paths"] = list(review_paths)
@@ -2309,21 +2327,29 @@ def _scope_action_launch(
                 error_code="invalid_param",
                 next="Pass steps=[{role, persona, objective, paths, spec_sections, depends_on_indices, evidence_cmd}].",
             )
-    if (
+    _pre_needs_coord_direct = (
         not _pre_wf
         and auto_team
         and _pre_needs_coord_raw is not None
         and not bool(_t._parse_bool(_pre_needs_coord_raw, True))
-    ):
+    )
+    _pre_has_steps_list = isinstance(_pre_steps_raw, list) and len(_pre_steps_raw) > 0
+    if _pre_needs_coord_direct or _pre_has_steps_list:
+        _pre_domain = str(args.get("domain") or args.get("domain_pack") or "").strip()
         try:
-            _pre_subtasks = _primary_steps_subtasks(_pre_steps_raw if isinstance(_pre_steps_raw, list) else [], goal=goal, paths=paths)
+            _pre_subtasks = _primary_steps_subtasks(
+                _pre_steps_raw if isinstance(_pre_steps_raw, list) else [],
+                goal=goal,
+                paths=paths,
+                domain=_pre_domain,
+            )
         except ValueError as exc:
             return _t._fail(
                 str(exc),
                 error_code="readonly_role_write_paths_forbidden",
-                next="Pass read_only=false, use review_paths=[...], or choose a writable role.",
+                next="Pass read_only=false ONLY on writer/researcher steps, never on verifier/judge; or use review_paths=[...] / choose a writable role.",
             )
-        if not _pre_subtasks:
+        if _pre_needs_coord_direct and not _pre_subtasks:
             return _t._fail(
                 "steps are required when needs_coordinator=False",
                 error_code="missing_steps",
@@ -2422,7 +2448,7 @@ def _scope_action_launch(
                 str(exc),
                 error_code="readonly_role_write_paths_forbidden",
                 scope_id=scope_id,
-                next="Pass read_only=false, use review_paths=[...], or choose a writable role.",
+                next="Pass read_only=false ONLY on writer/researcher steps, never on verifier/judge; or use review_paths=[...] / choose a writable role.",
             )
         if initial_plan_specs:
             lp_patch["initial_plan"] = initial_plan_specs
@@ -2607,9 +2633,24 @@ def _scope_action_launch(
                     error_code="plan_failed",
                     scope_id=scope_id,
                 )
+            created_ids = list(plan.get("created_step_ids") or [])
+            if created_ids and any(s.get("subscribe_facts") for s in subtasks):
+                with contextlib.suppress(Exception):
+                    cols_s = {str(r[1]) for r in conn.execute("PRAGMA table_info(steps)").fetchall()}
+                    if "subscribe_facts_json" in cols_s:
+                        for idx_c, sid_created in enumerate(created_ids):
+                            if idx_c < len(subtasks) and subtasks[idx_c].get("subscribe_facts"):
+                                sf_json = json.dumps(list(subtasks[idx_c]["subscribe_facts"]), ensure_ascii=False)
+                                _t._driver._db_write(
+                                    conn,
+                                    lambda _sid=int(sid_created), _sf=sf_json: conn.execute(
+                                        "UPDATE steps SET subscribe_facts_json = ? WHERE scope_id = ? AND step_id = ?",
+                                        (_sf, scope_id, _sid),
+                                    ),
+                                )
             lanes: list[dict[str, Any]] = []
             judges: list[dict[str, Any]] = []
-            for sid_created in plan.get("created_step_ids") or []:
+            for sid_created in created_ids:
                 row = _t._bus.step_get(conn, scope_id, int(sid_created)) or {}
                 role_name = str(row.get("role_profile") or "coder")
                 row_name = str(row.get("lane_key") or row.get("name") or f"step-{sid_created}")
@@ -3562,7 +3603,12 @@ def _hive_scope_body(
             if not callable(upd_fn):
                 return _t._fail("campaign_update unavailable")
             new_state = "paused" if action == "campaign_pause" else "active"
-            res_u = upd_fn(conn, camp_id, state=new_state)
+            upd_kw: dict[str, Any] = {"state": new_state}
+            if new_state == "paused":
+                pause_reason = _t._text(args.get("reason"), "reason", limit=512).strip()
+                if pause_reason:
+                    upd_kw["pause_reason"] = pause_reason
+            res_u = upd_fn(conn, camp_id, **upd_kw)
             dig = generate_morning_digest(conn, camp_id, conn=conn, ctx=ctx) if new_state == "paused" else None
             _t._driver.signal_board_event()
             return _t._ok(action=action, campaign_id=camp_id, state=new_state, campaign=res_u, **({"digest": dig} if dig else {}))
@@ -4881,6 +4927,9 @@ def _scope_action_sovereign_control(
                 eff_cfg = dict((hc.get_runtime_config_snapshot() or {}).get("values") or {})
         lp_diag = _t._driver._json_loads(scope.get("loop_spec_json"), {})
         profile_record = _scope_profile_record(conn, scope_id)
+        eff_cfg_out = dict(eff_cfg)
+        if "profile" in eff_cfg_out:
+            eff_cfg_out["default_profile"] = eff_cfg_out.pop("profile")
         last_spawn_error = str(lp_diag.get("last_spawn_error") or "") if isinstance(lp_diag, dict) else ""
         return _t._ok(
             action="inspect",
@@ -4888,6 +4937,7 @@ def _scope_action_sovereign_control(
             state=str(scope.get("state") or "open"),
             suspended=bool(isinstance(lp_diag, dict) and lp_diag.get("suspended")),
             scope_profile=str(profile_record.get("profile") or ""),
+            profile_source=str(profile_record.get("source") or ""),
             **({"profile": profile_record} if profile_record else {}),
             member_budget=member_budget,
             **({"last_spawn_error": last_spawn_error} if last_spawn_error else {}),
@@ -4900,7 +4950,7 @@ def _scope_action_sovereign_control(
             active_claims=claims_diag,
             oracle_project_root=oracle_root,
             watchdog_muted=bool(scope.get("watchdog_muted")),
-            effective_config=eff_cfg,
+            effective_config=eff_cfg_out,
         )
 
     # 4. set_limits / unfreeze — strictly Primary (root owner)-only (never @coordinator or workers).

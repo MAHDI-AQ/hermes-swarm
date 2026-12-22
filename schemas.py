@@ -183,7 +183,7 @@ HIVE_MEMORY = {
             "value": {"description": "Fact value for 'put'."},
             "kind": {
                 "type": "string",
-                "enum": ["env", "port", "schema", "contract", "cmd", "decision", "artifact", "convention"],
+                "enum": ["env", "port", "schema", "contract", "cmd", "decision", "artifact", "convention", "fact"],
             },
             "namespace": _s(),
             "confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
@@ -375,6 +375,7 @@ HIVE_SCOPE = {
                         "review_paths": _arr(),
                         "depends_on_indices": {"type": "array", "items": {"type": "integer"}},
                         "depends_on": _arr(),
+                        "subscribe_facts": _arr(),
                         "workstream": _s(),
                         "evidence_cmd": _s(),
                     },

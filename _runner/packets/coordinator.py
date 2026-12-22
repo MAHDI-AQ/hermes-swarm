@@ -45,6 +45,7 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
     contract_line = (
         "- Wave-0 contract-first parallelism: pin one tiny shared interface contract (types/exports/paths) "
         "before launching builders so disjoint lanes run concurrently, never serially.\n"
+        "- Fact SSOT: consumers of canonical prices/numbers/contracts MUST `depends_on` the producer (or `subscribe_facts`); producers emit them via `facts=[...]`.\n"
         + (
             ""
             if is_non_code

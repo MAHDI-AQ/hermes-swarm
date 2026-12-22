@@ -113,7 +113,8 @@ def _parse_anchor(raw: Any) -> dict[str, Any]:
             return {"bbox": nums[:4]}
     return {"ref": txt[:256]}
 
-_FALLBACK_FACT_KINDS = ("env", "port", "schema", "contract", "cmd", "decision", "artifact", "convention")
+_FALLBACK_FACT_KINDS = ("env", "port", "schema", "contract", "cmd", "decision", "artifact", "convention", "fact")
+_FACT_KIND_ALIASES: dict[str, str] = {"fact": "contract"}
 
 def _memory_valid_kinds() -> tuple[str, ...]:
     schema_kinds = (
@@ -189,6 +190,7 @@ def hive_memory(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                 kind = _t._text(raw_kind, "kind", limit=48).strip().lower() or "env"
                 if kind not in valid_kinds:
                     return _t._fail(f"invalid kind {raw_kind!r}; expected one of: {', '.join(valid_kinds)}")
+                kind = _FACT_KIND_ALIASES.get(kind, kind)
                 namespace = _t._text(args.get("namespace"), "namespace", limit=64).strip().lower() or "workspace"
                 confidence = _parse_memory_confidence(args.get("confidence"), default=0.8, field="confidence")
                 evidence_ref = _t._text(args.get("evidence_ref"), "evidence_ref", limit=512).strip()
@@ -247,6 +249,8 @@ def hive_memory(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                 kind = _t._text(raw_kind, "kind", limit=48).strip().lower() or None
                 if kind and kind not in valid_kinds:
                     return _t._fail(f"invalid kind {raw_kind!r}; expected one of: {', '.join(valid_kinds)}")
+                if kind:
+                    kind = _FACT_KIND_ALIASES.get(kind, kind)
                 since_id = _t._int(args.get("since_id"), 0, low=0)
                 raw_min = args.get("min_confidence") if args.get("min_confidence") is not None else args.get("confidence")
                 min_conf = _parse_memory_confidence(raw_min, default=0.0, field="min_confidence")
