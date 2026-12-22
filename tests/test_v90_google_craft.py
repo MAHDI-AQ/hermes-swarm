@@ -669,9 +669,10 @@ def test_v901_composer_paste_opt_in_and_file_attachment_isolation(v9_env):
     )
     assert init._is_explicit_swarm_opt_in_message(desktop_paste_msg) is True
 
-    # Turn-1 pre_llm_call opts session in so hive_spawn is permitted; Turn-2 history replay preserves opt-in
+    # Turn-1 pre_llm_call opts session in with concise launch orientation so Primary launches immediately
     sid = "sess_paste_pos1"
-    assert ctx.hooks["pre_llm_call"](session_id=sid, platform="desktop", user_message=desktop_paste_msg) is None
+    turn1_out = ctx.hooks["pre_llm_call"](session_id=sid, platform="desktop", user_message=desktop_paste_msg)
+    assert isinstance(turn1_out, dict) and "hive_scope" in str(turn1_out.get("context") or "")
     assert init.is_swarm_opt_in_allowed(sid, {}) == (True, "")
     assert (
         ctx.hooks["pre_tool_call"](

@@ -200,7 +200,7 @@ for _tid, _intent, _title, _summary in _CANONICAL_TOPOLOGIES:
     _add(
         _feature(
             f"mode:v28-topology:{_tid}", "mode", _intent,
-            f"v28 topology: {_title}", _summary,
+            f"Orchestration mode: {_title}", _summary,
             ("topology", "orchestration", "v28", _tid, "mode"),
             f"orchestration_mode: {_tid} | /swarm --mode {_tid}",
         )
@@ -421,7 +421,7 @@ _DOMAIN_PACKS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
     ("quant.ml", "research_synthesis", "Quant Finance & ML", ("quant", "sharpe", "backtest", "alpha", "portfolio", "trading", "ml", "training", "dataset", "eval", "feature", "benchmark")),
     ("legal.compliance", "decide_debate", "Legal & Compliance", ("contract", "legal", "compliance", "gdpr", "hipaa", "sec", "clause", "liability", "redline", "policy", "audit", "privacy")),
     ("strategy.product", "research_synthesis", "Product Strategy & Intel", ("strategy", "prd", "roadmap", "pricing", "competitor", "market", "positioning", "gtm", "launch", "product")),
-    ("creative.studio", "write_document_craft", "Creative & Game Studio", ("creative", "game", "storyboard", "scene", "asset", "narrative", "design", "visual", "studio", "docx", "xlsx", "pptx", "office", "prose", "redline", "spreadsheet", "slides", "docs", "report")),
+    ("creative.studio", "write_document_craft", "Creative, Media & Document Studio", ("creative", "game", "storyboard", "scene", "asset", "narrative", "design", "visual", "studio", "docx", "xlsx", "pptx", "office", "prose", "redline", "spreadsheet", "slides", "docs", "report")),
     ("ops.sre", "devops_incidents", "Ops, SRE & SecOps", ("ops", "sre", "incident", "oncall", "runbook", "monitoring", "alert", "latency", "outage", "security")),
     ("edu.curriculum", "research_synthesis", "Education & Curriculum", ("education", "curriculum", "lesson", "course", "syllabus", "learner", "teaching", "assessment")),
     ("l10n.global", "write_document_craft", "Global Localization", ("localization", "translation", "locale", "i18n", "l10n", "rtl", "language", "terminology")),

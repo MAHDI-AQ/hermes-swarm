@@ -645,6 +645,14 @@ def verdict_record(conn: sqlite3.Connection, scope_id: str, step_id: int, attemp
             art_meta["failed_checks"] = [_retry_check_text(x) for x in fail_checks[:12]]
         if vdata.get("falsifier"):
             art_meta["falsifier"] = " ".join(str(vdata["falsifier"]).split())[:800]
+        raw_adv = vdata.get("advisories") or vdata.get("minor_nits") or vdata.get("observations")
+        advisories: list[str] = []
+        if isinstance(raw_adv, (list, tuple)):
+            advisories = [" ".join(str(x).split())[:300] for x in raw_adv[:12] if str(x or "").strip()]
+        elif isinstance(raw_adv, str) and raw_adv.strip():
+            advisories = [" ".join(raw_adv.split())[:300]]
+        if advisories:
+            art_meta["advisories"] = advisories
         art = _b.artifact_add(conn, scope_id, canon, "verdict", type_value="verdict", body=eff_body[:_b.MAX_ARTIFACT_BODY],
                            meta=art_meta, step_id=int(step_id), attempt=att)
         msg_id_val, bseq_val = 0, 0
@@ -662,6 +670,7 @@ def verdict_record(conn: sqlite3.Connection, scope_id: str, step_id: int, attemp
                 "message_id": msg_id_val, "board_seq": bseq_val,
                 "same_model_family": same_fam, "author_model_family": author_fam, "judge_model_family": judge_fam,
                 "self_verdict": self_verdict, "verifies": not self_verdict,
+                **({"advisories": advisories} if advisories else {}),
                 **({"retry_brief": fail_brief} if fail_brief else {})}
     return _b._run_immediate(conn, _op)
 

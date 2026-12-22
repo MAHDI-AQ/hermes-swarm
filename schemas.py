@@ -1,6 +1,6 @@
-"""Tool schemas for hermes-swarm â€” 9 orthogonal hive_* tools across 3 toolsets.
+"""Tool schemas for hermes-swarm — 9 orthogonal hive_* tools across 3 toolsets.
 
-Cold-chat token diet (v27 CTX-01/CTX-10): every tool, action, and property is preserved.
+Cold-chat token diet: every tool, action, and property is preserved.
 Property descriptions survive only where the name alone is ambiguous (enum semantics,
 defaults, or nested shapes); tool descriptions stay one short clause each because they are
 the model's only tool-selection signal in a cold, non-swarm chat.
@@ -33,7 +33,7 @@ def _o() -> dict:
 
 
 def _arr() -> dict:
-    """Fresh ``array``; element types are named by the property (paths, files, targetsâ€¦)."""
+    """Fresh ``array``; element types are named by the property (paths, files, targets…)."""
     return {"type": "array"}
 
 
@@ -52,7 +52,7 @@ _ATTACHMENTS_PROP = {
 }
 
 _REVIEW_VERDICT_PROPS = {
-    "verdict_data": {"type": "object", "description": "Verdict {target, status, falsifier, gaps}."},
+    "verdict_data": {"type": "object", "description": "Verdict {target, status, falsifier, gaps, advisories}."},
     "checks": {"type": "array", "description": "Checks {cmd, exit_code, output_summary}."},
     "artifacts_produced": _arr(),
     "structured_output": {"type": "object"},
@@ -68,8 +68,8 @@ _STRUCTURED_VERDICT_PROPS = {
 HIVE_SUBMIT = {
     "name": "hive_submit",
     "description": (
-        "Finish a step in one call: outcome+summary (builders: done/blocked; judges: pass/fail/needs_info/blocked). "
-        "Also accepts inline Loose-In keys: artifacts, facts, checklist_completed, handoff, files_changed, evidence_refs, plus optional metadata flags partial (bool) and blocker (reason string)."
+        "Finish step: outcome+summary (builders: done/blocked; judges: pass/fail/needs_info/blocked). "
+        "Loose-In: artifacts, facts, checklist_completed, handoff, files_changed, evidence_refs; metadata flags partial, blocker."
     ),
     "parameters": {
         "type": "object",
@@ -77,7 +77,6 @@ HIVE_SUBMIT = {
             "outcome": {
                 "type": "string",
                 "enum": ["done", "pass", "fail", "blocked", "needs_info"],
-                "description": "Builders: done/blocked; judges: pass/fail/needs_info/blocked.",
             },
             "step_id": {"type": "integer"},
             "summary": _s(),
@@ -113,8 +112,8 @@ HIVE_SUBMIT = {
 HIVE_POST = {
     "name": "hive_post",
     "description": (
-        "Post a board message or decision; @name wakes a teammate, @all broadcasts, human escalates. "
-        "Use kind='need_decision' or decision=true for blockers; resolves closes a prior decision; grant_paths widens scope."
+        "Post a board message or decision (@name wakes a teammate, @all broadcasts, human escalates). "
+        "Use kind='need_decision' or decision=true for blockers; resolves closes prior decisions; grant_paths widens scope."
     ),
     "parameters": {
         "type": "object",
@@ -143,7 +142,7 @@ HIVE_INBOX = {
     "name": "hive_inbox",
     "description": (
         "Read board messages and attachments since the last seen seq. "
-        "Filter with channel, thread_id, kinds, from_member, pinned_only; set advance=false to peek without moving the cursor."
+        "Filter with channel, thread_id, kinds, from_member, pinned_only; set advance=false to peek without advancing."
     ),
     "parameters": {
         "type": "object",
@@ -166,8 +165,8 @@ HIVE_INBOX = {
 HIVE_MEMORY = {
     "name": "hive_memory",
     "description": (
-        "Query, record, verify, or retract shared blackboard facts across teammates. "
-        "Pass action='put' with key+value+kind, 'query' with query/namespace/since_id, 'verify' with fact_id+verdict, or 'retract' with fact_id+reason."
+        "Shared blackboard facts: put(key,value,kind), query(query/namespace/since_id), "
+        "verify(fact_id,verdict), retract(fact_id,reason)."
     ),
     "parameters": {
         "type": "object",
@@ -204,8 +203,8 @@ HIVE_MEMORY = {
 HIVE_ARTIFACT = {
     "name": "hive_artifact",
     "description": (
-        "Publish, list, fetch, slice, or annotate versioned artifacts (diffs, screenshots, visual_diff, reports, logs). "
-        "Use start_line/end_line for slice and artifact_id+severity+anchor+body for annotate."
+        "Versioned artifacts (reports, tables, data, screenshots, diffs, logs): "
+        "publish/list/fetch/slice(start_line,end_line)/annotate(artifact_id,severity,anchor,body)."
     ),
     "parameters": {
         "type": "object",
@@ -262,8 +261,8 @@ _STEP_ITEM_SCHEMA = {"type": "object", "properties": _STEP_ITEM_PROPS, "required
 HIVE_TASK = {
     "name": "hive_task",
     "description": (
-        "DAG view and task control: claim/split/plan_steps/reparent/skip/requeue/cancel, leases (op=renew|release|transfer|history|wait_status|wait_cancel), checkpoint, adopt_winner, pause_step/resume_step. "
-        "Loose-In action='request_helper' accepts helper='toolsmith'|'briefer'|'chore', brief, paths, workstream, acceptance_cmd, evidence_cmd, objective, read_only."
+        "DAG/task control: claim/split/plan_steps/reparent/skip/requeue/cancel/lease/checkpoint/adopt_winner/pause_step/resume_step. "
+        "Loose-In request_helper: helper, brief, paths, workstream, acceptance_cmd, evidence_cmd, objective, read_only."
     ),
     "parameters": {
         "type": "object",
@@ -312,8 +311,8 @@ HIVE_TASK = {
 HIVE_REVIEW = {
     "name": "hive_review",
     "description": (
-        "Coordinate independent peer reviews with blinded voting, change requests, and quorum convergence. "
-        "Use action='open' with artifact_ref+reviewers+rubric+quorum_mode, 'critique' with severity+body, 'vote' with decision, then 'resolve' or 'status'."
+        "Peer reviews (blinded voting/quorum): open(artifact_ref,reviewers,rubric,quorum_mode), "
+        "critique(severity,body), vote(decision), resolve/status."
     ),
     "parameters": {
         "type": "object",
@@ -365,7 +364,7 @@ HIVE_SCOPE = {
             "summary": _s(),
             "steps": {
                 "type": "array",
-                "description": "Parallel specialist DAG (Wave-0 foundation -> parallel disjoint builders -> integration -> read-only verifier).",
+                "description": "Parallel specialist DAG (Wave-0 contract -> disjoint specialists -> synthesis/integration -> read-only verifier; objective <=2KB).",
                 "items": {
                     "type": "object",
                     "properties": {
@@ -491,7 +490,7 @@ TOOLSET_SCHEMAS = {
     TOOLSET_MANAGE: MANAGE_SCHEMAS,
 }
 
-# â”€â”€ Wave 28.18 â€” seat-scoped micro-schemas (< 800 tokens) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ── Seat-scoped micro-schemas (< 800 tokens) ──────────────────────────────────
 # Small standalone models (``radix_shared_prefix: false``) receive a compact schema per seat;
 # parallel waves keep the full Radix-identical Stratum-0 schemas by default.
 MICRO_SCHEMA_MAX_TOKENS = 800
@@ -668,9 +667,9 @@ def micro_schema(name: str) -> dict:
     return dict(MICRO_SCHEMAS.get(str(name or "").strip(), {}))
 
 
-# â”€â”€ Wave 29.2 / Wave 30.1C â€” Silent Craftsman push-only leaf schemas â”€â”€â”€â”€â”€â”€â”€â”€
+# ── Push-only leaf schemas ────────────────────────────────────────────────────
 #: Management/polling/scratchpad tools omitted from leaf-builder schemas in structured modes.
-#: Wave 30.1C: the leaf protocol diet is hive_submit (+ hive_post strictly for a real blocker).
+#: Leaf protocol diet: hive_submit (+ hive_post strictly for a real blocker).
 PUSH_ONLY_EXCLUDED_TOOLS: tuple[str, ...] = (
     "hive_inbox",
     "hive_task",
@@ -720,7 +719,7 @@ _MODE_ALIASES = {
 
 
 def normalize_leaf_mode(value: object) -> str:
-    """Normalize a topology/mode name (``P4-Ring``, ``baton``, ``hierarchical`` â€¦)."""
+    """Normalize a topology/mode name (``P4-Ring``, ``baton``, ``hierarchical`` …)."""
     raw = str(value or "").strip().lower()
     if not raw or raw == "auto":
         return ""
@@ -733,8 +732,8 @@ def is_push_only_leaf_mode(mode: object) -> bool:
 
     Decentralized peer topologies (``group_chat``/``handoff``/``blackboard``) keep
     ``hive_inbox``/``hive_task``; every structured mode (``solo``/``sequential``/``parallel``/
-    ``pyramid``/``p4_ring``/``generator_critic``/``iterative_refinement`` â€¦) is push-only. An
-    unset/``auto`` topology defaults to structured (``solo``) â€” the historical default.
+    ``pyramid``/``p4_ring``/``generator_critic``/``iterative_refinement`` …) is push-only. An
+    unset/``auto`` topology defaults to structured (``solo``) — the historical default.
     """
     norm = normalize_leaf_mode(mode)
     if not norm:
@@ -836,7 +835,7 @@ def seat_schemas(seat: str, *, radix_shared_prefix: bool = True, push_only: bool
     return micro_schemas_for_seat(seat, push_only=push_only, judge_projected=judge_projected)
 
 
-# â”€â”€ Wave 28.19 â€” canonical Radix Stratum-0 tool schema â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ── Canonical Radix Stratum-0 tool schema ─────────────────────────────────────
 # Every agent of every seat shares the same canonical schema bytes at the head of its prompt
 # (Stratum 0). ``sort_keys`` + compact separators + the fixed PUBLIC_SCHEMAS order make the
 # rendered JSON byte-for-byte deterministic across seats and processes.

@@ -37,6 +37,7 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
         "(or use hive_spawn for persistent 'planner'/'secretary' lanes).",
         "- Mentioning @name in hive_post wakes parked teammates; attach evidence via attachments=[...].",
         "- Have an independent verifier/breaker inspect completed work (PASS) before wrapping up; store contracts in hive_memory and deliverables in hive_artifact.",
+        "- Convergence gate: fix only blocking/high-severity defects, converge in 1-2 targeted review/fix passes, and log minor polish nits in the close summary without reopening loops.",
         "- Close your sub-scope via hive_scope(action='close', summary=..., attachments=[...]) with complete proof to roll up to @coordinator.",
         "- Read recent messages with hive_inbox(). If blocked on cross-domain scope or trade-offs, escalate to parent via hive_post(to='coordinator', decision=True, message=...).",
     ]

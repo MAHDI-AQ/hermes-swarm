@@ -43,7 +43,7 @@ def test_skill_frontmatter_version_and_v35_guidance(rel_path: str) -> None:
     assert manifest_ver and f'version: "{manifest_ver}"' in text, f"{rel_path} version frontmatter drifted from plugin.yaml ({manifest_ver})"
     assert "wave-0 contract-first" in low
     assert "600-900 loc" in low
-    assert "pathtofileurl" in low
+    assert "pathtofileurl" not in low  # Node-on-Windows hygiene lives in code-scoped work_packet.py, not global skills
     assert "$scratch_dir" in low
     assert "never `/tmp`" in low or "not `/tmp`" in low
     assert 'facts=[{"key":' in text

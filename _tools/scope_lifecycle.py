@@ -211,9 +211,9 @@ def _check_scope_id_lineage_conflict(
     return None
 
 def _all_steps_done_and_verified(conn: Any, scope_id: str) -> bool:
-    """True when no open/failed/blocked steps remain and every done writer step has valid exit=0 evidence or PASS verdict."""
+    """True when no open/paused/failed/blocked steps remain and every done writer step has valid exit=0 evidence or fresh independent PASS verdict."""
     rows = conn.execute(
-        "SELECT step_id, status, role_profile, requires_verdict FROM steps WHERE scope_id = ?",
+        "SELECT step_id, status, role_profile, attempt, child_session, requires_verdict, work_packet_json FROM steps WHERE scope_id = ?",
         (scope_id,),
     ).fetchall()
     if not rows:
@@ -221,45 +221,75 @@ def _all_steps_done_and_verified(conn: Any, scope_id: str) -> bool:
     done_rows = []
     for r in rows:
         st = str(r["status"] or "").lower()
-        if st in ("pending", "active", "waiting", "failed", "blocked"):
+        if st in ("pending", "active", "waiting", "paused", "failed", "blocked"):
             return False
         if st == "done":
             done_rows.append(dict(r))
     if not done_rows:
         return False
+    qa_fn = getattr(_t._bus, "scope_qa_gate", None)
+    if callable(qa_fn):
+        try:
+            qa_kw: dict[str, Any] = {"include_descendants": True} if _t._BUS_CAPS.has(qa_fn, "include_descendants") else {}
+            qa_res = qa_fn(conn, scope_id, **qa_kw) or {}
+            if isinstance(qa_res, dict) and qa_res.get("ok") is False:
+                return False
+        except Exception:
+            return False
+    latest_v_fn = getattr(_t._bus, "_step_latest_judge_verdict", None)
     for dr in done_rows:
         sid = int(dr["step_id"])
+        att = max(1, int(dr.get("attempt") or 1))
         rp = str(dr.get("role_profile") or "").strip().lower()
         prof = _t._driver.resolve_role_profile(rp)
         if _t._driver.is_coordinator_role(rp) or prof.can_judge or not prof.allow_write:
             continue
         has_pass = False
-        for vrow in conn.execute(
-            "SELECT meta_json FROM artifacts WHERE scope_id = ? AND step_id = ? AND type = 'verdict' ORDER BY id DESC LIMIT 10",
-            (scope_id, sid),
-        ).fetchall():
-            if str(_t._driver._json_loads(vrow["meta_json"], {}).get("verdict") or "").strip().upper() == "PASS":
-                has_pass = True
-                break
+        if callable(latest_v_fn):
+            try:
+                lv = latest_v_fn(conn, scope_id, dr)
+            except Exception:
+                lv = None
+            if isinstance(lv, tuple) and lv:
+                word = str(lv[0] or "").strip().upper()
+                if word == "FAIL":
+                    return False
+                has_pass = word == "PASS"
+        else:
+            author_cs = str(dr.get("child_session") or "").strip()
+            for vrow in conn.execute(
+                "SELECT producer_session, attempt, meta_json FROM artifacts WHERE scope_id = ? AND step_id = ? AND attempt >= ? AND type = 'verdict' ORDER BY attempt DESC, version DESC, id DESC LIMIT 10",
+                (scope_id, sid, att),
+            ).fetchall():
+                vmeta = _t._driver._json_loads(vrow["meta_json"], {})
+                if vmeta.get("self_verdict"):
+                    continue
+                if author_cs and str(vrow["producer_session"] or "").strip() == author_cs:
+                    continue
+                vword = str(vmeta.get("verdict") or "").strip().upper()
+                if vword == "FAIL":
+                    return False
+                if vword == "PASS":
+                    has_pass = True
+                    break
         if has_pass:
             continue
         has_ev = False
         for erow in conn.execute(
-            "SELECT meta_json FROM artifacts WHERE scope_id = ? AND step_id = ? AND type = 'evidence' ORDER BY id DESC LIMIT 10",
-            (scope_id, sid),
+            "SELECT meta_json FROM artifacts WHERE scope_id = ? AND step_id = ? AND attempt >= ? AND type = 'evidence' ORDER BY attempt DESC, version DESC, id DESC LIMIT 10",
+            (scope_id, sid, att),
         ).fetchall():
             meta = _t._driver._json_loads(erow["meta_json"], {})
-            if meta.get("valid") is not False and int(meta.get("returncode", -1)) == 0:
+            if meta.get("valid") is not False and not meta.get("stale") and int(meta.get("returncode", -1)) == 0:
                 has_ev = True
                 break
         if int(dr.get("requires_verdict") or 0) == 1:
             return False
         if not has_ev and prof.requires_evidence_by_default:
-            # If the step has a delta artifact without evidence, fail closed unless evidence exists
             has_delta = (
                 conn.execute(
-                    "SELECT 1 FROM artifacts WHERE scope_id = ? AND step_id = ? AND type = 'delta' LIMIT 1",
-                    (scope_id, sid),
+                    "SELECT 1 FROM artifacts WHERE scope_id = ? AND step_id = ? AND attempt >= ? AND type = 'delta' LIMIT 1",
+                    (scope_id, sid, att),
                 ).fetchone()
                 is not None
             )
@@ -483,6 +513,92 @@ def _handback_scope_worktrees(conn: Any, target_sid: str) -> None:
                     project_root=wt_proj,
                 )
 
+def _is_scope_retire_authority(
+    conn: Any,
+    scope_id: str,
+    scope_row: dict[str, Any],
+    session_id: str,
+    canon_caller: str = "",
+) -> bool:
+    """Delegate scope-management authority check to the single bus SSOT (`bus.is_scope_manager`)."""
+    mgr_fn = getattr(_t._bus, "is_scope_manager", None)
+    if callable(mgr_fn):
+        return bool(mgr_fn(conn, scope_id, session_id, canon_caller=canon_caller, scope_row=scope_row))
+    sess = str(session_id or "").strip()
+    canon = str(canon_caller or "").strip() or (_t._canonical_session(conn, scope_id, sess) if sess else "")
+    sc = scope_row or _t._bus.scope_get(conn, scope_id) or {}
+    owners = {str(sc.get("owner_session") or "").strip()} - {""}
+    return bool(canon in owners or sess in owners)
+
+
+def _member_open_steps_for_retire(conn: Any, scope_id: str, member_ref: str) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    """Resolve *member_ref* in *scope_id* and list any non-terminal / frozen steps it still owns."""
+    clean = str(member_ref or "").strip().lstrip("@").strip()
+    if not clean:
+        return None, []
+    member = _t._bus.resolve_member(conn, scope_id, clean) or _t._bus.member_row(conn, scope_id, clean)
+    if member is None:
+        return None, []
+    cs = str(member.get("child_session") or "").strip()
+    if not cs:
+        return member, []
+    open_fn = getattr(_t._bus, "member_open_steps", None)
+    if callable(open_fn):
+        try:
+            return member, list(open_fn(conn, scope_id, cs) or [])
+        except Exception:
+            pass
+    tip = str(member.get("tip_session_id") or "").strip()
+    rel_ids = tuple(dict.fromkeys(x for x in (cs, tip) if x))
+    ph = ",".join("?" * len(rel_ids))
+    rows = conn.execute(
+        f"SELECT step_id, name, role_profile, status, attempt, escalation_json FROM steps"
+        f" WHERE scope_id = ? AND child_session IN ({ph})"
+        f" AND status IN ('pending', 'active', 'waiting', 'paused', 'blocked', 'failed') ORDER BY step_id ASC",
+        (scope_id, *rel_ids),
+    ).fetchall()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        esc = _t._driver._json_loads(r["escalation_json"], {}) if r["escalation_json"] else {}
+        is_frozen = bool(str(r["status"] or "").lower() == "waiting" and isinstance(esc, dict) and esc.get("frozen"))
+        out.append(
+            {
+                "step_id": int(r["step_id"]),
+                "name": str(r["name"] or f"step-{int(r['step_id'])}"),
+                "role_profile": str(r["role_profile"] or ""),
+                "status": str(r["status"] or ""),
+                "attempt": int(r["attempt"] or 1),
+                "frozen": is_frozen,
+                "has_open_escalation": bool(isinstance(esc, dict) and esc.get("state") == "open"),
+            }
+        )
+    return member, out
+
+
+def _format_open_steps_retire_error(scope_id: str, target_label: str, open_steps: list[dict[str, Any]]) -> dict[str, Any]:
+    step_desc = ", ".join(
+        f"#{s['step_id']} ({s.get('name') or 'step'}: {'frozen' if s.get('frozen') else s.get('status')})"
+        for s in open_steps[:8]
+    )
+    first_sid = int(open_steps[0]["step_id"])
+    return {
+        "error": (
+            f"Cannot retire @{target_label}: seat still owns {len(open_steps)} open/frozen step(s): {step_desc}. "
+            f"Resolve them first via hive_scope(action='step_control', scope_id={scope_id!r}, step_id={first_sid}, "
+            f"op='skip'|'cancel'|'reset'|'unblock'), or pass force=True to retire and cleanly transition/release those steps."
+        ),
+        "error_code": "member_has_open_steps",
+        "scope_id": scope_id,
+        "target": target_label,
+        "open_steps": open_steps,
+        "open_step_ids": [int(s["step_id"]) for s in open_steps],
+        "next": (
+            f"Call hive_scope(action='step_control', scope_id={scope_id!r}, step_id={first_sid}, op='skip') "
+            f"or hive_scope(action='retire', scope_id={scope_id!r}, target='@{target_label}', force=True)."
+        ),
+    }
+
+
 def _scope_action_retire_cancel(tctx: _ToolCtx, action: str, scope_id: str, *, session_id: str = "", **kwargs: Any) -> str:
     args, conn, db_file, ctx = tctx.args, tctx.conn, tctx.db_file, tctx.ctx
     raw_target = _t._text(args.get("target") or args.get("member"), "target").strip()
@@ -494,17 +610,15 @@ def _scope_action_retire_cancel(tctx: _ToolCtx, action: str, scope_id: str, *, s
         return _t._fail("target (@name or 'all_settled') or targets=[...] is required for action='retire'")
     scope_row = _t._bus.scope_get(conn, scope_id) or {}
     canon_caller = _t._canonical_session(conn, scope_id, session_id) if session_id else ""
-    if not canon_caller:
+    if not (canon_caller or session_id):
         return _t._fail(f"caller session_id is required to {action} teammates", error_code="unauthorized")
-    caller_member = _t._bus.member_row(conn, scope_id, canon_caller)
-    caller_role = str((caller_member or {}).get("role_profile") or "").strip().lower()
-    is_owner_coord = bool(
-        canon_caller == str(scope_row.get("owner_session") or "")
-        or session_id == str(scope_row.get("owner_session") or "")
-        or _t._driver.is_coordinator_role(caller_role)
-    )
-    if not is_owner_coord:
-        return _t._fail(f"only the scope owner or coordinator may {action} teammates", error_code="unauthorized")
+    if not _is_scope_retire_authority(conn, scope_id, scope_row, session_id, canon_caller):
+        return _t._fail(
+            f"Only Primary (root owner), @coordinator, or the scope lead may {action} teammates; peer workers cannot {action} sibling seats.",
+            error_code="unauthorized",
+        )
+    force_retire = bool(_t._parse_bool(args.get("force"), False))
+    requeue_steps = bool(_t._parse_bool(args.get("requeue_steps"), False))
     reason = _t._text(args.get("summary") or args.get("message") or args.get("reason"), "summary", limit=8000).strip() or "cancelled"
     ctx = kwargs.get("ctx") or _t.get_ctx()
     if action == "retire" and (is_all_settled or bool(raw_targets)):
@@ -525,7 +639,22 @@ def _scope_action_retire_cancel(tctx: _ToolCtx, action: str, scope_id: str, *, s
         retired_ok: list[str] = []
         already_ret: list[str] = []
         batch_errs: list[dict[str, Any]] = []
+        transitioned_all: list[int] = []
         for t_item in batch_list:
+            lbl = t_item.lstrip("@").strip()
+            t_mem, t_open = _member_open_steps_for_retire(conn, scope_id, t_item)
+            t_lbl = str((t_mem or {}).get("role_name") or lbl).lstrip("@")
+            if t_open and not force_retire:
+                err_info = _format_open_steps_retire_error(scope_id, t_lbl, t_open)
+                batch_errs.append(
+                    {
+                        "target": t_lbl,
+                        "error_code": err_info["error_code"],
+                        "error": err_info["error"],
+                        "open_step_ids": err_info["open_step_ids"],
+                    }
+                )
+                continue
             r_sub = _t._driver.wake_member(
                 ctx,
                 conn,
@@ -534,14 +663,16 @@ def _scope_action_retire_cancel(tctx: _ToolCtx, action: str, scope_id: str, *, s
                 "retire",
                 message=reason,
                 by_session=session_id,
+                step_disposition=("requeue" if requeue_steps else "skip"),
             )
-            lbl = t_item.lstrip("@").strip()
             if isinstance(r_sub, dict) and r_sub.get("ok"):
-                retired_ok.append(str(r_sub.get("target") or lbl))
+                if t_open:
+                    transitioned_all.extend(int(s["step_id"]) for s in t_open if int(s.get("step_id") or 0) > 0)
+                retired_ok.append(str(r_sub.get("target") or t_lbl))
             elif isinstance(r_sub, dict) and "retired" in str(r_sub.get("error") or "").lower():
-                already_ret.append(lbl)
+                already_ret.append(t_lbl)
             else:
-                batch_errs.append({"target": lbl, "error": str((r_sub or {}).get("error") or "retire failed")})
+                batch_errs.append({"target": t_lbl, "error": str((r_sub or {}).get("error") or "retire failed")})
         if retired_ok:
             _t._driver.signal_board_event()
         return _t._ok(
@@ -550,6 +681,7 @@ def _scope_action_retire_cancel(tctx: _ToolCtx, action: str, scope_id: str, *, s
             **({"target": "all_settled"} if is_all_settled else {}),
             retired=retired_ok,
             count=len(retired_ok),
+            **({"transitioned_step_ids": transitioned_all} if transitioned_all else {}),
             **({"already_retired": already_ret} if already_ret else {}),
             **({"skipped": skipped_batch} if skipped_batch else {}),
             **({"errors": batch_errs} if batch_errs else {}),
@@ -669,16 +801,37 @@ def _scope_action_retire_cancel(tctx: _ToolCtx, action: str, scope_id: str, *, s
             runners_cancelled=int(silence_res.get("runners_cancelled") or 0),
             timers_cancelled=int(silence_res.get("timers_cancelled") or 0),
         )
+    single_open_steps: list[dict[str, Any]] = []
+    if action == "retire":
+        t_mem, single_open_steps = _member_open_steps_for_retire(conn, scope_id, raw_target)
+        t_lbl = str((t_mem or {}).get("role_name") or raw_target).lstrip("@").strip()
+        if single_open_steps and not force_retire:
+            err_info = _format_open_steps_retire_error(scope_id, t_lbl, single_open_steps)
+            return _t._fail(
+                err_info["error"],
+                error_code=err_info["error_code"],
+                scope_id=scope_id,
+                target=t_lbl,
+                open_steps=err_info["open_steps"],
+                open_step_ids=err_info["open_step_ids"],
+                next=err_info["next"],
+            )
+    wake_kw: dict[str, Any] = {"message": reason, "by_session": session_id}
+    if action == "retire":
+        wake_kw["step_disposition"] = "requeue" if requeue_steps else "skip"
     res = _t._driver.wake_member(
         ctx,
         conn,
         scope_id,
         raw_target,
         action,
-        message=reason,
-        by_session=session_id,
+        **wake_kw,
     )
     if isinstance(res, dict) and res.get("ok"):
+        if action == "retire" and single_open_steps:
+            t_ids = [int(s["step_id"]) for s in single_open_steps if int(s.get("step_id") or 0) > 0]
+            if t_ids:
+                res = {**res, "transitioned_step_ids": t_ids, "step_disposition": ("requeued" if requeue_steps else "skipped")}
         _t._driver.signal_board_event()
     return json.dumps(res)
 
@@ -990,7 +1143,10 @@ def _scope_action_close(tctx: _ToolCtx, scope_id: str, *, session_id: str = "", 
             return _t._fail(f"child scope_close failed for {child_sid}: {child_exc}")
     close_kwargs: dict[str, Any] = {"summary": summary, "force": eff_force}
     if _t._BUS_CAPS.has(_t._bus.scope_close, "pre_force_verified"):
-        close_kwargs["pre_force_verified"] = True if eff_force else mark_res.get("pre_force_verified")
+        # Never blindly force pre_force_verified=True on user-forced closes; let bus.scope_close
+        # compute verified truthfully from actual deliverable steps + independent PASS verdicts,
+        # while staying strictly fail-closed when git integration failed.
+        close_kwargs["pre_force_verified"] = False if integration_fail is not None else None
     try:
         res = _t._bus.scope_close(conn, scope_id, canon_caller or session_id or "owner", **close_kwargs)
     except Exception:
@@ -1000,7 +1156,7 @@ def _scope_action_close(tctx: _ToolCtx, scope_id: str, *, session_id: str = "", 
         if not eff_force and not res.get("open") and _all_steps_done_and_verified(conn, scope_id):
             close_kwargs["force"] = True
             if "pre_force_verified" in close_kwargs:
-                close_kwargs["pre_force_verified"] = True
+                close_kwargs["pre_force_verified"] = False if integration_fail is not None else None
             res = _t._bus.scope_close(conn, scope_id, canon_caller or session_id or "owner", **close_kwargs)
         if isinstance(res, dict) and res.get("ok") is False:
             _rollback_closing([scope_id, *descendants])
@@ -1076,7 +1232,7 @@ def _scope_action_close(tctx: _ToolCtx, scope_id: str, *, session_id: str = "", 
     root_id = str(scope.get("root_swarm_id") or scope_id)
     root_scope = _t._bus.scope_get(conn, root_id) if root_id != scope_id else scope
     root_owner = str((root_scope or scope).get("owner_session") or "")
-    is_verified = bool((res or {}).get("verified", not force)) if isinstance(res, dict) else (not force)
+    is_verified = bool((res or {}).get("verified", False)) if isinstance(res, dict) else False
     sid_integration = integration.get(scope_id) or {}
     integration_unlanded = bool(integration_fail)
     if integration_unlanded:
@@ -4322,6 +4478,15 @@ def retire_lane(
     scope, err = _open_swarm_or_error(conn, scope_id)
     if err:
         return err
+    if str(by_session or "").strip():
+        canon_by = _t._canonical_session(conn, scope_id, by_session)
+        if not _is_scope_retire_authority(conn, scope_id, scope, by_session, canon_by):
+            return {
+                "ok": False,
+                "error": "Only Primary (root owner), @coordinator, or the scope lead may retire teammates; peer workers cannot retire sibling seats.",
+                "error_code": "unauthorized",
+                "scope_id": scope_id,
+            }
     members = lane_members(conn, scope_id, ref)
     if not members:
         return {
@@ -4333,6 +4498,10 @@ def retire_lane(
     note = _redact_secrets(str(reason or "").strip(), 1000) or "retired by the owner from the CLI"
     retired: list[str] = []
     already: list[str] = []
+    retire_fn = getattr(_t._bus, "roster_retire", None)
+    retire_kw: dict[str, Any] = {"summary": note}
+    if callable(retire_fn) and _t._BUS_CAPS.has(retire_fn, "step_disposition"):
+        retire_kw["step_disposition"] = "skip"
     for m in members:
         sid = str(m.get("child_session") or "").strip()
         if not sid:
@@ -4343,7 +4512,8 @@ def retire_lane(
             continue
         ok = False
         with contextlib.suppress(Exception):
-            ok = bool(_t._bus.roster_retire(conn, scope_id, sid, summary=note))
+            if callable(retire_fn):
+                ok = bool(retire_fn(conn, scope_id, sid, **retire_kw))
         if ok:
             retired.append(name)
     with contextlib.suppress(Exception):

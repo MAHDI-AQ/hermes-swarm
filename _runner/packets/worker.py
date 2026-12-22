@@ -87,33 +87,33 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
         where = f" (use {scratch_dir} for working notes or draft assets)" if scratch_dir else ""
         lines.append(f"- Deliver only the outputs named in your assignment{where}.")
     else:
-        lines.append(f"- Stay inside your owned paths; scratch {scratch_dir} holds temporary {_temp_noun(c)}.")
+        lines.append(f"- Own paths only; temp {_temp_noun(c)} in {scratch_dir}.")
     if non_code_scope:
         lines.append(
-            "- Craft: batch coherent work into as few turns as possible and cover every explicit requirement "
-            "and edge case without padding."
+            "- Craft: batch coherent work in few turns covering explicit requirements/edge cases without padding. "
+            "Retries: address only reported blocking defects + affected sections/smoke (no polish churn)."
         )
     else:
         check_phrase = (
             f"run `{_flat(acceptance_cmd, 120)}` in consolidated passes"
             if acceptance_cmd
-            else "run the project's test/verification checks in consolidated passes"
+            else "run checks in consolidated passes"
         )
         lines.append(
-            "- Craft: write coherent files in batches (whole modules, not micro-patches); write proportional, "
-            f"high-signal tests covering every explicit requirement and edge case without padding; {check_phrase}."
+            "- Craft: batch whole modules; proportional high-signal tests for requirements/edge cases without padding; "
+            f"{check_phrase}. Retries: patch only reported blocking defects + affected checks/smoke (no polish churn)."
         )
     ev_part = ", evidence=[...]" if (acceptance_cmd or requires_evidence) and not non_code_scope else ""
     files_part = "" if non_code_scope else ", files=[...]"
-    lines.append(f"- Finish with one hive_submit(outcome='done'|'fail'|'blocked', summary=...{files_part}{ev_part}).")
+    lines.append(f"- Finish: hive_submit(outcome='done'|'fail'|'blocked', summary=...{files_part}{ev_part}).")
     if push_only:
-        lines.append("- Context and checks are already here: do not poll the board or manage tasks; hive_post only for a real blocker.")
+        lines.append("- Pushed context: do not poll the board; hive_post only for blockers.")
     else:
         lines.append(
-            "- Query shared facts with hive_memory(action='query'), message teammates with hive_post(to='@name', ...), "
+            "- Query facts via hive_memory(action='query'), message via hive_post(to='@name', ...), "
             "and set decision=True if blocked."
         )
-    lines.append("- Ending your turn pauses your session.")
+    lines.append("- End turn to pause.")
     return "\n".join(lines)
 
 def compose(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:

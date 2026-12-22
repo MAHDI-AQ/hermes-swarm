@@ -1,4 +1,4 @@
-"""Wave 28.18 — Primary seat packet composer (Vision & Planning, folderless by default)."""
+"""Primary seat packet composer (Vision & Planning, folderless by default)."""
 
 from __future__ import annotations
 
@@ -22,21 +22,43 @@ def header(ctx: dict[str, Any] | None = None, **_: Any) -> str:
     )
 
 
+def primary_turn1_launch_instructions(*, composer_paste: bool = False, pref_line: str = "") -> str:
+    """Single source of truth for Primary Turn-1 launch instructions across `/swarm` and composer-paste."""
+    preamble = f"{pref_line}" if pref_line else ""
+    extra = (
+        "- Skip redundant `skill_view`/`tool_describe`/repo recon; `hive_scope` is ready. End your turn after launching; do not poll."
+        if composer_paste
+        else "Do not read repo files before launching; on completion present the verified summary directly without re-reading files or re-running tests. Do not ask the human to re-run /swarm."
+    )
+    return (
+        f"{preamble}"
+        "You are Primary. Launch on Turn 1 with ONE call:\n"
+        "- Interactive (`wait=False`): `hive_scope(action=\"launch\", goal=<1-3 sentence goal>, pin_sources=[...], steps=[...])` "
+        "(post a 1-line status and wait; `wait=True` one-shot only).\n"
+        "- `pin_sources`-first: keep `goal` <=1 KB; pass attached `@file:<path>` specs in `pin_sources=[...]` instead of copying them into `goal` or `steps[].objective` (<=2 KB each).\n"
+        "- Parallel specialists by default (software or knowledge-work: research, analysis, audit, docs): `steps=[{name, role, objective, paths, review_paths, depends_on_indices}]` "
+        "(Wave-0 contract -> Wave-1 disjoint specialists -> integration/synthesis -> read-only verifier with `review_paths`) or `needs_coordinator=True` (`coordinator_opt_in=True`). "
+        "Omit `steps` only for tiny 1-2 file/single-unit tasks.\n"
+        f"{extra}"
+    )
+
+
 def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
     c = {**(ctx or {}), **overrides}
     lines = [
         "How your seat works:",
         "- Make ONE hive_* call on interactive sessions (async; end your turn immediately with a concise 1-line "
         "status — you wake automatically when the team finishes or needs you; use wait=True only in one-shot mode): "
-        "for any multi-component or greenfield build, ALWAYS decompose into parallel specialists via "
-        "hive_scope(action='launch', goal='<the full task, spec included>', steps=[{name, role, objective, paths, review_paths, depends_on_indices}]) "
-        "(Wave-0 contract/foundation -> Wave-1 parallel disjoint builders -> integration -> read-only verifier with review_paths) "
+        "for any multi-part software engineering or knowledge-work mission (research, analysis, audit, docs), ALWAYS decompose into parallel specialists via "
+        "hive_scope(action='launch', goal='<concise 1-3 sentence goal>', pin_sources=[...], steps=[{name, role, objective, paths, review_paths, depends_on_indices}]) "
+        "(Wave-0 contract/outline -> Wave-1 parallel disjoint specialists -> integration/synthesis -> read-only verifier with review_paths) "
         "or needs_coordinator=True (with coordinator_opt_in=True). "
-        "Omit steps via hive_scope(action='launch', goal='<the full task, spec included>') ONLY for trivial 1-2 file fixes.",
+        "Keep `goal` <=1 KB and each step objective <=2 KB (scope + acceptance; pass attached `@file` specs in `pin_sources` or a Wave-0 contract instead of duplicating essays). "
+        "Omit steps ONLY for trivial 1-2 file fixes ([maker -> verifier]).",
         "- If a blocking launch returns status='continue_wait', call hive_scope(action='resume', scope_id=<scope_id>, wait=True) immediately. "
         "Call ONLY hive_scope(action='launch', ...) on Turn 1 — never batch hive_scope(action='status') in the same turn. "
         "Do NOT poll status or close, and send no hive_post/hive_inbox chatter.",
-        "- List spec/contract files in pin_sources.",
+        "- List attached spec/contract files in pin_sources.",
         "- If it returns status='awaiting_human' or needs_you=[...], ask the user, then resume.",
     ]
     workspace = _s(c.get("workstream"))
@@ -68,4 +90,4 @@ def compose(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
     return "\n\n".join(p for p in parts if p)
 
 
-__all__ = ["SEAT", "compose", "guidance", "header"]
+__all__ = ["SEAT", "compose", "guidance", "header", "primary_turn1_launch_instructions"]

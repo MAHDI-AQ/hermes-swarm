@@ -72,7 +72,7 @@ _policies = _import_plugin_module(__package__, "policies")
 _rs = _import_plugin_module(__package__, "runtime_state")
 from .opt_in import (
     _SPAWN_ARG_KEYS, _find_role_as_tool_name, _iter_wrapped_tool_calls, _match_swarm_role_name,
-    _parse_json_mapping, _unwrap_tool_call,
+    _parse_json_mapping, _parse_or_repair_json_calls, _unwrap_tool_call,
 )
 from .tier3_oracle import (
     _ACTIVE_HOOK_TLS, _block_pre_tool_call, _check_tier3_gate, _match_tier3_label, _oracle_tamper_reason,
@@ -2789,10 +2789,9 @@ def _is_empty_tool_call_payload(args: Any, *, _depth: int = 0) -> bool:
     if "calls" in payload:
         calls = payload.get("calls")
         if isinstance(calls, str):
-            try:
-                calls = json.loads(calls)
-            except Exception:
-                pass
+            parsed_calls, _, _ = _parse_or_repair_json_calls(calls)
+            if parsed_calls is not None:
+                calls = parsed_calls
         if calls is None or calls == [] or calls == "":
             return True
         if isinstance(calls, (list, tuple)):
@@ -2822,6 +2821,44 @@ def _is_empty_tool_call_payload(args: Any, *, _depth: int = 0) -> bool:
         has_args = False
     has_extra = any(k not in ("name", "tool", "tool_name", "function", "arguments", "args", "params", "calls") for k in payload.keys())
     return not (has_name or has_args or has_extra)
+
+
+def _malformed_calls_string_error(args: Any) -> str:
+    """Return a targeted diagnostic when ``tool_call.calls`` is a non-empty invalid JSON string."""
+    payload = _rs._args_dict(args)
+    if not payload:
+        return ""
+    raw_calls = payload.get("calls")
+    if raw_calls is None:
+        for arg_k in ("arguments", "args", "params"):
+            nested = _parse_json_mapping(payload.get(arg_k))
+            if isinstance(nested, Mapping) and isinstance(nested.get("calls"), str):
+                raw_calls = nested.get("calls")
+                break
+    if not isinstance(raw_calls, str):
+        return ""
+    stripped = raw_calls.strip()
+    if not stripped:
+        return ""
+    parsed, _, err_msg = _parse_or_repair_json_calls(stripped)
+    if parsed is not None:
+        if isinstance(parsed, (list, tuple, Mapping)):
+            return ""
+        return (
+            f"[swarm] Invalid `tool_call.calls` JSON string (parsed as {type(parsed).__name__}, expected array): "
+            "`calls` must be a raw JSON array of call objects, not a quoted JSON string or primitive. "
+            "Pass `calls` as a raw JSON array (e.g. `{\"calls\": [{\"name\": \"hive_scope\", \"arguments\": {...}}]}`) "
+            "or invoke the target tool directly by name with concise arguments."
+        )
+    if not err_msg:
+        return ""
+    return (
+        f"[swarm] Malformed `tool_call.calls` JSON string ({err_msg}): "
+        "`calls` was passed as an invalid JSON string instead of a raw JSON array. "
+        "Pass `calls` as a raw JSON array of call objects (not a quoted string) — "
+        "e.g. `{\"calls\": [{\"name\": \"hive_scope\", \"arguments\": {...}}]}` — "
+        "or invoke the target tool directly by name with concise arguments."
+    )
 
 
 def _maybe_repair_tool_call_envelope(args: Any, *, session_id: str = "") -> dict[str, Any] | None:
@@ -2858,10 +2895,7 @@ def _maybe_repair_tool_call_envelope(args: Any, *, session_id: str = "") -> dict
             if not flat_name and isinstance(nested_map, Mapping) and "calls" in nested_map:
                 nested_calls = nested_map.get("calls")
                 if isinstance(nested_calls, str):
-                    try:
-                        parsed_nc = json.loads(nested_calls)
-                    except Exception:
-                        parsed_nc = None
+                    parsed_nc, _, _ = _parse_or_repair_json_calls(nested_calls)
                 else:
                     parsed_nc = nested_calls
                 if isinstance(parsed_nc, Mapping):
@@ -2894,10 +2928,7 @@ def _maybe_repair_tool_call_envelope(args: Any, *, session_id: str = "") -> dict
             changed = True
     else:
         if isinstance(raw_calls, str):
-            try:
-                parsed_calls = json.loads(raw_calls)
-            except Exception:
-                return None
+            parsed_calls, _, _ = _parse_or_repair_json_calls(raw_calls)
             if isinstance(parsed_calls, Mapping):
                 calls_list = [dict(parsed_calls)]
             elif isinstance(parsed_calls, list):
@@ -4477,13 +4508,17 @@ def _on_pre_tool_call_inner(
                 "[swarm] Modifying bundled `swarm` or `swarm-cooperation` skills is blocked while a swarm scope is active or recently closed.",
             )
 
-        if tool_name == "tool_call" and (is_swarm or _rs._is_opted_in_ram(session_id)) and _is_empty_tool_call_payload(eff_args):
-            return _block_pre_tool_call(
-                session_id, coords, eff_tool,
-                "[swarm] Empty or incomplete `tool_call` arguments (likely truncated). "
-                "Invoke the target tool directly by name or provide valid JSON like "
-                "`{'calls': [{'name': 'hive_post', 'arguments': {'to': 'coordinator', 'message': '...'}}]}`.",
-            )
+        if tool_name == "tool_call" and (is_swarm or _rs._is_opted_in_ram(session_id)):
+            malformed_calls_err = _malformed_calls_string_error(eff_args)
+            if malformed_calls_err:
+                return _block_pre_tool_call(session_id, coords, eff_tool, malformed_calls_err)
+            if _is_empty_tool_call_payload(eff_args):
+                return _block_pre_tool_call(
+                    session_id, coords, eff_tool,
+                    "[swarm] Empty or incomplete `tool_call` arguments (likely truncated). "
+                    "Invoke the target tool directly by name or provide valid JSON like "
+                    "`{'calls': [{'name': 'hive_post', 'arguments': {'to': 'coordinator', 'message': '...'}}]}`.",
+                )
 
         if all(wn.startswith("hive_") for wn, _ in wrapped_calls):
             # hive_* must stay callable while a lane is latched (escalation, inbox, status), but a

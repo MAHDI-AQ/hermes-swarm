@@ -36,6 +36,28 @@ COHESION_CHECKLIST: tuple[str, ...] = (
     ">=2 builders with seams: run the fast 1-turn Cohesion Finisher before PASS.",
 )
 
+NON_CODE_RUBRIC: tuple[str, ...] = (
+    "Acceptance criteria and required sections met (not just author summary).",
+    "Sources, citations, numbers, and calculations verified independently.",
+    "No unsupported claims, omitted constraints, or internal contradictions.",
+    "Edge cases, counterarguments, and scope boundaries checked independently.",
+)
+
+NON_CODE_OBLIGATION_CLASSES: tuple[str, ...] = (
+    "Precedence & Scope Rules (required priorities and constraints)",
+    "Factual Grounding & Source Verification (citations, dates, quotes)",
+    "Negative Constraints & Exclusions (never fabricate or omit X)",
+    "Internal Consistency & Cross-Section Parity (no contradictions)",
+    "Quantitative, Arithmetic & Completeness Rules (totals, tables, required sections)",
+)
+
+NON_CODE_COHESION_CHECKLIST: tuple[str, ...] = (
+    "Consistent terminology, structure, voice, and formatting across sections.",
+    "Clean synthesis; zero duplicated or conflicting claims across contributors.",
+    "Tables, figures, links, and cited references verified against deliverables.",
+    ">=2 contributors with seams: run a fast 1-pass editorial cohesion check before PASS.",
+)
+
 #: Wave 30.1B — compact static precedence line (kept short to preserve shared prefix share).
 MULTI_VIOLATION_PRECEDENCE_RULE = (
     "- Multi-violation precedence: when one input breaks two rules at once, verify the checks run in "
@@ -197,17 +219,18 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
     lines = ["How to finish:"]
     if allow_scratch:
         lines.append(
-            f"- Project/worktree is strictly read-only; probes/reports/logs/screenshots only in {scratch_dir}."
+            f"- Project read-only; probes/reports/logs/shots only in {scratch_dir}."
         )
     else:
         lines.append("- Read-only: do NOT edit files, redirect shell output, or launch background jobs.")
     lines.append(
-        "- Audit the precomputed bundle against the spec in <=3 probe calls; "
-        "skip green re-runs and secondary fuzzers."
+        "- Bundle: audit in <=3 probe calls (skip green re-runs/fuzzers); "
+        "else collect one targeted, representative, non-redundant evidence set."
     )
     lines.append(
-        "- FAIL only for a concrete violation of an explicit requirement, crash, precedence bug, "
-        "or failing test. Never FAIL for style, nitpicks, or unrequested features."
+        "- Severity gate: FAIL only for a concrete violation (blocking spec bug, crash, precedence bug, "
+        "broken flow, failing test, factual/math error). Never FAIL for style, nitpicks, or unrequested features — "
+        "record minor nits in verdict_data.advisories=[...] with outcome='pass'; re-verify only fixed defect + smoke."
     )
     lines.append(
         f"- Submit once: hive_submit(outcome='pass'|'fail'|'needs_info'|'blocked'{target_part}, summary=..., evidence=[...]). "
@@ -257,6 +280,11 @@ def review_sections(ctx: dict[str, Any] | None = None, **overrides: Any) -> list
     if diff_text.strip() and not bundle_carries_diff:
         sections.append("Unified diff (base..candidate):\n```diff\n" + diff_text.strip()[:24000] + "\n```")
 
+    non_code = bool(c.get("is_non_code") or c.get("folderless"))
+    default_rubric = NON_CODE_RUBRIC if non_code else DEFAULT_RUBRIC
+    obligation_classes = NON_CODE_OBLIGATION_CLASSES if non_code else OBLIGATION_FALSIFICATION_CLASSES
+    cohesion_checklist = NON_CODE_COHESION_CHECKLIST if non_code else COHESION_CHECKLIST
+
     tamper = c.get("test_tamper") or c.get("tamper_findings")
     tamper_list = _listify(tamper)
     if tamper_list:
@@ -264,10 +292,10 @@ def review_sections(ctx: dict[str, Any] | None = None, **overrides: Any) -> list
         banner.extend(f"- {item}" for item in tamper_list[:8])
         banner.append("- Confirm every test edit is legitimate before PASS; deleted assertions or new skips are a FAIL.")
         sections.append("\n".join(banner))
-    elif c.get("tamper_checked"):
+    elif c.get("tamper_checked") and not non_code:
         sections.append("Test-Tamper Alert: test integrity scan ran — no test weakening detected.")
 
-    rubric = _listify(c.get("rubric") or c.get("rubric_items")) or list(DEFAULT_RUBRIC)
+    rubric = _listify(c.get("rubric") or c.get("rubric_items")) or list(default_rubric)
     sections.append(
         "Rubric:\n" + "\n".join(f"{i + 1}. {item}" for i, item in enumerate(rubric[:8]))
     )
@@ -275,7 +303,7 @@ def review_sections(ctx: dict[str, Any] | None = None, **overrides: Any) -> list
     # Wave 29.4 — Source-Obligation Falsification Matrix.
     obligations = c.get("obligations") or c.get("source_obligations") or c.get("obligation_matrix")
     obligation_lines: list[str] = [
-        "Obligation Falsification Matrix — probe the explicit spec clauses: " + "; ".join(c.split(" (")[0] for c in OBLIGATION_FALSIFICATION_CLASSES) + ".",
+        "Obligation Falsification Matrix — probe the explicit spec clauses: " + "; ".join(item.split(" (")[0] for item in obligation_classes) + ".",
         "- On a violated clause submit FAIL with verdict_data={failed_checks, falsifier:'<file>:<line> — observed vs clause', source_clause}. Omit verdict_data.falsifier on PASS.",
     ]
     if isinstance(obligations, (list, tuple)) and obligations:
@@ -312,7 +340,7 @@ def review_sections(ctx: dict[str, Any] | None = None, **overrides: Any) -> list
     sections.append("\n".join(obligation_lines))
 
     # Wave 29.4 — Cohesion & Operability Checklist.
-    cohesion_lines: list[str] = ["Cohesion & Operability Checklist: " + " ".join(COHESION_CHECKLIST[:3])]
+    cohesion_lines: list[str] = ["Cohesion & Operability Checklist: " + " ".join(cohesion_checklist[:3])]
     builders_n = int(c.get("builders_in_round") or c.get("builders_count") or c.get("builder_count") or 0)
     if builders_n >= 2:
         cohesion_lines.append(
@@ -394,6 +422,9 @@ __all__ = [
     "DEFAULT_RUBRIC",
     "OBLIGATION_FALSIFICATION_CLASSES",
     "COHESION_CHECKLIST",
+    "NON_CODE_RUBRIC",
+    "NON_CODE_OBLIGATION_CLASSES",
+    "NON_CODE_COHESION_CHECKLIST",
     "MULTI_VIOLATION_PRECEDENCE_RULE",
     "blind_maker_rationale",
     "compose",

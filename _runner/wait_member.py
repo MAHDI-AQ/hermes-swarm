@@ -289,6 +289,7 @@ def wake_member(
     by_session: str = "",
     grant_paths: list[str] | None = None,
     revive: bool = False,
+    step_disposition: str = "skip",
 ) -> dict:
     """Execute wait, wake/continue, steer, cancel, or retire without 2-step JSON copy-paste."""
     act = (action or "").strip().lower()
@@ -934,19 +935,14 @@ def wake_member(
 
     if canon_child:
         _release_holder_claims(conn, scope_id, canon_child)
-        open_bound = conn.execute(
-            "SELECT step_id FROM steps WHERE scope_id = ? AND child_session = ? AND status IN ('pending', 'active', 'waiting', 'failed', 'blocked')",
-            (scope_id, canon_child),
-        ).fetchall()
-        for obr in open_bound:
-            _mark_step_terminal(conn, scope_id, int(obr["step_id"]), "skipped")
-            _release_holder_claims(conn, scope_id, f"step:{int(obr['step_id'])}")
 
     retire_fn = getattr(_bus, "roster_retire", None)
     if callable(retire_fn) and canon_child:
         try:
             sig = inspect.signature(retire_fn)
             kw: dict[str, Any] = {}
+            if "step_disposition" in sig.parameters:
+                kw["step_disposition"] = step_disposition
             if "fail_waiting" in sig.parameters:
                 kw["fail_waiting"] = False
             if "reason" in sig.parameters:

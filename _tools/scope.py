@@ -2026,8 +2026,8 @@ _LAUNCH_INTEGRATION_NAMES: frozenset[str] = frozenset(
 
 
 def _normalize_launch_step_role(raw_role: str) -> tuple[str, str]:
-    """Map creative specialist role slugs (e.g. ``engine-dev``, ``audio-dev``) to a canonical
-    writable ``role_profile`` while preserving the original specialty for ``persona``."""
+    """Map specialist role slugs (across software, research, writing, design, audit, and ops)
+    to a canonical ``role_profile`` while preserving the original specialty for ``persona``."""
     cleaned = str(raw_role or "").strip() or "coder"
     low = cleaned.lower()
     if low in _CANONICAL_LAUNCH_ROLES:
@@ -2036,7 +2036,21 @@ def _normalize_launch_step_role(raw_role: str) -> tuple[str, str]:
         return "verifier", cleaned
     if low in ("integrator", "wiring", "assembly", "merge"):
         return "coder", cleaned
-    # Creative builder roles like engine-dev, audio-dev, render-dev, ui-dev, gameplay, frontend
+    aliases = getattr(_t._policies, "ROLE_ALIASES", None) or {}
+    if isinstance(aliases, dict) and low in aliases:
+        mapped = str(aliases[low] or "").strip().lower()
+        if mapped in _CANONICAL_LAUNCH_ROLES:
+            return mapped, cleaned
+    for tok in reversed(re.findall(r"[a-z0-9]+", low)):
+        if tok in ("dev", "eng", "impl"):
+            return "coder", cleaned
+        if tok in _CANONICAL_LAUNCH_ROLES:
+            return tok, cleaned
+        if isinstance(aliases, dict) and tok in aliases:
+            mapped = str(aliases[tok] or "").strip().lower()
+            if mapped in _CANONICAL_LAUNCH_ROLES:
+                return mapped, cleaned
+    # Creative builder roles like gameplay, frontend, physics-sim
     return "coder", cleaned
 
 
@@ -3004,7 +3018,10 @@ def _scope_action_resize(tctx: Any, scope_id: str, *, session_id: str = "", **kw
             sid = str(by_name.get(str(lane.get("name") or "").lower(), {}).get("session") or "")
             if sid and callable(retire_fn):
                 with contextlib.suppress(Exception):
-                    retire_fn(conn, scope_id, sid, summary="elastic retrenchment at convergence")
+                    ret_kw: dict[str, Any] = {"summary": "elastic retrenchment at convergence"}
+                    if _t._BUS_CAPS.has(retire_fn, "step_disposition"):
+                        ret_kw["step_disposition"] = "skip"
+                    retire_fn(conn, scope_id, sid, **ret_kw)
                     applied["retired"].append(lane.get("name"))
         if applied["promoted"] or applied["parked"] or applied["retired"]:
             with contextlib.suppress(Exception):
@@ -4614,7 +4631,29 @@ def _scope_action_sovereign_control(
     canon_caller = _t._canonical_session(conn, scope_id, session_id) if session_id else ""
     root_id = str(scope.get("root_swarm_id") or scope_id)
     root_scope = _t._bus.scope_get(conn, root_id) if root_id != scope_id else scope
-    is_owner = bool(canon_caller and canon_caller in {str(scope.get("owner_session") or ""), str((root_scope or {}).get("owner_session") or "")})
+    root_owner = str((root_scope or scope).get("owner_session") or "")
+    scope_owner = str(scope.get("owner_session") or "")
+    is_root_owner = bool(root_owner and (canon_caller == root_owner or session_id == root_owner))
+    is_owner = bool(
+        is_root_owner
+        or (scope_owner and (canon_caller == scope_owner or session_id == scope_owner))
+    )
+    caller_member = _t._bus.member_row(conn, scope_id, canon_caller) if canon_caller else None
+    if caller_member is None and session_id and session_id != canon_caller:
+        caller_member = _t._bus.member_row(conn, scope_id, session_id)
+    caller_role = str((caller_member or {}).get("role_profile") or "").strip().lower()
+    caller_state = str((caller_member or {}).get("state") or "").strip().lower()
+    mgr_fn = getattr(_t._bus, "is_scope_manager", None)
+    if callable(mgr_fn):
+        is_active_scope_coord = bool(
+            not is_owner and mgr_fn(conn, scope_id, session_id, canon_caller=canon_caller, scope_row=scope)
+        )
+    else:
+        is_active_scope_coord = bool(
+            caller_member is not None
+            and caller_state != "retired"
+            and _t._driver.is_coordinator_role(caller_role)
+        )
 
     # 2. Read-only budget summary (owner + coordinator can view; workers redirected).
     if action in ("budget", "limits"):
@@ -4636,11 +4675,9 @@ def _scope_action_sovereign_control(
                 )
         return _t._ok(action="budget", scope_id=scope_id, budget_summary=summary, seats=seats)
 
-    is_owner_or_coord, _ = _t._is_task_owner_or_coord(conn, scope_id, scope, canon_caller) if canon_caller else (False, False)
-
-    # 3. Full live diagnostics in 1 call (owner + @coordinator read-only; workers denied per EL-02).
+    # 3. Full live diagnostics in 1 call (owner + active @coordinator read-only; workers denied per EL-02).
     if action == "inspect":
-        if not (is_owner or is_owner_or_coord):
+        if not (is_owner or is_active_scope_coord):
             return _t._fail(
                 "Only Primary or @coordinator may run hive_scope(action='inspect').",
                 error_code="unauthorized",
@@ -4711,15 +4748,13 @@ def _scope_action_sovereign_control(
             effective_config=eff_cfg,
         )
 
-    # All mutating sovereign actions are strictly Primary/owner-only (EL-02!).
-    if not is_owner:
-        return _t._fail(
-            f"Only Primary (the owner session) may run hive_scope(action={action!r}).",
-            error_code="unauthorized",
-        )
-
-    # 4. set_limits / unfreeze
+    # 4. set_limits / unfreeze — strictly Primary (root owner)-only (never @coordinator or workers).
     if action in ("set_limits", "unfreeze"):
+        if not is_root_owner:
+            return _t._fail(
+                f"Only Primary (the owner session) may run hive_scope(action={action!r}).",
+                error_code="unauthorized",
+            )
         is_unfreeze = action == "unfreeze"
         clear_all = bool(
             _t._parse_bool(args.get("clear_all"), False)
@@ -4791,19 +4826,26 @@ def _scope_action_sovereign_control(
             budget_summary=budget_summary,
         )
 
-    # 5. step_control
+    # 5. step_control — Primary (owner) OR active @coordinator/@lead within this scope (peer workers & cross-scope denied).
     if action == "step_control":
+        if not (is_owner or is_active_scope_coord):
+            return _t._fail(
+                "Only Primary (owner) or an active @coordinator/@lead for this scope may run hive_scope(action='step_control').",
+                error_code="unauthorized",
+            )
         step_id = _t._int(args.get("step_id"), 0, low=0)
-        op = _t._text(args.get("op"), "op", limit=32).strip().lower()
+        op_raw = _t._text(args.get("op"), "op", limit=32).strip().lower()
+        op = {"requeue": "reset", "unfreeze": "unblock"}.get(op_raw, op_raw)
         if step_id <= 0 or op not in ("skip", "cancel", "reset_attempts", "unblock", "reset", "retry", "pause", "resume"):
             return _t._fail(
-                "step_id (>0) and op (skip|cancel|reset_attempts|unblock|reset|retry|pause|resume) are required",
+                "step_id (>0) and op (skip|cancel|reset_attempts|unblock|unfreeze|reset|requeue|retry|pause|resume) are required",
                 error_code="invalid_param",
             )
         st_row = _t._driver._step_fetch(conn, scope_id, step_id)
         if not st_row:
             return _t._fail(f"step #{step_id} not found in scope {scope_id!r}", error_code="not_found")
-        reason = _t._text(args.get("reason"), "reason", limit=500).strip() or f"primary step_control:{op}"
+        actor_lbl = "primary" if is_owner else str((caller_member or {}).get("role_name") or "coordinator")
+        reason = _t._text(args.get("reason"), "reason", limit=500).strip() or f"{actor_lbl} step_control:{op}"
         bus_sc = getattr(_t._bus, "step_control", None)
         if callable(bus_sc):
             sc_res = bus_sc(conn, scope_id, step_id, op, reason=reason, actor=canon_caller or "owner")
@@ -4862,8 +4904,13 @@ def _scope_action_sovereign_control(
             attempt=int(updated.get("attempt") or 0),
         )
 
-    # 6. member_control
+    # 6. member_control — Primary (owner) OR active @coordinator/@lead within this scope (peer workers strictly denied).
     if action == "member_control":
+        if not (is_owner or is_active_scope_coord):
+            return _t._fail(
+                "Only Primary (owner) or an active @coordinator/@lead for this scope may run hive_scope(action='member_control').",
+                error_code="unauthorized",
+            )
         member_ref = _t._text(args.get("member") or args.get("target"), "member", limit=128).strip().lstrip("@")
         op = _t._text(args.get("op"), "op", limit=32).strip().lower()
         if not member_ref or op not in ("pause", "resume", "retire", "nudge"):
@@ -4879,14 +4926,48 @@ def _scope_action_sovereign_control(
             return _t._fail(f"member {member_ref!r} not found in scope {scope_id!r}", error_code="not_found")
         cs = str(m_row["child_session"])
         mname = str(m_row["role_name"] or cs)
+        transitioned_step_ids: list[int] = []
         if op == "pause":
             _t._driver._db_write(conn, lambda: conn.execute("UPDATE roster SET state = 'standby' WHERE scope_id = ? AND child_session = ?", (scope_id, cs)))
         elif op == "resume":
             _t._driver._db_write(conn, lambda: conn.execute("UPDATE roster SET state = 'waiting' WHERE scope_id = ? AND child_session = ?", (scope_id, cs)))
         elif op == "retire":
+            force_ret = bool(_t._parse_bool(args.get("force"), False))
+            requeue_ret = bool(_t._parse_bool(args.get("requeue_steps"), False))
+            reason_ret = _t._text(args.get("reason") or args.get("message"), "reason", limit=500).strip() or "retired via member_control"
+            open_fn = getattr(_t._bus, "member_open_steps", None)
+            open_steps = list(open_fn(conn, scope_id, cs) or []) if callable(open_fn) else []
+            if open_steps and not force_ret:
+                first_sid = int(open_steps[0]["step_id"])
+                step_desc = ", ".join(
+                    f"#{s['step_id']} ({s.get('name') or 'step'}: {'frozen' if s.get('frozen') else s.get('status')})"
+                    for s in open_steps[:8]
+                )
+                return _t._fail(
+                    f"Cannot retire @{mname}: seat still owns {len(open_steps)} open/frozen step(s): {step_desc}. "
+                    f"Resolve them first via hive_scope(action='step_control', scope_id={scope_id!r}, step_id={first_sid}, "
+                    f"op='skip'|'cancel'|'reset'|'unblock'), or pass force=True to retire and cleanly transition/release those steps.",
+                    error_code="member_has_open_steps",
+                    scope_id=scope_id,
+                    target=mname,
+                    open_steps=open_steps,
+                    open_step_ids=[int(s["step_id"]) for s in open_steps],
+                    next=(
+                        f"Call hive_scope(action='step_control', scope_id={scope_id!r}, step_id={first_sid}, op='skip') "
+                        f"or hive_scope(action='member_control', scope_id={scope_id!r}, member={mname!r}, op='retire', force=True)."
+                    ),
+                )
+            with contextlib.suppress(Exception):
+                cancel_fn = getattr(_t._driver, "cancel_active_runner", None)
+                if callable(cancel_fn):
+                    cancel_fn(scope_id, cs, reason=reason_ret)
             ret_fn = getattr(_t._bus, "roster_retire", None)
             if callable(ret_fn):
-                ret_fn(conn, scope_id, cs)
+                ret_kw: dict[str, Any] = {"summary": reason_ret}
+                if _t._BUS_CAPS.has(ret_fn, "step_disposition"):
+                    ret_kw["step_disposition"] = "requeue" if requeue_ret else "skip"
+                ret_fn(conn, scope_id, cs, **ret_kw)
+                transitioned_step_ids = [int(s["step_id"]) for s in open_steps if int(s.get("step_id") or 0) > 0]
             else:
                 _t._driver._db_write(conn, lambda: conn.execute("UPDATE roster SET state = 'retired' WHERE scope_id = ? AND child_session = ?", (scope_id, cs)))
         elif op == "nudge":
@@ -4896,6 +4977,12 @@ def _scope_action_sovereign_control(
                 with contextlib.suppress(Exception):
                     wake_fn(ctx, conn, scope_id, mname, reason="primary_nudge", message=msg)
         _t._driver.signal_board_event()
-        return _t._ok(action="member_control", scope_id=scope_id, member=mname, op=op)
+        return _t._ok(
+            action="member_control",
+            scope_id=scope_id,
+            member=mname,
+            op=op,
+            **({"transitioned_step_ids": transitioned_step_ids} if transitioned_step_ids else {}),
+        )
 
     return _t._fail(f"unsupported control action {action!r}", error_code="invalid_param")

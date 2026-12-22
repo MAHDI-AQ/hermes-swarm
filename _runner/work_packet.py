@@ -2582,7 +2582,7 @@ def compile_work_packet(
                         "Test-Tamper Alert: test changes in this diff can hide regressions — "
                         "inspect every test edit before submitting PASS."
                     )
-                else:
+                elif not jargon_free_scope:
                     lines.append(
                         "Test-Tamper Alert: test integrity scan ran with no test weakening detected."
                     )
@@ -2593,6 +2593,8 @@ def compile_work_packet(
                     {
                         "rubric": rubric_src,
                         "is_blinded": is_blinded,
+                        "is_non_code": is_non_code,
+                        "folderless": not has_folder,
                         "obligations": packet.get("obligations"),
                         "untested_obligations": packet.get("untested_obligations"),
                         "obligation_findings": packet.get("obligation_findings"),
@@ -2719,12 +2721,18 @@ def compile_work_packet(
     )
     if tree_entries:
         lines.append("Workspace files:\n" + ", ".join(tree_entries))
-    if not (seat == "worker" and jargon_free_scope):
+    if not jargon_free_scope:
         lines.append(
             "Hygiene: patch; process_manage kills bg; temp=$SCRATCH_DIR (never /tmp); "
-            "Win ESM: pathToFileURL(p).href; "
+            "Win Node ESM: pathToFileURL(p).href; "
             'facts=[{"key":"...","value":"...","kind":"..."}]; split >600-900 LOC.\n'
-            "Proof: visual/web=shots+console; CLI=transcript+exit; API=req/resp; library/data=test/bench."
+            "Proof: visual/web=shots+console; CLI=transcript+exit; API=req/resp; library/data=test/bench; docs/research=citations+rubric."
+        )
+    else:
+        lines.append(
+            "Hygiene: temp=$SCRATCH_DIR (never /tmp); "
+            'facts=[{"key":"...","value":"...","kind":"..."}].\n'
+            "Proof: docs/research=sources+rubric/math audit; structured outputs=validated artifact/table."
         )
     # Wave 28.19: Stratum 2 agent-specific tail names the COMPASS anchor when a lease exists.
     if brain_mode == "ram_ephemeral" and not _lease_dir_pkt:
@@ -2749,29 +2757,37 @@ def compile_work_packet(
         lines.append("COMPASS: $SWARM_LEASE_DIR/COMPASS.md (skip unless resuming).")
     lines.append(guidance)
     if is_coordinator_role(profile.name) and not bool(scope.get("parent_scope_id")):
-        lines.append(
-            "Coordinator scaling & lifecycle rules:\n"
-            "- Wave-0 contract-first parallelism: pin one tiny shared interface contract (types/exports/paths) before launching builders so disjoint lanes run concurrently, never serially.\n"
-            "- Decompose modules projected >600-900 LOC into cohesive files across parallel seats.\n"
-            "- Follow the QA taxonomy below (it is the single gate ladder); pre-wire edges_json for QA->Fix cycles, and advance epochs via campaign_next_epoch.\n"
-            "- On Wave 1, record host runtime paths (Python/Node/Playwright) via hive_memory(action='set', key='env_runtime', ...) so QA never wastes turns creating venvs.\n"
-            "- For complex topologies, non-SWE domains, or 10+ agent @lead pods, load on demand via skill_view('hermes-swarm:swarm', file_path='references/topologies.md' | 'references/domain-playbooks.md' | 'references/qa-and-verification.md').\n"
-            "- If >= 6 lanes, >= 2 distinct domains, or reopened feedback arises, consider Coordinator Helpers "
-            "(@planner / @lead via parent_scope_id / @secretary) rather than serializing all rounds alone.\n"
-            "- Reuse warm teammates on follow-up rounds with hive_spawn(name='existing', role=..., brief=...) "
-            "instead of spawning throwaway clones.\n"
-            "- Retire finished teammates in one batch via hive_scope(action='retire', target='all_settled') (or targets=[...])."
+        _coord_rules = [
+            "Coordinator scaling & lifecycle rules:",
+            "- Wave-0 contract-first parallelism: pin one tiny shared interface contract (types/exports/paths) before launching builders so disjoint lanes run concurrently, never serially.",
+            "- Decompose modules projected >600-900 LOC into cohesive files across parallel seats.",
+            "- Follow the QA taxonomy below (it is the single gate ladder); pre-wire edges_json for QA->Fix cycles, and advance epochs via campaign_next_epoch.",
+        ]
+        if not is_non_code:
+            _coord_rules.append(
+                "- On Wave 1, record discovered host toolchain/runtime paths (runtime, test runner, browser if UI) via hive_memory(action='set', key='env_runtime', ...) so QA never wastes turns probing environments."
+            )
+        _coord_rules.extend(
+            [
+                "- For complex topologies, non-SWE domains, or 10+ agent @lead pods, load on demand via skill_view('hermes-swarm:swarm', file_path='references/topologies.md' | 'references/domain-playbooks.md' | 'references/qa-and-verification.md').",
+                "- If >= 6 lanes, >= 2 distinct domains, or reopened feedback arises, consider Coordinator Helpers "
+                "(@planner / @lead via parent_scope_id / @secretary) rather than serializing all rounds alone.",
+                "- Reuse warm teammates on follow-up rounds with hive_spawn(name='existing', role=..., brief=...) "
+                "instead of spawning throwaway clones.",
+                "- Retire finished teammates in one batch via hive_scope(action='retire', target='all_settled') (or targets=[...]).",
+            ]
         )
+        lines.append("\n".join(_coord_rules))
     elif profile.can_judge or profile.name in ("verifier", "critic", "breaker", "auditor"):
         _has_vis = _seat_has_vision_tool(profile, packet)
         _vis_line = (
-            "- Inspect screenshots with vision_analyze before judging."
+            "- Visual/UI or images: inspect representative key states with vision_analyze (skip on non-UI tasks)."
             if _has_vis
-            else "- No vision_analyze: use DOM/layout assertions + attach screenshot paths."
+            else "- No vision_analyze: for UI tasks use DOM/layout checks + representative screenshot paths."
         )
         lines.append(
-            "Verification & inspection discipline:\n"
-            "- Test fresh user-constructed edge cases and cross-module parity directly; do not trust preset fixtures alone.\n"
+            "Verification:\n"
+            "- Verify core journeys/invariants/claims once (targeted, non-redundant; no exhaustive sweeps).\n"
             "- Omit verdict_data.falsifier on PASS — never put 'none' or summary prose inside falsifier.\n"
             + _vis_line
         )

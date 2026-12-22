@@ -358,7 +358,7 @@ CHANGELOG.md         Versioned release notes
 
 ## Versions
 
-`plugin.yaml` at the repository root is canonical (`0.35.3`). Run `python scripts/bump_version.py`
+`plugin.yaml` at the repository root is canonical (`0.35.4`). Run `python scripts/bump_version.py`
 (`--minor`, `--patch`, `--set 0.X.Y`, `--sync`, or `--check`) to keep `pyproject.toml`,
 `skills/*/SKILL.md`, and generated `desktop/plugin.js` in lockstep with zero hardcoded Python
 version literals.

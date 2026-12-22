@@ -1,4 +1,4 @@
-# Packaging declaration for the hermes-swarm plugin (Wave 28.1A).
+# Packaging declaration for the hermes-swarm plugin.
 #
 # Why this file exists: Hermes' plugin manager reads a plugin's Python requirements from
 # `[project].dependencies` when a pyproject with a `[project]` table is present
@@ -14,7 +14,7 @@
 [project]
 name = "hermes-swarm"
 # Kept in lockstep with root plugin.yaml via scripts/bump_version.py (verified by tests/test_versions.py).
-version = "0.35.3"
+version = "0.35.4"
 description = "Dynamic, session-bound multi-agent orchestration for Hermes: Vision-Only Primary + @coordinator teams over the 9 hive_* tools."
 requires-python = ">=3.11"
 license = { text = "MIT" }

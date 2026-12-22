@@ -17,8 +17,9 @@ _event_hub = _import_plugin_module(__package__, "event_hub")
 _policies = _import_plugin_module(__package__, "policies")
 _rs = _import_plugin_module(__package__, "runtime_state")
 from .opt_in import (
-    _classify_opt_out_message, _extract_message_text, _is_explicit_swarm_opt_in_message,
-    _is_slash_or_skill_opt_in_message, _is_synthetic_user_frame, _maybe_title_composer_paste_session,
+    _classify_opt_out_message, _extract_message_text, _is_composer_paste_swarm_opt_in,
+    _is_explicit_swarm_opt_in_message, _is_slash_or_skill_opt_in_message,
+    _is_synthetic_user_frame, _maybe_title_composer_paste_session,
     _rearm_put, _rearm_take, logger,
 )
 
@@ -42,6 +43,25 @@ _COLD_TEAM_HINT = (
     "(explicit-only arming). If the user wants a team, say `/swarm <goal>` to start one; otherwise "
     "continue solo."
 )
+# Single-SSOT Turn-1 launch orientation for composer-pasted `/swarm` prompts
+# (which start with `@file:...` and bypass Hermes's `/swarm` slash-command rewrite).
+def _build_composer_paste_launch_orientation() -> str:
+    try:
+        prim = _import_plugin_module(__package__, "_runner.packets.primary")
+        fn = getattr(prim, "primary_turn1_launch_instructions", None)
+        if callable(fn):
+            return f"{_rs._SWARM_ARMED_HINT}\n{fn(composer_paste=True)}"
+    except Exception:
+        pass
+    return (
+        f"{_rs._SWARM_ARMED_HINT}\n"
+        "You are Primary. Launch immediately on Turn 1 with ONE call to "
+        "`hive_scope(action=\"launch\", goal=<concise goal>, pin_sources=[...], steps=[...])` "
+        "(`wait=False` default; end your turn cleanly after launching and wait)."
+    )
+
+
+_COMPOSER_PASTE_LAUNCH_ORIENTATION = _build_composer_paste_launch_orientation()
 _TEAM_ASK_RE = re.compile(
     r"\b(multi[- ]?agent|multiple agents|team of agents|agent team|agent crew|sub[- ]?agents?|"
     r"parallel agents|several agents|workforce of agents|group of agents)\b",
@@ -609,6 +629,8 @@ def _on_pre_llm_call(
         explicit_opt_in = False
         current_opt_in = False
         slash_rearm_after_off = False
+        composer_paste_turn1_arm = False
+        composer_paste_sticky_frozen_off = False
         if not is_subagent and "user_message" in kwargs and not has_notice:
             hist = kwargs.get("conversation_history")
             # B9: check durable opt-out (not just RAM) so a gateway restart never wipes /swarm off.
@@ -648,6 +670,7 @@ def _on_pre_llm_call(
                     # an armed context back into the same turn: that would duplicate the command's
                     # response and resurrect the hint `/swarm off` just cleared (v13 semantics).
                     slash_rearm_after_off = _is_slash_swarm_command_message(user_msg) and _rs._is_opted_out(session_id)
+                    is_composer_paste_opt_in = _is_composer_paste_swarm_opt_in(user_msg)
                     _rs.mark_swarm_opt_in(session_id, slash_or_skill=_is_slash_or_skill_opt_in_message(user_msg), user_armed=True)
                     explicit_opt_in = True
                     current_opt_in = True
@@ -658,7 +681,13 @@ def _on_pre_llm_call(
                     elif not was_armed:
                         with _rs._OPT_IN_LOCK:
                             sticky_frozen_off = _rs._STICKY_PROMPT_MODE.get(session_id) is False
-                        if sticky_frozen_off:
+                        if is_composer_paste_opt_in:
+                            # Composer-pasted `/swarm` bypasses Hermes's slash-command rewrite
+                            # because the message starts with `@file:...`; deliver concise Turn-1
+                            # launch orientation inline when no scope is open yet.
+                            composer_paste_turn1_arm = True
+                            composer_paste_sticky_frozen_off = sticky_frozen_off
+                        elif sticky_frozen_off:
                             # Mid-session opt-in after a cold Turn 1: _system_prompt_section is frozen to ""
                             # for KV-cache safety, so deliver the arming hint immediately on this turn.
                             role_hint = f"{role_hint}\n\n{_rs._SWARM_ARMED_HINT}" if role_hint else _rs._SWARM_ARMED_HINT
@@ -734,7 +763,12 @@ def _on_pre_llm_call(
         # read-only handle never runs schema init/CREATE TABLE on first use.
         conn, must_close = _rs._open_hook_conn(session_id, read_only=True)
         if conn is None:
-            parts = [p for p in (role_hint, rearmed, shift_packet, cold_hint) if p]
+            paste_hint = (
+                _with_host_defer_hint(session_id, _COMPOSER_PASTE_LAUNCH_ORIENTATION)
+                if composer_paste_turn1_arm
+                else ""
+            )
+            parts = [p for p in (role_hint, paste_hint, rearmed, shift_packet, cold_hint) if p]
             return {"context": "\n\n".join(parts)[: _rs.REARM_MAX_CHARS * 2]} if parts else None
         try:
             stale_reason = _stale_notice_block_reason(conn, session_id, user_msg)
@@ -847,6 +881,20 @@ def _on_pre_llm_call(
 
             scope_id = _rs._resolve_scope_for_session(conn, session_id)
             scope = _rs._scope_get(conn, scope_id) if scope_id else None
+            has_open_scope = bool(
+                scope_id
+                and scope
+                and str(scope.get("state") or "open").strip().lower() == "open"
+                and not scope.get("closed_ts")
+                and not _rs.is_scope_suspended(scope)
+            )
+            if composer_paste_turn1_arm:
+                if not has_open_scope:
+                    paste_hint = _with_host_defer_hint(session_id, _COMPOSER_PASTE_LAUNCH_ORIENTATION)
+                    role_hint = f"{role_hint}\n\n{paste_hint}" if role_hint else paste_hint
+                elif composer_paste_sticky_frozen_off:
+                    armed_hint = _with_host_defer_hint(session_id, _rs._SWARM_ARMED_HINT)
+                    role_hint = f"{role_hint}\n\n{armed_hint}" if role_hint else armed_hint
             # v31 Cut 2: on an active Tier-1 scope only an urgent steer, a compaction re-arm or a
             # long-run (>30 calls) recitation may reach the model; chatty ephemeral prose is dropped.
             tier1_lean = _scope_is_tier1_lean(scope)
@@ -1528,7 +1576,8 @@ _ROOT_PROMPT_PREFIX = (
 _HOST_TOOL_DEFER_SUPPORTED = True
 _HOST_DEFERRED_HIVE_HINT = (
     "Host note: the `hive_*` swarm tools are deferred on this host. Invoke them directly by name in ONE "
-    "`tool_call` hop (e.g. `tool_call(calls=[{'name': 'hive_scope', 'arguments': {'action': 'launch', ...}}])`). "
+    "`tool_call` hop with `calls` as a raw JSON array (never a quoted string), e.g. "
+    "`tool_call(calls=[{'name': 'hive_scope', 'arguments': {'action': 'launch', ...}}])`. "
     "Do NOT call `tool_search` first — they are already registered and callable as-is."
 )
 

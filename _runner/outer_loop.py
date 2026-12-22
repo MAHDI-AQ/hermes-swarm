@@ -881,11 +881,18 @@ def _retry_or_freeze_coder(
             and (prev_member.get("subagent_id") or prev_member.get("goal") or prev_member.get("endpoint"))
         )
         if is_resumable:
+            next_att = int(retry_res.get("attempt") or 2)
+            conv_note = (
+                f"\n[Convergence check — review pass #{next_att}: fix only the reported blocking defects "
+                "and re-run affected checks + smoke; do not churn on unrelated polish.]"
+                if next_att >= 2
+                else ""
+            )
             wres = wake_teammate(
                 root_swarm_id,
                 scope_id,
                 prev_holder,
-                f"[Retry Attempt {int(retry_res.get('attempt') or 2)}] {failure_delta}",
+                f"[Retry Attempt {next_att}] {failure_delta}{conv_note}",
                 ctx=ctx,
                 conn=conn,
                 by_session=str(scope.get("owner_session") or ""),
@@ -901,6 +908,7 @@ def _retry_or_freeze_coder(
                     "step_id": int(target_step_id),
                     "retry": retry_res,
                     "wake": wres,
+                    **({"review_pass": next_att, "convergence_advisory": True} if next_att >= 2 else {}),
                     **({"retry_brief": retry_brief} if isinstance(retry_brief, dict) else {}),
                 }
         if prev_holder:

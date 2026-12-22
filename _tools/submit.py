@@ -2814,6 +2814,20 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
         if standalone:
             with contextlib.suppress(Exception):
                 comp_res = _t._driver.on_step_completed(ctx, conn, scope_id, step_id)
+        review_pass = 0
+        if verdict_val == "FAIL" and target_step_id:
+            with contextlib.suppress(Exception):
+                fc_fn = getattr(_t._driver, "_verifier_fail_count", None)
+                if callable(fc_fn):
+                    review_pass = int(fc_fn(conn, scope_id, int(target_step_id)) or 0)
+        convergence_advisory = bool(verdict_val == "FAIL" and review_pass >= 2)
+        wake_summary = f"[{verdict_val}] {summary}"
+        if convergence_advisory:
+            wake_summary += (
+                f"\n[Convergence check — review pass #{review_pass}: address only blocking defects; "
+                "if remaining items are minor nits, log them in verdict_data.advisories and PASS, "
+                "or escalate structural blockers to Primary.]"
+            )
         if not (isinstance(comp_res, dict) and comp_res.get("action") == "scope_digest_ready"):
             _wake_coordinator_on_leaf_submit(
                 conn,
@@ -2823,7 +2837,7 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                 caller_role,
                 _t._caller_name(conn, scope_id, session_id),
                 step_id,
-                f"[{verdict_val}] {summary}",
+                wake_summary,
                 ctx,
             )
         if not judge_without_own_step:
@@ -2841,6 +2855,7 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
             step_id=step_id,
             target_step_id=target_step_id,
             verdict=verdict_val,
+            **({"review_pass": review_pass, "convergence_advisory": True} if convergence_advisory else {}),
             **structured_bundle,
             **({"inline_artifacts": inline_artifacts} if inline_artifacts else {}),
             **({"attachments": stored_atts} if stored_atts else {}),

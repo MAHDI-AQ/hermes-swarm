@@ -2154,6 +2154,88 @@ def escalation_target(conn: sqlite3.Connection, scope_id: str, session_id: str) 
         return _b.OWNER
     return str(res.get("session") or "") or _b.OWNER
 
+def _resolve_owner_escalation_target(
+    conn: sqlite3.Connection,
+    scope: dict[str, Any],
+    scope_id: str,
+    clean_to: str,
+    low_to: str,
+    req_aud: str,
+    exclude_sessions: set[str],
+) -> tuple[str, int, str] | None:
+    """Resolve a root-owner-addressed teammate escalation target as ``(session, level, audience)``.
+
+    Returns ``None`` when the ask does not target a teammate (for example ``human``, ``all``,
+    ``primary``, ``owner``, or unaddressed). Never returns any session in ``exclude_sessions``
+    so the caller can never self-escalate.
+    """
+    if low_to in ("human", "all", "*", "broadcast", "primary", "owner"):
+        return None
+    if not clean_to and req_aud not in ("coordinator", "lead"):
+        return None
+
+    target_sid = ""
+    if clean_to:
+        hit = _b.resolve_member(conn, scope_id, clean_to)
+        if hit is not None and str(hit.get("state") or "") != _b.STATE_RETIRED:
+            cand = str(hit.get("child_session") or "").strip()
+            if cand and cand not in exclude_sessions:
+                target_sid = cand
+
+    want_role = (
+        low_to
+        if low_to in ("coordinator", "lead")
+        else (req_aud if not clean_to and req_aud in ("coordinator", "lead") else "")
+    )
+    if not target_sid:
+        rows = conn.execute(
+            "SELECT * FROM roster WHERE scope_id=? AND state!='retired' "
+            "ORDER BY (state IN ('active','waiting','idle','sleeping','spawning')) DESC, started_ts DESC, rowid DESC",
+            (scope_id,),
+        ).fetchall()
+        live_rows = [dict(r) for r in rows]
+        if want_role:
+            for r in live_rows:
+                cand = str(r.get("child_session") or "").strip()
+                if not cand or cand in exclude_sessions:
+                    continue
+                prof = _profile_name(str(r.get("role_profile") or ""))
+                rname = str(r.get("role_name") or "").strip().lstrip("@").lower()
+                if prof == want_role or rname == want_role:
+                    target_sid = cand
+                    break
+        elif clean_to:
+            for r in _match_role_rows(live_rows, clean_to):
+                cand = str(r.get("child_session") or "").strip()
+                if cand and cand not in exclude_sessions:
+                    target_sid = cand
+                    break
+
+    if not target_sid and want_role and int(scope.get("depth") or 0) > 0:
+        sc_owner = str(scope.get("owner_session") or "").strip()
+        if sc_owner and sc_owner not in exclude_sessions:
+            owner_prof = _role_profile_for_scope(conn, scope, sc_owner)
+            if (want_role == "lead" and owner_prof == "lead") or (
+                want_role == "coordinator" and owner_prof != "lead"
+            ):
+                target_sid = sc_owner
+
+    if not target_sid:
+        if want_role == "coordinator":
+            return "", 2, "coordinator"
+        if want_role == "lead":
+            return "", 1, "lead"
+        return None
+
+    hrank = AUTHORITY_RANKS.get(sender_authority(conn, scope_id, target_sid), 0)
+    if want_role == "coordinator" or hrank == 2:
+        return target_sid, 2, "coordinator"
+    if want_role == "lead" or hrank == 1:
+        return target_sid, 1, "lead"
+    level = hrank if 0 < hrank < 3 else 0
+    return target_sid, level, AUDIENCE_BY_LEVEL.get(level, "")
+
+
 def escalation_open(conn: sqlite3.Connection, scope_id: str, *, step_id: int = 0,
                     asked_by: str = "", question: str, tried: str = "", to: str = "",
                     audience: str = "", to_session: str | None = None) -> dict[str, Any]:
@@ -2180,12 +2262,33 @@ def escalation_open(conn: sqlite3.Connection, scope_id: str, *, step_id: int = 0
             if named_member is not None and str(named_member.get("state") or "") == _b.STATE_RETIRED:
                 named_member = None
         if is_root_caller:
-            if low_to == "human" or req_aud == "human":
-                level, aud, holder = HUMAN_LEVEL, "human", _b.OWNER
-            else:
-                # The Primary's own open question stays internal (level 3, addressed to itself).
+            exclude_self = {s for s in (canon_asked, root_owner) if s}
+            owner_target = _resolve_owner_escalation_target(
+                conn, scope, scope_id, clean_to, low_to, req_aud, exclude_self,
+            )
+            if owner_target is not None:
+                holder, level, aud = owner_target
+            elif req_aud == "primary" or low_to in ("primary", "owner"):
+                # Explicit primary/internal ask (legacy hive_escalate or autonomic self-question).
                 level, aud, holder = 3, "primary", ""
-        elif named_member is not None and named_member.get("child_session"):
+            else:
+                # Root owner addressing human, broadcast, or leaving unaddressed -> human rung (level 4).
+                level, aud, holder = HUMAN_LEVEL, "human", _b.OWNER
+        elif (
+            named_member is not None
+            and named_member.get("child_session")
+            and not (
+                {s for s in (canon_asked, str(asked_by or "").strip()) if s}
+                & {
+                    s
+                    for s in (
+                        str(named_member.get("child_session") or "").strip(),
+                        str(named_member.get("tip_session_id") or "").strip(),
+                    )
+                    if s
+                }
+            )
+        ):
             holder = str(named_member["child_session"])
             hrank = AUTHORITY_RANKS.get(sender_authority(conn, scope_id, holder), 0)
             level = hrank if hrank > 0 else 0
@@ -2204,11 +2307,27 @@ def escalation_open(conn: sqlite3.Connection, scope_id: str, *, step_id: int = 0
             found = _b.step_for_session(conn, scope_id, canon_asked)
             sid = int(found["step_id"]) if found else 0
         # Level 3+ is held by the root Primary ("owner" sentinel → root-owner-only resolution);
-        # a level-3 ask is still delivered to that session, while level 4 has no session at all.
-        deliver_to = None if (level >= HUMAN_LEVEL or is_root_caller or not holder) else holder
+        # a subordinate's level-3 ask is delivered to the root owner's session, while level 4 (human)
+        # and self-addressed level 3 have no delivery session. Owner -> teammate asks (level < 3)
+        # keep deliver_to = holder so the addressed teammate receives and wakes on it.
+        deliver_to = (
+            None
+            if (level >= HUMAN_LEVEL or not holder or holder in (_b.OWNER, canon_asked) or (is_root_caller and level >= 3))
+            else holder
+        )
         holder = _b.OWNER if level >= 3 else holder
-        msg_ref = post_msg(conn, scope_id, canon_asked, _resolve_sender_name(conn, scope_id, canon_asked, scope=scope, member=am), "need_decision",
-                           question[:_b.MAX_BODY], to_session=deliver_to, audience=aud, clamp_targets=False)
+        msg_ref = post_msg(
+            conn,
+            scope_id,
+            canon_asked,
+            _resolve_sender_name(conn, scope_id, canon_asked, scope=scope, member=am),
+            "need_decision",
+            question[:_b.MAX_BODY],
+            to_session=deliver_to,
+            audience=aud,
+            parse_mentions=(deliver_to is not None),
+            clamp_targets=False,
+        )
         msg_id = int(msg_ref)
         esc = {"state": "open", "holder": holder, "audience": aud, "level": int(level),
                "asked_by": canon_asked, "question": question[:4000],

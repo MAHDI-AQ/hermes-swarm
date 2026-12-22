@@ -525,6 +525,20 @@ Rules for maintaining this file:
 
 ---
 
+### EL-28 — Shift-Left SSOT, Domain-Neutral Professionalism & Structural Convergence
+
+- **Symptom:** A 20-seat live stress run revealed 5 compounding architectural leaks: (1) Primary stuffed 48 KB into stringified `tool_call.calls` missing a final `]` and got a misleading `"Empty or incomplete (likely truncated)"` error for 6 retries, while composer-pasted `/swarm` skipped Turn-1 launch orientation; (2) Primary's own `need_decision` reopen message echoed back to Primary as a self-escalation; (3) a peer worker retired a critic with frozen steps while `@coordinator` was locked out of `step_control`, forcing `force_close` and desyncing `verified` (`_bus/lineage.py` even marked cancelled scopes verified); (4) judges on non-UI/non-code tasks unconditionally received screenshot and SWE-checkout jargon, while custom knowledge-work/audit slugs silently mapped to full-write `coder`; and (5) unbounded critic/fixer loops burned ~63% of total run tokens without a structured non-blocking `advisories` slot or runtime convergence signal.
+- **Systemic Root Cause:** Duplicated prompts (`primary.py` / `commands.py` / `pre_llm.py`) pushed verbatim spec copying instead of `pin_sources`; retirement/authority/verified invariants were partially implemented in `_tools/` and bypassed in `_runner/wait_member.py` & `_bus/lineage.py`; judge packets assumed UI/code by default; and `verdict_data` lacked a non-blocking `advisories` channel alongside advisory pass-count convergence signals.
+- **Generalized Engineering Rule:**
+  1. **Single-SSOT Turn-1 Launch & `pin_sources`-First:** Drive both `/swarm` and composer-pasted `/swarm` from ONE `primary_turn1_launch_instructions()` helper (`goal <= 1 KB`, attached `@file` specs via `pin_sources`, concise `steps[].objective <= 2 KB`), paired with conservative outer-delimiter JSON recovery and exact malformed-string diagnostics.
+  2. **Bus-Layer State-Machine Invariants:** Enforce non-self-escalation (`_bus/messaging.py`), single manager authority (`bus.is_scope_manager`), atomic retirement step/claim/escalation transitions (`bus.roster_retire` called directly by `wake_member`, never bypassed by raw SQL), coordinator `step_control` within own scope, and durable `catalog.verified` derived from `close_capsule_json` with `cancelled -> False` (`EL-03`).
+  3. **Domain-Agnostic Professionalism:** Keep all skills, packets, schemas, catalog titles, and `_normalize_launch_step_role` (`ROLE_ALIASES`) 100% neutral across software engineering AND knowledge work (non-code judges get `NON_CODE_*` rubrics and zero SWE/screenshot leaks).
+  4. **Structural Convergence Protocol (`EL-21`-Safe):** Provide a first-class non-blocking `verdict_data.advisories` field on `PASS` (ignored by `obligation_falsification_gate`) plus non-blocking advisory convergence signals on review/retry pass `>= 2` without hard-capping `0 = unlimited`.
+- **Verification / CI Gate:**
+  - `tests/test_v35_4_envelope_and_paste.py`, `tests/test_v35_4_escalation_routing.py`, `tests/test_v35_4_lifecycle_and_verification.py`, `tests/test_v35_4_domain_neutrality_and_convergence.py`, and `tests/test_v35_4_shift_left_invariants.py`.
+
+---
+
 ## Template for New Lessons (`EL-XX`)
 
 Append new failure classes below using this exact structure (and add a one-line durable rule to `AGENTS.md` if it applies across sessions):

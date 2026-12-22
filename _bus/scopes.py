@@ -1326,6 +1326,96 @@ def _skipped_writer_blocks(conn: sqlite3.Connection, scope_id: str, steps: list[
     return out
 
 
+def _is_non_deliverable_step_for_close(step: Mapping[str, Any]) -> bool:
+    """True for coordinator/lead bookkeeping or read-only judge/critic lanes (not deliverable work)."""
+    role_raw = str(step.get("role_profile") or "coder").strip().lower()
+    try:
+        if _b._policies.is_coordinator_role(role_raw):
+            return True
+        prof = _b._policies.resolve_role_profile(role_raw)
+        return bool(prof.can_judge and not prof.allow_write_by_default)
+    except Exception:
+        return False
+
+
+def _compute_close_verified(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    scope: Mapping[str, Any],
+    steps: list[dict[str, Any]],
+    *,
+    open_steps: list[dict[str, Any]],
+    unverified_done: list[dict[str, Any]],
+    skipped_writers: list[dict[str, Any]],
+    eff_closed_by: str,
+    child_unverified: bool = False,
+    pre_force_verified: bool | None = None,
+) -> bool:
+    """Compute truthful close verification from active deliverable steps and fresh independent verdicts.
+
+    Never blanks ``verified`` to ``False`` merely because ``force=True`` was passed or superseded
+    judge/bookkeeping steps were skipped/cancelled/frozen — while staying strictly fail-closed
+    whenever any deliverable step is unfinished/failed, skipped with an unverified delta, has a
+    FAIL verdict, or lacks required independent verification.
+    """
+    if eff_closed_by.strip().lower() in _b.CANCELLED_CLOSED_BY:
+        return False
+    if pre_force_verified is False:
+        return False
+    if skipped_writers or child_unverified:
+        return False
+
+    by_id = {int(st["step_id"]): st for st in steps if st.get("step_id") is not None}
+    for ost in open_steps:
+        st_row = by_id.get(int(ost.get("step_id") or 0))
+        if st_row is None or not _is_non_deliverable_step_for_close(st_row):
+            return False
+
+    qa_fn = getattr(_b, "scope_qa_gate", None)
+    if callable(qa_fn):
+        try:
+            qa_res = qa_fn(conn, scope_id, include_descendants=True) or {}
+            if isinstance(qa_res, dict) and qa_res.get("ok") is False:
+                return False
+        except Exception:
+            return False
+
+    is_root = not scope.get("parent_scope_id")
+    if is_root:
+        vsum_fn = getattr(_b, "scope_verification_summary", None)
+        if callable(vsum_fn):
+            try:
+                vsum = vsum_fn(conn, scope_id, include_descendants=True) or {}
+            except Exception:
+                return False
+            if (
+                isinstance(vsum, dict)
+                and vsum.get("has_writer_steps")
+                and not (vsum.get("has_judge_pass") or vsum.get("has_converged_review"))
+            ):
+                return False
+
+    step_qa_fn = getattr(_b, "step_qa_gate", None)
+    for u in unverified_done:
+        st_row = by_id.get(int(u.get("step_id") or 0))
+        if st_row is None:
+            return False
+        if _is_non_deliverable_step_for_close(st_row):
+            continue
+        # Allow a done writer whose gate_eval failed on evidence_cmd ONLY when step_qa_gate
+        # explicitly confirmed a fresh independent PASS verdict for its current attempt.
+        if callable(step_qa_fn):
+            try:
+                sq = step_qa_fn(conn, scope_id, st_row) or {}
+            except Exception:
+                return False
+            if sq.get("applicable") and sq.get("ok") is True and sq.get("verdict_ok") is True:
+                continue
+        return False
+
+    return True
+
+
 def scope_close(
     conn: sqlite3.Connection,
     scope_id: str,
@@ -1352,6 +1442,7 @@ def scope_close(
                     "closed_ts": float(scope["closed_ts"] or 0.0), "closed_by": scope["closed_by"] or "", "summary": scope["summary"] or ""}
         child_scope_ids: list[str] = []
         child_session_ids: list[str] = []
+        child_unverified = False
         open_children = [str(r["scope_id"]) for r in conn.execute(
             "SELECT scope_id FROM scopes WHERE parent_scope_id=? AND state NOT IN ('closed', 'cancelled', 'canceled') AND closed_ts IS NULL ORDER BY created_ts ASC", (scope_id,),
         ).fetchall()]
@@ -1362,8 +1453,10 @@ def scope_close(
                 cres = scope_close(conn, cid, closed_by, force=True)
                 child_scope_ids.extend(cres.get("scope_ids") or [cid])
                 child_session_ids.extend(cres.get("session_ids") or [])
+                if not cres.get("verified"):
+                    child_unverified = True
         steps = _b.step_list(conn, scope_id)
-        open_steps, unverified, auto_placeholders = [], [], []
+        open_steps, unverified_done, auto_placeholders = [], [], []
         for st in steps:
             status = st["status"] or "pending"
             if status in ("skipped", "cancelled", "canceled"):
@@ -1377,26 +1470,28 @@ def scope_close(
             if status in _b.STEP_OPEN or status in ("failed", "blocked"):
                 open_steps.append({"step_id": int(st["step_id"]), "name": st["name"], "status": status, "gate_ok": ev["ok"], "reason": ev.get("reason", "")})
             elif status == "done" and not ev["ok"]:
-                unverified.append({"step_id": int(st["step_id"]), "name": st["name"], "reason": ev.get("reason", "")})
+                unverified_done.append({"step_id": int(st["step_id"]), "name": st["name"], "reason": ev.get("reason", "")})
         skipped_writers = _skipped_writer_blocks(conn, scope_id, steps)
-        unverified.extend(skipped_writers)
+        unverified = [*unverified_done, *skipped_writers]
         if not force and (open_steps or unverified):
             return {"ok": False, "closed": False, "scope_id": scope_id, "open": open_steps, "unverified": unverified,
                     "skipped_writers": skipped_writers, "error": "scope has non-terminal or unverified steps"}
-        verified = bool(pre_force_verified) if pre_force_verified is not None else (not open_steps and not unverified)
-        if skipped_writers:
-            # A skip that hides a delta is never a verified close, even when forced.
-            verified = False
         eff_closed_by = closed_by or ""
-        if force and not scope.get("parent_scope_id"):
-            vsum = _b.scope_verification_summary(conn, scope_id)
-            qa_missing = bool(vsum.get("has_writer_steps")) and not (
-                vsum.get("has_judge_pass") or vsum.get("has_converged_review")
-            )
-            if qa_missing or bool(unverified):
-                verified = False
-                if eff_closed_by.strip().lower() not in _b.CANCELLED_CLOSED_BY:
-                    eff_closed_by = "forced"
+        verified = _compute_close_verified(
+            conn,
+            scope_id,
+            scope,
+            steps,
+            open_steps=open_steps,
+            unverified_done=unverified_done,
+            skipped_writers=skipped_writers,
+            eff_closed_by=eff_closed_by,
+            child_unverified=child_unverified,
+            pre_force_verified=pre_force_verified,
+        )
+        if force and not scope.get("parent_scope_id") and not verified:
+            if eff_closed_by.strip().lower() not in _b.CANCELLED_CLOSED_BY:
+                eff_closed_by = "forced"
         now, resolver = _b._now(), (eff_closed_by or "scope_closed")
         if force:
             ph_nt = ",".join("?" * len(_b.STEP_NON_TERMINAL))

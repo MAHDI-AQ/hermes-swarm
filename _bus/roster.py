@@ -877,18 +877,331 @@ def roster_depart(conn: sqlite3.Connection, scope_id: str, child_session: str, s
                                  (now, now, scope_id, cs)).rowcount)
     return bool(_b._run_immediate(conn, _op))
 
-def roster_retire(conn: sqlite3.Connection, scope_id: str, child_session: str, summary: str = "", *, fail_waiting: bool = True) -> bool:
+def is_scope_manager(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    session_id: str,
+    *,
+    canon_caller: str = "",
+    scope_row: dict[str, Any] | None = None,
+) -> bool:
+    """Single bus SSOT: True iff caller is Primary (root owner), direct scope owner, or an active coordinator/lead for scope_id."""
+    sess = str(session_id or "").strip()
+    canon = str(canon_caller or "").strip()
+    if not canon and sess:
+        _m_self = member_row(conn, scope_id, sess)
+        canon = str((_m_self or {}).get("child_session") or sess).strip()
+    if not (sess or canon):
+        return False
+    sc = scope_row if isinstance(scope_row, dict) and scope_row else (_b.scope_get(conn, scope_id) or {})
+    if not sc:
+        return False
+    root_id = str(sc.get("root_swarm_id") or scope_id).strip()
+    root_sc = (_b.scope_get(conn, root_id) or sc) if root_id and root_id != scope_id else sc
+    owners = {
+        str(sc.get("owner_session") or "").strip(),
+        str((root_sc or {}).get("owner_session") or "").strip(),
+    } - {""}
+    if canon in owners or sess in owners:
+        return True
+    _is_coord_fn = getattr(_b._policies, "is_coordinator_role", None)
+    def _is_coord(rp: str) -> bool:
+        if callable(_is_coord_fn):
+            return bool(_is_coord_fn(rp))
+        return str(rp or "").strip().lower() in ("coordinator", "lead")
+    for sid_cand in dict.fromkeys(x for x in (canon, sess) if x):
+        m = member_row(conn, scope_id, sid_cand)
+        if m is not None and str(m.get("state") or "").strip().lower() != _b.STATE_RETIRED and _is_coord(str(m.get("role_profile") or "")):
+            return True
+    parent_sid = str(sc.get("parent_scope_id") or "").strip()
+    if parent_sid:
+        for anc_sid in dict.fromkeys(x for x in (parent_sid, root_id) if x and x != scope_id):
+            for sid_cand in dict.fromkeys(x for x in (canon, sess) if x):
+                am = member_row(conn, anc_sid, sid_cand)
+                if am is not None and str(am.get("state") or "").strip().lower() != _b.STATE_RETIRED and _is_coord(str(am.get("role_profile") or "")):
+                    return True
+    return False
+
+
+def _step_is_frozen_waiting(step: dict[str, Any] | sqlite3.Row) -> bool:
+    """True when a step is parked in waiting due to an open freeze escalation."""
+    status = str(step["status"] or "").strip().lower()
+    if status != "waiting":
+        return False
+    esc_raw = step["escalation_json"]
+    if not esc_raw:
+        return False
+    esc = _b._parse_meta(esc_raw)
+    if not isinstance(esc, dict):
+        return False
+    return bool(
+        esc.get("frozen")
+        or (esc.get("state") == "open" and "frozen after " in str(esc.get("question") or "").lower())
+    )
+
+
+def _step_is_verdict_waiting_only(conn: sqlite3.Connection, scope_id: str, step: dict[str, Any] | sqlite3.Row) -> bool:
+    """True when a waiting step has already submitted a delta and is solely awaiting an independent verdict."""
+    status = str(step["status"] or "").strip().lower()
+    if status != "waiting":
+        return False
+    if int(step["requires_verdict"] or 0) != 1:
+        return False
+    esc_raw = step["escalation_json"]
+    if esc_raw:
+        esc = _b._parse_meta(esc_raw)
+        if isinstance(esc, dict) and (esc.get("frozen") or esc.get("state") == "open"):
+            return False
+    sid_i = int(step["step_id"] or 0)
+    att_i = max(1, int(step["attempt"] or 1))
+    hit = conn.execute(
+        "SELECT 1 FROM artifacts WHERE scope_id=? AND step_id=? AND attempt>=? AND type='delta' LIMIT 1",
+        (scope_id, sid_i, att_i),
+    ).fetchone()
+    return hit is not None
+
+
+def _resolve_step_esc_and_claims_tx(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    step_id: int,
+    esc_raw: Any,
+    *,
+    resolved_by: str,
+    actor_session: str,
+    now: float,
+) -> str:
+    """Inside a write transaction, resolve a non-human step escalation + linked message and release step claims."""
+    new_esc_raw = str(esc_raw or "")
+    if esc_raw:
+        esc = _b._parse_meta(esc_raw)
+        if isinstance(esc, dict) and esc.get("state") == "open" and str(esc.get("audience") or "").lower() != "human":
+            esc.update({"state": "resolved", "resolved_by": resolved_by, "resolved_ts": now, "updated_ts": now})
+            new_esc_raw = json.dumps(esc, ensure_ascii=False)
+            smid = int(esc.get("msg_id") or 0)
+            if smid > 0:
+                conn.execute(
+                    "UPDATE messages SET resolved_ts=COALESCE(resolved_ts, ?),"
+                    " resolved_by=CASE WHEN resolved_by='' THEN ? ELSE resolved_by END"
+                    " WHERE scope_id=? AND id=? AND kind='need_decision' AND resolved_ts IS NULL"
+                    " AND COALESCE(lower(audience), '')!='human'",
+                    (now, resolved_by, scope_id, smid),
+                )
+    step_holder = f"step:{int(step_id)}"
+    rel_rows = conn.execute(
+        "SELECT item, holder_session, lease_gen, expires_ts FROM claims WHERE scope_id=? AND holder_session=?",
+        (scope_id, step_holder),
+    ).fetchall()
+    if rel_rows:
+        conn.execute("DELETE FROM claims WHERE scope_id=? AND holder_session=?", (scope_id, step_holder))
+        for rr in rel_rows:
+            _b._log_claim_history(
+                conn,
+                scope_id,
+                str(rr["item"]),
+                holder_session=step_holder,
+                action="release",
+                actor_session=actor_session,
+                lease_gen=int(rr["lease_gen"] or 1),
+                ts=now,
+                expires_ts=float(rr["expires_ts"] or 0.0),
+            )
+    return new_esc_raw
+
+
+def member_open_steps(conn: sqlite3.Connection, scope_id: str, child_session: str) -> list[dict[str, Any]]:
+    """Return non-terminal / frozen steps owned by *child_session* (excluding pure verdict-awaiting submissions)."""
+    if not (scope_id and child_session):
+        return []
+    m = member_row(conn, scope_id, child_session) or resolve_member(conn, scope_id, child_session)
+    if m is None:
+        return []
+    cs = str(m.get("child_session") or "").strip()
+    tip = str(m.get("tip_session_id") or "").strip()
+    rel_ids = tuple(dict.fromkeys(x for x in (cs, child_session, tip) if x))
+    if not rel_ids:
+        return []
+    ph = ",".join("?" * len(rel_ids))
+    rows = conn.execute(
+        f"SELECT step_id, name, role_profile, status, attempt, requires_verdict, escalation_json"
+        f" FROM steps WHERE scope_id=? AND child_session IN ({ph})"
+        f" AND status IN ('pending', 'active', 'waiting', 'paused', 'blocked', 'failed')"
+        f" ORDER BY step_id ASC",
+        (scope_id, *rel_ids),
+    ).fetchall()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        if _step_is_verdict_waiting_only(conn, scope_id, r):
+            continue
+        esc = _b._parse_meta(r["escalation_json"]) if r["escalation_json"] else {}
+        is_frozen = _step_is_frozen_waiting(r)
+        has_open_esc = bool(isinstance(esc, dict) and esc.get("state") == "open")
+        out.append(
+            {
+                "step_id": int(r["step_id"]),
+                "name": str(r["name"] or f"step-{int(r['step_id'])}"),
+                "role_profile": str(r["role_profile"] or ""),
+                "status": str(r["status"] or ""),
+                "attempt": int(r["attempt"] or 1),
+                "frozen": is_frozen,
+                "has_open_escalation": has_open_esc,
+            }
+        )
+    return out
+
+
+def roster_retire(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    child_session: str,
+    summary: str = "",
+    *,
+    fail_waiting: bool = True,
+    step_disposition: str | None = None,
+) -> bool:
+    disp = str(step_disposition or "").strip().lower()
+    if disp not in ("", "skip", "cancel", "requeue"):
+        raise ValueError(f"invalid step_disposition {step_disposition!r}")
+    retire_reason = str(summary or "member retired").strip()[:500]
+
     def _op() -> bool:
         m = member_row(conn, scope_id, child_session)
         if m is None:
             return False
         cs, tip, now = str(m["child_session"]), str(m.get("tip_session_id") or ""), _b._now()
+        role_nm = str(m.get("role_name") or "").strip()
         rel_ids = tuple(dict.fromkeys(x for x in (cs, child_session, tip) if x))
         ph = ",".join("?" * len(rel_ids))
         conn.execute("UPDATE roster SET state='retired', pending_wake=0, stopped_ts=?, last_seen_ts=? WHERE scope_id=? AND child_session=?", (now, now, scope_id, cs))
-        conn.execute(f"DELETE FROM claims WHERE scope_id=? AND holder_session IN ({ph})", (scope_id, *rel_ids))
-        step_cond = "status IN ('active', 'waiting', 'paused')" if fail_waiting else "status IN ('active', 'paused')"
-        conn.execute(f"UPDATE steps SET status='failed', ended_ts=? WHERE scope_id=? AND child_session IN ({ph}) AND {step_cond}", (now, scope_id, *rel_ids))
+        rel_claims = conn.execute(
+            f"SELECT item, holder_session, lease_gen, expires_ts FROM claims WHERE scope_id=? AND holder_session IN ({ph})",
+            (scope_id, *rel_ids),
+        ).fetchall()
+        if rel_claims:
+            conn.execute(f"DELETE FROM claims WHERE scope_id=? AND holder_session IN ({ph})", (scope_id, *rel_ids))
+            for rr in rel_claims:
+                _b._log_claim_history(
+                    conn,
+                    scope_id,
+                    str(rr["item"]),
+                    holder_session=str(rr["holder_session"] or cs),
+                    action="release",
+                    actor_session="roster_retire",
+                    lease_gen=int(rr["lease_gen"] or 1),
+                    ts=now,
+                    expires_ts=float(rr["expires_ts"] or 0.0),
+                )
+
+        if disp in ("skip", "cancel", "requeue"):
+            owned_rows = conn.execute(
+                f"SELECT step_id, status, attempt, requires_verdict, work_packet_json, escalation_json"
+                f" FROM steps WHERE scope_id=? AND child_session IN ({ph})"
+                f" AND status IN ('pending', 'active', 'waiting', 'paused', 'blocked', 'failed')",
+                (scope_id, *rel_ids),
+            ).fetchall()
+            for sr in owned_rows:
+                if _step_is_verdict_waiting_only(conn, scope_id, sr):
+                    continue
+                sid_i = int(sr["step_id"])
+                cur_st = str(sr["status"] or "").strip().lower()
+                pkt = _b._parse_meta(sr["work_packet_json"])
+                if not isinstance(pkt, dict):
+                    pkt = {}
+                pkt.update(
+                    {
+                        "retired_member_cleanup": True,
+                        "retired_member": role_nm or cs,
+                        "retired_from_status": cur_st,
+                        "retired_reason": retire_reason,
+                        "retired_ts": now,
+                    }
+                )
+                new_esc = _resolve_step_esc_and_claims_tx(
+                    conn,
+                    scope_id,
+                    sid_i,
+                    sr["escalation_json"],
+                    resolved_by="member_retired",
+                    actor_session="roster_retire",
+                    now=now,
+                )
+                if disp == "skip":
+                    pkt["skip_reason"] = f"owner retired: {retire_reason}"
+                    conn.execute(
+                        "UPDATE steps SET status='skipped', ended_ts=COALESCE(ended_ts, ?),"
+                        " work_packet_json=?, escalation_json=? WHERE scope_id=? AND step_id=?",
+                        (now, json.dumps(pkt, ensure_ascii=False), new_esc, scope_id, sid_i),
+                    )
+                elif disp == "cancel":
+                    pkt["cancelled"] = True
+                    pkt["cancel_reason"] = f"owner retired: {retire_reason}"
+                    conn.execute(
+                        "UPDATE steps SET status='cancelled', ended_ts=COALESCE(ended_ts, ?),"
+                        " work_packet_json=?, escalation_json=? WHERE scope_id=? AND step_id=?",
+                        (now, json.dumps(pkt, ensure_ascii=False), new_esc, scope_id, sid_i),
+                    )
+                else:  # requeue
+                    pkt.pop("pause", None)
+                    conn.execute(
+                        "UPDATE steps SET status='pending', child_session=NULL, subagent_id=NULL,"
+                        " ended_ts=NULL, escalation_json='', work_packet_json=? WHERE scope_id=? AND step_id=?",
+                        (json.dumps(pkt, ensure_ascii=False), scope_id, sid_i),
+                    )
+        else:
+            owned_rows = conn.execute(
+                f"SELECT step_id, status, attempt, requires_verdict, work_packet_json, escalation_json"
+                f" FROM steps WHERE scope_id=? AND child_session IN ({ph}) AND status IN ('active', 'waiting', 'paused')",
+                (scope_id, *rel_ids),
+            ).fetchall()
+            for sr in owned_rows:
+                sid_i = int(sr["step_id"])
+                cur_st = str(sr["status"] or "").strip().lower()
+                if not fail_waiting and cur_st == "waiting":
+                    # Preserve non-frozen waiting steps (e.g. awaiting verdict), but NEVER leave a
+                    # frozen waiting step orphaned in limbo when its seat is retired.
+                    if not _step_is_frozen_waiting(sr):
+                        continue
+                    pkt = _b._parse_meta(sr["work_packet_json"])
+                    if not isinstance(pkt, dict):
+                        pkt = {}
+                    pkt.update(
+                        {
+                            "retired_member_cleanup": True,
+                            "retired_member": role_nm or cs,
+                            "retired_from_status": cur_st,
+                            "retired_reason": retire_reason,
+                            "retired_ts": now,
+                        }
+                    )
+                    new_esc = _resolve_step_esc_and_claims_tx(
+                        conn,
+                        scope_id,
+                        sid_i,
+                        sr["escalation_json"],
+                        resolved_by="member_retired",
+                        actor_session="roster_retire",
+                        now=now,
+                    )
+                    conn.execute(
+                        "UPDATE steps SET status='skipped', ended_ts=COALESCE(ended_ts, ?),"
+                        " work_packet_json=?, escalation_json=? WHERE scope_id=? AND step_id=?",
+                        (now, json.dumps(pkt, ensure_ascii=False), new_esc, scope_id, sid_i),
+                    )
+                    continue
+                new_esc = _resolve_step_esc_and_claims_tx(
+                    conn,
+                    scope_id,
+                    sid_i,
+                    sr["escalation_json"],
+                    resolved_by="member_retired",
+                    actor_session="roster_retire",
+                    now=now,
+                )
+                conn.execute(
+                    "UPDATE steps SET status='failed', ended_ts=?, escalation_json=? WHERE scope_id=? AND step_id=?",
+                    (now, new_esc, scope_id, sid_i),
+                )
+
         _b._resolve_non_human_escalations_tx(conn, scope_id, target_sessions=rel_ids, by_session="retired", now=now, unwait=False)
         scope = _b.scope_get(conn, scope_id)
         new_holder = (scope.get("owner_session") or _b.OWNER) if scope else _b.OWNER

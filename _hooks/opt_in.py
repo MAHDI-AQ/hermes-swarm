@@ -74,6 +74,7 @@ _ATTACHED_HEADER_SPLIT_RE = re.compile(
 )
 _COMPOSER_PASTE_HEADER_RE = re.compile(r"^📄\s+@file:(?P<path>.+?)\s+\([\d,]+\s+tokens?\)\s*$")
 _FENCE_OPEN_RE = re.compile(r"^(`{3,})[^\r\n]*\r?\n(.*)$", re.DOTALL)
+_SWARM_DISPATCH_MARKER_RE = re.compile(r"\[System\s+note:\s*/swarm\s+armed\b", re.IGNORECASE)
 
 
 def _extract_message_text(value: Any, limit: int = 262144) -> str:
@@ -226,6 +227,31 @@ def _is_explicit_swarm_opt_in_message(text: Any) -> bool:
         not _SWARM_STOP_CMD_RE.match(str(p or "").strip())
         and not _SWARM_STATUS_CMD_RE.match(str(p or "").strip())
         and _is_opt_in_text_segment(p)
+        for p in paste_texts
+    )
+
+
+def _is_composer_paste_swarm_opt_in(text: Any) -> bool:
+    """True when ``/swarm`` arms only via an attached composer paste without a slash-command rewrite."""
+    if _is_synthetic_user_frame(text):
+        return False
+    raw = _extract_message_text(text, 262144).strip()
+    if not raw or _SWARM_DISPATCH_MARKER_RE.search(raw):
+        return False
+    user_body, paste_texts = _split_user_body_and_composer_pastes(raw)
+    if not paste_texts:
+        return False
+    body_clean = user_body.strip()
+    if _SWARM_STOP_CMD_RE.match(body_clean) or _SWARM_STATUS_CMD_RE.match(body_clean):
+        return False
+    if _is_slash_or_skill_segment(body_clean):
+        return False
+    if _OPT_IN_NEGATION_RE.search(body_clean) or _OPT_IN_DIAGNOSTIC_QUESTION_RE.search(body_clean):
+        return False
+    return any(
+        not _SWARM_STOP_CMD_RE.match(str(p or "").strip())
+        and not _SWARM_STATUS_CMD_RE.match(str(p or "").strip())
+        and _is_slash_or_skill_segment(p)
         for p in paste_texts
     )
 
@@ -654,16 +680,120 @@ def _parse_json_mapping(raw: Any) -> dict[str, Any] | None:
     return None
 
 
+def _is_valid_repaired_call_item(item: Any) -> bool:
+    """Strict structural check for a single call object produced by JSON-delimiter recovery."""
+    if not isinstance(item, Mapping):
+        return False
+    fn_obj = item.get("function")
+    raw_name: Any = (
+        item.get("name")
+        if "name" in item
+        else (
+            item.get("tool")
+            if "tool" in item
+            else (
+                item.get("tool_name")
+                if "tool_name" in item
+                else (fn_obj.get("name") if isinstance(fn_obj, Mapping) else fn_obj)
+            )
+        )
+    )
+    if not isinstance(raw_name, str) or not raw_name.strip() or raw_name.strip().lower() == "tool_call":
+        return False
+    has_explicit_args = False
+    raw_arg: Any = None
+    if "arguments" in item:
+        has_explicit_args = True
+        raw_arg = item.get("arguments")
+    elif "args" in item:
+        has_explicit_args = True
+        raw_arg = item.get("args")
+    elif "params" in item:
+        has_explicit_args = True
+        raw_arg = item.get("params")
+    elif isinstance(fn_obj, Mapping) and "arguments" in fn_obj:
+        has_explicit_args = True
+        raw_arg = fn_obj.get("arguments")
+    if has_explicit_args:
+        return isinstance(raw_arg, Mapping) or (
+            isinstance(raw_arg, str) and _parse_json_mapping(raw_arg) is not None
+        )
+    return any(k not in ("name", "tool", "tool_name", "function") for k in item.keys())
+
+
+def _is_valid_repaired_calls_payload(parsed: Any) -> bool:
+    if isinstance(parsed, list):
+        return bool(parsed) and all(_is_valid_repaired_call_item(item) for item in parsed)
+    if isinstance(parsed, Mapping):
+        return _is_valid_repaired_call_item(parsed)
+    return False
+
+
+def _parse_or_repair_json_calls(raw: str) -> tuple[Any, bool, str]:
+    """Parse a stringified ``tool_call.calls`` payload, conservatively recovering 1..2 dropped outer delimiters.
+
+    Returns ``(parsed_or_None, was_repaired, error_summary)``. Never mutates string contents or
+    guesses truncated fields: recovery runs only when ``raw`` starts with ``[`` or ``{``, ends
+    outside any string literal with 1..2 unclosed outer ``[``/``{`` delimiters, parses cleanly
+    after appending the matching LIFO closers, and every resulting call item has a non-empty
+    string tool name plus mapping arguments (or flat kwargs).
+    """
+    s = str(raw or "").strip()
+    if not s:
+        return None, False, ""
+    try:
+        return json.loads(s), False, ""
+    except json.JSONDecodeError as exc:
+        err_msg = str(exc).strip()[:160]
+    except Exception as exc:
+        return None, False, str(exc).strip()[:160]
+
+    if s[0] not in ("[", "{"):
+        return None, False, err_msg
+
+    stack: list[str] = []
+    in_string = False
+    escape = False
+    for ch in s:
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "[":
+            stack.append("]")
+        elif ch == "{":
+            stack.append("}")
+        elif ch in ("]", "}"):
+            if not stack or stack[-1] != ch:
+                return None, False, err_msg
+            stack.pop()
+
+    if in_string or not (1 <= len(stack) <= 2):
+        return None, False, err_msg
+
+    candidate = s + "".join(reversed(stack))
+    try:
+        repaired = json.loads(candidate)
+    except Exception:
+        return None, False, err_msg
+    if _is_valid_repaired_calls_payload(repaired):
+        return repaired, True, ""
+    return None, False, err_msg
+
+
 def _iter_wrapped_tool_calls(tool_name: str, args: Any) -> list[tuple[str, dict[str, Any]]]:
     payload = _rs._args_dict(args)
     if tool_name != "tool_call":
         return [(tool_name, payload)]
     calls = payload.get("calls")
     if isinstance(calls, str):
-        try:
-            calls = json.loads(calls)
-        except Exception:
-            calls = None
+        calls, _, _ = _parse_or_repair_json_calls(calls)
     if isinstance(calls, Mapping):
         calls = [calls]
     out: list[tuple[str, dict[str, Any]]] = []

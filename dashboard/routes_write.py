@@ -1327,7 +1327,10 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
                 mark_kind="retire",
                 tip_session_id=str(row["tip_session_id"] or ""),
             )
-            retired_ok = bool(bus_mod.roster_retire(conn, post_scope, target_session, summary="retired by user", fail_waiting=False))
+            try:
+                retired_ok = bool(bus_mod.roster_retire(conn, post_scope, target_session, summary="retired by user", fail_waiting=False, step_disposition="skip"))
+            except TypeError:
+                retired_ok = bool(bus_mod.roster_retire(conn, post_scope, target_session, summary="retired by user", fail_waiting=False))
             claim_rel = getattr(bus_mod, "claim_release_all", None)
             if callable(claim_rel):
                 try:

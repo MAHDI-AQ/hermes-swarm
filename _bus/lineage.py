@@ -1483,10 +1483,20 @@ def catalog_sync_scope(
             if str(row["status"] or "") in ("done", "verified"):
                 steps_done += n
     verified = False
-    if cur_state in ("closed", "cancelled"):
+    cur_cb = str(sc.get("closed_by") or "").strip().lower()
+    is_cancelled = cur_state in ("cancelled", "canceled") or cur_cb in _b.CANCELLED_CLOSED_BY
+    if cur_state == "closed" and not is_cancelled:
+        cap_verified = None
         with contextlib.suppress(Exception):
-            vsum = _b.scope_verification_summary(conn, sid)
-            verified = bool(vsum.get("has_judge_pass") or vsum.get("has_converged_review"))
+            cap = _b.scope_close_capsule(conn, sid)
+            if isinstance(cap, dict) and "verified" in cap:
+                cap_verified = bool(cap.get("verified"))
+        if cap_verified is not None:
+            verified = cap_verified
+        else:
+            with contextlib.suppress(Exception):
+                vsum = _b.scope_verification_summary(conn, sid)
+                verified = bool(vsum.get("has_judge_pass") or vsum.get("has_converged_review"))
     base_sha = str(lp.get("base_sha") or lp.get("git_base_sha") or "").strip()
     if not base_sha:
         with contextlib.suppress(sqlite3.Error):

@@ -39,7 +39,7 @@ else:
 
 _SWARM_USAGE = (
     "hermes-swarm — hand one goal to a team of agents, inside this chat.\n"
-    "  /swarm <goal>    start a swarm, e.g. /swarm add a settings page with tests\n"
+    "  /swarm <goal>    start a swarm, e.g. /swarm add a settings page with tests (or research & draft a brief)\n"
     "  /swarm status    where it is and what needs you (--verbose = full board)\n"
     "  /swarm reply [#id|@lane] <answer>   answer a question here; the lane resumes\n"
     "  /swarm approve <#id> · /swarm reject <#id> [reason]   settle an approval\n"
@@ -448,25 +448,22 @@ def _primary_dispatch_content(
         facts_block = f"\n\n<workspace_facts>\n{ws_line}auto-sized in Python at launch\n</workspace_facts>\n\n"
     clean_goal = str(goal or "").strip()
     goal_lead = f"{clean_goal}{facts_block}" if clean_goal else facts_block.lstrip()
+    try:
+        if __package__:
+            from ._runner.packets.primary import primary_turn1_launch_instructions
+        else:
+            from _runner.packets.primary import primary_turn1_launch_instructions
+        launch_body = primary_turn1_launch_instructions(composer_paste=False, pref_line=pref_line)
+    except Exception:
+        launch_body = (
+            f"{pref_line}"
+            "You are Primary. Launch immediately on Turn 1 with ONE call to "
+            "`hive_scope(action=\"launch\", goal=<concise goal>, steps=[...])` (`wait=False` default)."
+        )
     return (
         f"{goal_lead}"
         "[System note: /swarm armed — Primary cognitive dispatch]\n"
-        f"{pref_line}"
-        "You are Primary. Launch immediately on Turn 1 with ONE call:\n"
-        "- Interactive sessions (default, async): `hive_scope(action='launch', goal=<verbatim goal>)` — "
-        "returns immediately; end your turn with a concise 1-line status and wait (you wake automatically "
-        "when the team finishes or needs you; do not poll).\n"
-        "- One-shot/headless mode only: `hive_scope(action='launch', goal=<verbatim goal>, wait=True)`.\n"
-        "Topology choice (swarm = parallel specialists by default):\n"
-        "- Multi-component / greenfield / multi-file build (default for /swarm): decompose into parallel specialist "
-        "`steps=[{name, role, objective, paths, review_paths, depends_on_indices}]` (Tier-2 parallel workers: "
-        "Wave 0 foundation/contract `depends_on_indices:[]`, Wave 1 parallel specialists with disjoint `paths` `depends_on_indices:[0]`, "
-        "Wave 2 integration `depends_on_indices:[1,2,...]`, Wave 3 read-only `verifier` with `review_paths`) OR "
-        "`needs_coordinator=True` (with `coordinator_opt_in=True`) for open-ended multi-workstream missions. "
-        "Never dump a multi-module build onto one coder.\n"
-        "- Trivial 1-2 file fix only: omit `steps` (lean `[maker -> verifier]`).\n"
-        "Do not read repo files before launching; on completion present the concise verified summary immediately "
-        "without re-reading files or re-running tests. Do not ask the human to re-run /swarm."
+        f"{launch_body}"
     )
 
 

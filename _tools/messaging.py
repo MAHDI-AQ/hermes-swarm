@@ -92,16 +92,47 @@ def _open_decision_escalation_impl(
     req_aud: str = "",
     step_id: int = 0,
     ctx: Any = None,
+    auto_reopened: bool = False,
+    reopened_coord_sess: str = "",
+    default_owner_audience: str = "",
 ) -> str:
     """Open a need_decision escalation routed cleanly by scope authority, with HTML notice framing."""
     root_id = str(scope.get("root_swarm_id") or scope_id)
     root_scope = _t._bus.scope_get(conn, root_id) if root_id != scope_id else scope
     root_owner = str((root_scope or scope).get("owner_session") or "")
     canon_caller = _t._canonical_session(conn, scope_id, session_id)
+    caller_ids = {s for s in (canon_caller, session_id) if s}
     is_root_owner = bool(canon_caller) and (canon_caller == root_owner)
-    if not is_root_owner and (to_ref.lower() == "human" or req_aud == "human"):
+    if not is_root_owner and (to_ref.lstrip("@").strip().lower() == "human" or req_aud == "human"):
         to_ref = ""
         req_aud = ""
+    eff_to_ref = str(to_ref or "").strip()
+    if is_root_owner and not eff_to_ref and req_aud != "human":
+        lead_m = _LEADING_AT_RE.match(question or "")
+        if lead_m:
+            lead_tok = lead_m.group(1)
+            lead_low = lead_tok.lower()
+            if lead_low in ("human", "all", "broadcast", "coordinator", "lead"):
+                eff_to_ref = lead_low
+            elif lead_low not in ("owner", "primary") and lead_low not in _DECORATOR_TOKENS:
+                resolver = getattr(_t._bus, "resolve_member", None)
+                hit = resolver(conn, scope_id, lead_tok) if callable(resolver) else None
+                if (
+                    isinstance(hit, dict)
+                    and hit.get("child_session")
+                    and str(hit.get("state") or "").lower() != "retired"
+                    and str(hit["child_session"]) not in caller_ids
+                ):
+                    eff_to_ref = lead_tok
+        elif (
+            auto_reopened
+            and reopened_coord_sess
+            and reopened_coord_sess not in caller_ids
+            and "@all" not in (question or "").lower()
+            and "@human" not in (question or "").lower()
+        ):
+            eff_to_ref = reopened_coord_sess
+    eff_to_low = eff_to_ref.lstrip("@").strip().lower()
     esc_fn = getattr(_t._bus, "escalation_open", None)
     if callable(esc_fn):
         esc_kw: dict[str, Any] = {
@@ -109,31 +140,44 @@ def _open_decision_escalation_impl(
             "asked_by": canon_caller or "unknown",
             "question": question,
             "tried": tried,
-            "to": to_ref,
+            "to": eff_to_ref,
         }
         if _t._BUS_CAPS.has(esc_fn, "audience"):
-            esc_kw["audience"] = req_aud or (
-                "human"
-                if (is_root_owner and to_ref.lower() in ("human", "all"))
-                else ""
-            )
+            if req_aud:
+                esc_kw["audience"] = req_aud
+            elif is_root_owner and eff_to_low in ("human", "all", "*", "broadcast"):
+                esc_kw["audience"] = "human"
+            elif is_root_owner and not eff_to_ref and default_owner_audience:
+                esc_kw["audience"] = default_owner_audience
+            else:
+                esc_kw["audience"] = ""
         res = esc_fn(conn, scope_id, **esc_kw)
         res_d = res if isinstance(res, dict) else {}
         holder = str(res_d.get("holder") or "")
-        aud = str(res_d.get("audience") or "coordinator")
+        raw_aud_res = res_d.get("audience")
+        aud = str(raw_aud_res or "")
         # Level is the audience rung; only level 4 (human) is addressed to the person in this chat.
-        level = int(res_d.get("level") or {"human": 4, "primary": 3, "coordinator": 2, "lead": 1}.get(aud, 0))
+        raw_level_res = res_d.get("level")
+        if raw_level_res is not None and raw_level_res != "":
+            level = int(raw_level_res)
+        else:
+            level = {"human": 4, "primary": 3, "coordinator": 2, "lead": 1}.get(aud, 0)
         msg_id = int(res_d.get("message_id") or 0)
         bseq = int(res_d.get("board_seq") or 0)
-        # Internal rungs wake the authority that holds them: level 1/2 wake the holding
-        # lead/coordinator, level 3 wakes the Primary (same chat, still an internal rung).
+        # Internal rungs wake the authority that holds them: level 0/1/2 wake the holding
+        # teammate/lead/coordinator, level 3 wakes the Primary (same chat, still an internal rung).
         # Level 4 has no session to wake — needs_you is how the person sees it.
+        # Invariant: NEVER self-wake the caller (e.g. Primary opening its own question).
         if level == 3:
             notify_target = root_owner
         elif level < 3:
             notify_target = holder if holder and holder.lower() not in ("owner", "human") else ""
         else:
             notify_target = ""
+        if notify_target:
+            canon_notify = _t._canonical_session(conn, scope_id, notify_target)
+            if notify_target in caller_ids or (canon_notify and canon_notify in caller_ids):
+                notify_target = ""
         if level < 4 and aud != "human" and notify_target:
             notice_parts = [f"scope={scope_id}", "kind=escalation", f"msg_id={msg_id}"]
             if bseq:
@@ -145,6 +189,14 @@ def _open_decision_escalation_impl(
                 f"Decision needed (#{bseq or msg_id}): {question}"
                 + (f" | tried: {tried}" if tried else "")
             )
+            wake_kw: dict[str, Any] = {}
+            if (
+                auto_reopened
+                and reopened_coord_sess
+                and notify_target == reopened_coord_sess
+                and _t._BUS_CAPS.has(_t._driver.notify_owner_or_wake, "bypass_breaker")
+            ):
+                wake_kw["bypass_breaker"] = True
             _t._driver.notify_owner_or_wake(
                 conn,
                 root_id,
@@ -157,9 +209,18 @@ def _open_decision_escalation_impl(
                 board_seq=bseq,
                 step_id=step_id,
                 by_session=canon_caller,
+                **wake_kw,
             )
         _t._driver.signal_board_event()
-        return json.dumps({"ok": True, "scope_id": scope_id, "step_id": step_id, **(res if isinstance(res, dict) else {"state": "open"})})
+        out_payload: dict[str, Any] = {
+            "ok": True,
+            "scope_id": scope_id,
+            "step_id": step_id,
+            **(res if isinstance(res, dict) else {"state": "open"}),
+        }
+        if auto_reopened:
+            out_payload["reopened"] = True
+        return json.dumps(out_payload)
 
     target_scope = scope_id
     holder = str(scope.get("owner_session") or "owner")
@@ -314,6 +375,7 @@ def hive_escalate(args: dict, session_id: str = "", task_id: str = "", **kwargs:
                     req_aud=_t._text(args.get("audience"), "audience").strip().lower(),
                     step_id=step_id,
                     ctx=ctx,
+                    default_owner_audience="primary",
                 )
 
             if action == "up":
@@ -399,7 +461,8 @@ def hive_escalate(args: dict, session_id: str = "", task_id: str = "", **kwargs:
                         **up_kw,
                     )
                 )
-                if next_level < human_level and new_holder:
+                up_caller_ids = {s for s in (caller, session_id) if s}
+                if next_level < human_level and new_holder and new_holder not in up_caller_ids:
                     _t._driver.notify_owner_or_wake(
                         conn,
                         root_id,
@@ -1120,7 +1183,7 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
             _is_parent_route = explicit_to.lower() == "parent" or "@parent" in body.lower()
             is_decision = (
                 bool(_t._parse_bool(args.get("decision"), False))
-                or explicit_to.lower() == "human"
+                or explicit_to.lstrip("@").strip().lower() == "human"
                 or (raw_kind_pre == "need_decision" and not _is_parent_route)
             ) and not bool(resolves_ref)
             grant_paths = _t._str_list(args.get("grant_paths"))
@@ -1189,8 +1252,12 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
                     session_id,
                     body,
                     to_ref=explicit_to,
+                    req_aud=_t._text(args.get("audience"), "audience").strip().lower(),
                     step_id=caller_step_id,
                     ctx=ctx,
+                    auto_reopened=auto_reopened,
+                    reopened_coord_sess=reopened_coord_sess,
+                    default_owner_audience="human",
                 )
 
             raw_kind = _t._text(args.get("kind"), "kind").strip().lower()
