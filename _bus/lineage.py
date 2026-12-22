@@ -1526,14 +1526,28 @@ def catalog_sync_scope(
         cap_verified = None
         with contextlib.suppress(Exception):
             cap = _b.scope_close_capsule(conn, sid)
-            if isinstance(cap, dict) and "verified" in cap:
+            if isinstance(cap, dict) and cap.get("verified") is not None:
                 cap_verified = bool(cap.get("verified"))
         if cap_verified is not None:
             verified = cap_verified
         else:
             with contextlib.suppress(Exception):
-                vsum = _b.scope_verification_summary(conn, sid)
-                verified = bool(vsum.get("has_judge_pass") or vsum.get("has_converged_review"))
+                vsum = _b.scope_verification_summary(conn, sid) or {}
+                if vsum.get("has_judge_pass") or vsum.get("has_converged_review"):
+                    verified = True
+                elif (
+                    cur_cb != "forced"
+                    and not vsum.get("has_writer_steps")
+                    and not vsum.get("skipped_writer_steps")
+                ):
+                    qa_ok = True
+                    qa_fn = getattr(_b, "scope_qa_gate", None)
+                    if callable(qa_fn):
+                        with contextlib.suppress(Exception):
+                            qa_res = qa_fn(conn, sid, include_descendants=True) or {}
+                            if isinstance(qa_res, dict) and qa_res.get("ok") is False:
+                                qa_ok = False
+                    verified = qa_ok
     base_sha = str(lp.get("base_sha") or lp.get("git_base_sha") or "").strip()
     if not base_sha:
         with contextlib.suppress(sqlite3.Error):

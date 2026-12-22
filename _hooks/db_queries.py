@@ -781,6 +781,24 @@ def _reconcile_on_boot() -> int:
     return total
 
 
+def _resolve_watchdog_module() -> Any:
+    """Resolve the ``watchdog`` facade module even if ``_FacadeModule.__setattr__`` overwrote ``_watchdog``.
+
+    Importing ``watchdog.py`` executes ``from ._watchdog import ...``, which causes Python to bind
+    ``<pkg>._watchdog = <module '_watchdog'>``. ``_FacadeModule.__setattr__`` then propagates that
+    module over ``_hooks.state._watchdog`` and ``_hooks.db_queries._watchdog``, turning ``_watchdog()``
+    into ``TypeError: 'module' object is not callable``. Calling ``_watchdog`` only when callable
+    preserves test monkeypatches while falling back cleanly to module import by name.
+    """
+    wd_ref = _watchdog
+    if callable(wd_ref):
+        return wd_ref()
+    try:
+        return _import_plugin_module(__package__, "watchdog")
+    except Exception:
+        return None
+
+
 def _ensure_watchdog_started(ctx: Any) -> None:
     if ctx is None:
         return
@@ -788,7 +806,7 @@ def _ensure_watchdog_started(ctx: Any) -> None:
         ld_rt = _loop_driver()
         if bool(getattr(ld_rt, "_SHUTTING_DOWN", False)):
             return
-        wd = _watchdog()
+        wd = _resolve_watchdog_module()
         if wd is None:
             return
         set_ctx_fn = getattr(wd, "set_plugin_ctx", None)
@@ -972,7 +990,7 @@ def _shutdown_runtime() -> None:
     except Exception as exc:
         logger.debug("hermes-swarm browser tab cleanup on shutdown skipped: %s", exc)
     try:
-        wd = _watchdog()
+        wd = _resolve_watchdog_module()
         stop_fn = getattr(wd, "stop", None) if wd is not None else None
         if callable(stop_fn):
             stop_fn(timeout_s=2.0)

@@ -1350,8 +1350,12 @@ def _scope_action_close(tctx: _ToolCtx, scope_id: str, *, session_id: str = "", 
         _close_lp = _t._driver._json_loads(scope.get("loop_spec_json") or "", {})
         _close_proj = str(_t._scope_project_root(conn, scope_id) or "").strip()
         _close_space = str((_close_lp.get("space_path") if isinstance(_close_lp, dict) else "") or _close_proj).strip()
+        _anchor_root = _close_space or _close_proj
         _deliv_paths = [
-            str(d.get("path") or d.get("uri") or d.get("name") or "").strip()
+            _anchor_deliverable_path(
+                str(d.get("path") or d.get("uri") or d.get("name") or "").strip(),
+                _anchor_root,
+            )
             for d in _deliverable_rows(conn, root_id)[:12]
             if str(d.get("path") or d.get("uri") or d.get("name") or "").strip()
         ]
@@ -2366,6 +2370,46 @@ def _step_rows(conn: Any, root_id: str) -> list[dict[str, Any]]:
     return rows
 
 
+_INTERNAL_DELIVERABLE_KINDS = frozenset({"structured_output", "completion_receipt", "scope_digest", "allowed_paths"})
+
+
+def _is_internal_deliverable_artifact(name: str, path: str, meta: dict[str, Any]) -> bool:
+    """True for internal orchestration artifacts or scratch paths that must not appear in Deliverables."""
+    clean_name = str(name or "").strip()
+    low_name = clean_name.lower()
+    if (
+        low_name == "completion-receipt.json"
+        or low_name.startswith("scope_digest:")
+        or low_name.startswith("structured-output-")
+    ):
+        return True
+    kind = str(meta.get("kind") or "").strip().lower()
+    source = str(meta.get("source") or "").strip().lower()
+    if kind in _INTERNAL_DELIVERABLE_KINDS or source == "allowed_paths":
+        return True
+    for raw_val in (clean_name, str(path or "").strip()):
+        norm = raw_val.replace("\\", "/").lower()
+        if "/scratch/" in norm or norm.startswith("scratch/") or norm.endswith("/scratch"):
+            return True
+    return False
+
+
+def _anchor_deliverable_path(raw: str, anchor_root: str) -> str:
+    """Anchor relative deliverable paths to ``space_path`` / ``project_root`` while leaving URIs/abs paths intact."""
+    val = str(raw or "").strip()
+    if not val:
+        return ""
+    low = val.lower()
+    if "://" in val or low.startswith(("file:", "http:", "https:")):
+        return val
+    if os.path.isabs(val) or (len(val) >= 3 and val[1] == ":" and val[2] in ("\\", "/")):
+        return val
+    root = str(anchor_root or "").strip()
+    if not root:
+        return val
+    return os.path.normpath(os.path.join(root, val))
+
+
 def _deliverable_rows(conn: Any, root_id: str) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     with contextlib.suppress(Exception):
@@ -2379,12 +2423,16 @@ def _deliverable_rows(conn: Any, root_id: str) -> list[dict[str, Any]]:
             meta = _t._bus._parse_meta(r["meta_json"]) if hasattr(_t._bus, "_parse_meta") else {}
             if not isinstance(meta, dict):
                 meta = {}
+            raw_name = str(r["name"] or "")
+            raw_path = str(meta.get("path") or meta.get("rel_path") or meta.get("uri") or "")
+            if _is_internal_deliverable_artifact(raw_name, raw_path, meta):
+                continue
             rows.append(
                 {
                     "artifact_id": int(r["id"]),
                     "scope_id": str(r["scope_id"]),
-                    "name": _redact_secrets(r["name"] or "", 200),
-                    "path": _redact_secrets(meta.get("path") or meta.get("rel_path") or meta.get("uri") or "", 300),
+                    "name": _redact_secrets(raw_name, 200),
+                    "path": _redact_secrets(raw_path, 300),
                     "type": str(r["type"] or ""),
                     "bytes": int(r["byte_size"] or 0),
                     "uri": _redact_secrets(meta.get("uri") or "", 300),
