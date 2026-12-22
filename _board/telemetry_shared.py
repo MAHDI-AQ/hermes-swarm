@@ -382,15 +382,22 @@ def _add_tele_totals(dst: dict[str, Any], src: dict[str, Any]) -> None:
     dst["cache_hit_pct"] = round(rate * 100.0, 1) if (denom > 0 and int(dst["cached"]) > 0) else 0.0
 
 
-def _merge_cost_status(current: Any, incoming: Any) -> str:
-    """Precedence: ``priced`` (reported provider USD) > ``estimated`` > ``unknown``."""
-    cur = str(current or "").strip().lower()
-    inc = str(incoming or "").strip().lower()
-    if cur == "priced" or inc == "priced":
-        return "priced"
-    if cur == "estimated" or inc == "estimated":
-        return "estimated"
-    return "unknown"
+def merge_cost_status(*statuses: Any) -> str:
+    """Canonical precedence: ``priced`` (reported provider USD) > ``estimated`` > ``unknown``.
+
+    Normalizes ``"reported"`` -> ``"priced"`` and ``"api_equiv_estimated"`` -> ``"estimated"``.
+    """
+    best = "unknown"
+    for raw in statuses:
+        s = str(raw or "").strip().lower()
+        if s in ("priced", "reported"):
+            return "priced"
+        if s in ("estimated", "api_equiv_estimated"):
+            best = "estimated"
+    return best
+
+
+_merge_cost_status = merge_cost_status
 
 
 def _price_usage_helper() -> Any:

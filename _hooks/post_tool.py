@@ -979,6 +979,111 @@ def _observe_focus_after_tool(
             _release_post_tool_conn(conn, must_close)
 
 
+_POLICY_BLOCK_CODES = frozenset(
+    {
+        "policy_blocked",
+        "policy_denied",
+        "permission_denied",
+        "readonly_role",
+        "read_only",
+        "claim_conflict",
+        "claim_required",
+        "path_outside_workspace",
+        "guard_blocked",
+        "scope_frozen",
+        "budget_frozen",
+        "access_denied",
+        "forbidden",
+    }
+)
+
+
+def _norm_abs_path(raw: str, base_dir: str = "") -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    try:
+        p = Path(s)
+        if not p.is_absolute() and base_dir:
+            p = Path(base_dir) / p
+        return os.path.normcase(os.path.normpath(str(p.resolve(strict=False)))).replace("\\", "/")
+    except Exception:
+        return os.path.normcase(os.path.normpath(s)).replace("\\", "/")
+
+
+def _collect_workspace_write_paths(
+    entry_meta: list[dict[str, Any]],
+    *,
+    project_root: str = "",
+) -> list[str]:
+    """Return unique normalized file paths written by ``entry_meta`` inside ``project_root``."""
+    root_norm = _norm_abs_path(project_root) if project_root else ""
+    out: list[str] = []
+    seen: set[str] = set()
+    targets_fn = getattr(_policies, "workspace_write_targets", None)
+    for em in entry_meta or ():
+        if not em.get("is_write"):
+            continue
+        em_args = em.get("args")
+        raw_targets: list[str] = []
+        if callable(targets_fn):
+            with contextlib.suppress(Exception):
+                raw_targets = [str(t) for t in (targets_fn(str(em.get("name") or ""), em_args) or ()) if t]
+        if not raw_targets:
+            em_d = _rs._args_dict(em_args)
+            for key in ("path", "file_path", "target_path", "filename"):
+                val = em_d.get(key)
+                if isinstance(val, str) and val.strip():
+                    raw_targets.append(val.strip())
+                    break
+        for tgt in raw_targets:
+            np = _norm_abs_path(tgt, project_root)
+            if not np:
+                continue
+            if root_norm:
+                prefix = root_norm if root_norm.endswith("/") else (root_norm + "/")
+                if np != root_norm and not np.startswith(prefix):
+                    continue
+            if np not in seen:
+                seen.add(np)
+                out.append(np)
+    return out
+
+
+def _classify_tool_error(
+    entry_meta: list[dict[str, Any]],
+    result: Any,
+    status: str,
+) -> tuple[int, int, int]:
+    """Classify one failed tool call as ``(command_nonzero, policy_blocks, tool_failures)``."""
+    if any(em.get("term_rc") is not None and em.get("term_rc") != 0 for em in (entry_meta or ())):
+        return (1, 0, 0)
+    res_map = result if isinstance(result, Mapping) else _parse_json_mapping(result)
+    if isinstance(res_map, Mapping):
+        if res_map.get("blocked_by_policy") is True or res_map.get("policy_blocked") is True:
+            return (0, 1, 0)
+        err_code = str(res_map.get("error_code") or res_map.get("code") or "").strip().lower()
+        if err_code in _POLICY_BLOCK_CODES:
+            return (0, 1, 0)
+    err_txt = _extract_error_text(result).lower()
+    if any(
+        tok in err_txt
+        for tok in (
+            "blocked by policy",
+            "policy block",
+            "guard blocked",
+            "read-only role",
+            "outside workspace",
+            "claim conflict",
+            "permission denied by",
+            "[swarm] blocked",
+            "[swarm] denied",
+        )
+    ):
+        return (0, 1, 0)
+    return (0, 0, 1)
+
+
 def _result_is_error(tool_name: str, result: Any, status: str, term_rc: int | None) -> bool:
     if term_rc is not None and term_rc != 0:
         return True
@@ -1160,13 +1265,31 @@ def _on_post_tool_call_inner(
                 )
             except Exception as exc:
                 logger.debug("hermes-swarm live tool_calls bump skipped: %s", exc)
-            if t0 is not None or failed:
-                files_delta = 0
+            counted_err = False
+            cmd_nz = policy_blk = tool_fail = 0
+            if failed:
+                counted_err = bool(_rs._mark_tool_error_counted(session_id, tcid))
+                if counted_err:
+                    cmd_nz, policy_blk, tool_fail = _classify_tool_error(entry_meta, result, status)
+            if t0 is not None or counted_err:
+                write_paths: list[str] = []
+                write_calls_delta = 0
                 loc_delta = 0
                 if not failed:
+                    proj_root_for_files = ""
+                    with contextlib.suppress(Exception):
+                        _shift_f = _import_plugin_module(__package__, "_guard.shift_log")
+                        _c_f, _mc_f = _borrow_post_tool_conn(session_id)
+                        if _c_f is not None and _shift_f is not None:
+                            try:
+                                _sc_f = _rs._scope_get(_c_f, coords[1])
+                                proj_root_for_files = str(_shift_f.resolve_project_root(_c_f, coords[1], _sc_f) or "")
+                            finally:
+                                _release_post_tool_conn(_c_f, _mc_f)
+                    write_paths = _collect_workspace_write_paths(entry_meta, project_root=proj_root_for_files)
                     for em in entry_meta:
                         if em["is_write"]:
-                            files_delta += 1
+                            write_calls_delta += 1
                             em_d = _rs._args_dict(em["args"])
                             txt_blob = str(em_d.get("content") or em_d.get("new_string") or "")
                             if txt_blob:
@@ -1176,9 +1299,14 @@ def _on_post_tool_call_inner(
                     coords,
                     hook_point="tool_execution",
                     elapsed_s=(time.monotonic() - t0) if t0 is not None else 0.0,
-                    had_err=failed,
-                    files_changed=files_delta,
+                    had_err=counted_err,
+                    files_changed=0,
+                    files_changed_paths=write_paths or None,
+                    write_calls=write_calls_delta,
                     loc_churn=loc_delta,
+                    command_nonzero=cmd_nz,
+                    policy_blocks=policy_blk,
+                    tool_failures=tool_fail,
                     emit_span=(t0 is not None),
                 )
             if failed:
@@ -1188,7 +1316,7 @@ def _on_post_tool_call_inner(
                     detail=err_snip or f"{resolved_tool} failed", tool=resolved_tool,
                     root_swarm_id=coords[0], scope_id=coords[1], keep_since_ts=False, min_interval_s=0.0, ok=False,
                 )
-                if _rs._mark_tool_error_counted(session_id, tcid):
+                if counted_err:
                     _rs._telemetry_bump_tool_error(session_id)
             else:
                 _rs.touch_live_activity(

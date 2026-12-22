@@ -219,6 +219,7 @@ def _row_for_history(row: dict[str, Any], *, owner_session: str, repo_root: str)
         with contextlib.suppress(Exception):
             got = rel_fn(str(row["db_relpath"]))
             resolved = str(got) if got is not None else ""
+    cost_usd_init = round(float(row.get("cost_usd") or 0.0), 6)
     out = {
         "swarm_id": str(row.get("root_swarm_id") or ""),
         "root_swarm_id": str(row.get("root_swarm_id") or ""),
@@ -230,7 +231,8 @@ def _row_for_history(row: dict[str, Any], *, owner_session: str, repo_root: str)
         "verified": bool(row.get("verified")),
         "steps_done": int(row.get("steps_done") or 0),
         "steps_total": int(row.get("steps_total") or 0),
-        "cost_usd": round(float(row.get("cost_usd") or 0.0), 6),
+        "cost_usd": cost_usd_init,
+        "cost_status": str(row.get("cost_status") or ("priced" if cost_usd_init > 0.0 else "unknown")),
         "total_tokens": int(row.get("total_tokens") or 0),
         "git_base_sha": str(row.get("git_base_sha") or ""),
         "git_landed_sha": str(row.get("git_landed_sha") or ""),
@@ -259,11 +261,20 @@ def _row_for_history(row: dict[str, Any], *, owner_session: str, repo_root: str)
             if "steps_total" in live:
                 out["steps_total"] = int(live["steps_total"])
                 out["steps_done"] = int(live["steps_done"])
+            live_cost = float(live.get("cost_usd") or 0.0)
+            if out["cost_usd"] <= 0.0 and live_cost > 0.0:
+                out["cost_usd"] = round(live_cost, 6)
+                out["cost_status"] = str(live.get("cost_status") or "estimated")
+            elif live.get("cost_status") in ("priced", "estimated") and out["cost_usd"] > 0.0 and not row.get("cost_status"):
+                out["cost_status"] = str(live["cost_status"])
+            live_tokens = int(live.get("total_tokens") or 0)
+            if out["total_tokens"] <= 0 and live_tokens > 0:
+                out["total_tokens"] = live_tokens
     return out
 
 
 def _live_board_projection(db_path: Path, root_swarm_id: str) -> dict[str, Any]:
-    """Read-only overlay of live scope state + step counts from one swarm database.
+    """Read-only overlay of live scope state, step counts, and honest cost/token fallback.
 
     Never writes or creates files; a missing/pruned/unreadable database returns ``{}`` so the
     catalog's snapshot values remain authoritative for tombstones.
@@ -274,14 +285,21 @@ def _live_board_projection(db_path: Path, root_swarm_id: str) -> dict[str, Any]:
     conn: sqlite3.Connection | None = None
     try:
         conn = _open_ro(db_path)
+        sc_cols: set[str] = set()
+        with contextlib.suppress(sqlite3.Error):
+            sc_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(scopes)").fetchall()}
+        extra_cols: list[str] = []
+        for col in ("close_capsule_json", "budget_json"):
+            extra_cols.append(col if col in sc_cols else f"'' AS {col}")
         row = conn.execute(
-            "SELECT scope_id, state, vision_anchor_json FROM scopes"
+            f"SELECT scope_id, state, vision_anchor_json, {', '.join(extra_cols)} FROM scopes"
             " WHERE scope_id=? OR root_swarm_id=? ORDER BY depth ASC LIMIT 1",
             (rid, rid),
         ).fetchone()
         if row is None:
             return {}
         out: dict[str, Any] = {}
+        root_scope_id = str(row["scope_id"] or rid)
         state = str(row["state"] or "").strip().lower()
         if state:
             out["state"] = state
@@ -304,6 +322,99 @@ def _live_board_projection(db_path: Path, root_swarm_id: str) -> dict[str, Any]:
             out["steps_done"] = int(counts.get("done", 0) + counts.get("verified", 0))
         except sqlite3.Error:
             pass
+        # Cost/token fallback: capsule -> runtime_kv scope_metrics.forensics -> budget_json.usage
+        proj_cost = 0.0
+        proj_cs = "unknown"
+        proj_tokens = 0
+        raw_cap = str(row["close_capsule_json"] or "").strip()
+        if raw_cap:
+            with contextlib.suppress(Exception):
+                cap = json.loads(raw_cap)
+                if isinstance(cap, dict):
+                    t_map = cap.get("totals") if isinstance(cap.get("totals"), dict) else cap
+                    c_val = float(t_map.get("cost_usd") or 0.0)
+                    c_st = str(t_map.get("cost_status") or "").strip().lower()
+                    if c_val > 0.0:
+                        proj_cost = c_val
+                        proj_cs = "estimated" if c_st in ("estimated", "api_equiv_estimated") else "priced"
+                    else:
+                        rep_v = float(t_map.get("reported_cost_usd") or 0.0)
+                        est_v = float(t_map.get("estimated_api_equiv_usd") or 0.0)
+                        if rep_v > 0.0:
+                            proj_cost, proj_cs = rep_v, "priced"
+                        elif est_v > 0.0:
+                            proj_cost, proj_cs = est_v, "estimated"
+                    proj_tokens = int(t_map.get("total_tokens") or 0)
+                    if proj_tokens <= 0 and isinstance(cap.get("members"), list):
+                        for m in cap["members"]:
+                            if isinstance(m, dict):
+                                mt = int(m.get("total_tokens") or 0)
+                                if mt <= 0:
+                                    mt = (
+                                        int(m.get("input_tokens") or 0)
+                                        + int(m.get("cached_tokens") or 0)
+                                        + int(m.get("cache_write_tokens") or 0)
+                                        + int(m.get("output_tokens") or 0)
+                                    )
+                                proj_tokens += max(0, mt)
+        if proj_cost <= 0.0 or proj_tokens <= 0:
+            with contextlib.suppress(Exception):
+                kv_row = conn.execute(
+                    "SELECT value_json FROM runtime_kv WHERE scope_id=? AND key='scope_metrics' LIMIT 1",
+                    (root_scope_id,),
+                ).fetchone()
+                if kv_row is not None:
+                    kv_val = json.loads(str(kv_row[0] or "{}"))
+                    fx = kv_val.get("forensics") if isinstance(kv_val, dict) else None
+                    fx_tot = fx.get("totals") if isinstance(fx, dict) and isinstance(fx.get("totals"), dict) else {}
+                    if not fx_tot and isinstance(fx, dict) and isinstance(fx.get("by_session"), dict):
+                        fx_tot = {
+                            "reported_cost_usd": sum(float((s or {}).get("reported_cost_usd") or 0.0) for s in fx["by_session"].values() if isinstance(s, dict)),
+                            "estimated_api_equiv_usd": sum(float((s or {}).get("estimated_api_equiv_usd") or 0.0) for s in fx["by_session"].values() if isinstance(s, dict)),
+                            "tokens_in": sum(int((s or {}).get("tokens_in") or 0) for s in fx["by_session"].values() if isinstance(s, dict)),
+                            "tokens_out": sum(int((s or {}).get("tokens_out") or 0) for s in fx["by_session"].values() if isinstance(s, dict)),
+                            "cache_read": sum(int((s or {}).get("cache_read") or 0) for s in fx["by_session"].values() if isinstance(s, dict)),
+                            "cache_write": sum(int((s or {}).get("cache_write") or 0) for s in fx["by_session"].values() if isinstance(s, dict)),
+                        }
+                    if proj_cost <= 0.0 and fx_tot:
+                        rep_f = float(fx_tot.get("reported_cost_usd") or 0.0)
+                        est_f = float(fx_tot.get("estimated_api_equiv_usd") or 0.0)
+                        if rep_f > 0.0:
+                            proj_cost, proj_cs = rep_f, "priced"
+                        elif est_f > 0.0:
+                            proj_cost, proj_cs = est_f, "estimated"
+                    if proj_tokens <= 0 and fx_tot:
+                        proj_tokens = (
+                            int(fx_tot.get("tokens_in") or 0)
+                            + int(fx_tot.get("tokens_out") or 0)
+                            + int(fx_tot.get("cache_read") or 0)
+                            + int(fx_tot.get("cache_write") or 0)
+                        )
+        if proj_cost <= 0.0 or proj_tokens <= 0:
+            raw_bud = str(row["budget_json"] or "").strip()
+            if raw_bud:
+                with contextlib.suppress(Exception):
+                    bud = json.loads(raw_bud)
+                    bu = bud.get("usage") if isinstance(bud, dict) and isinstance(bud.get("usage"), dict) else {}
+                    if proj_cost <= 0.0:
+                        bc = float(bu.get("cost_usd") or 0.0)
+                        if bc > 0.0:
+                            bcs = str(bu.get("cost_status") or "").strip().lower()
+                            proj_cost = bc
+                            proj_cs = "estimated" if bcs in ("estimated", "api_equiv_estimated") else "priced"
+                    if proj_tokens <= 0:
+                        bt = int(bu.get("tokens") or 0) or (
+                            int(bu.get("uncached_tokens") or 0)
+                            + int(bu.get("cache_read_tokens") or 0)
+                            + int(bu.get("cache_write_tokens") or 0)
+                        )
+                        if bt > 0:
+                            proj_tokens = bt
+        if proj_cost > 0.0:
+            out["cost_usd"] = round(proj_cost, 6)
+            out["cost_status"] = proj_cs
+        if proj_tokens > 0:
+            out["total_tokens"] = int(proj_tokens)
         return out
     except (sqlite3.Error, OSError, ValueError):
         return {}

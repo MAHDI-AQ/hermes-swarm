@@ -1895,13 +1895,19 @@ def _check_budget_and_record_span(
     elapsed_s: float | None = None,
     had_err: bool = False,
     cost_usd: float = 0.0,
+    cost_status: str = "",
     uncached_tokens: int = 0,
     cache_read_tokens: int = 0,
     cache_write_tokens: int = 0,
     reasoning_tokens: int = 0,
     total_tokens: int = 0,
     files_changed: int = 0,
+    files_changed_paths: list[str] | tuple[str, ...] | None = None,
+    write_calls: int = 0,
     loc_churn: int = 0,
+    command_nonzero: int = 0,
+    policy_blocks: int = 0,
+    tool_failures: int = 0,
     emit_span: bool = True,
     force_flush: bool = False,
 ) -> str | None:
@@ -1915,9 +1921,13 @@ def _check_budget_and_record_span(
     if not hasattr(bus_m, "record_usage_and_check_budget"):
         return None
     try:
+        d_cnz = max(0, int(command_nonzero or 0))
+        d_pblk = max(0, int(policy_blocks or 0))
+        d_tfail = max(0, int(tool_failures or 0))
+        err_total = (d_cnz + d_pblk + d_tfail) if (d_cnz or d_pblk or d_tfail) else (1 if had_err else 0)
         has_post_delta = (
             elapsed_s is not None
-            or had_err
+            or err_total > 0
             or float(cost_usd or 0.0) > 0.0
             or int(uncached_tokens or 0) > 0
             or int(cache_read_tokens or 0) > 0
@@ -1925,6 +1935,8 @@ def _check_budget_and_record_span(
             or int(reasoning_tokens or 0) > 0
             or int(total_tokens or 0) > 0
             or int(files_changed or 0) > 0
+            or bool(files_changed_paths)
+            or int(write_calls or 0) > 0
             or int(loc_churn or 0) > 0
             or force_flush
         )
@@ -1943,22 +1955,30 @@ def _check_budget_and_record_span(
                 "actor": sid,
                 "payload": {
                     "duration_ms": round(max(0.0, float(elapsed_s or 0.0)) * 1000.0, 2),
-                    "error": bool(had_err),
+                    "error": bool(err_total > 0),
                 },
             }
+        # elapsed_s is a per-worker/per-call duration -> compute_seconds (never summed into wall_seconds).
         return _rs._SCOPE_USAGE_BUFFER.record_delta(
             sid,
             scope_id,
             cost_usd=max(0.0, float(cost_usd or 0.0)),
+            cost_status=str(cost_status or ""),
             uncached_tokens=max(0, int(uncached_tokens or 0)),
             cache_read_tokens=max(0, int(cache_read_tokens or 0)),
             cache_write_tokens=max(0, int(cache_write_tokens or 0)),
             reasoning_tokens=max(0, int(reasoning_tokens or 0)),
             total_tokens=max(0, int(total_tokens or 0)),
-            wall_seconds=max(0.0, float(elapsed_s or 0.0)),
+            wall_seconds=0.0,
+            compute_seconds=max(0.0, float(elapsed_s or 0.0)),
             files_changed=max(0, int(files_changed or 0)),
+            files_changed_paths=files_changed_paths,
+            write_calls=max(0, int(write_calls or 0)),
             loc_churn=max(0, int(loc_churn or 0)),
-            tool_errors=1 if had_err else 0,
+            tool_errors=err_total,
+            command_nonzero=d_cnz,
+            policy_blocks=d_pblk,
+            tool_failures=d_tfail,
             span_event=span_ev,
             force=bool(force_flush),
         )
@@ -2211,6 +2231,9 @@ def _on_post_api_request_inner(
             )
         if t0 is not None or cost_delta > 0.0 or uncached_tok > 0 or cr_tok > 0 or cw_tok > 0 or rs_tok > 0:
             total_tok = max(0, base_in + cr_tok + out_tok + cw_tok)
+            eff_cs = "priced" if (rep_val is not None and rep_val > 0.0) else (
+                "estimated" if (est_val is not None and est_val > 0.0) else str(cost_breakdown.get("cost_status") or "")
+            )
             _check_budget_and_record_span(
                 eff_sid,
                 (root_id, scope_id),
@@ -2218,6 +2241,7 @@ def _on_post_api_request_inner(
                 elapsed_s=wall_s,
                 had_err=False,
                 cost_usd=cost_delta,
+                cost_status=eff_cs,
                 uncached_tokens=uncached_tok,
                 cache_read_tokens=cr_tok,
                 cache_write_tokens=cw_tok,

@@ -232,6 +232,22 @@ def _bool_param(value: Any, name: str, default: bool, response: Any) -> tuple[bo
     )
 
 
+def _merge_cost_status(*statuses: Any) -> str:
+    """Reuse ``_board.telemetry_shared.merge_cost_status`` (priced > estimated > unknown)."""
+    try:
+        from _board.telemetry_shared import merge_cost_status as _shared_mcs
+        return _shared_mcs(*statuses)
+    except Exception:
+        best = "unknown"
+        for raw in statuses:
+            s = str(raw or "").strip().lower()
+            if s in ("priced", "reported"):
+                return "priced"
+            if s in ("estimated", "api_equiv_estimated"):
+                best = "estimated"
+        return best
+
+
 def _empty_totals() -> dict[str, Any]:
     return {
         "pure": 0,
@@ -244,6 +260,7 @@ def _empty_totals() -> dict[str, Any]:
         "tool_calls": 0,
         "cost": 0.0,
         "cost_usd": 0.0,
+        "cost_status": "unknown",
         "rateLimitErrors": 0,
         "cacheHitRate": 0.0,
         "cache_hit_pct": 0.0,
@@ -256,8 +273,12 @@ def _add_totals(dst: dict[str, Any], src: dict[str, Any]) -> None:
     src_cost = src.get("cost")
     if src_cost is None:
         src_cost = src.get("cost_usd", 0.0)
-    dst["cost"] = round(float(dst.get("cost", 0.0) or 0.0) + float(src_cost or 0.0), 6)
+    src_cost_f = float(src_cost or 0.0)
+    dst["cost"] = round(float(dst.get("cost", 0.0) or 0.0) + src_cost_f, 6)
     dst["cost_usd"] = dst["cost"]
+    if src_cost_f > 0.0:
+        inc_cs = _merge_cost_status(src.get("cost_status"))
+        dst["cost_status"] = _merge_cost_status(dst.get("cost_status"), inc_cs if inc_cs != "unknown" else "priced")
     denom = int(dst["pure"]) + int(dst["cached"])
     rate = (int(dst["cached"]) / denom) if denom else 0.0
     dst["cacheHitRate"] = rate
@@ -273,6 +294,8 @@ def _capsule_entry(row: dict[str, Any]) -> dict[str, Any]:
     reasoning = int(row.get("reasoning_tokens") or 0)
     proc = pure + cached + cwrite + out_t
     cost = round(float(row.get("cost_usd") or 0.0), 6)
+    cap_cs = _merge_cost_status(row.get("cost_status"))
+    cost_status = (cap_cs if cap_cs != "unknown" else "priced") if cost > 0.0 else "unknown"
     denom = pure + cached
     rate = (cached / denom) if denom else 0.0
     model = str(row.get("model") or "").strip()
@@ -288,6 +311,7 @@ def _capsule_entry(row: dict[str, Any]) -> dict[str, Any]:
         "tool_calls": int(row.get("tool_calls") or 0),
         "cost": cost,
         "cost_usd": cost,
+        "cost_status": cost_status,
         "proc": proc,
         "tokens": proc,
         "rateLimitErrors": 0,
@@ -544,7 +568,27 @@ def _telemetry_for_conn(
     tot_cached = int(swarm_totals.get("cached") or swarm_totals.get("cache_read_tokens") or 0)
     tot_cwrite = int(swarm_totals.get("cacheWrite") or swarm_totals.get("cache_write_tokens") or 0)
     tot_reasoning = int(swarm_totals.get("reasoning") or swarm_totals.get("reasoning_tokens") or 0)
-    cost_status = "priced" if tot_cost_val > 0.0 else "unknown"
+    scope_cost_map = tele_res.get("scope_costs") if isinstance(tele_res.get("scope_costs"), dict) else {}
+    scope_cs_map = tele_res.get("scope_cost_statuses") if isinstance(tele_res.get("scope_cost_statuses"), dict) else {}
+    if tot_cost_val <= 0.0:
+        if target_root == root_id and scope_cost_map:
+            tot_cost_val = round(sum(float(scope_cost_map.get(sid) or 0.0) for sid in subtree), 6)
+        elif target_root in scope_cost_map:
+            tot_cost_val = round(float(scope_cost_map.get(target_root) or 0.0), 6)
+        if tot_cost_val > 0.0:
+            swarm_totals["cost"] = tot_cost_val
+            swarm_totals["cost_usd"] = tot_cost_val
+    if tot_cost_val > 0.0:
+        cs_inputs: list[Any] = [swarm_totals.get("cost_status")]
+        if target_root == root_id:
+            cs_inputs.extend(scope_cs_map.get(sid) for sid in subtree)
+        else:
+            cs_inputs.append(scope_cs_map.get(target_root))
+        merged_cs = _merge_cost_status(*cs_inputs)
+        cost_status = merged_cs if merged_cs in ("priced", "estimated") else "priced"
+    else:
+        cost_status = "unknown"
+    swarm_totals["cost_status"] = cost_status
     budget_summary: dict[str, Any] | None = None
     try:
         from _board.steps_overview import _build_budget_summary as _ro_build_budget_summary

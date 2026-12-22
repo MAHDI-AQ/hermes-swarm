@@ -486,16 +486,50 @@ def check_epoch_breakers(conn: sqlite3.Connection, campaign_id: str, *, epsilon:
         "campaign_id": campaign_id,
     }
 
+def _merge_cost_status_local(*statuses: Any) -> str:
+    """Reuse ``_board.telemetry_shared.merge_cost_status`` (priced > estimated > unknown)."""
+    try:
+        from _board.telemetry_shared import merge_cost_status as _shared_mcs
+        return _shared_mcs(*statuses)
+    except Exception:
+        best = "unknown"
+        for raw in statuses:
+            s = str(raw or "").strip().lower()
+            if s in ("priced", "reported"):
+                return "priced"
+            if s in ("estimated", "api_equiv_estimated"):
+                best = "estimated"
+        return best
+
+
+def _norm_changed_path(raw: str) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    try:
+        p = os.path.normcase(os.path.normpath(os.path.abspath(s)))
+    except Exception:
+        p = os.path.normpath(s)
+    return p.replace("\\", "/")
+
+
 def record_usage_and_check_budget(
     conn: sqlite3.Connection,
     scope_id: str,
     *,
     cost_usd: float = 0.0,
+    cost_status: str = "",
     uncached_tokens: int = 0,
     wall_seconds: float = 0.0,
+    compute_seconds: float = 0.0,
     files_changed: int = 0,
+    files_changed_paths: list[str] | tuple[str, ...] | None = None,
+    write_calls: int = 0,
     loc_churn: int = 0,
     tool_errors: int = 0,
+    command_nonzero: int = 0,
+    policy_blocks: int = 0,
+    tool_failures: int = 0,
     cache_read_tokens: int = 0,
     cache_write_tokens: int = 0,
     reasoning_tokens: int = 0,
@@ -530,6 +564,7 @@ def record_usage_and_check_budget(
         status = "freeze_100" if exceeded else ("warn_80" if warned else "ok")
         return status, warned, exceeded
 
+    norm_paths = [np for p in (files_changed_paths or ()) if (np := _norm_changed_path(p))]
     # NC-5: Zero-delta read-only fast path (ZERO BEGIN IMMEDIATE writes!)
     has_delta = (
         max(0.0, float(cost_usd or 0.0)) > 0.0
@@ -539,9 +574,15 @@ def record_usage_and_check_budget(
         or max(0, int(reasoning_tokens or 0)) > 0
         or max(0, int(total_tokens or 0)) > 0
         or max(0.0, float(wall_seconds or 0.0)) > 0.0
+        or max(0.0, float(compute_seconds or 0.0)) > 0.0
         or max(0, int(files_changed or 0)) > 0
+        or bool(norm_paths)
+        or max(0, int(write_calls or 0)) > 0
         or max(0, int(loc_churn or 0)) > 0
         or max(0, int(tool_errors or 0)) > 0
+        or max(0, int(command_nonzero or 0)) > 0
+        or max(0, int(policy_blocks or 0)) > 0
+        or max(0, int(tool_failures or 0)) > 0
         or (isinstance(limits, dict) and bool(limits))
     )
     if not has_delta:
@@ -565,22 +606,79 @@ def record_usage_and_check_budget(
             for k, v in limits.items():
                 if v is not None:
                     eff_lim[str(k)] = float(v)
+        d_cost = max(0.0, float(cost_usd or 0.0))
         d_unc = max(0, int(uncached_tokens or 0))
         d_cr = max(0, int(cache_read_tokens or 0))
         d_cw = max(0, int(cache_write_tokens or 0))
         d_rs = max(0, int(reasoning_tokens or 0))
         d_tot = max(0, int(total_tokens or 0)) or (d_unc + d_cr)
-        usage["cost_usd"] = float(usage.get("cost_usd") or 0.0) + max(0.0, float(cost_usd or 0.0))
+        d_wall = max(0.0, float(wall_seconds or 0.0))
+        d_comp = max(0.0, float(compute_seconds or 0.0))
+        d_files = max(0, int(files_changed or 0))
+        d_writes = max(0, int(write_calls or 0))
+        d_cnz = max(0, int(command_nonzero or 0))
+        d_pblk = max(0, int(policy_blocks or 0))
+        d_tfail = max(0, int(tool_failures or 0))
+        d_err = max(0, int(tool_errors or 0))
+        if d_err == 0 and (d_cnz or d_pblk or d_tfail):
+            d_err = d_cnz + d_pblk + d_tfail
+
+        prev_cost = float(usage.get("cost_usd") or 0.0)
+        new_cost = prev_cost + d_cost
+        usage["cost_usd"] = new_cost
         usage["uncached_tokens"] = int(usage.get("uncached_tokens") or 0) + d_unc
         usage["cache_read_tokens"] = int(usage.get("cache_read_tokens") or 0) + d_cr
         usage["cache_write_tokens"] = int(usage.get("cache_write_tokens") or 0) + d_cw
         usage["reasoning_tokens"] = int(usage.get("reasoning_tokens") or 0) + d_rs
         usage["tokens"] = int(usage.get("tokens") or 0) + d_tot
-        usage["cost_status"] = "priced" if float(usage.get("cost_usd") or 0.0) > 0.0 else "unknown"
-        usage["wall_seconds"] = float(usage.get("wall_seconds") or 0.0) + max(0.0, float(wall_seconds or 0.0))
-        usage["files_changed"] = int(usage.get("files_changed") or 0) + max(0, int(files_changed or 0))
+        if new_cost > 0.0:
+            inc_cs = _merge_cost_status_local(cost_status) if d_cost > 0.0 else "unknown"
+            if d_cost > 0.0 and inc_cs == "unknown":
+                inc_cs = "priced"
+            prev_cs = _merge_cost_status_local(usage.get("cost_status")) if prev_cost > 0.0 else "unknown"
+            merged_cs = _merge_cost_status_local(prev_cs, inc_cs)
+            usage["cost_status"] = merged_cs if merged_cs in ("priced", "estimated") else "priced"
+        else:
+            usage["cost_status"] = "unknown"
+
+        # wall_seconds is strictly elapsed wall-clock time; summed worker durations live in compute_seconds.
+        usage["compute_seconds"] = float(usage.get("compute_seconds") or 0.0) + d_comp
+        if d_wall > 0.0:
+            usage["wall_seconds"] = float(usage.get("wall_seconds") or 0.0) + d_wall
+        else:
+            try:
+                created_ts = float(sc.get("created_ts") or 0.0)
+            except (TypeError, ValueError):
+                created_ts = 0.0
+            try:
+                end_ts = float(sc.get("closed_ts") or _b._now())
+            except (TypeError, ValueError):
+                end_ts = float(_b._now())
+            if created_ts > 0.0 and end_ts >= created_ts:
+                usage["wall_seconds"] = max(float(usage.get("wall_seconds") or 0.0), end_ts - created_ts)
+            else:
+                usage["wall_seconds"] = float(usage.get("wall_seconds") or 0.0)
+
+        if norm_paths:
+            seen_list = list(usage.get("files_changed_paths") or [])
+            seen_set = set(str(x) for x in seen_list if x)
+            for np in norm_paths:
+                if np not in seen_set:
+                    seen_set.add(np)
+                    if len(seen_list) < 512:
+                        seen_list.append(np)
+            usage["files_changed_paths"] = seen_list
+            usage["files_changed"] = max(int(usage.get("files_changed") or 0), len(seen_set))
+        elif d_files > 0:
+            usage["files_changed"] = int(usage.get("files_changed") or 0) + d_files
+        else:
+            usage["files_changed"] = int(usage.get("files_changed") or 0)
+        usage["write_calls"] = int(usage.get("write_calls") or 0) + (d_writes or (d_files if not norm_paths else 0))
         usage["loc_churn"] = int(usage.get("loc_churn") or 0) + max(0, int(loc_churn or 0))
-        usage["tool_errors"] = int(usage.get("tool_errors") or 0) + max(0, int(tool_errors or 0))
+        usage["tool_errors"] = int(usage.get("tool_errors") or 0) + d_err
+        usage["command_nonzero"] = int(usage.get("command_nonzero") or 0) + d_cnz
+        usage["policy_blocks"] = int(usage.get("policy_blocks") or 0) + d_pblk
+        usage["tool_failures"] = int(usage.get("tool_failures") or 0) + d_tfail
 
         status, warned, exceeded = _eval(usage, eff_lim)
         new_bud = dict(bud)
@@ -708,13 +806,16 @@ def build_budget_summary(
         cache_write_used = int(_num_float(raw_use.get("cache_write_tokens")))
         reasoning_used = int(_num_float(raw_use.get("reasoning_tokens")))
         total_tokens_used = int(_num_float(raw_use.get("tokens"))) or (uncached_used + cache_read_used + cache_write_used)
-    ts_cost = _num_float(ts_in.get("estimated_cost_usd") or ts_in.get("cost_usd"))
+    ts_cost = _num_float(ts_in.get("estimated_cost_usd") or ts_in.get("cost_usd") or ts_in.get("estimated_api_equiv_usd"))
     cost_used = round(ts_cost if ts_cost > 0 else _num_float(raw_use.get("cost_usd")), 6)
-    raw_cs = str((ts_in.get("cost_status") if ts_in else "") or raw_use.get("cost_status") or "").strip().lower()
-    if raw_cs in ("priced", "reported", "estimated", "api_equiv_estimated") or cost_used > 0:
-        cost_status = "priced"
-    else:
+    if cost_used <= 0.0:
         cost_status = "unknown"
+    else:
+        merged_cs = _merge_cost_status_local(
+            ts_in.get("cost_status") if ts_in else "",
+            raw_use.get("cost_status"),
+        )
+        cost_status = merged_cs if merged_cs in ("priced", "estimated") else "priced"
     usage_out = {
         "tokens": total_tokens_used,
         "uncached_tokens": uncached_used,
@@ -724,9 +825,14 @@ def build_budget_summary(
         "cost_usd": cost_used,
         "cost_status": cost_status,
         "wall_seconds": round(_num_float(raw_use.get("wall_seconds")), 3),
+        "compute_seconds": round(_num_float(raw_use.get("compute_seconds")), 3),
         "files_changed": int(_num_float(raw_use.get("files_changed"))),
+        "write_calls": int(_num_float(raw_use.get("write_calls"))),
         "loc_churn": int(_num_float(raw_use.get("loc_churn"))),
         "tool_errors": int(_num_float(raw_use.get("tool_errors"))),
+        "command_nonzero": int(_num_float(raw_use.get("command_nonzero"))),
+        "policy_blocks": int(_num_float(raw_use.get("policy_blocks"))),
+        "tool_failures": int(_num_float(raw_use.get("tool_failures"))),
     }
 
     has_any_limit = any(float(v or 0) > 0 for v in limits_out.values())
