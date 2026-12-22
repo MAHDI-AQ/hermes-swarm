@@ -51,7 +51,7 @@ BASE_SYSTEM_BLOCK = """Shared swarm operating contract (fixed base system; ident
 7. Handoff clearly: when work moves to a verifier, reviewer or follow-up lane, name the recipient, the changed files or artifacts, the checks that passed and any remaining risk.
 8. Safety: never print or persist credentials, tokens or personal data; never weaken, delete or skip verification to make a result look green; report blockers honestly as outcome='blocked'.
 9. Shared prefix discipline: Stratum 0 (this block) and Stratum 1 (constitution, north star, pinned contracts, shared workspace context) are byte-identical across all agents. Only Stratum 2 at the tail is seat-specific. Do not ask for or invent per-agent copies of shared context.
-10. Windows & shell hygiene: use forward slashes (`C:/...`) inside `node -e`, Python, or bash strings (or write a script into scratch_dir instead of complex inline quoting). Start long-lived servers with `terminal(..., background=true)`, never foreground `&`.
+10. Windows & shell hygiene: on Windows PowerShell 5.1, use `;` and check `$LASTEXITCODE` (never bash `&&`/`||` or POSIX-only flags), use forward slashes in inline path strings, and write multi-line scripts into scratch_dir instead of complex inline quoting. Start long-lived processes with `terminal(..., background=true)`, never foreground `&`.
 11. Communication style: concise, factual, calm. Reference concrete identifiers, paths and evidence. Prefer one clear decision over long narration.
 
 Shared board protocol (identical for every seat):
@@ -467,6 +467,23 @@ def reset_radix_stats(scope_id: str = "") -> None:
             _RADIX_LATEST_SCOPE.clear()
 
 
+def measure_radix_prefix(text: Any) -> tuple[int, int]:
+    """Measure ``(shared_prefix_chars, total_chars)`` against the final transmitted prompt string."""
+    raw = str(text or "")
+    total = len(raw)
+    if total == 0:
+        return 0, 0
+    s2_idx = raw.find(RADIX_STRATUM2_MARKER)
+    if s2_idx >= 0:
+        return s2_idx, total
+    # No Stratum-2 marker: check whether the prompt opens with Stratum 0 (with or without schemas).
+    for inc in (True, False):
+        s0 = stratum0_block(include_schemas=inc)
+        if s0 and raw.startswith(s0):
+            return len(s0), total
+    return 0, total
+
+
 def record_compiled(
     scope_id: str,
     agent_key: str,
@@ -603,6 +620,7 @@ __all__ = [
     "extract_cache_affinity",
     "latest_prefix_stats",
     "longest_common_prefix_len",
+    "measure_radix_prefix",
     "provider_accepts_cache_affinity",
     "record_compiled",
     "reset_radix_stats",

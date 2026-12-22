@@ -219,7 +219,7 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
     lines = ["How to finish:"]
     if allow_scratch:
         lines.append(
-            f"- Project read-only; probes/reports/logs/shots only in {scratch_dir}."
+            f"- Read-only project: deliverables strictly read-only; probes/reports/logs/shots ONLY in {scratch_dir}; publish via hive_artifact or attachments."
         )
     else:
         lines.append("- Read-only: do NOT edit files, redirect shell output, or launch background jobs.")
@@ -233,8 +233,8 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
         "record minor nits in verdict_data.advisories=[...] with outcome='pass'; re-verify only fixed defect + smoke."
     )
     lines.append(
-        f"- Submit once: hive_submit(outcome='pass'|'fail'|'needs_info'|'blocked'{target_part}, summary=..., evidence=[...]). "
-        "Omit verdict_data.falsifier on PASS (never 'none')."
+        f"- Submit once: hive_submit(outcome='pass'|'fail'|'needs_info'|'blocked'{target_part}, summary=..., evidence=[...], resolved_falsifiers=[...]). "
+        "Omit verdict_data.falsifier on PASS — never put 'none' or summary prose inside falsifier."
     )
     return "\n".join(lines)
 
@@ -304,7 +304,7 @@ def review_sections(ctx: dict[str, Any] | None = None, **overrides: Any) -> list
     obligations = c.get("obligations") or c.get("source_obligations") or c.get("obligation_matrix")
     obligation_lines: list[str] = [
         "Obligation Falsification Matrix — probe the explicit spec clauses: " + "; ".join(item.split(" (")[0] for item in obligation_classes) + ".",
-        "- On a violated clause submit FAIL with verdict_data={failed_checks, falsifier:'<file>:<line> — observed vs clause', source_clause}. Omit verdict_data.falsifier on PASS.",
+        "- On a violated clause submit FAIL with verdict_data={failed_checks, falsifier:'<file>:<line> — observed vs clause', source_clause}.",
     ]
     if isinstance(obligations, (list, tuple)) and obligations:
         obligation_lines.append("Extracted source obligations:")
