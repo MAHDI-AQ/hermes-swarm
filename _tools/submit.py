@@ -624,7 +624,7 @@ def _checklist_early_victory_gate(
     )
 
 
-def _safe_dict_arg(raw: Any, *, field: str = "object") -> dict[str, Any]:
+def _safe_dict_arg(raw: Any, *, field: str = "object", warnings: list[str] | None = None) -> dict[str, Any]:
     """Never-bounce dict coercion: a malformed container degrades to a recoverable dict."""
     if raw is None or raw == "":
         return {}
@@ -635,6 +635,8 @@ def _safe_dict_arg(raw: Any, *, field: str = "object") -> dict[str, Any]:
     if isinstance(raw, str):
         s = raw.strip()
         if s:
+            if warnings is not None:
+                warnings.append(f"{field} was not a JSON object and was coerced to {{'text': ...}}.")
             return {"text": s}
         return {}
     if isinstance(raw, (list, tuple)):
@@ -644,21 +646,59 @@ def _safe_dict_arg(raw: Any, *, field: str = "object") -> dict[str, Any]:
                 merged.update(item)
             elif item is not None and str(item).strip():
                 merged.setdefault("text", str(item))
+        if warnings is not None:
+            warnings.append(f"{field} was a list instead of a JSON object and was merged into a dict.")
         return merged
+    if warnings is not None:
+        warnings.append(f"{field} was not a JSON object and was coerced to {{'value': ...}}.")
     return {"value": raw}
 
 
-def _safe_list_arg(raw: Any, *, field: str = "list") -> list[Any]:
+def _safe_list_arg(raw: Any, *, field: str = "list", warnings: list[str] | None = None) -> list[Any]:
     if raw is None or raw == "":
         return []
     try:
-        return list(_t._parse_json_list_arg(raw, field=field))
+        parsed = list(_t._parse_json_list_arg(raw, field=field))
+        if warnings is not None:
+            if isinstance(raw, str) and not raw.strip().startswith("["):
+                warnings.append(f"{field} was not a JSON array and was coerced to a 1-item list.")
+            elif isinstance(raw, dict):
+                warnings.append(f"{field} was a dict instead of a JSON array and was coerced to a 1-item list.")
+        return parsed
     except Exception:
         if isinstance(raw, str):
-            return [raw] if raw.strip() else []
+            if raw.strip():
+                if warnings is not None:
+                    warnings.append(f"{field} was not a JSON array and was coerced to a 1-item list.")
+                return [raw]
+            return []
         if isinstance(raw, (list, tuple)):
+            if warnings is not None:
+                warnings.append(f"{field} was coerced to a list.")
             return list(raw)
+        if warnings is not None:
+            warnings.append(f"{field} was not a JSON array and was coerced to a 1-item list.")
         return [raw]
+
+
+def _bus_error_passthrough(
+    res: dict[str, Any],
+    *,
+    scope_id: str,
+    step_id: int,
+    default_error: str,
+    default_next: str,
+) -> str:
+    """Wrap raw bus error dicts so ok=False, error, and a 1-line next hint are always present."""
+    out = dict(res)
+    out["ok"] = False
+    if not str(out.get("error") or "").strip():
+        out["error"] = default_error
+    out["scope_id"] = scope_id
+    out["step_id"] = step_id
+    if not str(out.get("next") or "").strip():
+        out["next"] = default_next
+    return json.dumps(out)
 
 
 def _precomputed_bundle(args: dict[str, Any], packet: dict[str, Any] | None) -> dict[str, Any]:
@@ -1006,6 +1046,7 @@ def _record_inline_facts(
     caller_name: str = "",
     ctx: Any = None,
     dropped_out: list[dict[str, Any]] | None = None,
+    downgraded_out: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Record inline ``facts=[...]`` through the same bus API as ``hive_memory(action='put')``."""
     if raw is None:
@@ -1077,6 +1118,8 @@ def _record_inline_facts(
         if kind == "fact":
             kind = "contract"
         if kind not in valid_kinds:
+            if downgraded_out is not None:
+                downgraded_out.append({"key": key[:64], "from": kind[:48], "to": "convention"})
             kind = "convention"
         try:
             conf = float(confidence) if confidence is not None else 0.8
@@ -2196,6 +2239,7 @@ def _land_worktree_commit(
 
 
 def hive_submit(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any) -> str:
+    _pre_norm_checks = args.get("checks") if isinstance(args, dict) else None
     with _t._open_tool_ctx(
         args,
         session_id,
@@ -2213,14 +2257,14 @@ def hive_submit(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
             with contextlib.suppress(Exception):
                 _clear_fn(session_id)
         try:
-            return _hive_submit_body(tctx, session_id=session_id, task_id=task_id, **kwargs)
+            return _hive_submit_body(tctx, session_id=session_id, task_id=task_id, _pre_norm_checks=_pre_norm_checks, **kwargs)
         except ValueError as exc:
             return _t._fail(str(exc))
         except Exception as exc:
             _t.logger.warning("hive_submit failed: %s", exc)
             return _t._fail(f"internal error: {exc}")
 
-def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "", **kwargs: Any) -> str:
+def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "", _pre_norm_checks: Any = None, **kwargs: Any) -> str:
     args, conn, scope_id = tctx.args, tctx.conn, tctx.scope_id
 
     raw_outcome = _t._text(args.get("outcome"), "outcome").strip().lower()
@@ -2343,10 +2387,16 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
     evidence_raw = args.get("evidence") if args.get("evidence") is not None else args.get("evidence_refs")
     files_changed = _lenient_str_list(files_raw)
     evidence_refs = _lenient_str_list(evidence_raw)
-    verdict_data = _safe_dict_arg(args.get("verdict_data"), field="verdict_data")
-    checks_list = _safe_list_arg(args.get("checks"), field="checks")
+    submit_warnings: list[str] = []
+    verdict_data = _safe_dict_arg(args.get("verdict_data"), field="verdict_data", warnings=submit_warnings)
+    checks_list = _safe_list_arg(args.get("checks"), field="checks", warnings=submit_warnings)
+    if _pre_norm_checks is not None and not any("checks " in w for w in submit_warnings):
+        if isinstance(_pre_norm_checks, str) and _pre_norm_checks.strip() and not _pre_norm_checks.strip().startswith("["):
+            submit_warnings.append("checks was not a JSON array and was coerced to a 1-item list.")
+        elif isinstance(_pre_norm_checks, dict):
+            submit_warnings.append("checks was a dict instead of a JSON array and was coerced to a 1-item list.")
     artifacts_produced = _lenient_str_list(args.get("artifacts_produced"))
-    structured_output = _safe_dict_arg(args.get("structured_output"), field="structured_output")
+    structured_output = _safe_dict_arg(args.get("structured_output"), field="structured_output", warnings=submit_warnings)
     raw_summary_explicit = (
         args.get("summary")
         if "summary" in args and args.get("summary") is not None
@@ -2907,7 +2957,13 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                     )
                 raise
             if isinstance(cur_v, dict) and cur_v.get("ok") is False:
-                return json.dumps({**cur_v, "scope_id": scope_id, "step_id": step_id})
+                return _bus_error_passthrough(
+                    cur_v,
+                    scope_id=scope_id,
+                    step_id=step_id,
+                    default_error="Verdict could not be recorded.",
+                    default_next="Check target step state and required verdict fields (summary, evidence/verdict_data), then retry hive_submit.",
+                )
             vres = cur_v
             if verdict_val == "PASS" and callable(sup_fn):
                 for tid_i, t_row, _ in resolved_rows:
@@ -2963,7 +3019,13 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                         )
                     raise
                 if isinstance(cur_v, dict) and cur_v.get("ok") is False:
-                    return json.dumps({**cur_v, "scope_id": scope_id, "step_id": step_id})
+                    return _bus_error_passthrough(
+                        cur_v,
+                        scope_id=scope_id,
+                        step_id=step_id,
+                        default_error="Verdict could not be recorded.",
+                        default_next="Check target step state and required verdict fields (summary, evidence/verdict_data), then retry hive_submit.",
+                    )
                 vres = cur_v
                 if verdict_val == "PASS" and callable(sup_fn) and tid_i > 0:
                     t_lane = str((t_row or {}).get("lane_key") or (t_row or {}).get("name") or "")
@@ -3059,6 +3121,7 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
             target_step_id=target_step_id,
             verdict=verdict_val,
             **({"review_pass": review_pass, "convergence_advisory": True} if convergence_advisory else {}),
+            **({"warnings": submit_warnings[:12]} if submit_warnings else {}),
             **_ver_echo,
             next="End your turn cleanly now unless another task is active.",
         )
@@ -3521,7 +3584,13 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
             return _format_evidence_gate_fail(
                 conn, scope_id, step, step_id, canon_caller or session_id, attempt_cur, sres["gate"]
             )
-        return json.dumps({**sres, "scope_id": scope_id, "step_id": step_id})
+        return _bus_error_passthrough(
+            sres,
+            scope_id=scope_id,
+            step_id=step_id,
+            default_error="Submission rejected by bus.",
+            default_next="Check step ownership, status, and required verification evidence, then retry hive_submit.",
+        )
     # v0.36.1 (Bug #5A): for non-git/shadow-git workspaces (empty git_tree_sha), stamp a
     # deterministic content_sha256 digest onto the delta artifact's meta_json so close-gate
     # verdicts can match the exact deliverable state without mutating evidence git_tree_sha.
@@ -3584,6 +3653,7 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
     # Wave 28.18 — inline facts=[...] recorded in the same compound submit call.
     facts_recorded: list[dict[str, Any]] = []
     dropped_facts: list[dict[str, Any]] = []
+    downgraded_facts: list[dict[str, Any]] = []
     if status_norm in ("done", "failed", "blocked") and args.get("facts") is not None:
         facts_recorded = _record_inline_facts(
             conn,
@@ -3593,7 +3663,16 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
             caller_name=_t._caller_name(conn, scope_id, session_id),
             ctx=ctx,
             dropped_out=dropped_facts,
+            downgraded_out=downgraded_facts,
         )
+        if dropped_facts:
+            submit_warnings.append(
+                f"{len(dropped_facts)} inline fact(s) dropped; inspect dropped_facts for details."
+            )
+        for _df in downgraded_facts[:8]:
+            submit_warnings.append(
+                f"Inline fact '{_df['key']}' kind '{_df['from']}' was downgraded to 'convention'."
+            )
 
     lease_fold: dict[str, Any] = {}
     if status_norm in ("done", "failed"):
@@ -3792,6 +3871,7 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
         **({"inline_artifacts": inline_artifacts[:8]} if inline_artifacts else {}),
         **({"facts_recorded": facts_recorded[:8]} if facts_recorded else {}),
         **({"dropped_facts": dropped_facts[:8]} if dropped_facts else {}),
+        **({"warnings": submit_warnings[:12]} if submit_warnings else {}),
         **({"checklist_completed": _compact_ck_done, "checklist_completed_count": len(inline_checklist.get("completed") or [])} if inline_checklist else {}),
         **({"checklist_skipped": inline_checklist.get("skipped")} if inline_checklist.get("skipped") else {}),
         **({"handoff": inline_handoff} if inline_handoff else {}),

@@ -103,9 +103,14 @@ def _open_decision_escalation_impl(
     canon_caller = _t._canonical_session(conn, scope_id, session_id)
     caller_ids = {s for s in (canon_caller, session_id) if s}
     is_root_owner = bool(canon_caller) and (canon_caller == root_owner)
+    human_clamped_from: dict[str, str] = {}
     if not is_root_owner and (to_ref.lstrip("@").strip().lower() == "human" or req_aud == "human"):
-        to_ref = ""
-        req_aud = ""
+        if to_ref.lstrip("@").strip().lower() == "human":
+            human_clamped_from["to"] = to_ref
+            to_ref = ""
+        if req_aud == "human":
+            human_clamped_from["audience"] = req_aud
+            req_aud = ""
     eff_to_ref = str(to_ref or "").strip()
     if is_root_owner and not eff_to_ref and req_aud != "human":
         lead_m = _LEADING_AT_RE.match(question or "")
@@ -152,6 +157,16 @@ def _open_decision_escalation_impl(
             else:
                 esc_kw["audience"] = ""
         res = esc_fn(conn, scope_id, **esc_kw)
+        if isinstance(res, dict) and res.get("ok") is False:
+            err_out = dict(res)
+            err_out["ok"] = False
+            err_out.setdefault("scope_id", scope_id)
+            err_out.setdefault("step_id", step_id)
+            if not str(err_out.get("error") or "").strip():
+                err_out["error"] = "escalation_open failed"
+            if not str(err_out.get("next") or "").strip():
+                err_out["next"] = "Verify the escalation target and question, or call hive_post(to='@coordinator', message='...', decision=True)."
+            return json.dumps(err_out)
         res_d = res if isinstance(res, dict) else {}
         holder = str(res_d.get("holder") or "")
         raw_aud_res = res_d.get("audience")
@@ -218,6 +233,16 @@ def _open_decision_escalation_impl(
             "step_id": step_id,
             **(res if isinstance(res, dict) else {"state": "open"}),
         }
+        if human_clamped_from:
+            _routed_rung = aud or ("coordinator" if level == 2 else "primary" if level == 3 else "lead" if level == 1 else "coordinator")
+            out_payload["routed_to"] = _routed_rung
+            out_payload["coerced"] = {
+                **{k: {"from": v, "to": _routed_rung} for k, v in human_clamped_from.items()},
+            }
+            out_payload["note"] = (
+                f"Non-owner escalation to 'human' was clamped to '{_routed_rung}'; "
+                "only the root owner can escalate directly to the human."
+            )
         if auto_reopened:
             out_payload["reopened"] = True
         return json.dumps(out_payload)
@@ -308,9 +333,22 @@ def _resolve_escalation_msg_impl(
         if typed is None:
             raise
         _t._driver.signal_board_event()
+        typed.setdefault(
+            "next",
+            f"Route this decision to the required authority ({typed.get('required_audience') or 'coordinator/primary'}) "
+            "or ask the scope owner to resolve it.",
+        )
         return json.dumps(typed)
     if isinstance(res, dict) and res.get("ok") is False:
-        return json.dumps({**res, "scope_id": scope_id, "message_id": raw_msg_id})
+        err_res = dict(res)
+        err_res["ok"] = False
+        if not str(err_res.get("error") or "").strip():
+            err_res["error"] = "escalation_resolve_msg failed"
+        err_res["scope_id"] = scope_id
+        err_res["message_id"] = raw_msg_id
+        if not str(err_res.get("next") or "").strip():
+            err_res["next"] = "Confirm the open need_decision message_id/board_seq with hive_inbox() and ensure you hold authority to resolve it."
+        return json.dumps(err_res)
     cancel_fn = getattr(_t._driver, "cancel_resumption_retries_for_ticket", None)
     if callable(cancel_fn):
         with contextlib.suppress(Exception):
@@ -1205,11 +1243,16 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
                 except Exception:
                     return _t._fail("huddle_max_turns must be a non-negative integer (0 = unlimited)")
             reply_to = _t._int(args.get("reply_to"), 0, low=0)
+            coerced: dict[str, dict[str, str]] = {}
+            coerced_notes: list[str] = []
+            routed_to_echo = ""
             urgency = _t._text(args.get("urgency"), "urgency", limit=32).strip().lower() or "normal"
             if urgency not in ("low", "normal", "high", "urgent", "blocking"):
                 return _t._fail("urgency must be one of: low, normal, high, urgent, blocking")
             if urgency == "blocking" and "blocking" not in set(getattr(_t._bus, "URGENCIES", ("low", "normal", "high", "urgent"))):
                 urgency = "urgent"
+                coerced["urgency"] = {"from": "blocking", "to": "urgent"}
+                coerced_notes.append("urgency 'blocking' was coerced to 'urgent' on this bus.")
             pin = bool(_t._parse_bool(args.get("pin"), False))
             grant_conflict_decision = bool(grant_paths and (is_decision or resolves_ref))
 
@@ -1236,6 +1279,15 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
                     except ValueError as exc:
                         return _t._fail(str(exc))
                     _t._driver.signal_board_event()
+                    if isinstance(rres, dict) and rres.get("ok") is False:
+                        r_err = dict(rres)
+                        r_err["ok"] = False
+                        r_err.setdefault("scope_id", scope_id)
+                        if not str(r_err.get("error") or "").strip():
+                            r_err["error"] = "react_to_message failed"
+                        if not str(r_err.get("next") or "").strip():
+                            r_err["next"] = "Verify the target message_id/board_seq and use a valid reaction (ack, eyes, approved, veto, hold)."
+                        return json.dumps(r_err)
                     return json.dumps({"ok": True, "scope_id": scope_id, **(rres if isinstance(rres, dict) else {})})
             caller_step = _t._active_step_for_session(conn, scope_id, session_id)
             caller_step_id = int((caller_step or {}).get("step_id") or 0)
@@ -1282,6 +1334,8 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
                 kind = raw_kind
             else:
                 kind = "info"
+                coerced["kind"] = {"from": raw_kind, "to": "info"}
+                coerced_notes.append(f"unknown kind {raw_kind!r} was coerced to 'info'.")
             # Board 2.0 handoff carries files[] and artifact_ids[] as message attachments.
             if kind == "handoff":
                 ho_extra: list[Any] = [fp for fp in _t._str_list(args.get("files")) if fp]
@@ -1401,6 +1455,12 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
                     targets = [str(auth.get("session") or "").strip() or None]
                     if kind == "need_decision" and int(auth.get("level") or 0) > 0:
                         pre_aud = str(auth.get("audience") or "")
+                    if low == "human" and auth.get("clamped"):
+                        routed_to_echo = str(auth.get("audience") or "coordinator")
+                        coerced["to"] = {"from": explicit_to, "to": routed_to_echo}
+                        coerced_notes.append(
+                            f"Non-owner addressee {explicit_to!r} was clamped to '{routed_to_echo}'."
+                        )
                 else:
                     resolver = getattr(_t._bus, "resolve_member", None)
                     hit = resolver(conn, scope_id, explicit_clean) if callable(resolver) else None
@@ -1418,7 +1478,11 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
                             if sid in (explicit_to, explicit_clean) or sid.endswith(explicit_clean)
                         ]
                         if not matched:
-                            return _t._fail(f"no live member matching {explicit_to!r} in scope {scope_id!r}")
+                            live_refs = ", ".join(f"@{k}" for k in sorted(names)) or "(none)"
+                            return _t._fail(
+                                f"no live member matching {explicit_to!r} in scope {scope_id!r}. "
+                                f"Live addressees: {live_refs} (or @all)."
+                            )
                         targets = [matched[0]]
             else:
                 lead_m = _LEADING_AT_RE.match(body or "")
@@ -1554,9 +1618,17 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
                     targets = [None]
 
             if kind == "steer" and not grant_paths and (len(targets) != 1 or targets[0] is None):
-                return _t._fail("steering/grant_paths requires a single addressee (pass 'to' or @name)")
+                return _t._fail(
+                    "steering/grant_paths requires a single addressee (pass 'to' or @name)",
+                    next="Pass to='@<member>' for a single live teammate instead of broadcasting.",
+                    fix_example='{"to": "@maker", "kind": "steer", "message": "..."}',
+                )
             if kind == "ping" and (len(targets) != 1 or targets[0] is None):
-                return _t._fail("ping requires a single addressee (pass 'to' or @name)")
+                return _t._fail(
+                    "ping requires a single addressee (pass 'to' or @name)",
+                    next="Pass to='@<member>' for a single live teammate.",
+                    fix_example='{"to": "@maker", "kind": "ping", "message": "Status check?"}',
+                )
 
             is_authority_sender = bool(
                 canon_sender
@@ -1615,6 +1687,11 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
                         "errors": dedup_errs,
                         "required": grant_required,
                         "scope_id": scope_id,
+                        "next": (
+                            "Fix the listed error(s) and resend as a coordinator/owner steer targeting "
+                            "one live writable teammate without decision or resolves."
+                        ),
+                        "fix_example": '{"to": "@maker", "kind": "steer", "grant_paths": ["src/file.py"], "message": "Granted write access."}',
                     }
                     if grant_conflicts:
                         payload_gp["conflicts"] = grant_conflicts
@@ -1846,6 +1923,9 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
                 **( {"granted_paths": granted_paths} if granted_paths else {}),
                 **( {"attachments": stored_atts} if stored_atts else {}),
                 **( {"reply_to": reply_to} if reply_to else {}),
+                **( {"coerced": coerced} if coerced else {}),
+                **( {"routed_to": routed_to_echo} if routed_to_echo else {}),
+                **( {"note": " ".join(coerced_notes)} if coerced_notes else {}),
                 **extras,
             )
         except ValueError as exc:

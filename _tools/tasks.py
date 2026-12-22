@@ -335,10 +335,15 @@ def _claim_wait_payload(conflicts: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "claim_wait": {
             "waiting": False,
+            "parked": False,
             "wait_on_conflict": False,
             "error_code": "claim_conflict",
             "conflicts": conflicts[:4],
             "items": _requested_items(conflicts),
+            "next": (
+                "Re-call with wait_on_conflict=true to park automatically until the lease releases, "
+                "or coordinate with the holder via hive_post."
+            ),
         }
     }
 
@@ -600,6 +605,7 @@ def _hive_task_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "", 
                 return _t._fail(
                     "Only the assigned teammate or @coordinator may split this task.",
                     error_code="unauthorized",
+                    next="Ask @coordinator via hive_post(to='@coordinator', message='...', decision=True) to split or reassign this task.",
                 )
             can_split_write, split_auth_globs = _caller_task_write_globs(
                 conn,
@@ -994,8 +1000,31 @@ def _hive_task_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "", 
                     conflicts.append(r)
             _t._driver.signal_board_event()
             if conflicts and not renewed:
-                return _t._fail(f"lease conflict on {paths[0]!r}", conflicts=conflicts)
-            return _t._ok(scope_id=scope_id, op="renew", renewed=renewed, **({"conflicts": conflicts} if conflicts else {}))
+                return _t._fail(
+                    f"lease conflict on {paths[0]!r}",
+                    conflicts=conflicts,
+                    wait_on_conflict=False,
+                    parked=False,
+                    next=(
+                        "Re-call with wait_on_conflict=true to park automatically until the lease releases, "
+                        "or coordinate with the holder via hive_post."
+                    ),
+                )
+            return _t._ok(
+                scope_id=scope_id,
+                op="renew",
+                renewed=renewed,
+                **(
+                    {
+                        "conflicts": conflicts,
+                        "wait_on_conflict": wait_on_conflict,
+                        "parked": False,
+                        "next": "Some paths conflicted; re-call with wait_on_conflict=true to park on them or coordinate via hive_post.",
+                    }
+                    if conflicts
+                    else {}
+                ),
+            )
         if op == "release":
             rel_holders = [h for h in dict.fromkeys((canon_caller, session_id)) if h]
             if not rel_holders:
@@ -1092,13 +1121,23 @@ def _hive_task_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "", 
             )
         caller_holder = canon_caller or session_id
         if not caller_holder:
-            return _t._fail("caller session_id is required for op='transfer'")
+            return _t._fail(
+                "caller session_id is required for op='transfer'",
+                error_code="unauthorized",
+                next="Invoke transfer from a member session that currently holds the lease.",
+            )
         to_ref = _t._text(args.get("to"), "to", limit=128).strip()
         if not to_ref:
-            return _t._fail("to (@name) is required for op='transfer'")
+            return _t._fail(
+                "to (@name) is required for op='transfer'",
+                next="Pass to='@<member>' for a live teammate from hive_scope(action='status').",
+            )
         to_member = _t._bus.resolve_member(conn, scope_id, to_ref.lstrip("@"))
         if not to_member or str(to_member.get("state") or "") == "retired":
-            return _t._fail(f"recipient {to_ref!r} not found or retired in scope {scope_id!r}")
+            return _t._fail(
+                f"recipient {to_ref!r} not found or retired in scope {scope_id!r}",
+                next="Check live teammates with hive_scope(action='status') and transfer to an active @name.",
+            )
         to_sess = str(to_member["child_session"])
         res = _t._bus.claim_transfer(
             conn,
@@ -1121,6 +1160,7 @@ def _hive_task_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "", 
                     op="transfer",
                     to=t_lbl,
                     transferred=transferred,
+                    next="Verify you hold all requested leases with hive_task(action='lease', op='history') and the recipient is live.",
                     **({"conflicts": conflicts} if conflicts else {}),
                 )
             _t._driver.signal_board_event()
@@ -1132,7 +1172,13 @@ def _hive_task_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "", 
                 **({"conflicts": conflicts} if conflicts else {}),
             )
         if not res:
-            return _t._fail(f"lease transfer failed for {paths[0]!r}", scope_id=scope_id, op="transfer", to=t_lbl)
+            return _t._fail(
+                f"lease transfer failed for {paths[0]!r}",
+                scope_id=scope_id,
+                op="transfer",
+                to=t_lbl,
+                next="Verify you hold the requested lease(s) and retry with a live recipient @name.",
+            )
         _t._driver.signal_board_event()
         return _t._ok(scope_id=scope_id, op="transfer", to=t_lbl, transferred=res)
 
@@ -1227,13 +1273,20 @@ def _hive_task_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "", 
     if action == "plan_steps":
         is_owner_or_coord, _ = _is_task_owner_or_coord(conn, scope_id, scope_row, canon_caller)
         if not (canon_caller or session_id) or not is_owner_or_coord:
-            return _t._fail("Only @coordinator or scope owner may plan_steps.", error_code="unauthorized")
+            return _t._fail(
+                "Only @coordinator or scope owner may plan_steps.",
+                error_code="unauthorized",
+                next="Ask @coordinator via hive_post(to='@coordinator', message='...', decision=True) to plan new steps.",
+            )
         raw_steps = args.get("steps") if args.get("steps") is not None else args.get("subtasks")
         if isinstance(raw_steps, str):
             with contextlib.suppress(Exception):
                 raw_steps = json.loads(raw_steps)
         if not isinstance(raw_steps, list) or not raw_steps:
-            return _t._fail("steps (or subtasks) must be a non-empty list for action='plan_steps'")
+            return _t._fail(
+                "steps (or subtasks) must be a non-empty list for action='plan_steps'",
+                next='Pass steps=[{"name": "step-1", "objective": "...", "role": "coder"}].',
+            )
         idx_by_name: dict[str, int] = {}
         for idx, it in enumerate(raw_steps):
             if isinstance(it, dict) and it.get("name"):
@@ -1241,7 +1294,10 @@ def _hive_task_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "", 
         norm_specs: list[dict[str, Any]] = []
         for idx, raw_it in enumerate(raw_steps):
             if not isinstance(raw_it, dict):
-                return _t._fail(f"steps[{idx}] must be an object")
+                return _t._fail(
+                    f"steps[{idx}] must be an object",
+                    next=f"Replace steps[{idx}] with an object containing name, objective, and role.",
+                )
             sname = _t._text(raw_it.get("name"), "name", limit=128).strip() or f"step-{idx + 1}"
             sobj = _t._text(raw_it.get("objective") or raw_it.get("brief"), "objective", limit=16000).strip() or sname
             srole_raw = _t._text(raw_it.get("role") or raw_it.get("role_profile"), "role", limit=64).strip() or "coder"
@@ -1276,6 +1332,7 @@ def _hive_task_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "", 
                         return _t._fail(
                             f"step dependency {dep!r} creates a forward/self cycle within plan_steps",
                             error_code="dag_cycle",
+                            next="Order steps topologically so depends_on only references earlier steps in the list or existing step IDs.",
                         )
                 else:
                     did = _t._resolve_step_id_ref(conn, scope_id, dep)
@@ -1298,7 +1355,11 @@ def _hive_task_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "", 
         if callable(plan_fn):
             p_res = plan_fn(conn, scope_id, norm_specs, actor_session=canon_caller or session_id)
             if isinstance(p_res, dict) and not p_res.get("ok", True):
-                return _t._fail(str(p_res.get("error") or "plan_steps failed"), scope_id=scope_id)
+                return _t._fail(
+                    str(p_res.get("error") or "plan_steps failed"),
+                    scope_id=scope_id,
+                    next="Check step names, roles, and depends_on references with hive_task(action='dag') and retry.",
+                )
             raw_created = (p_res.get("steps") if isinstance(p_res, dict) else p_res) or []
             created_planned = [
                 {
@@ -1553,11 +1614,15 @@ def _hive_task_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "", 
                     ):
                         is_step_orphaned = True
         if cur_st == "active" and not is_step_orphaned:
-            return _t._fail(f"task #{target_sid} is currently active; cancel or wait for submission before requeuing.")
+            return _t._fail(
+                f"task #{target_sid} is currently active; cancel or wait for submission before requeuing.",
+                next=f"Wait for submission, steer the owner, or call hive_task(action='cancel', task={target_sid}) before requeuing.",
+            )
         if cur_st in ("done", "skipped", "cancelled") and not bool(_t._parse_bool(args.get("force"), False)):
             return _t._fail(
                 f"task #{target_sid} is already terminal ({cur_st}); pass force=true to requeue explicitly.",
                 error_code="conflict",
+                next=f"Call hive_task(action='requeue', task={target_sid}, force=true) to intentionally re-run this {cur_st} step.",
             )
         old_child_rq = str(target_step.get("child_session") or "").strip()
         cur_att = max(0, int(target_step.get("attempt") or 0))

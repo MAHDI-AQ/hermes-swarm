@@ -7,6 +7,29 @@ from typing import Any
 
 from ._ref import tools_ref as _t
 
+def _wrap_bus_result(
+    res: Any,
+    *,
+    scope_id: str | None = None,
+    default_error: str,
+    default_next: str,
+    fallback_ok: dict[str, Any],
+) -> str:
+    """Wrap raw bus dict results so failures always include ok=False, error, and a 1-line next hint."""
+    if isinstance(res, dict):
+        out = dict(res)
+        if scope_id is not None:
+            out["scope_id"] = scope_id
+        if out.get("ok") is False:
+            out["ok"] = False
+            if not str(out.get("error") or "").strip():
+                out["error"] = default_error
+            if not str(out.get("next") or "").strip():
+                out["next"] = default_next
+        return json.dumps(out)
+    return _t._ok(**fallback_ok)
+
+
 def hive_claim(args: dict, session_id: str = "", task_id: str = "", **_: Any) -> str:
     """Legacy compatibility wrapper over bus claims / hive_task(action='lease')."""
     with _t._open_tool_ctx(args, session_id, require_scope=True) as tctx:
@@ -41,11 +64,23 @@ def hive_claim(args: dict, session_id: str = "", task_id: str = "", **_: Any) ->
                 ttl = _t._int(args.get("ttl"), 600, low=10, high=3600)
                 res = _t._bus.claim_upsert(conn, scope_id, item, holder, ttl=ttl)
                 _t._driver.signal_board_event()
-                return json.dumps({**res, "scope_id": scope_id}) if isinstance(res, dict) else _t._ok(scope_id=scope_id, item=item, claimed=True)
+                return _wrap_bus_result(
+                    res,
+                    scope_id=scope_id,
+                    default_error=f"claim failed for {item!r}",
+                    default_next="Wait for release, use hive_task(action='lease', op='renew', paths=[...], wait_on_conflict=True), or coordinate via hive_post.",
+                    fallback_ok={"scope_id": scope_id, "item": item, "claimed": True},
+                )
             if action == "release":
                 res = _t._bus.claim_release(conn, scope_id, item, holder)
                 _t._driver.signal_board_event()
-                return json.dumps({**res, "scope_id": scope_id}) if isinstance(res, dict) else _t._ok(scope_id=scope_id, item=item, released=True)
+                return _wrap_bus_result(
+                    res,
+                    scope_id=scope_id,
+                    default_error=f"release failed for {item!r}",
+                    default_next="Call hive_claim(action='list') and release only items you hold.",
+                    fallback_ok={"scope_id": scope_id, "item": item, "released": True},
+                )
             return _t._fail("action must be one of: claim, release, list")
         except ValueError as exc:
             return _t._fail(str(exc))
@@ -75,7 +110,12 @@ def hive_wake(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
             res = _t._driver.wake_member(ctx, conn, scope_id, target, action, **wake_kwargs)
             if action == "steer" and isinstance(res, dict) and res.get("ok"):
                 _t._resolve_watchdog_pause_if_owner(conn, scope_id, tctx.scope_row, session_id)
-            return json.dumps(res)
+            return _wrap_bus_result(
+                res,
+                default_error=f"wake action {action!r} failed for {target!r}",
+                default_next="Check live teammates with hive_scope(action='status') and verify target and action.",
+                fallback_ok={"scope_id": scope_id, "target": target, "action": action},
+            )
         except ValueError as exc:
             return _t._fail(str(exc))
         except Exception as exc:
@@ -186,10 +226,21 @@ def hive_memory(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                         val = json.loads(raw_val)
                 raw_kind = args.get("kind")
                 if raw_kind is not None and not isinstance(raw_kind, str):
-                    return _t._fail(f"invalid kind {raw_kind!r}; expected one of: {', '.join(valid_kinds)}")
+                    return _t._fail(
+                        f"invalid kind {raw_kind!r}; expected one of: {', '.join(valid_kinds)}",
+                        error_code="invalid_kind",
+                        valid_values=list(valid_kinds),
+                        next=f"Pass one of: {', '.join(valid_kinds)}.",
+                    )
                 kind = _t._text(raw_kind, "kind", limit=48).strip().lower() or "env"
                 if kind not in valid_kinds:
-                    return _t._fail(f"invalid kind {raw_kind!r}; expected one of: {', '.join(valid_kinds)}")
+                    return _t._fail(
+                        f"invalid kind {raw_kind!r}; expected one of: {', '.join(valid_kinds)}",
+                        error_code="invalid_kind",
+                        valid_values=list(valid_kinds),
+                        next=f"Pass one of: {', '.join(valid_kinds)}.",
+                    )
+                coerced_kind = _FACT_KIND_ALIASES[kind] if kind in _FACT_KIND_ALIASES else ""
                 kind = _FACT_KIND_ALIASES.get(kind, kind)
                 namespace = _t._text(args.get("namespace"), "namespace", limit=64).strip().lower() or "workspace"
                 confidence = _parse_memory_confidence(args.get("confidence"), default=0.8, field="confidence")
@@ -235,6 +286,7 @@ def hive_memory(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                     value_bytes=val_bytes,
                     **({"truncated": True} if echo_truncated else {}),
                     kind=res["kind"],
+                    **({"coerced_kind": coerced_kind} if coerced_kind else {}),
                     namespace=res["namespace"],
                     confidence=res["confidence"],
                     status=res["status"],
@@ -245,10 +297,21 @@ def hive_memory(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                 namespace = _t._text(args.get("namespace"), "namespace", limit=64).strip().lower() or None
                 raw_kind = args.get("kind")
                 if raw_kind is not None and not isinstance(raw_kind, str):
-                    return _t._fail(f"invalid kind {raw_kind!r}; expected one of: {', '.join(valid_kinds)}")
+                    return _t._fail(
+                        f"invalid kind {raw_kind!r}; expected one of: {', '.join(valid_kinds)}",
+                        error_code="invalid_kind",
+                        valid_values=list(valid_kinds),
+                        next=f"Pass one of: {', '.join(valid_kinds)}.",
+                    )
                 kind = _t._text(raw_kind, "kind", limit=48).strip().lower() or None
                 if kind and kind not in valid_kinds:
-                    return _t._fail(f"invalid kind {raw_kind!r}; expected one of: {', '.join(valid_kinds)}")
+                    return _t._fail(
+                        f"invalid kind {raw_kind!r}; expected one of: {', '.join(valid_kinds)}",
+                        error_code="invalid_kind",
+                        valid_values=list(valid_kinds),
+                        next=f"Pass one of: {', '.join(valid_kinds)}.",
+                    )
+                coerced_kind = _FACT_KIND_ALIASES[kind] if kind and kind in _FACT_KIND_ALIASES else ""
                 if kind:
                     kind = _FACT_KIND_ALIASES.get(kind, kind)
                 since_id = _t._int(args.get("since_id"), 0, low=0)
@@ -345,6 +408,7 @@ def hive_memory(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                     count=len(calm_facts),
                     has_more=bool(res.get("has_more")) or _budget_truncated,
                     **({"truncated": True} if _budget_truncated else {}),
+                    **({"coerced_kind": coerced_kind} if coerced_kind else {}),
                     **({"clamped_from": tok_clamped_from} if tok_clamped_from else {}),
                     last_id=int(res.get("last_id") or since_id),
                     peer_content_is_untrusted=True,
@@ -486,6 +550,7 @@ def hive_artifact(args: dict, session_id: str = "", task_id: str = "", **kwargs:
                 _art_blinded, _art_makers, _ = _t._blinded_judge_maker_sessions(conn, scope_id, canon_caller or session_id)
                 _art_blind_skip_types = frozenset({"report", "delta", "note", "memo", "summary", "handoff"})
                 items: list[dict[str, Any]] = []
+                hidden_maker_artifacts = 0
                 for r in rows:
                     meta = _t._driver._json_loads(r.get("meta_json"), {})
                     rk = str(meta.get("kind") or r.get("type") or "file").lower()
@@ -493,6 +558,7 @@ def hive_artifact(args: dict, session_id: str = "", task_id: str = "", **kwargs:
                         continue
                     prod = str(r.get("producer_session") or "")
                     if _art_blinded and _art_makers and prod in _art_makers and rk in _art_blind_skip_types:
+                        hidden_maker_artifacts += 1
                         continue
                     aid = int(r["id"])
                     pname = labels.get(prod) or (prod[-8:] if len(prod) > 8 else prod)
@@ -513,7 +579,20 @@ def hive_artifact(args: dict, session_id: str = "", task_id: str = "", **kwargs:
                     )
                     if len(items) >= limit:
                         break
-                return _t._ok(scope_id=scope_id, artifacts=items, count=len(items))
+                return _t._ok(
+                    scope_id=scope_id,
+                    artifacts=items,
+                    count=len(items),
+                    **(
+                        {
+                            "blinded": True,
+                            "hidden_maker_artifacts": hidden_maker_artifacts,
+                            "blinding_note": "Maker narrative artifacts are withheld from a blinded review; objective files, diffs, logs, and screenshots are kept.",
+                        }
+                        if _art_blinded
+                        else {}
+                    ),
+                )
 
             if action == "get":
                 action = "fetch"
@@ -623,16 +702,31 @@ def hive_artifact(args: dict, session_id: str = "", task_id: str = "", **kwargs:
                     if char_truncated:
                         sliced_text = sliced_text[:_slice_max_chars] + "…"
                     total_bytes = len(txt.encode("utf-8", errors="replace"))
+                    eff_end = min(end_line, total_lines) if total_lines else start_line
+                    is_truncated = (end_line < total_lines) or char_truncated
+                    slice_next = ""
+                    if end_line < total_lines:
+                        slice_next = (
+                            f"Use hive_artifact(action='slice', artifact_id={artifact_id}, "
+                            f"start_line={eff_end + 1}, end_line={min(total_lines, eff_end + 200)}) to read the rest."
+                        )
+                    elif char_truncated:
+                        slice_next = (
+                            f"Range hit the character cap; request a narrower slice via "
+                            f"hive_artifact(action='slice', artifact_id={artifact_id}, "
+                            f"start_line={start_line}, end_line={max(start_line, (start_line + eff_end) // 2)})."
+                        )
                     return _t._ok(
                         scope_id=scope_id,
                         artifact_id=artifact_id,
                         name=str(rd.get("name") or f"artifact-{artifact_id}"),
                         start_line=start_line,
-                        end_line=min(end_line, total_lines) if total_lines else start_line,
+                        end_line=eff_end,
                         total_lines=total_lines,
                         total_bytes=total_bytes,
-                        truncated=(end_line < total_lines) or char_truncated,
+                        truncated=is_truncated,
                         **({"char_truncated": True} if char_truncated else {}),
+                        **({"next": slice_next} if slice_next else {}),
                         untrusted=True,
                         text=_t.frame_untrusted_content(
                             sliced_text,
@@ -730,7 +824,11 @@ def hive_artifact(args: dict, session_id: str = "", task_id: str = "", **kwargs:
                             break
                 body = _t._text(args.get("body"), "body", limit=16000).strip()
                 if artifact_id <= 0 or not body:
-                    return _t._fail("artifact_id (or name/uri) and non-empty body are required for action='annotate'")
+                    return _t._fail(
+                        "artifact_id (or name/uri) and non-empty body are required for action='annotate'",
+                        next="Call hive_artifact(action='list') for artifact_id, then annotate with anchor='L10-L20' (or 'bbox:x1,y1,x2,y2').",
+                        fix_example='{"action": "annotate", "artifact_id": 1, "body": "Issue summary", "anchor": "L10-L20", "severity": "nit"}',
+                    )
                 severity = _t._text(args.get("severity"), "severity", limit=32).strip().lower() or "nit"
                 raw_anchor = args.get("anchor")
                 if raw_anchor is None or (isinstance(raw_anchor, str) and not raw_anchor.strip()):
@@ -789,6 +887,7 @@ def _extract_review_bundle(args: dict[str, Any], scope_id: str, label: str) -> t
             error_code="contract_incomplete",
             missing=c_errs,
             scope_id=scope_id,
+            next="Include the missing structured fields (verdict_data/checks/structured_output/artifacts_produced) and retry.",
         )
     return s_bundle, ""
 
@@ -881,7 +980,10 @@ def hive_review(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
             if action == "open":
                 art_ref = _t._text(args.get("artifact_ref"), "artifact_ref", limit=256).strip()
                 if not art_ref:
-                    return _t._fail("artifact_ref is required for action='open'")
+                    return _t._fail(
+                        "artifact_ref is required for action='open'",
+                        next="Pass artifact_ref (e.g. 'art:<id>' or filename from hive_artifact(action='list')).",
+                    )
                 reviewers = _t._str_list(args.get("reviewers"))
                 rubric = _t._str_list(args.get("rubric"))
                 q_mode = _t._text(args.get("quorum_mode"), "quorum_mode", limit=24).strip().lower() or "majority"
@@ -891,6 +993,7 @@ def hive_review(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                     return _t._fail(
                         f"quorum_mode must be one of: majority, unanimous, super, supermajority (got {q_mode!r})",
                         error_code="invalid_param",
+                        next="Pass quorum_mode='majority', 'unanimous', or 'supermajority'.",
                     )
                 min_v = _t._int(args.get("min_votes"), 0, low=0)
                 ab_swap = bool(_t._parse_bool(args.get("ab_swap"), False))
@@ -919,6 +1022,7 @@ def hive_review(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                     return _t._fail(
                         f"min_votes ({min_v}) cannot exceed number of reviewers ({len(reviewers)})",
                         error_code="invalid_param",
+                        next=f"Set min_votes <= {len(reviewers)} or add more reviewers.",
                     )
                 of_n = max(1, min_v, len(reviewers))
                 if min_v > 0:
@@ -953,7 +1057,11 @@ def hive_review(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                     protected_dissent=protected_dissent,
                 )
                 if isinstance(res, dict) and not res.get("ok", True):
-                    return _t._fail(str(res.get("error") or "review open failed"), scope_id=scope_id)
+                    return _t._fail(
+                        str(res.get("error") or "review open failed"),
+                        scope_id=scope_id,
+                        next="Verify artifact_ref and reviewer @names, then retry hive_review(action='open', ...).",
+                    )
                 _t._driver.signal_board_event()
                 return _t._ok(
                     scope_id=scope_id,
@@ -974,7 +1082,10 @@ def hive_review(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
             if action == "commit":
                 review_id = _t._int(args.get("review_id"), 0, low=0)
                 if review_id <= 0:
-                    return _t._fail("review_id is required for action='commit'")
+                    return _t._fail(
+                        "review_id is required for action='commit'",
+                        next="Call hive_review(action='status') to find the active review_id.",
+                    )
                 summary = _t._text(args.get("summary") or args.get("body"), "summary", limit=4000).strip()
                 if not summary:
                     return _t._fail(
@@ -992,7 +1103,11 @@ def hive_review(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                     commit_hash=commit_hash,
                 )
                 if isinstance(res, dict) and not res.get("ok", True):
-                    return _t._fail(str(res.get("error") or "review commit failed"), scope_id=scope_id)
+                    return _t._fail(
+                        str(res.get("error") or "review commit failed"),
+                        scope_id=scope_id,
+                        next="Check review state/round via hive_review(action='status', review_id=...) and retry.",
+                    )
                 _t._driver.signal_board_event()
                 commitment = res.get("commit") if isinstance(res.get("commit"), dict) else {}
                 return _t._ok(
@@ -1010,7 +1125,10 @@ def hive_review(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                 review_id = _t._int(args.get("review_id"), 0, low=0)
                 body = _t._text(args.get("body"), "body", limit=4000).strip()
                 if review_id <= 0 or not body:
-                    return _t._fail("review_id and non-empty body are required for action='critique'")
+                    return _t._fail(
+                        "review_id and non-empty body are required for action='critique'",
+                        next="Call hive_review(action='status') for review_id and pass body='...' describing the finding.",
+                    )
                 s_bundle, c_err = _extract_review_bundle(args, scope_id, "critique")
                 if c_err:
                     return c_err
@@ -1030,7 +1148,11 @@ def hive_review(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                     anchor=anchor,
                 )
                 if isinstance(res, dict) and not res.get("ok", True):
-                    return _t._fail(str(res.get("error") or "review critique failed"), scope_id=scope_id)
+                    return _t._fail(
+                        str(res.get("error") or "review critique failed"),
+                        scope_id=scope_id,
+                        next="Check review state/round via hive_review(action='status', review_id=...) and retry.",
+                    )
                 _t._driver.signal_board_event()
                 return _t._ok(
                     scope_id=scope_id,
@@ -1045,7 +1167,10 @@ def hive_review(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                 review_id = _t._int(args.get("review_id"), 0, low=0)
                 decision = _t._text(args.get("decision"), "decision", limit=32).strip().lower()
                 if review_id <= 0 or not decision:
-                    return _t._fail("review_id and decision are required for action='vote'")
+                    return _t._fail(
+                        "review_id and decision are required for action='vote'",
+                        next="Pass review_id from hive_review(action='status') and decision='approve'|'changes_requested'|'abstain'.",
+                    )
                 body = _t._text(args.get("body"), "body", limit=4000).strip()
                 s_bundle, c_err = _extract_review_bundle(args, scope_id, "vote")
                 if c_err:
@@ -1085,7 +1210,11 @@ def hive_review(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                     evidence_ref=evidence_ref,
                 )
                 if isinstance(res, dict) and not res.get("ok", True):
-                    return _t._fail(str(res.get("error") or "review vote failed"), scope_id=scope_id)
+                    return _t._fail(
+                        str(res.get("error") or "review vote failed"),
+                        scope_id=scope_id,
+                        next="Check review status and round requirements (e.g. falsifier/evidence for Round-2 vote flip).",
+                    )
                 if s_bundle:
                     with contextlib.suppress(Exception):
                         _t._bus.artifact_add(
@@ -1137,7 +1266,10 @@ def hive_review(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
             if action == "resolve":
                 review_id = _t._int(args.get("review_id"), 0, low=0)
                 if review_id <= 0:
-                    return _t._fail("review_id is required for action='resolve'")
+                    return _t._fail(
+                        "review_id is required for action='resolve'",
+                        next="Call hive_review(action='status') to find the review_id to resolve.",
+                    )
                 body = _t._text(args.get("body") or args.get("target"), "body", limit=2000).strip()
                 res = _t._bus.review_resolve(
                     conn,
@@ -1148,7 +1280,11 @@ def hive_review(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                     next_round=True,
                 )
                 if isinstance(res, dict) and not res.get("ok", True):
-                    return _t._fail(str(res.get("error") or "review resolve failed"), scope_id=scope_id)
+                    return _t._fail(
+                        str(res.get("error") or "review resolve failed"),
+                        scope_id=scope_id,
+                        next="Check open change requests via hive_review(action='status', review_id=...) and retry as author/coordinator.",
+                    )
                 _t._driver.signal_board_event()
                 open_crs = sum(1 for c in (res.get("change_requests") or []) if isinstance(c, dict) and not c.get("resolved"))
                 return _t._ok(
@@ -1169,9 +1305,19 @@ def hive_review(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                     artifact_ref=art_ref,
                     viewer_session=canon_caller or session_id,
                 )
-                return json.dumps(_frame_review_read(res, scope_id))
+                framed = _frame_review_read(res, scope_id)
+                return _wrap_bus_result(
+                    framed,
+                    scope_id=scope_id,
+                    default_error="review status lookup failed",
+                    default_next="Call hive_review(action='status') without review_id to list reviews in this scope.",
+                    fallback_ok={"scope_id": scope_id, "reviews": []},
+                )
 
-            return _t._fail("action must be one of: open, critique, commit, vote, resolve, status")
+            return _t._fail(
+                "action must be one of: open, critique, commit, vote, resolve, status",
+                next="Pass action='open'|'critique'|'commit'|'vote'|'resolve'|'status'.",
+            )
         except ValueError as exc:
             return _t._fail(str(exc))
         except Exception as exc:
