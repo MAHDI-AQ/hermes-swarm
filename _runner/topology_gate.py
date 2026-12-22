@@ -10,7 +10,7 @@ Tiers:
   Forces ``needs_coordinator=False``, clamps steps to ``[maker -> verifier]``
   (max 3 sessions including Primary), and disables ``@spec_test_author``
   unless explicitly requested via ``posture="adversarial"`` or opt-in flag.
-- ``tier_2`` (Bounded Shards): ``2..max_tier2_workers`` (default ``4``)
+- ``tier_2`` (Bounded Shards): ``2..max_tier2_workers`` (default ``8``)
   parallel leaf workers, still ``needs_coordinator=False``. Admitted ONLY when
   ``est_tokens > tier1_token_cap`` across shardable inputs OR ``>= 3``
   genuinely disjoint directory write-roots with zero shared-file overlap.
@@ -86,9 +86,32 @@ _BINARY_EXTS: frozenset[str] = frozenset(
     }
 )
 
-_JUDGE_ROLES: frozenset[str] = frozenset(
-    {"verifier", "judge", "auditor", "critic", "breaker", "reviewer"}
-)
+try:
+    from _policies.profiles import JUDGE_ROLE_NAMES as _JUDGE_ROLES
+except Exception:
+    try:
+        from .._policies.profiles import JUDGE_ROLE_NAMES as _JUDGE_ROLES  # type: ignore[no-redef]
+    except Exception:
+        _JUDGE_ROLES = frozenset(
+            {"verifier", "judge", "auditor", "critic", "breaker", "security", "warden", "reviewer"}
+        )
+try:
+    from _policies.aliases import default_role_for_domain as _default_role_for_domain
+except Exception:
+    try:
+        from .._policies.aliases import default_role_for_domain as _default_role_for_domain  # type: ignore[no-redef]
+    except Exception:
+        def _default_role_for_domain(domain: str = "") -> str:  # type: ignore[misc]
+            d = str(domain or "").strip().lower()
+            if d in ("writing", "docs", "documentation"):
+                return "documenter"
+            if d in ("planning", "strategy"):
+                return "planner"
+            if d in ("research", "analysis", "analytics"):
+                return "researcher"
+            if d == "design":
+                return "designer"
+            return "coder"
 _MANAGER_ROLES: frozenset[str] = frozenset(
     {"coordinator", "orchestrator", "lead", "manager"}
 )
@@ -251,11 +274,11 @@ _OWNED_PATHS_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 _IMPLEMENT_ONLY_RE = re.compile(
-    r"\b(?:implement|create|build|write|edit|author|deliver)\s+([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.[A-Za-z0-9]{1,8})\s+only\b",
+    r"\b(?:implement|create|build|write|edit|author|deliver)\s+((?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,8})\s+only\b",
     re.IGNORECASE,
 )
 _REL_CODE_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9_:/.-])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.(?:html|css|js|mjs|cjs|ts|tsx|jsx|py|rs|go|java|rb|php|md|json|yaml|yml|toml|sql|sh|ps1|c|cc|cpp|h|hpp|svg|txt))\b",
+    r"(?<![A-Za-z0-9_:/.-])((?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.(?:html|css|js|mjs|cjs|ts|tsx|jsx|vue|svelte|astro|py|rs|go|java|rb|php|md|rst|tex|json|yaml|yml|toml|sql|sh|ps1|c|cc|cpp|h|hpp|svg|txt|docx|xlsx|pptx|pdf|csv))\b",
     re.IGNORECASE,
 )
 
@@ -274,7 +297,7 @@ def infer_step_paths_from_objective(step: Mapping[str, Any]) -> list[str]:
 
     def _add(raw_p: str) -> None:
         norm = _norm_rel(raw_p.strip("`\"'.,;:()[]{}"))
-        if norm and "/" in norm and not norm.startswith(("http:", "https:", "file:")):
+        if norm and not norm.startswith(("http:", "https:", "file:")):
             if norm not in found:
                 found.append(norm)
 
@@ -579,14 +602,22 @@ def admit_topology(
     concurrent_overlap = _has_concurrent_path_overlap(raw_steps)
     over_token_cap = eff_token_cap > 0 and report.est_tokens > eff_token_cap
     enough_disjoint_roots = len(d_roots) >= 2
-    explicit_multi_specialists = builder_count >= 2 and not concurrent_overlap and not has_manager_step
-    if (over_token_cap and len(d_roots) >= 2) or enough_disjoint_roots or explicit_multi_specialists:
+    explicit_multi_specialists = builder_count >= 2 and not concurrent_overlap
+    explicit_manager_with_specialists = has_manager_step and builder_count >= 1 and not concurrent_overlap
+    if (
+        (over_token_cap and len(d_roots) >= 2)
+        or enough_disjoint_roots
+        or explicit_multi_specialists
+        or explicit_manager_with_specialists
+    ):
         if over_token_cap:
             reasons.append(f"est_tokens={report.est_tokens}>{eff_token_cap} across {len(d_roots)} disjoint roots")
         if enough_disjoint_roots:
             reasons.append(f"disjoint_write_roots={len(d_roots)}>=2")
         elif explicit_multi_specialists:
             reasons.append(f"explicit_multi_specialists={builder_count}>=2")
+        elif explicit_manager_with_specialists:
+            reasons.append(f"explicit_manager_with_specialists={builder_count}")
         desired_w = max(2, len(d_roots), builder_count)
         if eff_max_t2 > 0:
             max_w = max(2, min(eff_max_t2, desired_w))
@@ -621,10 +652,7 @@ def admit_topology(
         needs_coordinator=False,
         max_workers=1,
         allow_spec_tester=allow_spec,
-        collapse_to_pair=(len(raw_steps) > 2 or builder_count > 1 or any(
-            isinstance(s, Mapping) and str(s.get("role") or s.get("role_profile") or "").strip().lower() in _MANAGER_ROLES
-            for s in raw_steps
-        )),
+        collapse_to_pair=(len(raw_steps) > 2 or builder_count > 1),
         auto_plan_pair=(len(raw_steps) == 0),
         disjoint_roots=d_roots,
         est_tokens=report.est_tokens,
@@ -634,20 +662,102 @@ def admit_topology(
     )
 
 
+_CODE_EXTS_FOR_ROLE: frozenset[str] = frozenset(
+    {
+        ".py", ".pyi", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx",
+        ".vue", ".svelte", ".astro", ".rs", ".go", ".java", ".rb", ".php",
+        ".c", ".cc", ".cpp", ".h", ".hpp", ".sql", ".sh", ".ps1",
+    }
+)
+_NON_CODE_EXTS_FOR_ROLE: frozenset[str] = frozenset(
+    {".docx", ".pptx", ".xlsx", ".csv", ".pdf", ".md", ".rst", ".tex", ".txt"}
+)
+
+
+_AUTO_ROLE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "coder",
+        re.compile(
+            r"\b(?:pytest|npm|server|api|endpoint|repo|repository|typescript|python|"
+            r"react|bug|refactor|simulator|frontend|backend|e2e|unit test|script|"
+            r"compile|cli|function|module|code|coding|implement)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "researcher",
+        re.compile(
+            r"\b(?:research|literature|survey|citations?|compare sources|fact[- ]?check|"
+            r"competitive intel|dataset|analytics|economics)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "planner",
+        re.compile(
+            r"\b(?:roadmap|milestone|strategy|project plan|timeline|risk matrix|"
+            r"prd|gtm|pricing|deck|presentation|slides?)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "designer",
+        re.compile(r"\b(?:wireframe|brand|typography|illustration|figma|visual layout)\b", re.IGNORECASE),
+    ),
+    (
+        "documenter",
+        re.compile(
+            r"\b(?:article|essay|blog post|press release|whitepaper|copywriting|"
+            r"localization|translate|report|memo|policy|documentation)\b",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+
+def _infer_auto_maker_role(goal: str, paths: Sequence[str] | None, domain: str = "") -> str:
+    """Choose a domain-appropriate default maker role for auto-generated Tier-1 pairs."""
+    dom = str(domain or "").strip().lower()
+    if dom and dom != "auto":
+        return _default_role_for_domain(dom)
+    exts = {Path(str(p or "")).suffix.lower() for p in (paths or ()) if str(p or "").strip()}
+    if exts & _CODE_EXTS_FOR_ROLE:
+        return "coder"
+    blob = str(goal or "")
+    for role, pattern in _AUTO_ROLE_PATTERNS:
+        if pattern.search(blob):
+            return role
+    if exts and exts <= _NON_CODE_EXTS_FOR_ROLE:
+        return "documenter"
+    return "coder"
+
+
+def _join_evidence_cmds(ev_cmds: Sequence[str], *, is_windows: bool | None = None) -> str:
+    """Join multiple evidence commands using PowerShell 5.1-safe chaining on Windows."""
+    items = [str(c).strip() for c in ev_cmds if str(c or "").strip()]
+    if len(items) <= 1:
+        return items[0] if items else ""
+    win = (os.name == "nt") if is_windows is None else bool(is_windows)
+    sep = "; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; " if win else " && "
+    return sep.join(items)
+
+
 def auto_tier1_steps(
     goal: str,
     *,
     paths: Sequence[str] | None = None,
     evidence_cmd: str = "",
     pinned_sources: Sequence[str] | None = None,
+    domain: str = "",
 ) -> list[dict[str, Any]]:
     """Auto-generate the canonical Tier-1 ``[maker -> verifier]`` pair carrying verbatim goal."""
     clean_goal = str(goal or "").strip()
     clean_paths = [str(p) for p in (paths or ()) if str(p or "").strip()]
     pins = [str(p) for p in (pinned_sources or ()) if str(p or "").strip()]
+    maker_role = _infer_auto_maker_role(clean_goal, clean_paths, domain)
     maker: dict[str, Any] = {
         "name": "maker",
-        "role": "coder",
+        "role": maker_role,
         "lane_key": "maker",
         "objective": clean_goal,
         "paths": list(clean_paths),
@@ -684,6 +794,7 @@ def collapse_to_tier1_pair(
     paths: Sequence[str] | None = None,
     evidence_cmd: str = "",
     pinned_sources: Sequence[str] | None = None,
+    domain: str = "",
 ) -> list[dict[str, Any]]:
     """Collapse excess/coordinator/shard steps into ONE cohesive ``[maker -> verifier]`` pair.
 
@@ -713,8 +824,9 @@ def collapse_to_tier1_pair(
     pair = auto_tier1_steps(
         goal,
         paths=merged_paths,
-        evidence_cmd=" && ".join(ev_cmds),
+        evidence_cmd=_join_evidence_cmds(ev_cmds),
         pinned_sources=pins,
+        domain=domain,
     )
     if spec_sections:
         pair[0]["spec_sections"] = list(spec_sections)

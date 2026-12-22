@@ -1923,6 +1923,19 @@ def _resolve_launch_contract(
         "goal",
         limit=65536,
     ).strip()
+    _explicit_dom = str(args.get("domain") or (existing_loop_spec or {}).get("domain_profile") or "auto").strip().lower()
+    _infer_dom_fn = getattr(_t, "_infer_domain_profile", None)
+    eff_domain = (
+        _infer_dom_fn(
+            goal_text,
+            str(args.get("constraints") or ""),
+            str(args.get("acceptance") or ""),
+            _explicit_dom,
+            None,
+        )
+        if callable(_infer_dom_fn)
+        else (_explicit_dom if _explicit_dom and _explicit_dom != "auto" else "software")
+    )
 
     # v0.31.0 Cut 1: deterministic <10ms topology admission control.
     admission_dict: dict[str, Any] = {}
@@ -1947,6 +1960,7 @@ def _resolve_launch_contract(
                         paths=_t._str_list(args.get("paths") if args.get("paths") is not None else args.get("allowed_paths")),
                         evidence_cmd=verify_cmd,
                         pinned_sources=pin_sources,
+                        domain=eff_domain,
                     )
                     origins.append("admission:auto_tier1_pair")
                 elif adm.collapse_to_pair and goal_text:
@@ -1956,34 +1970,13 @@ def _resolve_launch_contract(
                         paths=_t._str_list(args.get("paths") if args.get("paths") is not None else args.get("allowed_paths")),
                         evidence_cmd=verify_cmd,
                         pinned_sources=pin_sources,
+                        domain=eff_domain,
                     )
                     origins.append("admission:collapsed_tier1_pair")
-                # Ensure a Tier-1 sole non-judge maker is never trapped in a read-only role
-                # (e.g. analyst/researcher) unless explicitly marked read_only=True.
-                _ro_makers = {"analyst", "researcher", "scout", "explorer", "reader"}
-                _non_judges = [
-                    s for s in raw_steps
-                    if isinstance(s, dict)
-                    and str(s.get("role") or s.get("role_profile") or "").strip().lower()
-                    not in {"verifier", "judge", "auditor", "critic", "breaker", "reviewer"}
-                ]
-                if len(_non_judges) == 1:
-                    _mj = _non_judges[0]
-                    _mr = str(_mj.get("role") or _mj.get("role_profile") or "").strip().lower()
-                    if _mr in _ro_makers and not bool(_mj.get("read_only")):
-                        _mj["role"] = "coder"
-                        if "role_profile" in _mj:
-                            _mj["role_profile"] = "coder"
-                        origins.append("admission:tier1_writable_maker")
             elif adm.tier == "tier_2":
                 nc = False
-                if adm.auto_plan_pair and goal_text:
-                    raw_steps = tgate.auto_tier1_steps(
-                        goal_text,
-                        paths=_t._str_list(args.get("paths") if args.get("paths") is not None else args.get("allowed_paths")),
-                        evidence_cmd=verify_cmd,
-                        pinned_sources=pin_sources,
-                    )
+                if adm.auto_plan_pair and not raw_steps:
+                    origins.append("admission:tier2_missing_steps")
             elif adm.tier == "tier_3":
                 nc = True
         except Exception as exc:
@@ -1992,6 +1985,7 @@ def _resolve_launch_contract(
         "needs_coordinator": nc,
         "explicit_needs_coordinator": explicit_nc or ("needs_coordinator" in prefs),
         "topology": topology,
+        "domain": eff_domain,
         "pin_sources": pin_sources,
         "pin_budget_chars": pin_budget,
         "steps": raw_steps,
@@ -2015,7 +2009,7 @@ _CANONICAL_LAUNCH_ROLES: frozenset[str] = frozenset(
     }
 )
 _LAUNCH_JUDGE_ROLES: frozenset[str] = frozenset(
-    {"verifier", "judge", "auditor", "critic", "breaker", "reviewer", "qa"}
+    {"verifier", "judge", "auditor", "critic", "breaker", "security", "warden", "reviewer", "qa"}
 )
 _LAUNCH_FOUNDATION_NAMES: frozenset[str] = frozenset(
     {"foundation", "contract", "spec", "setup", "scaffold", "architecture", "architect"}
@@ -2025,11 +2019,18 @@ _LAUNCH_INTEGRATION_NAMES: frozenset[str] = frozenset(
 )
 
 
-def _normalize_launch_step_role(raw_role: str) -> tuple[str, str]:
+def _normalize_launch_step_role(raw_role: str, *, domain: str = "") -> tuple[str, str]:
     """Map specialist role slugs (across software, research, writing, design, audit, and ops)
     to a canonical ``role_profile`` while preserving the original specialty for ``persona``."""
-    cleaned = str(raw_role or "").strip() or "coder"
+    _is_nc_fn = getattr(_t._policies, "is_non_code_domain", None)
+    _def_role_fn = getattr(_t._policies, "default_role_for_domain", None)
+    _generic_slugs = getattr(_t._policies, "GENERIC_ROLE_SLUGS", frozenset())
+    non_code = bool(_is_nc_fn(domain)) if callable(_is_nc_fn) else False
+    fallback = str(_def_role_fn(domain) or "coder") if callable(_def_role_fn) else "coder"
+    cleaned = str(raw_role or "").strip() or fallback
     low = cleaned.lower()
+    if non_code and low in _generic_slugs:
+        return fallback, cleaned
     if low in _CANONICAL_LAUNCH_ROLES:
         return low, ""
     if low in ("qa", "judge", "reviewer", "tester"):
@@ -2044,14 +2045,16 @@ def _normalize_launch_step_role(raw_role: str) -> tuple[str, str]:
     for tok in reversed(re.findall(r"[a-z0-9]+", low)):
         if tok in ("dev", "eng", "impl"):
             return "coder", cleaned
+        if non_code and tok in _generic_slugs:
+            continue
         if tok in _CANONICAL_LAUNCH_ROLES:
             return tok, cleaned
         if isinstance(aliases, dict) and tok in aliases:
             mapped = str(aliases[tok] or "").strip().lower()
             if mapped in _CANONICAL_LAUNCH_ROLES:
                 return mapped, cleaned
-    # Creative builder roles like gameplay, frontend, physics-sim
-    return "coder", cleaned
+    # Preserve domain neutrality on non-code scopes; software scopes keep writable coder.
+    return fallback, cleaned
 
 
 def _primary_steps_subtasks(
@@ -2059,17 +2062,20 @@ def _primary_steps_subtasks(
     *,
     goal: str,
     paths: list[str],
+    domain: str = "",
 ) -> list[dict[str, Any]]:
     """Compile Primary's structured ``steps`` into ``bus.plan_steps`` subtasks."""
     tgate = _topology_gate_mod()
     infer_fn = getattr(tgate, "infer_step_paths_from_objective", None) if tgate is not None else None
+    _def_role_fn = getattr(_t._policies, "default_role_for_domain", None)
+    _fallback_role = str(_def_role_fn(domain) or "coder") if callable(_def_role_fn) else "coder"
     out: list[dict[str, Any]] = []
     used_names: set[str] = set()
     name_to_idx: dict[str, int] = {}
     valid_raws: list[dict[str, Any]] = [r for r in (raw_steps or []) if isinstance(r, dict)]
     for idx, raw in enumerate(valid_raws):
-        raw_role = str(raw.get("role") or raw.get("role_profile") or "coder").strip() or "coder"
-        role, inferred_persona = _normalize_launch_step_role(raw_role)
+        raw_role = str(raw.get("role") or raw.get("role_profile") or _fallback_role).strip() or _fallback_role
+        role, inferred_persona = _normalize_launch_step_role(raw_role, domain=domain)
         base_name = str(raw.get("name") or raw.get("lane_key") or f"{raw_role}-{idx + 1}").strip() or f"step-{idx + 1}"
         name = base_name
         suffix = 2
@@ -2400,7 +2406,7 @@ def _scope_action_launch(
             prof_source = "explicit"
             prof_requested = explicit_prof
         else:
-            _judge_roles = {"verifier", "judge", "auditor", "critic", "breaker", "reviewer"}
+            _judge_roles = set(getattr(_t._policies, "JUDGE_ROLE_NAMES", _LAUNCH_JUDGE_ROLES))
             _mgr_roles = {"coordinator", "lead", "orchestrator", "manager", "planner"}
             _c_steps = contract.get("steps") or []
             _builder_steps = sum(
@@ -2523,7 +2529,10 @@ def _scope_action_launch(
             "first_turn": {},
         }
         if auto_team and steps_before == 0:
-            subtasks = _primary_steps_subtasks(raw_steps, goal=goal, paths=paths)
+            _launch_domain = str(contract.get("domain") or "")
+            _def_role_fn = getattr(_t._policies, "default_role_for_domain", None)
+            _default_step_role = str(_def_role_fn(_launch_domain) or "coder") if callable(_def_role_fn) else "coder"
+            subtasks = _primary_steps_subtasks(raw_steps, goal=goal, paths=paths, domain=_launch_domain)
             if not subtasks:
                 return _t._fail(
                     "steps are required when needs_coordinator=False",
@@ -2539,7 +2548,7 @@ def _scope_action_launch(
                         scope_id,
                         subtasks,
                         actor_session=str(session_id or ""),
-                        default_role="coder",
+                        default_role=_default_step_role,
                         kind="lane",
                         wave_num=1,
                     )
