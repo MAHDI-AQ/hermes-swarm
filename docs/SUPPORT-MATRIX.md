@@ -126,20 +126,20 @@ interpreters from the absence of a declaration.
 | Python | Status | Notes |
 |---|---|---|
 | `3.11` | **Tested (test suite)** | CI at `d13d2d5` (run 48961535052): Windows `1093 passed, 19 skipped`; macOS `1088 passed, 24 skipped`; Linux `1087 passed, 25 skipped`. The last local Windows pass was `1057 passed, 11 skipped` (`1068 collected`) at `66c2e70`. |
-| `3.14.9` | **Tested (scripts)** | `install.py --dry-run`, `check_tool_namespaces.py`, and `audit_score.py --selftest` ran under this interpreter. |
+| `3.14.9` | **Tested (scripts, historical)** | Historical `check_tool_namespaces.py` and `audit_score.py --selftest` runs executed under this interpreter. |
 | `3.13.x` | **Unverified** | No run. `uv run` resolved to `3.13.15` when invoked, but the suite was not executed there. |
 | `3.12.x` | **Unverified** | No run. |
 | `3.10.x` | **Unverified** | No run. |
 | `< 3.10` | **Unverified / not recommended** | No run; no declared minimum. |
 
-`PyYAML` is required. The runtime plugin imports `yaml` lazily for custom domain packs and config
-reads; `install.py` imports it unconditionally.
+`PyYAML` is provided by the Hermes Agent host environment; the runtime plugin imports `yaml` lazily for
+custom domain packs and config reads. `pyproject.toml` declares `dependencies = []`.
 
 ## Hermes host
 
 | Host / surface | Status | Notes |
 |---|---|---|
-| Hermes Agent `1.0.0` (Windows) | **Tested (install-time)** | Host reports `v1.0.0 (2026.9.24)`; `hermes plugins doctor <path> --ci` exits `0` against the repository and against an installed copy in a throwaway `HERMES_HOME`, registering 9 tools and 20 hooks. |
+| Hermes Agent `1.0.0` (Windows) | **Tested (install-time)** | Host reports `v1.0.0 (2026.9.24)`; `hermes plugins doctor <path> --ci` exits `0` against the repository and against an installed copy in a throwaway `HERMES_HOME`, registering 9 tools and 21 hooks (per `plugin.yaml:31-52`). |
 | Hermes Agent `>=0.21.4`, `<1.0.0` | **Unverified** | Manifest declares `requires_hermes: ">=0.21.4"`; no older host was run. |
 | Hermes Agent `<0.21.4` | **Unsupported** | Excluded by the manifest requirement. |
 | Hermes CLI / gateway | **Tested at process level only** | The host process runs; live Board API/SSE/WS E2E was not run in this pass. |
@@ -160,10 +160,9 @@ Suite counts are a snapshot of one recorded run, cited next to the CI run id. Th
 | Desktop bundle build | **Tested** | `node desktop-src/build.mjs` → `v0.36.0`, reads canonical version from root `plugin.yaml`, emits `desktop/plugin.js` (`node --check OK`). |
 | Desktop headless Chromium suite | **Tested** | `node desktop-src/tests/browser_verify.mjs` → `ALL BROWSER VERIFICATION CHECKS PASSED` (including Pillar 5 live placement switching & WS lease preservation). |
 | Live gateway E2E (`live_gateway_e2e.py`) | **Unverified** | Not run. |
-| Installer dry-run | **Tested** | `python scripts/install.py --dry-run` → exit `0`, plan printed, no files changed. |
-| Installer real install (throwaway home) | **Tested (CI)** | CI installs into a temporary `HERMES_HOME` on all three OSes at `d13d2d5`. |
-| Installer `--verify` | **Tested (CI, throwaway home)** | Exits `0` immediately after that install. On a long-lived host it can still fail with SHA-256 drift when the installed copy predates the checkout; that is expected drift, not a clean-install result. |
-| Uninstaller | **Tested** | Refuses while a gateway/desktop pid owns the home (`4 / LIVE_PROCESS`) or a file is held (`3 / IN_USE`) and changes nothing in either case; on success it detaches the halves into a quarantine, deletes them, and only then disables config. Proven by `test_v25_ops_recovery.py` and `test_v25_install_matrix.py`. |
+| Unified package install (`hermes plugins install`) | **Tested (CI)** | Replaces the retired legacy installer script; end users install with `hermes plugins install MAHDI-AQ/hermes-swarm --enable`. |
+| Contributor dev-link (`scripts/dev-link.py`) | **Tested** | `test_v28_22_marketplace_compliance.py` exercises `--link`, `--verify`, and `--unlink` in a throwaway `HERMES_HOME` while preserving `plugin-data/hermes-swarm/`. |
+| Uninstall / unlink (`hermes plugins remove`) | **Tested (data-preserving)** | Removes plugin registration without deleting `$HERMES_HOME/plugin-data/hermes-swarm/state/`, legacy `swarm-bus/`, or `$HERMES_HOME/swarm-spaces/`. |
 | Rollback + two-version drill | **Tested** | `scripts/rollback.py --drill --to <24.0.0> --candidate <24.1.0 copy>` runs install → upgrade → rollback → verify → bus round-trip and exits `0` (`test_rollback_drill_two_versions`). A live pid gives `4`, an unreadable database gives `5` with the install untouched. |
 | Support bundle | **Tested** | `scripts/support_bundle.py` writes a zip of versions, counters, doctor output, and a redacted log tail; a planted API key, bearer token, `sk-` key, email, and home path do not appear in any member (`test_support_bundle_redacts_secrets_and_paths`). |
 | Namespace gate | **Tested (and a CI gate)** | 9 + 7 tools, `0` collisions; `scripts/check_tool_namespaces.py` now runs in the CI matrix job on all three OSes. |
@@ -201,8 +200,8 @@ python scripts/audit_score.py --selftest
 python scripts/dev-link.py --verify
 ```
 
-`install.py --verify` is only meaningful immediately after installing the same tree it will compare.
-Run `install.py`, then `install.py --verify`, on the target host before citing a verify result.
+End users install with `hermes plugins install MAHDI-AQ/hermes-swarm --enable` and remove with
+`hermes plugins remove hermes-swarm`; contributors use `python scripts/dev-link.py --link | --verify | --unlink`.
 
 ## Reporting a matrix row
 

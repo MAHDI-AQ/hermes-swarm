@@ -1,9 +1,9 @@
-# Draft Hermes Plugin Catalog entry for hermes-swarm (v0.35.0 unified Marketplace package).
+# Draft Hermes Plugin Catalog entry for hermes-swarm (v0.35.x unified Marketplace package).
+# SUPERSEDED by `docs/v36/plugin-catalog-entry.yaml`.
 #
 # Target path in NousResearch/hermes-agent: plugin-catalog/hermes-swarm.yaml
-# This file is a DRAFT kept in this repository so packaging stays reviewable before submission.
-# `version` is kept in lockstep with root `plugin.yaml` via `scripts/bump_version.py`.
-# Update `sha` to the tagged v0.35.0 release commit SHA before opening a catalog PR.
+# This file is a historical DRAFT kept in this repository.
+# `version` below records the v0.35.x line; root `plugin.yaml` is canonical for the current release.
 name: hermes-swarm
 title: Hermes Swarm
 repo: https://github.com/MAHDI-AQ/hermes-swarm
@@ -29,8 +29,8 @@ description: >-
   multi-placement Desktop cockpit (Sidecar, Composer, In-Chat Overlay) shipped at desktop/plugin.js.
   Disclosure (Catalog Rule 13) — local SQLite stores only under $HERMES_HOME/plugin-data/
   (swarm-bus/ and hermes-swarm/), Topic Spaces under $HERMES_HOME/swarm-spaces/, plus optional
-  .swarm/ in project roots; reads Hermes config and the host state.db read-only through the
-  documented plugin API (no direct state.db SQL, no .env/auth.json reads, no stored credentials,
+  .swarm/ in project roots; reads Hermes config and the host state.db read-only through
+  sdk_compat.StateReader (no direct state.db writes, no .env/auth.json reads, no stored credentials,
   no telemetry, no third-party network calls or model calls of its own — model calls go through
   the host's configured route via ctx.llm / the agent loop); optional dashboard routes
   (/api/plugins/hermes-swarm/state, /events SSE, /ws, /flamegraph, /say, /fork, /plugin-config)
@@ -72,7 +72,8 @@ capabilities:
     - pre_approval_request
     - post_approval_response
     - gateway_platform_event
-  provides_middleware: null
+  provides_middleware:
+    - tool_request
   requires_env: []
 config_schema:
   activation_mode:
@@ -298,8 +299,8 @@ config_schema:
     default: auto
   auto_model_routing:
     type: boolean
-    label: "Auto Model Routing"
-    description: "Automatically route roles by default_model_tier (reasoning, coding, fast, vision) when configured."
+    label: "Auto Model Routing (Reserved)"
+    description: "Reserved (not active): not yet wired to runtime auto-routing (use delegation_provider_opt_in or advanced-delegation routes for live role routing)."
     default: false
   swarm_model_tiers:
     type: object
@@ -355,8 +356,8 @@ config_schema:
     default: ""
   sandbox_backend:
     type: string
-    label: "Sandbox Burst Backend"
-    description: "Which backend isolated burst sandboxes use. auto picks the first available in local > docker > ssh > modal > daytona > vercel order; an explicit unavailable backend fails loudly."
+    label: "Sandbox Burst Backend (Reserved)"
+    description: "Reserved (not active): preserved manifest key, not yet wired to runtime sandbox burst dispatch."
     choices: [auto, local, docker, ssh, modal, daytona, vercel]
     default: auto
   cross_profile_repo_lock:

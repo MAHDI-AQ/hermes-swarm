@@ -8,13 +8,16 @@ party. The only outbound traffic associated with a swarm is the model-provider a
 Hermes Agent itself performs on your behalf.
 
 Swarm data can still be sensitive: it includes goals, prompts, teammate messages, file paths,
-diffs, and artifacts. Treat `$HERMES_HOME/plugin-data/swarm-bus/` as private project data.
+diffs, and artifacts. Treat `$HERMES_HOME/plugin-data/hermes-swarm/state/` (and any legacy
+`$HERMES_HOME/plugin-data/swarm-bus/` store) as private project data.
 
 ## What is stored
 
-Most plugin state lives under `$HERMES_HOME/plugin-data/swarm-bus/` (Windows default
-`%LOCALAPPDATA%\hermes\plugin-data\swarm-bus`; otherwise `~/.hermes/plugin-data/swarm-bus`). The
-installer also edits `$HERMES_HOME/config.yaml`, shown in the table below.
+Most plugin state lives under `$HERMES_HOME/plugin-data/hermes-swarm/state/` (Windows default
+`%LOCALAPPDATA%\hermes\plugin-data\hermes-swarm\state`; otherwise
+`~/.hermes/plugin-data/hermes-swarm/state`), with read compatibility for legacy
+`$HERMES_HOME/plugin-data/swarm-bus/`. Topic Spaces live under `$HERMES_HOME/swarm-spaces/`.
+Hermes CLI manages plugin enablement in `$HERMES_HOME/config.yaml`, shown in the table below.
 
 | Store | Contents | When it is written |
 |---|---|---|
@@ -25,7 +28,8 @@ installer also edits `$HERMES_HOME/config.yaml`, shown in the table below.
 | `blobs/<safe_root>/<sha256><ext>` | Content-addressed artifacts and attachments, capped at 25 MiB per blob | When an artifact or attachment is stored |
 | `scratch/` | Ephemeral worker scratch files | During worker execution |
 | `live_state.json` | Short-lived live UI state mirrored across processes | While a swarm is running |
-| `$HERMES_HOME/config.yaml` | A `plugins.enabled` entry and `allow_gateway_injection` flag for `hermes-swarm`, plus a `config.yaml.bak-hermes-swarm` backup | During install/uninstall |
+| `$HERMES_HOME/swarm-spaces/` | Topic Space metadata, pinned sources, and workspace artifacts | When a Topic Space is created or used |
+| `$HERMES_HOME/config.yaml` | A `plugins.enabled` entry for `hermes-swarm` | Managed by `hermes plugins install --enable` / `hermes plugins remove` |
 
 The plugin also creates Git worktrees and writes files inside the project you point it at. Those are
 your project files, not hidden telemetry. Worktree paths live under the swarm bus root; commits,
@@ -33,8 +37,9 @@ branches, and handback artifacts can appear in your repository according to the 
 
 ## Host data the plugin reads
 
-- `$HERMES_HOME/state.db` is opened **read-only** with SQLite `?mode=ro` for token/cost telemetry and
-  transcript views. The plugin does not create or migrate `state.db`.
+- `$HERMES_HOME/state.db` is opened **read-only** via `sdk_compat.StateReader` (SQLite `?mode=ro`
+  fallback only on older hosts) for token/cost telemetry and transcript views. The plugin does not
+  create, write, or migrate `state.db`, and does not read `.env` or `auth.json`.
 - The plugin reads its own SQLite stores and the project files needed for the task.
 - The bundled skills and `hive_memory` are stored locally. The plugin does not write `MEMORY.md` or
   `USER.md`.
@@ -68,25 +73,35 @@ By default: **nothing from this plugin**.
 1. Uninstall the plugin:
 
    ```bash
-   python scripts/uninstall.py
+   hermes plugins remove hermes-swarm
    ```
 
-   This removes the installed plugin, desktop half, and bundled skills, and disables the plugin in
-   `config.yaml`. It does **not** delete swarm data.
+   For contributors who linked the repo checkout instead of installing it:
 
-2. Delete the swarm data directory:
+   ```bash
+   python scripts/dev-link.py --unlink
+   ```
+
+   Both commands remove the plugin registration (and bundled Desktop/skills wiring) without
+   deleting swarm data.
+
+2. Delete the swarm data directories (and Topic Spaces if you no longer need them):
 
    ```bash
    # macOS / Linux
-   rm -rf "${HERMES_HOME:-$HOME/.hermes}/plugin-data/swarm-bus"
+   rm -rf "${HERMES_HOME:-$HOME/.hermes}/plugin-data/hermes-swarm" \
+          "${HERMES_HOME:-$HOME/.hermes}/plugin-data/swarm-bus" \
+          "${HERMES_HOME:-$HOME/.hermes}/swarm-spaces"
    ```
 
    ```bat
    :: Windows (cmd)
+   rmdir /s /q "%LOCALAPPDATA%\hermes\plugin-data\hermes-swarm"
    rmdir /s /q "%LOCALAPPDATA%\hermes\plugin-data\swarm-bus"
+   rmdir /s /q "%LOCALAPPDATA%\hermes\swarm-spaces"
    ```
 
-   Use `--hermes-home` or `HERMES_HOME` if you installed to a non-default location.
+   Use `HERMES_HOME` if you installed to a non-default location.
 
 3. Delete any worktrees, branches, or artifacts the swarm created in your project, using normal Git
    commands. The plugin cannot know which of your own files you want to keep.
@@ -106,6 +121,6 @@ By default: **nothing from this plugin**.
 
 ## Changes to this policy
 
-This document describes the current tree (`0.27.0`, `v0.27.0` release). If a future
+This document describes the current release line (`0.36.0`). If a future
 change adds telemetry, remote logging, or a new outbound integration, it must update this file in the
 same change.
