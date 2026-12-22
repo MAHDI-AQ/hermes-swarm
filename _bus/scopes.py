@@ -1,12 +1,90 @@
 """Swarm bus submodule: scopes."""
 from __future__ import annotations
 
-import hashlib, json, os, sqlite3, threading, time, uuid
+import hashlib, json, logging, os, sqlite3, threading, time, uuid
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from ._ref import bus_ref as _b
+
+_scopes_log = logging.getLogger("hermes_swarm.bus.scopes")
+
+_SCOPE_HOOK_EVENTS: tuple[str, ...] = ("post_open", "post_close", "post_cancel")
+_SCOPE_HOOKS_LOCK = threading.Lock()
+_SCOPE_HOOKS: dict[str, list[tuple[str, Any]]] = {ev: [] for ev in _SCOPE_HOOK_EVENTS}
+
+
+def register_scope_hook(event: str, fn: Any, *, name: str = "") -> str:
+    """Register a named, idempotent lifecycle hook for ``post_open`` / ``post_close`` / ``post_cancel``.
+
+    Re-registering the same ``(event, name)`` replaces the previous callback in place instead of
+    stacking duplicate wrappers or monkey-patching module attributes.
+    """
+    ev = str(event or "").strip().lower()
+    if ev not in _SCOPE_HOOKS:
+        raise ValueError(f"unknown scope hook event {event!r}; expected one of {_SCOPE_HOOK_EVENTS}")
+    if not callable(fn):
+        raise TypeError("scope hook callback must be callable")
+    hook_name = str(
+        name or getattr(fn, "__qualname__", None) or getattr(fn, "__name__", None) or f"hook_{id(fn)}"
+    ).strip()
+    with _SCOPE_HOOKS_LOCK:
+        bucket = _SCOPE_HOOKS[ev]
+        for idx, (existing_name, _existing_fn) in enumerate(bucket):
+            if existing_name == hook_name:
+                bucket[idx] = (hook_name, fn)
+                return hook_name
+        bucket.append((hook_name, fn))
+    return hook_name
+
+
+def unregister_scope_hook(event: str, name: str) -> bool:
+    """Remove a previously registered scope lifecycle hook by ``(event, name)``."""
+    ev = str(event or "").strip().lower()
+    if ev not in _SCOPE_HOOKS:
+        return False
+    hook_name = str(name or "").strip()
+    if not hook_name:
+        return False
+    with _SCOPE_HOOKS_LOCK:
+        bucket = _SCOPE_HOOKS[ev]
+        before = len(bucket)
+        bucket[:] = [(n, f) for n, f in bucket if n != hook_name]
+        return len(bucket) < before
+
+
+def clear_scope_hooks(event: str | None = None) -> int:
+    """Clear registered scope lifecycle hooks for ``event`` (or all events when ``None``)."""
+    with _SCOPE_HOOKS_LOCK:
+        if event is None:
+            removed = sum(len(b) for b in _SCOPE_HOOKS.values())
+            for b in _SCOPE_HOOKS.values():
+                b.clear()
+            return removed
+        ev = str(event or "").strip().lower()
+        bucket = _SCOPE_HOOKS.get(ev)
+        if bucket is None:
+            return 0
+        removed = len(bucket)
+        bucket.clear()
+        return removed
+
+
+def _fire_scope_hooks(event: str, conn: sqlite3.Connection, **payload: Any) -> list[dict[str, Any]]:
+    """Run registered hooks for ``event`` outside the registry lock, logging warnings on failure."""
+    ev = str(event or "").strip().lower()
+    with _SCOPE_HOOKS_LOCK:
+        callbacks = list(_SCOPE_HOOKS.get(ev) or ())
+    results: list[dict[str, Any]] = []
+    for hook_name, fn in callbacks:
+        try:
+            out = fn(conn, **payload)
+            if isinstance(out, dict):
+                results.append(out)
+        except Exception as exc:
+            _scopes_log.warning("scope hook %s/%s failed: %s", ev, hook_name, exc)
+    return results
 
 def scope_get(conn: sqlite3.Connection, scope_id: str) -> dict[str, Any] | None:
     row = conn.execute("SELECT * FROM scopes WHERE scope_id=?", (scope_id,)).fetchone()
@@ -46,6 +124,20 @@ def scope_patch_loop_spec(
         return spec
 
     return _b._run_immediate(conn, _op)
+
+def scope_set_budget_json(conn: sqlite3.Connection, scope_id: str, budget: Mapping[str, Any] | str) -> bool:
+    """Atomically persist ``scopes.budget_json`` inside ``BEGIN IMMEDIATE``."""
+    sid = str(scope_id or "").strip()
+    if not sid or conn is None:
+        return False
+    payload = budget if isinstance(budget, str) else json.dumps(dict(budget) if isinstance(budget, Mapping) else {}, ensure_ascii=False)
+
+    def _op() -> bool:
+        rc = int(conn.execute("UPDATE scopes SET budget_json=? WHERE scope_id=?", (payload, sid)).rowcount or 0)
+        return rc > 0
+
+    return bool(_b._run_immediate(conn, _op))
+
 
 def _norm_domain_profile(raw: Any) -> str:
     txt = str(raw or "auto").strip().lower()
@@ -154,6 +246,7 @@ def scope_open(conn: sqlite3.Connection, *, root_swarm_id: str, parent_scope_id:
             "root_owner_session": root_own,
         },
     )
+    _fire_scope_hooks("post_open", conn, scope=res, scope_id=str(res["scope_id"]), result=res, created=True)
     return res
 
 def scope_get_or_open_root(
@@ -211,6 +304,7 @@ def scope_get_or_open_root(
                 "root_owner_session": own,
             },
         )
+    _fire_scope_hooks("post_open", conn, scope=res, scope_id=str(res["scope_id"]), result=res, created=created)
     return res, created
 
 def scope_watchdog_state_get(conn: sqlite3.Connection, scope_id: str) -> dict[str, Any]:
@@ -1256,13 +1350,14 @@ def write_close_capsule(conn: sqlite3.Connection, capsule: dict[str, Any], *, ca
                 ),
             )
             wrote += 1
-        except sqlite3.Error:
+        except sqlite3.Error as exc:
+            _scopes_log.warning("write_close_capsule member_snapshots insert failed (scope=%s session=%s): %s", sid, cs, exc)
             continue
     payload = {k: v for k, v in capsule.items() if k != "member_digest"}
     try:
         conn.execute("UPDATE scopes SET close_capsule_json=? WHERE scope_id=?", (_capsule_json(payload), sid))
-    except sqlite3.Error:
-        pass
+    except sqlite3.Error as exc:
+        _scopes_log.warning("write_close_capsule scopes update failed (scope=%s): %s", sid, exc)
     return wrote
 
 
@@ -1593,6 +1688,7 @@ def scope_close(
                 conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             except Exception:
                 pass
+        _fire_scope_hooks("post_close", conn, scope_id=scope_id, result=res, cancelled=False)
     return res
 
 def scope_cancel(conn: sqlite3.Connection, scope_id: str, *, reason: str = "cancelled", force: bool = False) -> dict[str, Any]:
@@ -1729,4 +1825,5 @@ def scope_cancel(conn: sqlite3.Connection, scope_id: str, *, reason: str = "canc
             conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
         except Exception:
             pass
+    _fire_scope_hooks("post_cancel", conn, scope_id=scope_id, result=res, cancelled=True)
     return res

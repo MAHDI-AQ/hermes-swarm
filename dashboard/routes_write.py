@@ -24,6 +24,23 @@ from .auth import Request, Response
 # ── Wave 28.6B: interaction mode (pyramid default vs room opt-in) ────────────
 
 
+def _bus_roster_helper(bus_mod: Any, name: str) -> Any:
+    """Resolve a canonical ``_bus.roster`` helper from ``bus_mod`` or the sibling submodule."""
+    fn = getattr(bus_mod, name, None) if bus_mod is not None else None
+    if callable(fn):
+        return fn
+    parent_pkg = (__package__ or "").rpartition(".")[0]
+    for cand in ([f"{parent_pkg}._bus.roster"] if parent_pkg else []) + ["_bus.roster"]:
+        try:
+            mod = importlib.import_module(cand)
+            fn = getattr(mod, name, None)
+            if callable(fn):
+                return fn
+        except Exception:
+            continue
+    return None
+
+
 def _runtime_state_module() -> Any:
     """Resolve ``runtime_state`` for the plugin (package, facade or flat load)."""
     pkg = ""
@@ -872,74 +889,13 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
                         "internal", f"step_control failed: {_auth._redact_error_text(exc)}", response=response
                     )
             if sc_res is None:
-                # Lock 1 canonical semantics strictly scoped by (scope_id, step_id) inside BEGIN IMMEDIATE.
-                now_s = time.time()
-                started_tx = False
-                cur_status = str(s_row[2] if not isinstance(s_row, dict) else s_row.get("status") or "")
-                try:
-                    if not getattr(conn, "in_transaction", False):
-                        conn.execute("BEGIN IMMEDIATE")
-                        started_tx = True
-                    if op == "skip":
-                        conn.execute(
-                            "UPDATE steps SET status='skipped', ended_ts=? WHERE scope_id=? AND step_id=?",
-                            (now_s, s_scope, step_id_i),
-                        )
-                        out_status = "skipped"
-                    elif op == "cancel":
-                        conn.execute(
-                            "UPDATE steps SET status='cancelled', ended_ts=? WHERE scope_id=? AND step_id=?",
-                            (now_s, s_scope, step_id_i),
-                        )
-                        out_status = "cancelled"
-                    elif op == "pause":
-                        conn.execute(
-                            "UPDATE steps SET status='paused', ended_ts=NULL WHERE scope_id=? AND step_id=?",
-                            (s_scope, step_id_i),
-                        )
-                        out_status = "paused"
-                    elif op == "resume":
-                        conn.execute(
-                            "UPDATE steps SET status='pending', ended_ts=NULL WHERE scope_id=? AND step_id=?",
-                            (s_scope, step_id_i),
-                        )
-                        out_status = "pending"
-                    elif op == "reset_attempts":
-                        conn.execute(
-                            "UPDATE steps SET attempt=0 WHERE scope_id=? AND step_id=?",
-                            (s_scope, step_id_i),
-                        )
-                        out_status = cur_status
-                    elif op == "unblock":
-                        conn.execute(
-                            "UPDATE steps SET status='pending', ended_ts=NULL, escalation_json=NULL "
-                            "WHERE scope_id=? AND step_id=?",
-                            (s_scope, step_id_i),
-                        )
-                        out_status = "pending"
-                    elif op == "reset":
-                        conn.execute(
-                            "UPDATE steps SET status='pending', attempt=0, ended_ts=NULL, escalation_json=NULL "
-                            "WHERE scope_id=? AND step_id=?",
-                            (s_scope, step_id_i),
-                        )
-                        out_status = "pending"
-                    else:  # retry
-                        conn.execute(
-                            "UPDATE steps SET status='pending', attempt=COALESCE(attempt, 0) + 1, "
-                            "ended_ts=NULL, escalation_json=NULL WHERE scope_id=? AND step_id=?",
-                            (s_scope, step_id_i),
-                        )
-                        out_status = "pending"
-                    conn.commit()
-                    sc_res = {"ok": True, "scope_id": s_scope, "step_id": step_id_i, "op": op, "status": out_status}
-                except Exception as exc:
-                    if started_tx or getattr(conn, "in_transaction", False):
-                        with contextlib.suppress(Exception):
-                            conn.rollback()
-                    return _auth._error_payload(
-                        "internal", f"step_control failed: {_auth._redact_error_text(exc)}", response=response
-                    )
+                code = "unavailable" if not callable(sc_fn) else "internal"
+                msg = (
+                    "bus.step_control unavailable"
+                    if not callable(sc_fn)
+                    else "step_control returned invalid result"
+                )
+                return _auth._error_payload(code, msg, response=response)
             if not sc_res.get("ok"):
                 return _auth._error_payload(
                     str(sc_res.get("error_code") or "conflict"),
@@ -1362,15 +1318,10 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
                 mark_kind="pause",
                 tip_session_id=str(row["tip_session_id"] or ""),
             )
-            roster_cols = _auth._table_columns(conn, "roster")
-            now_ts = time.time()
-            pw_set = ", pending_wake=0" if "pending_wake" in roster_cols else ""
-            conn.execute(
-                f"UPDATE roster SET state='paused', last_seen_ts=?{pw_set} "
-                f"WHERE scope_id=? AND child_session=? AND state!='retired'",
-                (now_ts, post_scope, target_session),
-            )
-            conn.commit()
+            pause_fn = _bus_roster_helper(bus_mod, "roster_mark_paused")
+            if not callable(pause_fn):
+                return _auth._error_payload("unavailable", "bus.roster_mark_paused unavailable", response=response)
+            pause_fn(conn, post_scope, target_session)
             if body:
                 bus_mod.post_msg(conn, post_scope, say_actor, "primary", "steer", body, to_session=target_session)
             _auth._signal_board_event(ld, root_swarm_id=root_id, scope_id=post_scope)
@@ -1459,12 +1410,14 @@ def _write_say(payload: dict[str, Any], request: Any = None, response: Any = Non
                 _auth.logger.debug("escalation_resolve_for_session failed (%s): %s", target_session, exc)
 
         if wake_flag and prev_state == "paused":
-            with contextlib.suppress(Exception):
-                conn.execute(
-                    "UPDATE roster SET state='active', last_seen_ts=? WHERE scope_id=? AND child_session=? AND state='paused'",
-                    (time.time(), post_scope, target_session),
-                )
-                conn.commit()
+            resume_fn = _bus_roster_helper(bus_mod, "roster_resume_paused")
+            if callable(resume_fn):
+                try:
+                    resume_fn(conn, post_scope, target_session)
+                except Exception as exc:
+                    _auth.logger.warning("roster_resume_paused failed (%s/%s): %s", post_scope, target_session, exc)
+            else:
+                _auth.logger.warning("bus.roster_resume_paused unavailable (%s/%s)", post_scope, target_session)
         woke = False
         member_state = "active" if (wake_flag and prev_state == "paused") else prev_state
         if wake_flag:

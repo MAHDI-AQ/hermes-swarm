@@ -423,13 +423,19 @@ def apply_launch_envelope_to_scope(conn: Any, scope: Any) -> dict[str, Any]:
             "workflow_id": env.get("workflow_id"),
             "applied_at": time.time(),
         }
-        conn.execute("UPDATE scopes SET budget_json=? WHERE scope_id=?", (json.dumps(bud, ensure_ascii=False), sid))
+        bus_mod = _rs._bus_mod() if callable(getattr(_rs, "_bus_mod", None)) else None
+        set_budget = getattr(bus_mod, "scope_set_budget_json", None) if bus_mod is not None else None
+        if not callable(set_budget):
+            logger.warning("apply_launch_envelope_to_scope skipped (%s): bus.scope_set_budget_json unavailable", sid)
+            return {"applied": False, "scope_id": sid, "reason": "bus_helper_unavailable"}
         try:
-            conn.commit()
+            updated = bool(set_budget(conn, sid, bud))
         except Exception as exc:
-            # AC-03: never claim applied=True when commit() failed!
-            logger.warning("apply_launch_envelope_to_scope commit failed (%s): %s", sid, exc)
+            # AC-03: never claim applied=True when the bus write failed!
+            logger.warning("apply_launch_envelope_to_scope write failed (%s): %s", sid, exc)
             return {"applied": False, "scope_id": sid, "reason": f"commit_failed:{type(exc).__name__}"}
+        if not updated:
+            return {"applied": False, "scope_id": sid, "reason": "scope_not_updated"}
         return {"applied": applied, "scope_id": sid, "token_envelope": int(token_envelope), "spawn_envelope": env.get("spawn_envelope")}
     except Exception as exc:
         return {"applied": False, "reason": f"error:{type(exc).__name__}"}
@@ -802,7 +808,7 @@ def steward_post_close_dispatch(
     ctx_eff = ctx if ctx is not None else getattr(_rs, "get_plugin_ctx", lambda: None)()
     cfg = dict(_runtime_cfg() or {})
     warden_pre = _mod("_stewards.warden")
-    default_rsi = str(getattr(warden_pre, "DEFAULT_RSI_MODE", "propose_only") or "propose_only")
+    default_rsi = str(getattr(warden_pre, "DEFAULT_RSI_MODE", "shadow") or "shadow")
     if "rsi_mode" not in cfg or cfg.get("rsi_mode") is None or str(cfg.get("rsi_mode")).strip() == "":
         cfg["rsi_mode"] = default_rsi
     ctx_rsi = _ctx_config(ctx_eff, "rsi_mode", None)
@@ -827,7 +833,7 @@ def steward_post_close_dispatch(
                 if (
                     warden_mod is not None
                     and ledger_mod is not None
-                    and resolved_mode in ("canary_auto", "propose_only")
+                    and resolved_mode in ("canary_auto", "propose_only", "shadow")
                 ):
                     ledger_mod.observe_run_outcome(
                         active_conn,
@@ -847,17 +853,20 @@ def steward_post_close_dispatch(
     # 1h RAM-only idle queue on gateway restart), while STILL registering the shared
     # 1h idle task when the host exposes `register_idle_task` (preserving LCK-06 / HSW-09).
     warden_eff = _mod("_stewards.warden")
-    eff_mode = warden_eff.resolve_rsi_mode(config=cfg) if warden_eff is not None else "propose_only"
+    eff_mode = warden_eff.resolve_rsi_mode(config=cfg) if warden_eff is not None else "shadow"
     inline_rep: dict[str, Any] = {}
     inline_ran = False
     inline_wait_ms = 0.0
-    if not cancelled and eff_mode in ("propose_only", "canary_auto"):
+    if not cancelled and eff_mode in ("propose_only", "canary_auto", "shadow"):
         t0 = time.monotonic()
-        with contextlib.suppress(Exception):
+        try:
             rep = _run_dispatch_fresh(use_conn=conn if conn is not None else None)
             inline_wait_ms = round((time.monotonic() - t0) * 1000.0, 2)
             inline_rep = dict(rep) if isinstance(rep, Mapping) else {}
             inline_ran = True
+        except Exception as exc:
+            inline_wait_ms = round((time.monotonic() - t0) * 1000.0, 2)
+            logger.warning("steward inline shadow dispatch failed (%s): %s", scope_id, exc)
 
     reg_idle = getattr(ctx_eff, "register_idle_task", None) if ctx_eff is not None else None
     if callable(reg_idle):
@@ -892,7 +901,12 @@ def steward_post_close_dispatch(
                 if needs_interval:
                     reg_idle(_STEWARD_IDLE_TASK_NAME, _drain_steward_queue, interval_hours=1.0)
                 else:
-                    reg_idle(_STEWARD_IDLE_TASK_NAME, _drain_steward_queue)
+                    disp_reg_idle = getattr(disp, "_register_idle", None)
+                    if callable(disp_reg_idle):
+                        if not disp_reg_idle(ctx_eff, _drain_steward_queue):
+                            raise RuntimeError("dispatcher._register_idle returned False")
+                    else:
+                        reg_idle(_STEWARD_IDLE_TASK_NAME, _drain_steward_queue)
             return {
                 "ok": bool(inline_rep.get("ok", True)) if inline_ran else True,
                 "scope_id": scope_id,
@@ -907,6 +921,7 @@ def steward_post_close_dispatch(
                 "mutations": list(inline_rep.get("mutations") or []) if inline_ran else [],
                 "tokens": _int(inline_rep.get("tokens"), 0) if inline_ran else 0,
                 "llm_calls": _int(inline_rep.get("llm_calls"), 0) if inline_ran else 0,
+                "inline_duration_ms": inline_wait_ms,
                 "critical_path_wait_ms": inline_wait_ms if inline_ran else 0,
             }
         except Exception:
@@ -929,6 +944,7 @@ def steward_post_close_dispatch(
             "mutations": list(inline_rep.get("mutations") or []),
             "tokens": _int(inline_rep.get("tokens"), 0),
             "llm_calls": _int(inline_rep.get("llm_calls"), 0),
+            "inline_duration_ms": inline_wait_ms,
             "critical_path_wait_ms": inline_wait_ms,
             "report": inline_rep,
         }

@@ -144,6 +144,7 @@ _SQLITE_HAS_RETURNING = sqlite3.sqlite_version_info >= (3, 35, 0)
 _POOL, _POOL_MAX_PER_THREAD, _INIT_LOCK, _INIT_ATTEMPTS, _TX_ATTEMPTS = threading.local(), 2, threading.Lock(), 6, 16
 _INITIALIZED: collections.OrderedDict[str, tuple[int, ...]] = collections.OrderedDict()
 _INITIALIZED_MAX = 256
+_SIG_CHECK_TTL_S = 1.0
 _GLOBAL_POOL_LOCK = threading.Lock()
 _GLOBAL_POOL_REGISTRY: dict[str, weakref.WeakSet[Any]] = {}
 _TX_LOCK, _TX_DEPTH = threading.Lock(), {}
@@ -808,12 +809,22 @@ def connect(path: str | os.PathLike[str] | None = None, *, read_only: bool = Fal
         _rearm_pool_after_shutdown()
     if pooled and (cached := pool.get(key)) is not None:
         cached_sig = _INITIALIZED.get(key)
+        disposed = bool(getattr(cached, "_hsw_disposed", False))
+        now_m = time.monotonic()
+        last_check = float(getattr(cached, "_hsw_last_sig_check_ts", 0.0) or 0.0)
+        needs_probe = disposed or cached_sig is None or (now_m - last_check) >= _SIG_CHECK_TTL_S
+        if not needs_probe:
+            _release_idle_snapshot(cached)
+            pool.move_to_end(key)
+            _tag_conn_key(cached, key)
+            _registry_add(key, cached)
+            return cached
         try:
-            cur_sig = _db_schema_sig(cached, target) if not is_uri else None
+            cur_sig = _db_schema_sig(cached, target) if (not is_uri and not disposed) else (None if not disposed else (-1,))
         except Exception:
             cur_sig = (-1,)
         usable = False
-        if cur_sig is None or cached_sig == cur_sig:
+        if not disposed and (cur_sig is None or cached_sig == cur_sig):
             _conn_busy_enter(cached)
             try:
                 _release_idle_snapshot(cached)
@@ -825,6 +836,11 @@ def connect(path: str | os.PathLike[str] | None = None, *, read_only: bool = Fal
             finally:
                 _conn_busy_leave(cached)
         if usable:
+            with _CONN_GUARD_LOCK:
+                try:
+                    setattr(cached, "_hsw_last_sig_check_ts", now_m)
+                except Exception:
+                    pass
             pool.move_to_end(key)
             _tag_conn_key(cached, key)
             _registry_add(key, cached)
@@ -855,6 +871,10 @@ def connect(path: str | os.PathLike[str] | None = None, *, read_only: bool = Fal
         conn.close()
         raise
     if pooled:
+        try:
+            setattr(conn, "_hsw_last_sig_check_ts", time.monotonic())
+        except Exception:
+            pass
         _conn_hold(conn)
         pool[key] = conn
         pool.move_to_end(key)

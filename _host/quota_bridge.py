@@ -1100,38 +1100,27 @@ def scope_lanes(conn: Any, scope_id: str, *, provider: str = "") -> list[str]:
 
 def _write_watchdog_state(conn: Any, bus: Any, scope_id: str, state: dict[str, Any]) -> bool:
     setter = getattr(bus, "scope_watchdog_state_set", None) if bus is not None else None
-    if callable(setter):
-        try:
-            setter(conn, scope_id, state)
-            return True
-        except Exception as exc:
-            logger.warning("scope_watchdog_state_set failed (%s): %s", scope_id, exc)
+    if not callable(setter):
+        logger.warning("scope_watchdog_state_set unavailable (%s); refusing raw SQL fallback", scope_id)
+        return False
     try:
-        conn.execute(
-            "UPDATE scopes SET watchdog_state_json=? WHERE scope_id=?",
-            (json.dumps(state, ensure_ascii=False), scope_id),
-        )
-        conn.commit()
+        setter(conn, scope_id, state)
         return True
     except Exception as exc:
-        logger.warning("watchdog_state_json fallback commit failed (%s): %s", scope_id, exc)
+        logger.warning("scope_watchdog_state_set failed (%s): %s", scope_id, exc)
         return False
 
 
 def _set_watchdog_muted(conn: Any, bus: Any, scope_id: str, muted: bool) -> bool:
     fn = getattr(bus, "scope_set_watchdog_muted", None) if bus is not None else None
-    if callable(fn):
-        try:
-            fn(conn, scope_id, bool(muted))
-            return True
-        except Exception as exc:
-            logger.warning("scope_set_watchdog_muted failed (%s): %s", scope_id, exc)
+    if not callable(fn):
+        logger.warning("scope_set_watchdog_muted unavailable (%s); refusing raw SQL fallback", scope_id)
+        return False
     try:
-        conn.execute("UPDATE scopes SET watchdog_muted=? WHERE scope_id=?", (1 if muted else 0, scope_id))
-        conn.commit()
+        fn(conn, scope_id, bool(muted))
         return True
     except Exception as exc:
-        logger.warning("watchdog_muted fallback commit failed (%s): %s", scope_id, exc)
+        logger.warning("scope_set_watchdog_muted failed (%s): %s", scope_id, exc)
         return False
 
 

@@ -5,10 +5,13 @@ from __future__ import annotations
 import contextlib
 import inspect
 import json
+import logging
 import os
 import time
 import uuid
 from typing import Any
+
+_log = logging.getLogger("hermes_swarm.runner.wait_member")
 
 from .state import (
     _BOARD_EVENT_COND,
@@ -807,24 +810,11 @@ def wake_member(
                     "result": parsed,
                 }
             if child_session:
-                if revive:
-                    _db_write(
-                        conn,
-                        lambda: conn.execute(
-                            "UPDATE roster SET state = 'active', stopped_ts = NULL, last_seen_ts = ? "
-                            "WHERE scope_id = ? AND child_session = ?",
-                            (time.time(), scope_id, child_session),
-                        ),
-                    )
+                mark_active = getattr(_bus, "roster_mark_active", None)
+                if callable(mark_active):
+                    mark_active(conn, scope_id, child_session, revive=revive)
                 else:
-                    _db_write(
-                        conn,
-                        lambda: conn.execute(
-                            "UPDATE roster SET state = 'active', last_seen_ts = ? "
-                            "WHERE scope_id = ? AND child_session = ? AND state != 'retired'",
-                            (time.time(), scope_id, child_session),
-                        ),
-                    )
+                    _log.warning("bus.roster_mark_active unavailable (%s/%s)", scope_id, child_session)
             signal_board_event()
             return {
                 "ok": True,
@@ -854,20 +844,28 @@ def wake_member(
                 cancelled = bool(getattr(res, "accepted", False))
                 method = "subagent_lifecycle.cancel"
         if not cancelled and ctx is not None and hasattr(ctx, "dispatch_tool") and subagent_id:
-            with contextlib.suppress(Exception):
-                _run_bound(lambda: ctx.dispatch_tool("delegate_task", {"action": "stop", "subagent_id": subagent_id}))
-                cancelled = True
-                method = "delegate_task.stop"
+            try:
+                stop_raw = _run_bound(
+                    lambda: ctx.dispatch_tool("delegate_task", {"action": "stop", "subagent_id": subagent_id})
+                )
+                stop_parsed = _json_loads(stop_raw, {})
+                if isinstance(stop_parsed, dict) and (stop_parsed.get("ok") is False or stop_parsed.get("error")):
+                    _log.warning(
+                        "delegate_task.stop reported failure (%s/%s): %s",
+                        scope_id, subagent_id, stop_parsed.get("error") or stop_parsed,
+                    )
+                else:
+                    cancelled = True
+                    method = "delegate_task.stop"
+            except Exception as exc:
+                _log.warning("delegate_task.stop raised (%s/%s): %s", scope_id, subagent_id, exc)
         if canon_child:
             _cancel_cooldown_timer(scope_id, canon_child)
-            _db_write(
-                conn,
-                lambda: conn.execute(
-                    "UPDATE roster SET state = 'cancelled', pending_wake = 0, stopped_ts = ? "
-                    "WHERE scope_id = ? AND child_session = ? AND state != 'retired'",
-                    (time.time(), scope_id, canon_child),
-                ),
-            )
+            mark_cancelled = getattr(_bus, "roster_mark_cancelled", None)
+            if callable(mark_cancelled):
+                mark_cancelled(conn, scope_id, canon_child)
+            else:
+                _log.warning("bus.roster_mark_cancelled unavailable (%s/%s)", scope_id, canon_child)
             _release_holder_claims(conn, scope_id, canon_child)
         target_step_id = int(info.get("step_id") or 0)
         if target_step_id:

@@ -2837,83 +2837,66 @@ def _live_wiring_module() -> Any:
 
 
 def _install_live_v295_scope_hooks() -> bool:
-    """Wrap ``bus.scope_open`` / ``scope_close`` / ``scope_cancel`` for Wave 29.5 wiring.
+    """Register Wave 29.5 lifecycle hooks via ``bus.register_scope_hook`` (no monkey-patching).
 
-    * on open: consume the pending launch envelope (token ceiling -> ``budget_json.limits``);
-    * on close/cancel: run the close-time hooks (repo_janitor sweep, ``.swarm/wiki`` INDEX update,
-      TDD tamper check, SSH devbox report, async post-close @steward dispatch).
+    * ``post_open``: consume the pending launch envelope (token ceiling -> ``budget_json.limits``);
+    * ``post_close`` / ``post_cancel``: run close-time hooks (repo_janitor sweep, ``.swarm/wiki``
+      INDEX update, TDD tamper check, SSH devbox report, async post-close @steward dispatch).
 
-    Installed after the brain wrapper so it is the outermost transparent layer; idempotent and
-    fail-safe (``functools.wraps`` keeps the signature ``_BusCaps.has`` reflects on).
+    Idempotent by hook name so re-registration replaces callbacks in place without double-firing.
     """
     try:
         bus_mod = _rs._bus_mod()
     except Exception:
         return False
-    if bus_mod is None or getattr(bus_mod, "_live_v295_scope_hooks_installed", False):
-        return bool(bus_mod is not None)
+    reg = getattr(bus_mod, "register_scope_hook", None) if bus_mod is not None else None
+    if not callable(reg):
+        return False
+
+    def _on_post_open_v295(conn: Any, *, scope: Any = None, result: Any = None, **_kw: Any) -> None:
+        try:
+            lw = _live_wiring_module()
+            if lw is not None:
+                target_scope = scope if scope is not None else (result[0] if isinstance(result, tuple) and result else result)
+                lw.apply_launch_envelope_to_scope(conn, target_scope)
+        except Exception as exc:
+            logger.warning("live v29.5 post_open hook failed: %s", exc)
+
+    def _on_post_close_v295(conn: Any, *, scope_id: str = "", result: Any = None, **_kw: Any) -> Any:
+        try:
+            sid = str(scope_id or "").strip()
+            if sid and not (isinstance(result, Mapping) and result.get("ok") is False):
+                lw = _live_wiring_module()
+                if lw is not None:
+                    report = lw.run_close_time_hooks(conn, sid, result=result)
+                    if isinstance(result, dict):
+                        result["live_hooks"] = report
+                    return report
+        except Exception as exc:
+            logger.warning("live v29.5 post_close hook failed (%s): %s", scope_id, exc)
+        return None
+
+    def _on_post_cancel_v295(conn: Any, *, scope_id: str = "", result: Any = None, **_kw: Any) -> Any:
+        try:
+            sid = str(scope_id or "").strip()
+            if sid:
+                lw = _live_wiring_module()
+                if lw is not None:
+                    report = lw.run_close_time_hooks(conn, sid, result=result, cancelled=True)
+                    if isinstance(result, dict):
+                        result["live_hooks"] = report
+                    return report
+        except Exception as exc:
+            logger.warning("live v29.5 post_cancel hook failed (%s): %s", scope_id, exc)
+        return None
+
     try:
-        orig_open = getattr(bus_mod, "scope_open", None)
-        orig_get_or_open = getattr(bus_mod, "scope_get_or_open_root", None)
-        orig_close = getattr(bus_mod, "scope_close", None)
-        orig_cancel = getattr(bus_mod, "scope_cancel", None)
-        if callable(orig_open):
-            @functools.wraps(orig_open)
-            def _wrapped_scope_open_v295(conn: Any, *args: Any, **kwargs: Any) -> Any:
-                result = orig_open(conn, *args, **kwargs)
-                with contextlib.suppress(Exception):
-                    lw = _live_wiring_module()
-                    if lw is not None:
-                        lw.apply_launch_envelope_to_scope(conn, result)
-                return result
-
-            setattr(bus_mod, "scope_open", _wrapped_scope_open_v295)
-        if callable(orig_get_or_open):
-            @functools.wraps(orig_get_or_open)
-            def _wrapped_scope_get_or_open_v295(conn: Any, *args: Any, **kwargs: Any) -> Any:
-                result = orig_get_or_open(conn, *args, **kwargs)
-                with contextlib.suppress(Exception):
-                    lw = _live_wiring_module()
-                    if lw is not None:
-                        scope_row = result[0] if isinstance(result, tuple) and result else result
-                        lw.apply_launch_envelope_to_scope(conn, scope_row)
-                return result
-
-            setattr(bus_mod, "scope_get_or_open_root", _wrapped_scope_get_or_open_v295)
-        if callable(orig_close):
-            @functools.wraps(orig_close)
-            def _wrapped_scope_close_v295(conn: Any, *args: Any, **kwargs: Any) -> Any:
-                result = orig_close(conn, *args, **kwargs)
-                with contextlib.suppress(Exception):
-                    sid = str(args[0] if args else kwargs.get("scope_id") or "").strip()
-                    if sid and not (isinstance(result, Mapping) and result.get("ok") is False):
-                        lw = _live_wiring_module()
-                        if lw is not None:
-                            report = lw.run_close_time_hooks(conn, sid, result=result)
-                            if isinstance(result, dict):
-                                result["live_hooks"] = report
-                return result
-
-            setattr(bus_mod, "scope_close", _wrapped_scope_close_v295)
-        if callable(orig_cancel):
-            @functools.wraps(orig_cancel)
-            def _wrapped_scope_cancel_v295(conn: Any, *args: Any, **kwargs: Any) -> Any:
-                result = orig_cancel(conn, *args, **kwargs)
-                with contextlib.suppress(Exception):
-                    sid = str(args[0] if args else kwargs.get("scope_id") or "").strip()
-                    if sid:
-                        lw = _live_wiring_module()
-                        if lw is not None:
-                            report = lw.run_close_time_hooks(conn, sid, result=result, cancelled=True)
-                            if isinstance(result, dict):
-                                result["live_hooks"] = report
-                return result
-
-            setattr(bus_mod, "scope_cancel", _wrapped_scope_cancel_v295)
-        setattr(bus_mod, "_live_v295_scope_hooks_installed", True)
+        reg("post_open", _on_post_open_v295, name="live_v295_launch_envelope")
+        reg("post_close", _on_post_close_v295, name="live_v295_close_hooks")
+        reg("post_cancel", _on_post_cancel_v295, name="live_v295_cancel_hooks")
         return True
     except Exception as exc:
-        logger.debug("live v29.5 scope hook install skipped: %s", exc)
+        logger.warning("live v29.5 scope hook install failed: %s", exc)
         return False
 
 

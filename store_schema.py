@@ -55,6 +55,123 @@ LINEAGE_SCHEMA_STATEMENTS: tuple[str, ...] = (
     )""",
     "CREATE INDEX IF NOT EXISTS idx_scr_owner ON scope_routes(root_owner_session, updated_ts DESC)",
 )
+_CLAIM_HISTORY_DDL: tuple[str, ...] = (
+    """CREATE TABLE IF NOT EXISTS claim_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        scope_id TEXT NOT NULL,
+        item TEXT NOT NULL,
+        holder_session TEXT NOT NULL DEFAULT '',
+        holder_name TEXT NOT NULL DEFAULT '',
+        action TEXT NOT NULL,
+        actor_session TEXT NOT NULL DEFAULT '',
+        lease_gen INTEGER NOT NULL DEFAULT 1,
+        ts REAL NOT NULL,
+        expires_ts REAL NOT NULL DEFAULT 0.0,
+        meta_json TEXT NOT NULL DEFAULT '{}'
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_claim_history_scope ON claim_history(scope_id, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_claim_history_item ON claim_history(scope_id, item, id DESC)",
+)
+_WORKTREES_DDL: tuple[str, ...] = (
+    """CREATE TABLE IF NOT EXISTS worktrees (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        scope_id TEXT NOT NULL,
+        step_id INTEGER NOT NULL DEFAULT 0,
+        lane_key TEXT NOT NULL DEFAULT '',
+        wt_path TEXT NOT NULL DEFAULT '',
+        branch_name TEXT NOT NULL DEFAULT '',
+        base_sha TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'active',
+        created_ts REAL NOT NULL,
+        cleaned_ts REAL
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_worktrees_scope ON worktrees(scope_id, status, step_id)",
+)
+_FACTS_DDL: tuple[str, ...] = (
+    """CREATE TABLE IF NOT EXISTS facts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, scope_id TEXT NOT NULL,
+        project_key TEXT NOT NULL DEFAULT '', namespace TEXT NOT NULL DEFAULT 'workspace',
+        key TEXT NOT NULL, value_json TEXT NOT NULL DEFAULT '{}',
+        kind TEXT NOT NULL DEFAULT 'env', confidence REAL NOT NULL DEFAULT 0.8,
+        status TEXT NOT NULL DEFAULT 'active', author_session TEXT NOT NULL DEFAULT '',
+        author_name TEXT NOT NULL DEFAULT '', evidence_ref TEXT NOT NULL DEFAULT '',
+        supersedes_id INTEGER NOT NULL DEFAULT 0,
+        trust_origin TEXT NOT NULL DEFAULT 'human_direct', created_ts REAL NOT NULL
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_facts_scope ON facts(scope_id, status, namespace, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_facts_project ON facts(project_key, status, id DESC)",
+)
+_ARTIFACT_ANNOTATIONS_DDL: tuple[str, ...] = (
+    """CREATE TABLE IF NOT EXISTS artifact_annotations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, scope_id TEXT NOT NULL,
+        artifact_id INTEGER NOT NULL, author_session TEXT NOT NULL DEFAULT '',
+        author_name TEXT NOT NULL DEFAULT '', severity TEXT NOT NULL DEFAULT 'nit',
+        anchor_json TEXT NOT NULL DEFAULT '{}', body TEXT NOT NULL DEFAULT '',
+        resolved INTEGER NOT NULL DEFAULT 0, created_ts REAL NOT NULL
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_art_ann_scope ON artifact_annotations(scope_id, artifact_id, id ASC)",
+)
+_REVIEWS_DDL: tuple[str, ...] = (
+    """CREATE TABLE IF NOT EXISTS reviews (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, scope_id TEXT NOT NULL,
+        artifact_ref TEXT NOT NULL, author_session TEXT NOT NULL DEFAULT '',
+        author_name TEXT NOT NULL DEFAULT '', rubric_json TEXT NOT NULL DEFAULT '[]',
+        reviewers_json TEXT NOT NULL DEFAULT '[]', quorum_json TEXT NOT NULL DEFAULT '{}',
+        blind INTEGER NOT NULL DEFAULT 1, round INTEGER NOT NULL DEFAULT 1,
+        max_rounds INTEGER NOT NULL DEFAULT 2, state TEXT NOT NULL DEFAULT 'open',
+        votes_json TEXT NOT NULL DEFAULT '[]', crs_json TEXT NOT NULL DEFAULT '[]',
+        blind_round INTEGER NOT NULL DEFAULT 0, protected_dissent INTEGER NOT NULL DEFAULT 0,
+        commitments_json TEXT NOT NULL DEFAULT '[]', dissents_json TEXT NOT NULL DEFAULT '[]',
+        created_ts REAL NOT NULL, updated_ts REAL NOT NULL
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_reviews_scope ON reviews(scope_id, artifact_ref, state, id DESC)",
+)
+_SCOPE_COUNTERS_DDL: tuple[str, ...] = (
+    """CREATE TABLE IF NOT EXISTS scope_counters (
+        root_swarm_id TEXT PRIMARY KEY,
+        next_board_seq INTEGER NOT NULL DEFAULT 0,
+        claims_version INTEGER NOT NULL DEFAULT 0,
+        updated_ts REAL NOT NULL DEFAULT 0
+    )""",
+)
+_RUNTIME_KV_DDL: tuple[str, ...] = (
+    """CREATE TABLE IF NOT EXISTS runtime_kv (
+        scope_id TEXT NOT NULL,
+        key TEXT NOT NULL,
+        value_json TEXT NOT NULL,
+        updated_ts REAL NOT NULL DEFAULT 0,
+        PRIMARY KEY(scope_id, key)
+    )""",
+)
+_MEMBER_SNAPSHOTS_DDL: tuple[str, ...] = (
+    """CREATE TABLE IF NOT EXISTS member_snapshots (
+        scope_id TEXT NOT NULL,
+        child_session TEXT NOT NULL,
+        root_swarm_id TEXT NOT NULL DEFAULT '',
+        tip_session_id TEXT NOT NULL DEFAULT '',
+        role_name TEXT NOT NULL DEFAULT '',
+        role_profile TEXT NOT NULL DEFAULT '',
+        model TEXT NOT NULL DEFAULT '',
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        cached_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+        calls INTEGER NOT NULL DEFAULT 0,
+        tool_calls INTEGER NOT NULL DEFAULT 0,
+        cost_usd REAL NOT NULL DEFAULT 0.0,
+        turns INTEGER NOT NULL DEFAULT 0,
+        deliverables_json TEXT NOT NULL DEFAULT '[]',
+        digest_json TEXT NOT NULL DEFAULT '{}',
+        source TEXT NOT NULL DEFAULT '',
+        started_ts REAL NOT NULL DEFAULT 0.0,
+        stopped_ts REAL,
+        captured_ts REAL NOT NULL,
+        PRIMARY KEY (scope_id, child_session)
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_member_snapshots_root ON member_snapshots(root_swarm_id, scope_id)",
+    "CREATE INDEX IF NOT EXISTS idx_member_snapshots_session ON member_snapshots(child_session)",
+)
 SCHEMA_STATEMENTS: tuple[str, ...] = (
     """CREATE TABLE IF NOT EXISTS scopes (
         scope_id TEXT PRIMARY KEY, root_swarm_id TEXT NOT NULL, parent_scope_id TEXT,
@@ -126,34 +243,8 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_messages_scope ON messages(scope_id, id)",
     "CREATE TABLE IF NOT EXISTS cursors (scope_id TEXT NOT NULL, child_session TEXT NOT NULL, channel TEXT NOT NULL DEFAULT '*', last_read INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (scope_id, child_session, channel))",
     "CREATE TABLE IF NOT EXISTS claims (scope_id TEXT NOT NULL, item TEXT NOT NULL, holder_session TEXT NOT NULL, lease_gen INTEGER NOT NULL DEFAULT 1, expires_ts REAL NOT NULL, heartbeat_ts REAL, ts REAL NOT NULL, PRIMARY KEY (scope_id, item))",
-    """CREATE TABLE IF NOT EXISTS claim_history (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        scope_id TEXT NOT NULL,
-        item TEXT NOT NULL,
-        holder_session TEXT NOT NULL DEFAULT '',
-        holder_name TEXT NOT NULL DEFAULT '',
-        action TEXT NOT NULL,
-        actor_session TEXT NOT NULL DEFAULT '',
-        lease_gen INTEGER NOT NULL DEFAULT 1,
-        ts REAL NOT NULL,
-        expires_ts REAL NOT NULL DEFAULT 0.0,
-        meta_json TEXT NOT NULL DEFAULT '{}'
-    )""",
-    "CREATE INDEX IF NOT EXISTS idx_claim_history_scope ON claim_history(scope_id, id DESC)",
-    "CREATE INDEX IF NOT EXISTS idx_claim_history_item ON claim_history(scope_id, item, id DESC)",
-    """CREATE TABLE IF NOT EXISTS worktrees (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        scope_id TEXT NOT NULL,
-        step_id INTEGER NOT NULL DEFAULT 0,
-        lane_key TEXT NOT NULL DEFAULT '',
-        wt_path TEXT NOT NULL DEFAULT '',
-        branch_name TEXT NOT NULL DEFAULT '',
-        base_sha TEXT NOT NULL DEFAULT '',
-        status TEXT NOT NULL DEFAULT 'active',
-        created_ts REAL NOT NULL,
-        cleaned_ts REAL
-    )""",
-    "CREATE INDEX IF NOT EXISTS idx_worktrees_scope ON worktrees(scope_id, status, step_id)",
+    *_CLAIM_HISTORY_DDL,
+    *_WORKTREES_DDL,
     """CREATE TABLE IF NOT EXISTS artifacts (
         id INTEGER PRIMARY KEY AUTOINCREMENT, scope_id TEXT NOT NULL,
         step_id INTEGER NOT NULL DEFAULT 0, attempt INTEGER NOT NULL DEFAULT 1,
@@ -166,79 +257,12 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         UNIQUE (scope_id, producer_session, step_id, name, attempt, version)
     )""",
     "CREATE INDEX IF NOT EXISTS idx_artifacts_step ON artifacts(scope_id, step_id, attempt, id DESC)",
-    """CREATE TABLE IF NOT EXISTS facts (
-        id INTEGER PRIMARY KEY AUTOINCREMENT, scope_id TEXT NOT NULL,
-        project_key TEXT NOT NULL DEFAULT '', namespace TEXT NOT NULL DEFAULT 'workspace',
-        key TEXT NOT NULL, value_json TEXT NOT NULL DEFAULT '{}',
-        kind TEXT NOT NULL DEFAULT 'env', confidence REAL NOT NULL DEFAULT 0.8,
-        status TEXT NOT NULL DEFAULT 'active', author_session TEXT NOT NULL DEFAULT '',
-        author_name TEXT NOT NULL DEFAULT '', evidence_ref TEXT NOT NULL DEFAULT '',
-        supersedes_id INTEGER NOT NULL DEFAULT 0,
-        trust_origin TEXT NOT NULL DEFAULT 'human_direct', created_ts REAL NOT NULL
-    )""",
-    "CREATE INDEX IF NOT EXISTS idx_facts_scope ON facts(scope_id, status, namespace, id DESC)",
-    "CREATE INDEX IF NOT EXISTS idx_facts_project ON facts(project_key, status, id DESC)",
-    """CREATE TABLE IF NOT EXISTS artifact_annotations (
-        id INTEGER PRIMARY KEY AUTOINCREMENT, scope_id TEXT NOT NULL,
-        artifact_id INTEGER NOT NULL, author_session TEXT NOT NULL DEFAULT '',
-        author_name TEXT NOT NULL DEFAULT '', severity TEXT NOT NULL DEFAULT 'nit',
-        anchor_json TEXT NOT NULL DEFAULT '{}', body TEXT NOT NULL DEFAULT '',
-        resolved INTEGER NOT NULL DEFAULT 0, created_ts REAL NOT NULL
-    )""",
-    "CREATE INDEX IF NOT EXISTS idx_art_ann_scope ON artifact_annotations(scope_id, artifact_id, id ASC)",
-    """CREATE TABLE IF NOT EXISTS reviews (
-        id INTEGER PRIMARY KEY AUTOINCREMENT, scope_id TEXT NOT NULL,
-        artifact_ref TEXT NOT NULL, author_session TEXT NOT NULL DEFAULT '',
-        author_name TEXT NOT NULL DEFAULT '', rubric_json TEXT NOT NULL DEFAULT '[]',
-        reviewers_json TEXT NOT NULL DEFAULT '[]', quorum_json TEXT NOT NULL DEFAULT '{}',
-        blind INTEGER NOT NULL DEFAULT 1, round INTEGER NOT NULL DEFAULT 1,
-        max_rounds INTEGER NOT NULL DEFAULT 2, state TEXT NOT NULL DEFAULT 'open',
-        votes_json TEXT NOT NULL DEFAULT '[]', crs_json TEXT NOT NULL DEFAULT '[]',
-        blind_round INTEGER NOT NULL DEFAULT 0, protected_dissent INTEGER NOT NULL DEFAULT 0,
-        commitments_json TEXT NOT NULL DEFAULT '[]', dissents_json TEXT NOT NULL DEFAULT '[]',
-        created_ts REAL NOT NULL, updated_ts REAL NOT NULL
-    )""",
-    "CREATE INDEX IF NOT EXISTS idx_reviews_scope ON reviews(scope_id, artifact_ref, state, id DESC)",
-    """CREATE TABLE IF NOT EXISTS scope_counters (
-        root_swarm_id TEXT PRIMARY KEY,
-        next_board_seq INTEGER NOT NULL DEFAULT 0,
-        claims_version INTEGER NOT NULL DEFAULT 0,
-        updated_ts REAL NOT NULL DEFAULT 0
-    )""",
-    """CREATE TABLE IF NOT EXISTS runtime_kv (
-        scope_id TEXT NOT NULL,
-        key TEXT NOT NULL,
-        value_json TEXT NOT NULL,
-        updated_ts REAL NOT NULL DEFAULT 0,
-        PRIMARY KEY(scope_id, key)
-    )""",
-    """CREATE TABLE IF NOT EXISTS member_snapshots (
-        scope_id TEXT NOT NULL,
-        child_session TEXT NOT NULL,
-        root_swarm_id TEXT NOT NULL DEFAULT '',
-        tip_session_id TEXT NOT NULL DEFAULT '',
-        role_name TEXT NOT NULL DEFAULT '',
-        role_profile TEXT NOT NULL DEFAULT '',
-        model TEXT NOT NULL DEFAULT '',
-        input_tokens INTEGER NOT NULL DEFAULT 0,
-        cached_tokens INTEGER NOT NULL DEFAULT 0,
-        cache_write_tokens INTEGER NOT NULL DEFAULT 0,
-        output_tokens INTEGER NOT NULL DEFAULT 0,
-        reasoning_tokens INTEGER NOT NULL DEFAULT 0,
-        calls INTEGER NOT NULL DEFAULT 0,
-        tool_calls INTEGER NOT NULL DEFAULT 0,
-        cost_usd REAL NOT NULL DEFAULT 0.0,
-        turns INTEGER NOT NULL DEFAULT 0,
-        deliverables_json TEXT NOT NULL DEFAULT '[]',
-        digest_json TEXT NOT NULL DEFAULT '{}',
-        source TEXT NOT NULL DEFAULT '',
-        started_ts REAL NOT NULL DEFAULT 0.0,
-        stopped_ts REAL,
-        captured_ts REAL NOT NULL,
-        PRIMARY KEY (scope_id, child_session)
-    )""",
-    "CREATE INDEX IF NOT EXISTS idx_member_snapshots_root ON member_snapshots(root_swarm_id, scope_id)",
-    "CREATE INDEX IF NOT EXISTS idx_member_snapshots_session ON member_snapshots(child_session)",
+    *_FACTS_DDL,
+    *_ARTIFACT_ANNOTATIONS_DDL,
+    *_REVIEWS_DDL,
+    *_SCOPE_COUNTERS_DDL,
+    *_RUNTIME_KV_DDL,
+    *_MEMBER_SNAPSHOTS_DDL,
 )
 SCHEMA_V9 = ";\n".join(SCHEMA_STATEMENTS) + ";\n"
 SCHEMA_V8 = SCHEMA_V9
@@ -696,39 +720,9 @@ def ensure_v12_schema(conn: sqlite3.Connection) -> None:
     """Idempotently ensure v12.0 ADE tables (facts, artifact_annotations, reviews) and indexes exist."""
     for stmt in (
         "CREATE INDEX IF NOT EXISTS idx_artifacts_sha ON artifacts(scope_id, sha256)",
-        """CREATE TABLE IF NOT EXISTS facts (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, scope_id TEXT NOT NULL,
-            project_key TEXT NOT NULL DEFAULT '', namespace TEXT NOT NULL DEFAULT 'workspace',
-            key TEXT NOT NULL, value_json TEXT NOT NULL DEFAULT '{}',
-            kind TEXT NOT NULL DEFAULT 'env', confidence REAL NOT NULL DEFAULT 0.8,
-            status TEXT NOT NULL DEFAULT 'active', author_session TEXT NOT NULL DEFAULT '',
-            author_name TEXT NOT NULL DEFAULT '', evidence_ref TEXT NOT NULL DEFAULT '',
-            supersedes_id INTEGER NOT NULL DEFAULT 0,
-            trust_origin TEXT NOT NULL DEFAULT 'human_direct', created_ts REAL NOT NULL
-        )""",
-        "CREATE INDEX IF NOT EXISTS idx_facts_scope ON facts(scope_id, status, namespace, id DESC)",
-        "CREATE INDEX IF NOT EXISTS idx_facts_project ON facts(project_key, status, id DESC)",
-        """CREATE TABLE IF NOT EXISTS artifact_annotations (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, scope_id TEXT NOT NULL,
-            artifact_id INTEGER NOT NULL, author_session TEXT NOT NULL DEFAULT '',
-            author_name TEXT NOT NULL DEFAULT '', severity TEXT NOT NULL DEFAULT 'nit',
-            anchor_json TEXT NOT NULL DEFAULT '{}', body TEXT NOT NULL DEFAULT '',
-            resolved INTEGER NOT NULL DEFAULT 0, created_ts REAL NOT NULL
-        )""",
-        "CREATE INDEX IF NOT EXISTS idx_art_ann_scope ON artifact_annotations(scope_id, artifact_id, id ASC)",
-        """CREATE TABLE IF NOT EXISTS reviews (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, scope_id TEXT NOT NULL,
-            artifact_ref TEXT NOT NULL, author_session TEXT NOT NULL DEFAULT '',
-            author_name TEXT NOT NULL DEFAULT '', rubric_json TEXT NOT NULL DEFAULT '[]',
-            reviewers_json TEXT NOT NULL DEFAULT '[]', quorum_json TEXT NOT NULL DEFAULT '{}',
-            blind INTEGER NOT NULL DEFAULT 1, round INTEGER NOT NULL DEFAULT 1,
-            max_rounds INTEGER NOT NULL DEFAULT 2, state TEXT NOT NULL DEFAULT 'open',
-            votes_json TEXT NOT NULL DEFAULT '[]', crs_json TEXT NOT NULL DEFAULT '[]',
-            blind_round INTEGER NOT NULL DEFAULT 0, protected_dissent INTEGER NOT NULL DEFAULT 0,
-            commitments_json TEXT NOT NULL DEFAULT '[]', dissents_json TEXT NOT NULL DEFAULT '[]',
-            created_ts REAL NOT NULL, updated_ts REAL NOT NULL
-        )""",
-        "CREATE INDEX IF NOT EXISTS idx_reviews_scope ON reviews(scope_id, artifact_ref, state, id DESC)",
+        *_FACTS_DDL,
+        *_ARTIFACT_ANNOTATIONS_DDL,
+        *_REVIEWS_DDL,
     ):
         conn.execute(stmt)
     for table, specs in _V12_COLUMNS.items():
@@ -914,34 +908,8 @@ def ensure_v20_schema(conn: sqlite3.Connection) -> None:
 def ensure_v8_schema(conn: sqlite3.Connection) -> None:
     """Idempotently ensure v8 claim_history, worktrees, boot_epoch_id, orphaned, and wave_num columns."""
     for stmt in (
-        """CREATE TABLE IF NOT EXISTS claim_history (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            scope_id TEXT NOT NULL,
-            item TEXT NOT NULL,
-            holder_session TEXT NOT NULL DEFAULT '',
-            holder_name TEXT NOT NULL DEFAULT '',
-            action TEXT NOT NULL,
-            actor_session TEXT NOT NULL DEFAULT '',
-            lease_gen INTEGER NOT NULL DEFAULT 1,
-            ts REAL NOT NULL,
-            expires_ts REAL NOT NULL DEFAULT 0.0,
-            meta_json TEXT NOT NULL DEFAULT '{}'
-        )""",
-        "CREATE INDEX IF NOT EXISTS idx_claim_history_scope ON claim_history(scope_id, id DESC)",
-        "CREATE INDEX IF NOT EXISTS idx_claim_history_item ON claim_history(scope_id, item, id DESC)",
-        """CREATE TABLE IF NOT EXISTS worktrees (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            scope_id TEXT NOT NULL,
-            step_id INTEGER NOT NULL DEFAULT 0,
-            lane_key TEXT NOT NULL DEFAULT '',
-            wt_path TEXT NOT NULL DEFAULT '',
-            branch_name TEXT NOT NULL DEFAULT '',
-            base_sha TEXT NOT NULL DEFAULT '',
-            status TEXT NOT NULL DEFAULT 'active',
-            created_ts REAL NOT NULL,
-            cleaned_ts REAL
-        )""",
-        "CREATE INDEX IF NOT EXISTS idx_worktrees_scope ON worktrees(scope_id, status, step_id)",
+        *_CLAIM_HISTORY_DDL,
+        *_WORKTREES_DDL,
     ):
         conn.execute(stmt)
     _apply_additive_columns(conn, _V8_COLUMNS)
@@ -950,54 +918,15 @@ def ensure_v8_schema(conn: sqlite3.Connection) -> None:
 def ensure_v24_schema(conn: sqlite3.Connection) -> None:
     """Idempotently ensure v24 scale tables (scope_counters and runtime_kv)."""
     for stmt in (
-        """CREATE TABLE IF NOT EXISTS scope_counters (
-            root_swarm_id TEXT PRIMARY KEY,
-            next_board_seq INTEGER NOT NULL DEFAULT 0,
-            claims_version INTEGER NOT NULL DEFAULT 0,
-            updated_ts REAL NOT NULL DEFAULT 0
-        )""",
-        """CREATE TABLE IF NOT EXISTS runtime_kv (
-            scope_id TEXT NOT NULL,
-            key TEXT NOT NULL,
-            value_json TEXT NOT NULL,
-            updated_ts REAL NOT NULL DEFAULT 0,
-            PRIMARY KEY(scope_id, key)
-        )""",
+        *_SCOPE_COUNTERS_DDL,
+        *_RUNTIME_KV_DDL,
     ):
         conn.execute(stmt)
 
 
 def ensure_v9_schema(conn: sqlite3.Connection) -> None:
     """Idempotently ensure the v9.0 dual-database lifecycle tables (``member_snapshots``, capsule column)."""
-    for stmt in (
-        """CREATE TABLE IF NOT EXISTS member_snapshots (
-            scope_id TEXT NOT NULL,
-            child_session TEXT NOT NULL,
-            root_swarm_id TEXT NOT NULL DEFAULT '',
-            tip_session_id TEXT NOT NULL DEFAULT '',
-            role_name TEXT NOT NULL DEFAULT '',
-            role_profile TEXT NOT NULL DEFAULT '',
-            model TEXT NOT NULL DEFAULT '',
-            input_tokens INTEGER NOT NULL DEFAULT 0,
-            cached_tokens INTEGER NOT NULL DEFAULT 0,
-            cache_write_tokens INTEGER NOT NULL DEFAULT 0,
-            output_tokens INTEGER NOT NULL DEFAULT 0,
-            reasoning_tokens INTEGER NOT NULL DEFAULT 0,
-            calls INTEGER NOT NULL DEFAULT 0,
-            tool_calls INTEGER NOT NULL DEFAULT 0,
-            cost_usd REAL NOT NULL DEFAULT 0.0,
-            turns INTEGER NOT NULL DEFAULT 0,
-            deliverables_json TEXT NOT NULL DEFAULT '[]',
-            digest_json TEXT NOT NULL DEFAULT '{}',
-            source TEXT NOT NULL DEFAULT '',
-            started_ts REAL NOT NULL DEFAULT 0.0,
-            stopped_ts REAL,
-            captured_ts REAL NOT NULL,
-            PRIMARY KEY (scope_id, child_session)
-        )""",
-        "CREATE INDEX IF NOT EXISTS idx_member_snapshots_root ON member_snapshots(root_swarm_id, scope_id)",
-        "CREATE INDEX IF NOT EXISTS idx_member_snapshots_session ON member_snapshots(child_session)",
-    ):
+    for stmt in _MEMBER_SNAPSHOTS_DDL:
         conn.execute(stmt)
     _apply_additive_columns(conn, _V9_COLUMNS)
 
