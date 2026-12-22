@@ -362,11 +362,10 @@ def test_retired_standalone_ui_returns_clean_404_and_files_removed(env):
 
     client = _make_client()
     r = client.get(f"{PREFIX}/ui")
-    assert r.status_code == 404
-    body = r.json()
-    assert body["ok"] is False
-    assert body["error_code"] == "not_found"
-    assert body["http_status"] == 404
+    # Static CSP-hardened landing route backs `hermes swarm open-ui`; legacy standalone_ui.py stays retired.
+    assert r.status_code == 200
+    assert "text/html" in r.headers.get("content-type", "")
+    assert "<script" not in r.text.lower()
 
 
 # ── 5. Desktop cockpit consolidation & stale copy fixes ──────────────────────

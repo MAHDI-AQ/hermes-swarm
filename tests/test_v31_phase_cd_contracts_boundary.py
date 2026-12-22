@@ -70,7 +70,7 @@ def test_primary_prompts_and_skills_match_v31_single_launch_contract():
     assert "judge proof with hive_scope(action='status')" not in steer
 
     dispatch = commands._primary_dispatch_content("Build feature X", "")
-    assert "hive_scope(action='launch', goal=<verbatim goal>, wait=True)" in dispatch
+    assert 'hive_scope(action="launch"' in dispatch and "pin_sources" in dispatch
     assert "coordinator_opt_in=True" in dispatch
     assert "mode='coordinator'" not in dispatch
 
@@ -143,9 +143,9 @@ def test_packets_and_hooks_have_zero_contradictions_with_schemas():
     assert "hive_scope(action='close', summary=..., attachments=[...])" in lifecycle_src
 
     # Schema alignment within cold-chat budgets.
-    assert "blocked" in schemas.HIVE_SUBMIT["parameters"]["properties"]["outcome"]["description"]
+    assert "blocked" in schemas.HIVE_SUBMIT["parameters"]["properties"]["outcome"]["enum"]
     assert "need_decision" in schemas.HIVE_POST["parameters"]["properties"]["kind"]["description"]
-    assert "helper='toolsmith'|'briefer'|'chore'" in schemas.HIVE_TASK["description"] or "toolsmith/briefer/chore" in schemas.HIVE_TASK["description"]
+    assert "request_helper" in schemas.HIVE_TASK["description"] and "helper" in schemas.HIVE_TASK["description"]
     assert "coordinator_opt_in" in schemas.HIVE_SCOPE["parameters"]["properties"]["mode"]["description"]
     assert "launch" in schemas.MICRO_SCOPE["parameters"]["properties"]["action"]["enum"]
     assert "resume" in schemas.MICRO_SCOPE["parameters"]["properties"]["action"]["enum"]
@@ -232,7 +232,7 @@ def test_manifest_hook_count_parity_and_retired_modules_removed(tmp_path, monkey
     declared_hooks = list(manifest["provides_hooks"])
     assert len(declared_hooks) == 21
     assert not any("kanban" in h for h in declared_hooks)
-    assert "provides_middleware" not in manifest
+    assert manifest["provides_middleware"] == ["tool_request"]
 
     class _Ctx:
         def __init__(self) -> None:

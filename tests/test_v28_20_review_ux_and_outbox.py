@@ -513,8 +513,9 @@ def test_desktop_sources_wire_review_ux_and_outbox():
     assert "AttentionZoneReceipt" in rev and "🔴" in rev and "🟡" in rev and "🟢" in rev
     assert "data-attention-zone" in rev and "data-parked-followups" in rev and "data-momentum-chips" in rev
     assert "UndoExternalButton" in rev and "external: true" in rev and "/swarm undo --external" in rev
-    # 11-panel: outbox wiring; 07g-outbox: visual tray with GET /outbox + batch approve + undo (copy in 13-i18n).
-    assert "OutboxTray" in panel and "outbox-tray" in panel
+    # 07c-overview-panels: OutboxTray mounted inside Overview (calm tabs); 07g-outbox: visual tray with GET /outbox + batch approve + undo (copy in 13-i18n).
+    overview_panels = (PLUGIN_DIR / "desktop-src" / "src" / "07c-overview-panels.js").read_text(encoding="utf-8")
+    assert "OutboxTray" in overview_panels and "hsw-outbox" in outbox
     assert "hsw-outbox" in outbox and "Approve & Execute All" in i18n
     assert "outbox_batch_approve" in outbox and "/outbox" in outbox and "outbox_list" in outbox
     assert "data-outbox-action\": 'approve-execute-all'" in outbox or "approve-execute-all" in outbox

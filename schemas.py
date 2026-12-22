@@ -386,7 +386,7 @@ HIVE_SCOPE = {
             "target": {"type": ["string", "null"]},
             "op": _s(),
             "key": _s(),
-            "value": {},
+            "value": {"description": "Config value."},
             "step_id": _i(),
             "member": _s(),
             "max_tokens": _i(),

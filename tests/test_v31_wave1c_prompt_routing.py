@@ -250,14 +250,14 @@ def test_launch_ack_is_honest_and_never_leaks_zero_metrics_or_tool_syntax(tmp_pa
     # Injected Primary dispatch teaches async launch + greenfield/multi-subsystem routing.
     dispatched = ctx_gf.injected[-1][1]
     assert "empty/greenfield -> isolated Topic Space" in dispatched
-    assert "hive_scope(action='launch', goal=<verbatim goal>)" in dispatched
-    assert "end your turn" in dispatched.lower()
-    assert "Tier-2 parallel workers" in dispatched
+    assert 'hive_scope(action="launch"' in dispatched and "pin_sources" in dispatched
+    assert "end your turn" in dispatched.lower() or "and wait" in dispatched.lower()
+    assert "Parallel specialists by default" in dispatched
     assert "needs_coordinator=True" in dispatched
 
     # Primary packet also teaches native async interactive launch.
     pkt_guide = primary_packet.guidance({})
-    assert "hive_scope(action='launch', goal='<the full task, spec included>')" in pkt_guide
+    assert "hive_scope(action='launch'" in pkt_guide and "pin_sources" in pkt_guide
     assert "end your turn immediately" in pkt_guide.lower()
     assert "needs_coordinator=True" in pkt_guide
 

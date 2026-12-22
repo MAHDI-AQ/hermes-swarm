@@ -116,7 +116,8 @@ def test_primary_judge_packets_and_reference_cards_aligned() -> None:
     assert "Omit verdict_data.falsifier on PASS" in jg
     assert len(jg) <= 1000
     jsecs = "\n".join(judge.review_sections({"role": "verifier"}))
-    assert "Omit verdict_data.falsifier on PASS" in jsecs
+    # Single SSOT: falsifier omit-on-PASS lives in judge.guidance() (not duplicated in review_sections).
+    assert "Omit verdict_data.falsifier on PASS" not in jsecs
     # EL-02 preserved for warden
     assert "only in /tmp/s" not in judge.guidance({"role": "warden", "scratch_dir": "/tmp/s"})
 

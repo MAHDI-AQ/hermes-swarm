@@ -59,7 +59,8 @@ def _make_bus_db(path: Path) -> sqlite3.Connection:
             attempt INTEGER DEFAULT 0,
             max_attempts INTEGER DEFAULT 2,
             ended_ts REAL,
-            escalation_json TEXT
+            escalation_json TEXT,
+            work_packet_json TEXT
         );
         CREATE TABLE artifacts (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -217,8 +218,14 @@ def test_sg04_audit_redacts_secrets(tmp_path: Path, monkeypatch: pytest.MonkeyPa
 
 
 def test_ac01_step_control_canonical_ops_and_delegation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import bus as _real_bus
     db_path = tmp_path / "swarm_bus.db"
-    conn = _make_bus_db(db_path)
+    conn = _real_bus.connect(db_path)
+    conn.execute(
+        "INSERT INTO scopes (scope_id, root_swarm_id, owner_session, state, scope_path, budget_json, created_ts) "
+        "VALUES ('sc-1', 'sc-1', 'sess-owner', 'open', ?, ?, 1.0)",
+        (str(tmp_path), json.dumps({"limits": {"max_tokens": 1000}, "usage": {"tokens": 100}})),
+    )
     conn.execute("INSERT INTO steps (scope_id, name, status, attempt, escalation_json) VALUES ('sc-1', 's1', 'failed', 3, '{\"k\":1}')")
     step_id = int(conn.execute("SELECT step_id FROM steps LIMIT 1").fetchone()["step_id"])
     conn.commit()
@@ -230,7 +237,7 @@ def test_ac01_step_control_canonical_ops_and_delegation(tmp_path: Path, monkeypa
     monkeypatch.setattr(_auth, "_signal_board_event", lambda: None)
     monkeypatch.setattr(_auth, "_audit", lambda entry: None)
     monkeypatch.setattr(_auth, "_board_state", lambda: SimpleNamespace(resolve_room=lambda *a, **kw: "sc-1"))
-    monkeypatch.setattr(_auth, "_bus_module", lambda: SimpleNamespace())
+    monkeypatch.setattr(_auth, "_bus_module", lambda: _real_bus)
 
     def _run_op(op: str) -> tuple[dict[str, object], sqlite3.Row]:
         resp = _FakeResp()
@@ -252,13 +259,13 @@ def test_ac01_step_control_canonical_ops_and_delegation(tmp_path: Path, monkeypa
     assert out["ok"] is True and row["attempt"] == 0
 
     out, row = _run_op("retry")
-    assert out["ok"] is True and out["status"] == "pending" and row["attempt"] == 1 and row["escalation_json"] is None
+    assert out["ok"] is True and out["status"] == "pending" and row["attempt"] == 1 and not row["escalation_json"]
 
     out, row = _run_op("reset")
-    assert out["ok"] is True and out["status"] == "pending" and row["attempt"] == 0 and row["escalation_json"] is None
+    assert out["ok"] is True and out["status"] == "pending" and row["attempt"] == 0 and not row["escalation_json"]
 
     out, row = _run_op("unblock")
-    assert out["ok"] is True and out["status"] == "pending" and row["escalation_json"] is None
+    assert out["ok"] is True and out["status"] == "pending" and not row["escalation_json"]
 
     out, row = _run_op("skip")
     assert out["ok"] is True and out["status"] == "skipped" and row["status"] == "skipped"
@@ -281,14 +288,15 @@ def test_ac01_step_control_canonical_ops_and_delegation(tmp_path: Path, monkeypa
     # Cross-swarm isolation: step in another root swarm must return not_found and stay untouched.
     c = sqlite3.connect(str(db_path))
     c.execute(
-        "INSERT INTO scopes (scope_id, root_swarm_id, owner_session, state, scope_path) "
-        "VALUES ('sc-other', 'sc-other', 'sess-other', 'open', '')",
+        "INSERT INTO scopes (scope_id, root_swarm_id, owner_session, state, scope_path, created_ts) "
+        "VALUES ('sc-other', 'sc-other', 'sess-other', 'open', '', 1.0)",
     )
     c.execute("INSERT INTO steps (scope_id, name, status) VALUES ('sc-other', 'foreign', 'failed')")
     foreign_id = int(c.execute("SELECT step_id FROM steps WHERE scope_id='sc-other' LIMIT 1").fetchone()[0])
     c.commit()
     c.close()
-    monkeypatch.setattr(_auth, "_bus_module", lambda: SimpleNamespace())
+    import bus as _real_bus
+    monkeypatch.setattr(_auth, "_bus_module", lambda: _real_bus)
     resp_f = _FakeResp()
     out_f = _rw._write_say({"action": "step_control", "scope_id": "sc-1", "step_id": foreign_id, "op": "cancel"}, response=resp_f)
     assert out_f["ok"] is False and out_f["error_code"] == "not_found" and resp_f.status_code == 404

@@ -814,11 +814,17 @@ def connect(path: str | os.PathLike[str] | None = None, *, read_only: bool = Fal
         last_check = float(getattr(cached, "_hsw_last_sig_check_ts", 0.0) or 0.0)
         needs_probe = disposed or cached_sig is None or (now_m - last_check) >= _SIG_CHECK_TTL_S
         if not needs_probe:
-            _release_idle_snapshot(cached)
-            pool.move_to_end(key)
-            _tag_conn_key(cached, key)
-            _registry_add(key, cached)
-            return cached
+            _conn_busy_enter(cached)
+            try:
+                _release_idle_snapshot(cached)
+                pool.move_to_end(key)
+                _tag_conn_key(cached, key)
+                _registry_add(key, cached)
+                return cached
+            except (sqlite3.ProgrammingError, sqlite3.OperationalError):
+                pass
+            finally:
+                _conn_busy_leave(cached)
         try:
             cur_sig = _db_schema_sig(cached, target) if (not is_uri and not disposed) else (None if not disposed else (-1,))
         except Exception:

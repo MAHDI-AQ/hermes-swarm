@@ -484,7 +484,11 @@ def test_manifest_v2_is_complete_and_doctor_shaped():
     assert manifest["capabilities"] == ["conversation.cards"]
 
     # config_keys are dotted paths at least two segments deep (a bare section hides typos).
-    assert manifest["config_keys"] == ["delegation.backends"]
+    assert manifest["config_keys"] == [
+        "delegation.backends",
+        "delegation.backends.model_map.options",
+        "delegation.max_concurrent_children",
+    ]
     for key in manifest["config_keys"]:
         assert len(key.split(".")) >= 2 and all(key.split("."))
 

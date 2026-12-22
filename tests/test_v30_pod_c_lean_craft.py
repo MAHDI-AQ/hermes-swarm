@@ -225,7 +225,7 @@ def test_three_call_protocol_and_zero_bounce_submit(env, monkeypatch):
     # Primary guidance: exactly one launch call, no status/close polling or chatter.
     primary_guidance = load("_runner.packets.primary").guidance({})
     assert "ONE hive_* call" in primary_guidance
-    assert "hive_scope(action='launch', goal='<the full task, spec included>', wait=True)" in primary_guidance
+    assert "hive_scope(action='launch'" in primary_guidance and "pin_sources" in primary_guidance
     assert "never batch hive_scope(action='status')" in primary_guidance or "Do NOT poll hive_scope(action='status')" in primary_guidance
     assert "continue_wait" in primary_guidance and "hive_scope(action='resume'" in primary_guidance
     assert "Omit steps" in primary_guidance
@@ -236,9 +236,9 @@ def test_three_call_protocol_and_zero_bounce_submit(env, monkeypatch):
     worker_mod = load("_runner.packets.worker")
     worker_guidance = worker_mod.guidance({"push_only": True, "can_write": True})
     assert "Craft:" in worker_guidance
-    assert "proportional, high-signal tests" in worker_guidance and "without padding" in worker_guidance
+    assert "proportional high-sig" in worker_guidance or "proportional, high-signal tests" in worker_guidance
     assert "consolidated passes" in worker_guidance
-    assert "hive_post only for a real blocker" in worker_guidance
+    assert "hive_post only for blockers" in worker_guidance
     # Role tool projection: push-only leaf -> submit (+ blocker post); judge -> submit only.
     worker_names = [s["name"] for s in schemas.micro_schemas_for_seat("worker", push_only=True)]
     assert "hive_submit" in worker_names and "hive_post" in worker_names

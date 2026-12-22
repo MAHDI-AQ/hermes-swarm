@@ -179,7 +179,7 @@ def test_ac03_quota_bridge_reports_fallback_failures(caplog):
         ok_m = quota_bridge._set_watchdog_muted(_BoomConn(), None, "sw-qb", True)
     assert ok_ws is False
     assert ok_m is False
-    assert any("fallback commit failed" in r.getMessage() for r in caplog.records)
+    assert any("refusing raw SQL fallback" in r.getMessage() for r in caplog.records)
 
 
 # ── [AC-04] _hooks/state.py keeps 'auto' profile and derives defaults from _policies.config ──

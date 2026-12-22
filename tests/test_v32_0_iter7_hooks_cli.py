@@ -69,7 +69,7 @@ def iter7_env(tmp_path, monkeypatch):
 
 def test_plugin_yaml_defaults_unlimited_and_no_provides_middleware():
     manifest = yaml.safe_load((REPO_ROOT / "plugin.yaml").read_text(encoding="utf-8"))
-    assert "provides_middleware" not in manifest
+    assert manifest["provides_middleware"] == ["tool_request"]
     cfg = manifest["config_schema"]
     assert cfg["launch_tokens_per_seat"]["default"] == 0
     assert cfg["launch_min_token_envelope"]["default"] == 0

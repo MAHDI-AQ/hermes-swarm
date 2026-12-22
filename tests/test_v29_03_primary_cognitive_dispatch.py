@@ -212,7 +212,7 @@ def test_swarm_command_hands_goal_and_facts_to_primary_no_coordinator_spawn(env)
     assert "add a settings page" in content
     assert "<workspace_facts>" in content and "</workspace_facts>" in content
     assert "SPEC.md" in content and "pinned prefs:" in content
-    assert "needs_coordinator" in content and "hive_scope(action='launch'" in content
+    assert "needs_coordinator" in content and 'hive_scope(action="launch"' in content
     assert '"topology": "parallel"' in content
     assert "cli:--mode" in content
 
