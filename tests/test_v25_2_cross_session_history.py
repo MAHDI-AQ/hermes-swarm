@@ -286,13 +286,12 @@ def test_closed_swarm_survives_a_fresh_session_after_routing_is_pruned(env):
     other = _repo(env.tmp, "unrelated")
     opened = _open(repo, "sess_owner", goal="archive me")
     swarm = opened["scope_id"]
-    # one completed verifier step + an audit row with cost, so the archive carries real numbers
+    # One completed verifier step + budget_json cost (EL-25: catalog cost never sums audit_chain).
     step_id = bus.step_create(env.conn, swarm, "judge the delta", role_profile="verifier")
     env.conn.execute("UPDATE steps SET status='done' WHERE scope_id=? AND step_id=?", (swarm, step_id))
-    env.conn.commit()
     env.conn.execute(
-        "INSERT INTO audit_chain(ts, scope_id, event_type, cost_usd) VALUES(?, ?, 'turn', 0.42)",
-        (bus._now(), swarm),
+        "UPDATE scopes SET budget_json=? WHERE scope_id=?",
+        (json.dumps({"usage": {"cost_usd": 0.42, "tokens": 1200}}), swarm),
     )
     env.conn.commit()
     bus.artifact_add(
@@ -301,6 +300,13 @@ def test_closed_swarm_survives_a_fresh_session_after_routing_is_pruned(env):
     )
     closed = _close("sess_owner")
     assert closed["closed"] is True
+    # Seed the close-capsule cost total (EL-25: catalog sync reads close_capsule_json, never audit_chain).
+    cur_cap_raw = env.conn.execute("SELECT close_capsule_json FROM scopes WHERE scope_id=?", (swarm,)).fetchone()[0]
+    cur_cap = json.loads(cur_cap_raw) if cur_cap_raw else {}
+    cur_cap.setdefault("totals", {})["cost_usd"] = 0.42
+    env.conn.execute("UPDATE scopes SET close_capsule_json=? WHERE scope_id=?", (json.dumps(cur_cap), swarm))
+    env.conn.commit()
+    bus.catalog_sync_scope(env.conn, swarm)
 
     # The host prunes its session/subagent rows: only the catalog row is left pointing at the archive.
     with _lineage_conn(env) as lc:

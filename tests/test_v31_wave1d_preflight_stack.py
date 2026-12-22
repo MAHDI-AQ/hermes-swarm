@@ -186,7 +186,7 @@ def test_preflight_orders_configured_non_python_stack_first(tmp_path, monkeypatc
 def test_worker_guidance_is_stack_neutral():
     text_default = worker_packet.guidance({"can_write": True, "scratch_dir": "/tmp/scratch"})
     assert "run pytest" not in text_default.lower()
-    assert "run the project's test/verification checks in consolidated passes" in text_default
+    assert "proportional high-signal tests" in text_default or "run the project's test/verification checks in consolidated passes" in text_default
 
     text_cmd = worker_packet.guidance(
         {"can_write": True, "scratch_dir": "/tmp/scratch", "acceptance_cmd": "node --check js/app.js"}

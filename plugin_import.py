@@ -35,9 +35,12 @@ def import_plugin_module(name: str, *, package: str | None = None, optional: boo
         if optional:
             return None
         raise ValueError("module name must be non-empty")
-    root_pkg = root_package(package)
+    pkg = str(package if package is not None else (__package__ or "")).strip()
+    root_pkg = root_package(pkg)
     candidates: list[str] = []
-    if root_pkg:
+    if pkg:
+        candidates.append(f"{pkg}.{mod_name}")
+    if root_pkg and root_pkg != pkg:
         candidates.append(f"{root_pkg}.{mod_name}")
     candidates.append(mod_name)
     root_s = str(PLUGIN_ROOT)

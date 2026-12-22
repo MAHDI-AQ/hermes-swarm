@@ -32,7 +32,7 @@ EXPECTED_HIVE_TOOLS = {
 
 # Property counts before the diet: the trim removes prose, never a property.
 EXPECTED_PROP_COUNTS = {
-    "hive_submit": 19,
+    "hive_submit": 20,  # v0.36.0: +resolved_falsifiers
     "hive_post": 12,
     "hive_inbox": 11,
     "hive_memory": 16,

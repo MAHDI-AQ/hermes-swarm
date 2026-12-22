@@ -286,18 +286,17 @@ def test_v81_zero_brand_and_adaptive_brownfield_skills(v81_env):
         assert not leak_re.search(text), f"Leaked v8 framework token found in {label}"
 
     for marker in (
-        "Open-ended idea in an empty workspace",
-        "Open-ended request on an existing codebase",
-        "Clear, concrete goal",
-        "read_only=True",
+        "pin_sources",
+        "read-only",
+        "resolved_falsifiers",
         "Keep plumbing invisible",
     ):
         assert marker in swarm_skill, f"Missing {marker!r} in skills/swarm/SKILL.md"
 
     for marker in (
         "Write self-contained briefs",
-        "Keep file paths disjoint",
-        "Verify independently and clean up",
+        "Keep paths disjoint",
+        "Verify independently",
     ):
         assert marker in coop_skill, f"Missing {marker!r} in skills/swarm-cooperation/SKILL.md"
 

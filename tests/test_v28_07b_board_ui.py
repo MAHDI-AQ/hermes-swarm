@@ -228,8 +228,9 @@ const stub = {
   useValue: a => a.get(),
   usePluginI18n: () => (key, ...args) => {
     const bundles = globalThis.__HSW_BUNDLES || {}
+    const loc = globalThis.__HSW_LOCALE === 'ar' ? 'ar' : 'en'
     const walk = src => key.split('.').reduce((cur, part) => (cur && typeof cur === 'object' ? cur[part] : undefined), src)
-    const val = walk(bundles.en) ?? walk(bundles.ar)
+    const val = walk(bundles[loc]) ?? walk(bundles.en) ?? walk(bundles.ar)
     if (typeof val === 'function') return String(val(...args))
     return typeof val === 'string' ? val : key
   },
@@ -248,12 +249,23 @@ globalThis.__HSW_SDK = stub
 const mod = await import(process.env.HSW_UNDER_TEST + '?t=' + Date.now())
 const plugin = mod.default
 function renderLocale(locale) {
+  globalThis.__HSW_LOCALE = locale
   const registered = []
   const ctx = {
     onDispose: () => {},
     onEvent: () => () => {},
     storage: { get: (key, fallback) => key === 'hsw:uiPlacement' ? 'composer' : key === 'ui.v3' ? { expanded: { 'stored-viewer': true }, scopeId: {}, tab: { 'stored-viewer': 'board' }, openSteps: {} } : fallback, set: () => {} },
-    i18n: { locale, onLocaleChange: () => () => {}, register: b => { globalThis.__HSW_BUNDLES = b }, t: k => k },
+    i18n: {
+      locale,
+      onLocaleChange: () => () => {},
+      register: b => { globalThis.__HSW_BUNDLES = b },
+      t: (k, ...args) => {
+        const b = (globalThis.__HSW_BUNDLES && (globalThis.__HSW_BUNDLES[locale] || globalThis.__HSW_BUNDLES.en)) || {}
+        const v = k.split('.').reduce((o, p) => (o && typeof o === 'object' ? o[p] : undefined), b)
+        if (typeof v === 'function') return v(...args)
+        return v !== undefined ? String(v) : k
+      }
+    },
     register: c => { registered.push(c); return () => {} },
     registerMany: cs => { registered.push(...cs); return () => {} },
     rest: async () => ({ ok: false }),

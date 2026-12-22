@@ -183,8 +183,11 @@ def _register_tool_request_middleware(ctx: Any) -> dict[str, Any]:
 def _import_host_submodule(name: str) -> Any:
     """Import ``_host/<name>`` in package, test-kit, or flat plugin-dir mode."""
     if __package__:
-        return importlib.import_module(f"._host.{name}", __package__)
-    return importlib.import_module(f"_host.{name}")
+        from . import plugin_import
+    else:
+        import plugin_import  # type: ignore[no-redef]
+
+    return plugin_import.import_plugin_module(f"_host.{name}", package=__package__)
 
 
 #: CLI subcommands exposed as ``hermes swarm <cmd>`` (mirrors the cockpit verbs).

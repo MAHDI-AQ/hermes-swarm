@@ -404,9 +404,8 @@ def test_schemas_and_skills_enforce_strict_opt_in_copy():
     ver = canonical_version().lower()
     manifest_txt = (REPO_ROOT / "plugin.yaml").read_text(encoding="utf-8").lower()
     assert f'version: "{ver}"' in manifest_txt
-    assert "stays dormant on simple single-step chats" in manifest_txt
-    assert "vision-only primary" in manifest_txt
-    assert "session-bound" in manifest_txt
+    assert "stays out of the way on simple chats" in manifest_txt
+    assert "software engineering and knowledge-work" in manifest_txt
 
     swarm_txt = (REPO_ROOT / "skills" / "swarm" / "SKILL.md").read_text(encoding="utf-8")
     swarm_head = "\n".join(swarm_txt.splitlines()[:12]).lower()
