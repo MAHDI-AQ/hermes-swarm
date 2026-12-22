@@ -13,6 +13,6 @@ version: "0.36.4"
 - **Verify independently, converge & attach proof**: run targeted non-redundant checks via non-author judges, FAIL only on blocking defects (log minor polish nits; converge in 1-2 passes), omit `verdict_data.falsifier` on `PASS` (never `'none'`), and publish target-matched proof via `hive_artifact` or attachments — visual/web (screenshots + console summary), CLI (transcript + exit code), API (req/resp transcript), library/data (test/benchmark), research/docs (citations + arithmetic/rubric audit). Resolve decisions through the 3-tier ladder (`worker -> @lead/@coordinator -> Primary -> human`), call `hive_submit`, stop background processes via `process_manage(action="kill")`, and retire settled lanes before closing.
 - **Profile hygiene**: never write swarm rules to `MEMORY.md`/`USER.md` or edit bundled skills/installed plugin files; never use role names as tool names or `delegate_task` inside a swarm.
 ```python
-hive_task(action="lease", paths=["src/**"])
+hive_task(action="lease", op="renew", paths=["src/**"])
 hive_submit(outcome="done", summary="<proof>")
 ```

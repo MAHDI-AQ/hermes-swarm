@@ -2098,7 +2098,7 @@ def _primary_steps_subtasks(
             if raw.get("read_only") is not None and not bool(_t._parse_bool(raw.get("read_only"), True)):
                 raise ValueError(
                     f"role {role!r} is a verifier/judge role and must remain read-only; "
-                    "explicit read_only=false is forbidden on verifier/judge steps (zero silent override per EL-02). "
+                    "explicit read_only=false is forbidden on verifier/judge steps. "
                     "Pass read_only=false ONLY on writer/researcher steps, never on verifier/judge."
                 )
             if step_paths and not review_paths:
@@ -2114,7 +2114,7 @@ def _primary_steps_subtasks(
                     if not _s_eff.can_write:
                         raise ValueError(
                             f"role {_s_prof.name!r} is read-only by default; paths={step_paths!r} cannot be assigned "
-                            "as writable paths without read_only=false (zero silent strip per EL-02). "
+                            "as writable paths without read_only=false. "
                             "Pass read_only=false ONLY on writer/researcher steps, never on verifier/judge; "
                             "use review_paths=[...], or choose a writable role."
                         )

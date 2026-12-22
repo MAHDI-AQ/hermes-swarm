@@ -149,7 +149,7 @@ _SPAWN_BATCH_SHARED_KEYS = (
 
 _COORDINATOR_FIRST_MSG = (
     "[swarm] Spawn @coordinator first via hive_spawn(name='coordinator', role='coordinator', brief=...) "
-    "— Primary stays Vision-Only and never spawns specialists directly."
+    "— Primary orchestrates and never spawns specialists directly."
 )
 
 #: Flat-pocket allowance (v26.0 Wave 3.3). A ``P3`` pocket preset has no ``@coordinator``
@@ -669,7 +669,7 @@ def _hive_spawn_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "",
         if not _t._text(args.get("parent_scope_id"), "parent_scope_id").strip() and not _t._driver.is_coordinator_role(profile.name):
             return _t._fail(
                 "[swarm] Spawn @coordinator first via hive_spawn(name='coordinator', role='coordinator', brief=...) "
-                "— Primary stays Vision-Only and never spawns specialists directly."
+                "— Primary orchestrates and never spawns specialists directly."
             )
         goal_fallback = _t._text(args.get("goal") or args.get("brief") or args.get("objective"), "brief", limit=65536).strip()
         open_args: dict[str, Any] = {
@@ -756,7 +756,7 @@ def _hive_spawn_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "",
         if allowed_paths:
             return _t._fail(
                 f"role {profile.name!r} is a read-only judge; paths={allowed_paths!r} cannot be assigned "
-                "as writable paths (zero silent downgrade per EL-02).",
+                "as writable paths (explicit review_paths required).",
                 error_code="judge_write_paths_forbidden",
                 next=(
                     "Pass review_paths=[...] for read-only judge review scope, or spawn a writable "
@@ -789,7 +789,7 @@ def _hive_spawn_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "",
     if not profile.can_judge and allowed_paths and read_only is None and not eff.can_write:
         return _t._fail(
             f"role {profile.name!r} is read-only by default; paths={allowed_paths!r} cannot be assigned "
-            "as writable paths without read_only=false (zero silent strip per EL-02).",
+            "as writable paths without read_only=false (explicit read_only=false or review_paths required).",
             error_code="readonly_role_write_paths_forbidden",
             next=(
                 "Pass read_only=false to explicitly grant scoped writes, pass review_paths=[...] "
@@ -967,17 +967,16 @@ def _hive_spawn_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "",
             if coord_row is None:
                 return _t._fail(
                     "[swarm] Spawn @coordinator first via hive_spawn(name='coordinator', role='coordinator', brief=...) "
-                    "— Primary stays Vision-Only and never spawns specialists directly."
+                    "— Primary orchestrates and never spawns specialists directly."
                 )
             cname = str(coord_row["role_name"] or "coordinator")
             return _t._fail(
-                f"@{cname} is leading this swarm. Primary stays Vision-Only — route tasks to @{cname} "
+                f"@{cname} is leading this swarm. Primary orchestrates — route tasks to @{cname} "
                 f"via hive_post(to='@{cname}', message=...) instead of spawning specialists directly."
             )
         if not pocket_allowance.get("allowed"):
-            _pk_name = str(pocket_allowance.get("profile") or _POCKET_PROFILE)
             return _t._fail(
-                f"This {_pk_name} pocket already runs its {pocket_allowance['allowance']} "
+                f"This team already runs its {pocket_allowance['allowance']} "
                 "specialist seats; add work with hive_post(to='@name', message=...) instead of a new lane.",
                 error_code="pocket_full",
                 pocket_allowance=pocket_allowance,
