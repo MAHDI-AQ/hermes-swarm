@@ -120,7 +120,7 @@ def test_generic_and_unknown_slugs_stay_domain_neutral_on_non_code_scopes(slug: 
 
 
 def test_role_aliases_count_invariant_preserved() -> None:
-    assert len(aliases.ROLE_ALIASES) == 111
+    assert len(aliases.ROLE_ALIASES) == 117
 
 
 # ── 3. Oracle postures avoid non-code over-triggering ────────────────────────

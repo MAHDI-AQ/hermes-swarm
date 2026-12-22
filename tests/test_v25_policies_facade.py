@@ -96,7 +96,7 @@ def test_public_and_private_symbols_all_resolve():
 
 def test_role_profile_and_alias_counts_and_identity():
     assert len(policies.ROLE_PROFILES) == 31
-    assert len(policies.ROLE_ALIASES) == 111
+    assert len(policies.ROLE_ALIASES) == 117
     assert policies.CANONICAL_ROLES == tuple(policies.ROLE_PROFILES)
     assert policies.ROLE_PROFILES is profiles_mod.ROLE_PROFILES
     assert policies.ROLE_ALIASES is aliases_mod.ROLE_ALIASES

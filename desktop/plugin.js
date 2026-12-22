@@ -14732,6 +14732,7 @@ const ShippedSummaryCard = memo(function ShippedSummaryCard({
   onOpenFiles = null
 }) {
   const [copied, setCopied] = useState(false)
+  const [pathFeedback, setPathFeedback] = useState('')
   const files = useMemo(() => normalizeFilesData(data), [data])
   const closed = Boolean(data && data.status && data.status.closed)
   const cancelled = isSwarmCancelled(data)
@@ -14758,6 +14759,36 @@ const ShippedSummaryCard = memo(function ShippedSummaryCard({
       (data && data.overview && data.overview.run_cmd) ||
       ''
   ).trim()
+  const spacePath = String(
+    capsule.space_path ||
+      capsule.project_root ||
+      (data &&
+        (data.space_path ||
+          data.project_root ||
+          (data.active_scope && (data.active_scope.space_path || data.active_scope.project_root)) ||
+          (data.overview && (data.overview.space_path || data.overview.project_root)))) ||
+      ''
+  ).trim()
+  const deliverablePaths = (() => {
+    const out = []
+    const seen = new Set()
+    const push = val => {
+      const s = String(val || '').trim()
+      if (s && !seen.has(s)) {
+        seen.add(s)
+        out.push(s)
+      }
+    }
+    const rawCap = Array.isArray(capsule.deliverables) ? capsule.deliverables : []
+    for (const d of rawCap) {
+      if (typeof d === 'string') push(d)
+      else if (d && typeof d === 'object') push(d.path || d.uri || d.name)
+    }
+    for (const f of files.deliverables || []) {
+      if (f && typeof f === 'object') push(f.path || f.uri || f.name)
+    }
+    return out
+  })()
   const budget =
     (data &&
       ((data.active_scope && data.active_scope.budget_summary) ||
@@ -14783,7 +14814,44 @@ const ShippedSummaryCard = memo(function ShippedSummaryCard({
   const delivCount = Number(capsule.deliverables_count ?? files.deliverables.length) || 0
   const proofCount = Number(capsule.proof_count ?? files.proofGallery.length) || 0
 
-  if (!summary && !runCmd && !delivCount && !proofCount && !verified) return null
+  if (!summary && !runCmd && !spacePath && !delivCount && !proofCount && !verified) return null
+
+  const tr = (key, fallback) => {
+    const lbl = t(key)
+    return lbl && lbl !== key ? lbl : fallback
+  }
+
+  const handleReveal = () => {
+    if (!spacePath) return
+    try {
+      const h = typeof host !== 'undefined' && host ? host : null
+      if (h && typeof h.revealPath === 'function') {
+        Promise.resolve(h.revealPath(spacePath)).catch(() => {})
+        setPathFeedback(tr('overview.shippedOpened', 'Opened'))
+      } else if (h && typeof h.openPath === 'function') {
+        Promise.resolve(h.openPath(spacePath)).catch(() => {})
+        setPathFeedback(tr('overview.shippedOpened', 'Opened'))
+      } else if (h && h.shell && typeof h.shell.showItemInFolder === 'function') {
+        Promise.resolve(h.shell.showItemInFolder(spacePath)).catch(() => {})
+        setPathFeedback(tr('overview.shippedOpened', 'Opened'))
+      } else if (typeof SdkNs !== 'undefined' && SdkNs && typeof SdkNs.revealPath === 'function') {
+        Promise.resolve(SdkNs.revealPath(spacePath)).catch(() => {})
+        setPathFeedback(tr('overview.shippedOpened', 'Opened'))
+      } else if (typeof SdkNs !== 'undefined' && SdkNs && typeof SdkNs.openPath === 'function') {
+        Promise.resolve(SdkNs.openPath(spacePath)).catch(() => {})
+        setPathFeedback(tr('overview.shippedOpened', 'Opened'))
+      } else if (typeof SdkNs !== 'undefined' && SdkNs && typeof SdkNs.writeClipboardText === 'function') {
+        Promise.resolve(SdkNs.writeClipboardText(spacePath)).catch(() => {})
+        setPathFeedback(tr('overview.shippedCopied', 'Copied'))
+      } else if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        navigator.clipboard.writeText(spacePath).catch(() => {})
+        setPathFeedback(tr('overview.shippedCopied', 'Copied'))
+      }
+      setTimeout(() => setPathFeedback(''), 1500)
+    } catch {
+      /* reveal/clipboard unavailable */
+    }
+  }
 
   const handleCopy = () => {
     if (!runCmd) return
@@ -14850,6 +14918,38 @@ const ShippedSummaryCard = memo(function ShippedSummaryCard({
               jsx(AttachmentThumb, { t, ctx, viewer, scopeId: img.scope_id || (scopeId === 'all' ? '' : scopeId || ''), att: img }, `sp-${img.sha256 || img.id || idx}`)
             )
           }, 'proofs')
+        : null,
+      spacePath
+        ? jsxs('div', {
+            className: 'hsw-shipped-run',
+            children: [
+              jsx('span', { className: 'hsw-section-label-inline', children: tr('overview.shippedFolder', 'Folder') }, 'lbl'),
+              jsxs('div', {
+                className: 'hsw-shipped-cmd hsw-mono',
+                children: [
+                  jsx('code', { children: jsx('bdi', { dir: 'ltr', children: spacePath }) }, 'p'),
+                  jsx('button', {
+                    type: 'button',
+                    className: 'hsw-shipped-copy',
+                    'data-hsw-reveal-folder': '1',
+                    onClick: handleReveal,
+                    children: pathFeedback || tr('overview.shippedReveal', 'Reveal folder')
+                  }, 'rv')
+                ]
+              }, 'row')
+            ]
+          }, 'loc')
+        : null,
+      deliverablePaths.length > 0
+        ? jsx('div', {
+            className: 'hsw-deliv-list',
+            children: deliverablePaths.slice(0, 6).map((dp, idx) =>
+              jsx('div', {
+                className: 'hsw-deliv-row hsw-mono hsw-muted',
+                children: jsx('bdi', { dir: 'ltr', children: dp })
+              }, `dp-${idx}`)
+            )
+          }, 'dpaths')
         : null,
       runCmd
         ? jsxs('div', {
@@ -32903,6 +33003,9 @@ const EN = {
     shippedDeliverables: n => (n === 1 ? '1 file' : `${n} files`),
     shippedProofs: n => (n === 1 ? '1 proof' : `${n} proofs`),
     shippedOpenFiles: 'View all deliverables →',
+    shippedFolder: 'Folder',
+    shippedReveal: 'Reveal folder',
+    shippedOpened: 'Opened',
     shippedCost: tok => `${tok} tok`,
     viewAllMembers: n => `View all ${n} in Members →`,
     teamRunning: n => `${n} running`,
@@ -34031,6 +34134,9 @@ const AR = {
     shippedDeliverables: n => (n === 1 ? 'ملف واحد' : `${n} ملفات`),
     shippedProofs: n => (n === 1 ? 'دليل واحد' : `${n} أدلة`),
     shippedOpenFiles: 'عرض كل المخرجات ←',
+    shippedFolder: 'المجلد',
+    shippedReveal: 'فتح المجلد',
+    shippedOpened: 'تم الفتح',
     shippedCost: tok => `${tok} رمز`,
     viewAllMembers: n => `عرض الكل (${n}) في الأعضاء ←`,
     teamRunning: n => `${n} يعمل`,

@@ -513,3 +513,85 @@ def test_scope_usage_buffer_flushes_compute_files_and_split_errors(tmp_path: Pat
         assert usage["tool_errors"] == 6
     finally:
         conn.close()
+
+
+def test_scope_inspect_budget_summary_reads_real_telemetry_and_state_reader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End-to-end: _tools.scope._build_scope_budget_summary reads real state.db + collect_room_telemetry."""
+    from _tools import scope as _scope_tool
+
+    home = tmp_path / "h_home"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    state_db = home / "state.db"
+    bus_db = tmp_path / "bus.db"
+    bconn = bus.connect(bus_db)
+    sconn = sqlite3.connect(state_db)
+    try:
+        bus.scope_open(bconn, root_swarm_id="sw-insp-e2e", owner_session="owner-e2e")
+        bconn.execute(
+            "INSERT INTO roster(scope_id, role_name, role_profile, child_session, state, started_ts)"
+            " VALUES('sw-insp-e2e', 'coder', 'coder', 'sess-insp-1', 'active', ?)",
+            (time.time() - 4.0,),
+        )
+        bconn.commit()
+        _finops.finops_record_usage(
+            bconn,
+            "sw-insp-e2e",
+            "sess-insp-1",
+            tokens_in=2000,
+            tokens_out=500,
+            cache_read=600,
+            estimated_api_equiv_usd=0.0315,
+        )
+        sconn.executescript(
+            """
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                model TEXT,
+                tool_call_count INTEGER DEFAULT 0,
+                estimated_cost_usd REAL DEFAULT 0.0,
+                input_tokens INTEGER DEFAULT 0,
+                cache_read_tokens INTEGER DEFAULT 0,
+                cache_write_tokens INTEGER DEFAULT 0,
+                output_tokens INTEGER DEFAULT 0,
+                reasoning_tokens INTEGER DEFAULT 0,
+                api_call_count INTEGER DEFAULT 0
+            );
+            CREATE TABLE session_model_usage (
+                session_id TEXT,
+                model TEXT,
+                input_tokens INTEGER DEFAULT 0,
+                cache_read_tokens INTEGER DEFAULT 0,
+                cache_write_tokens INTEGER DEFAULT 0,
+                output_tokens INTEGER DEFAULT 0,
+                reasoning_tokens INTEGER DEFAULT 0,
+                api_call_count INTEGER DEFAULT 0,
+                estimated_cost_usd REAL DEFAULT 0.0,
+                first_seen REAL,
+                last_seen REAL
+            );
+            INSERT INTO sessions VALUES('sess-insp-1', 'custom-zero-cost', 3, 0.0, 2000, 600, 100, 500, 50, 2);
+            INSERT INTO session_model_usage VALUES('sess-insp-1', 'custom-zero-cost', 2000, 600, 100, 500, 50, 2, 0.0, 10.0, 14.0);
+            """
+        )
+        sconn.commit()
+        sconn.close()
+        sconn = None
+
+        sc_row = bus.scope_get(bconn, "sw-insp-e2e")
+        assert sc_row is not None
+        summary = _scope_tool._build_scope_budget_summary(sc_row, conn=bconn)
+        assert summary["usage"]["cost_usd"] == pytest.approx(0.0315)
+        assert summary["cost_status"] == "estimated"
+        assert summary["usage"]["cost_status"] == "estimated"
+        assert summary["usage"]["cache_read_tokens"] >= 600
+        assert summary["usage"]["cache_write_tokens"] >= 100
+        assert summary["usage"]["reasoning_tokens"] >= 50
+        assert summary["usage"]["tokens"] >= 3250
+    finally:
+        if sconn is not None:
+            sconn.close()
+        bconn.close()
+

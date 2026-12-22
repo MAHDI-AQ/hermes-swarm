@@ -4893,8 +4893,27 @@ def _on_pre_tool_call_inner(
                             f"inspection worktree (`cd {wt_raw} && ...` or terminal(cwd={wt_raw!r})), which holds "
                             "the tree under review.",
                         )
+                _member_allowed_toolsets: list[str] | None = None
+                _raw_ts_json = str((member or {}).get("toolsets_json") or "").strip()
+                if _raw_ts_json and _raw_ts_json != "[]":
+                    with contextlib.suppress(Exception):
+                        _parsed_ts = json.loads(_raw_ts_json)
+                        if isinstance(_parsed_ts, list) and _parsed_ts:
+                            _member_allowed_toolsets = [str(t) for t in _parsed_ts if str(t or "").strip()]
+                _check_ts_fn = getattr(_policies, "check_toolset_access", None)
                 for e in entry_checks:
                     wn = e["name"]
+                    if e.get("is_browser") and callable(_check_ts_fn):
+                        _ts_ok, _ts_reason = _check_ts_fn(
+                            wn,
+                            profile,
+                            allowed_toolsets=_member_allowed_toolsets,
+                            is_owner=is_owner,
+                        )
+                        if not _ts_ok:
+                            return _block_pre_tool_call(
+                                session_id, coords, wn, f"[swarm] {_ts_reason}"
+                            )
                     if (wn in _VIRTUAL_STRUCTURED_TOOLS or e["is_write"]) and not e["is_shell"] and not e["is_exec"]:
                         # Wave 1.1 chroot mapping: project_root/<rel> -> lane/<rel> for reads and
                         # writes, with the mapped target re-checked for symlink/ADS escapes and the

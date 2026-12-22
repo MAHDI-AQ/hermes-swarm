@@ -88,7 +88,7 @@ def test_spaces_root_moves_outside_plugin_data_and_provision_is_clean(env):
     assert rec["ok"] and rec["kind"] == "topic"
     sp = Path(rec["space_path"])
     assert sp.parent.resolve() == root.resolve()
-    assert (sp / "deliverables").is_dir()
+    assert not (sp / "deliverables").exists()
     assert (sp / "sources").is_dir()
     # ZERO eager .swarm/ or 8 empty subdirectories stamped out!
     assert not (sp / ".swarm").exists()

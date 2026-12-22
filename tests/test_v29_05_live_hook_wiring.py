@@ -102,6 +102,7 @@ class _Ctx:
             "qa_gate_mode": "strict",
             "confirm_above_usd": 0.01,
             "launch_tokens_per_seat": 120_000,
+            "launch_seat_ceiling": 4,
             **(config or {}),
         }
         self.tools: list[dict] = []

@@ -1041,6 +1041,13 @@ def reader_for(value: Any, *, path: str | Path | None = None) -> StateReader:
     """
     if isinstance(value, StateReader):
         return value
+    if (
+        value is not None
+        and callable(getattr(value, "session_rows", None))
+        and callable(getattr(value, "usage_by_session_model", None))
+        and callable(getattr(value, "close", None))
+    ):
+        return value
     if isinstance(value, sqlite3.Connection):
         return StateReader(conn=value)
     return StateReader(path)

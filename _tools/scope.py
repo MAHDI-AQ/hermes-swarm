@@ -4468,10 +4468,12 @@ def _merge_live_telemetry_usage(conn: Any, scope_row: dict[str, Any], summary: d
     try:
         pkg_name = (__package__ or "").rpartition(".")[0]
         compat = importlib.import_module("._host.sdk_compat", package=pkg_name) if pkg_name else importlib.import_module("_host.sdk_compat")
-        reader_cls = getattr(compat, "StateReader", None)
-        if reader_cls is not None:
+        db_path_fn = getattr(compat, "state_db_path", None)
+        reader_fn = getattr(compat, "state_reader", None)
+        if callable(reader_fn):
             with contextlib.suppress(Exception):
-                state_conn = reader_cls().open()
+                s_path = db_path_fn() if callable(db_path_fn) else None
+                state_conn = reader_fn(s_path)
     except Exception:
         state_conn = None
     try:
@@ -4484,17 +4486,34 @@ def _merge_live_telemetry_usage(conn: Any, scope_row: dict[str, Any], summary: d
                 state_conn.close()
     if not isinstance(room_t, dict):
         return summary
-    tot = room_t.get("totals") if isinstance(room_t.get("totals"), dict) else room_t
-    live_in = int(tot.get("input_tokens") or tot.get("uncached_tokens") or 0)
-    live_cr = int(tot.get("cache_read_tokens") or 0)
-    live_cw = int(tot.get("cache_write_tokens") or 0)
-    live_out = int(tot.get("output_tokens") or 0)
-    live_rs = int(tot.get("reasoning_tokens") or 0)
+    by_scope_map = room_t.get("by_scope") if isinstance(room_t.get("by_scope"), dict) else {}
+    sc_t = by_scope_map.get(scope_id) if isinstance(by_scope_map.get(scope_id), dict) else {}
+    tot = sc_t or (room_t.get("totals") if isinstance(room_t.get("totals"), dict) else room_t)
+    live_in = int(tot.get("pure") if "pure" in tot else (tot.get("input_tokens") or tot.get("uncached_tokens") or 0))
+    live_cr = int(tot.get("cached") if "cached" in tot else (tot.get("cache_read_tokens") or 0))
+    live_cw = int(tot.get("cacheWrite") if "cacheWrite" in tot else (tot.get("cache_write_tokens") or 0))
+    live_out = int(tot.get("out") if "out" in tot else (tot.get("output_tokens") or 0))
+    live_rs = int(tot.get("reasoning") if "reasoning" in tot else (tot.get("reasoning_tokens") or 0))
     live_all = int(tot.get("total_tokens") or tot.get("tokens") or (live_in + live_cr + live_cw + live_out + live_rs))
-    live_cost = float(tot.get("cost_usd") or 0.0)
-    live_cost_status = str(tot.get("cost_status") or ("priced" if live_cost > 0 else "unknown")).strip().lower()
-    if live_cost_status == "reported":
-        live_cost_status = "priced"
+    scope_costs = room_t.get("scope_costs") if isinstance(room_t.get("scope_costs"), dict) else {}
+    scope_statuses = room_t.get("scope_cost_statuses") if isinstance(room_t.get("scope_cost_statuses"), dict) else {}
+    live_cost = float(tot.get("cost_usd") or tot.get("cost") or scope_costs.get(scope_id) or 0.0)
+    merge_cs_fn = getattr(ts_mod, "merge_cost_status", None) if ts_mod is not None else None
+
+    def _merge_cs(*vals: Any) -> str:
+        if callable(merge_cs_fn):
+            return str(merge_cs_fn(*vals))
+        best = "unknown"
+        for v in vals:
+            s = str(v or "").strip().lower()
+            if s in ("priced", "reported"):
+                return "priced"
+            if s in ("estimated", "api_equiv_estimated"):
+                best = "estimated"
+        return best
+
+    raw_live_cs = scope_statuses.get(scope_id) or tot.get("cost_status") or ""
+    live_cost_status = _merge_cs(raw_live_cs) if raw_live_cs else "unknown"
     usage = dict(summary.get("usage") or {})
     if live_all > int(usage.get("tokens") or 0) or live_cr > int(usage.get("cache_read_tokens") or 0):
         usage["tokens"] = max(int(usage.get("tokens") or 0), live_all)
@@ -4507,10 +4526,9 @@ def _merge_live_telemetry_usage(conn: Any, scope_row: dict[str, Any], summary: d
         usage.setdefault("reasoning_tokens", live_rs)
     if live_cost > float(usage.get("cost_usd") or 0.0):
         usage["cost_usd"] = live_cost
-    cur_cs = str(usage.get("cost_status") or "unknown").strip().lower()
-    if cur_cs == "reported":
-        cur_cs = "priced"
-    usage["cost_status"] = "priced" if (cur_cs == "priced" or live_cost_status == "priced" or float(usage.get("cost_usd") or 0.0) > 0) else "unknown"
+    cur_cs = _merge_cs(usage.get("cost_status"))
+    final_cost = float(usage.get("cost_usd") or 0.0)
+    usage["cost_status"] = _merge_cs(cur_cs, live_cost_status) if final_cost > 0.0 else "unknown"
     merged = dict(summary)
     merged["usage"] = usage
     merged["cost_status"] = usage["cost_status"]
@@ -4547,9 +4565,16 @@ def _build_scope_budget_summary(scope_row: Any, *, conn: Any = None) -> dict[str
         "cache_read_tokens": int(raw_use.get("cache_read_tokens") or 0),
         "cost_usd": float(raw_use.get("cost_usd") or 0.0),
         "cost_status": (
-            "priced"
-            if str(raw_use.get("cost_status") or "").strip().lower() in ("priced", "reported")
-            or float(raw_use.get("cost_usd") or 0.0) > 0
+            (
+                "priced"
+                if str(raw_use.get("cost_status") or "").strip().lower() in ("priced", "reported")
+                else (
+                    "estimated"
+                    if str(raw_use.get("cost_status") or "").strip().lower() in ("estimated", "api_equiv_estimated")
+                    else "unknown"
+                )
+            )
+            if float(raw_use.get("cost_usd") or 0.0) > 0
             else "unknown"
         ),
         "wall_seconds": float(raw_use.get("wall_seconds") or 0.0),

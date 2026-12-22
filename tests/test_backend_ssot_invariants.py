@@ -102,7 +102,14 @@ def test_build_budget_summary_authoritative_token_summary_and_canonical_cost_sta
             assert "budget_frozen" in b, label
             assert "reserve_locked" in b, label
 
-        # Legacy "reported" cost_status with empty token_summary normalizes to "priced".
+        # Legacy "reported" cost_status with $0 cost stays honest "unknown" (v0.36.1+).
+        b_legacy_zero = bus.build_budget_summary(conn, sc)
+        assert b_legacy_zero["cost_status"] == "unknown"
+
+        # Legacy "reported" cost_status with positive cost_usd normalizes to "priced".
+        stale_pos = {"usage": {"tokens": 99_000_000, "uncached_tokens": 9_000_000, "cost_usd": 0.01, "cost_status": "reported"}}
+        conn.execute("UPDATE scopes SET budget_json=? WHERE scope_id=?", (json.dumps(stale_pos), sc))
+        conn.commit()
         b_legacy = bus.build_budget_summary(conn, sc)
         assert b_legacy["cost_status"] == "priced"
     finally:
@@ -113,7 +120,7 @@ def test_step_control_ssot_wired_into_tools_and_dashboard():
     """Lock 1: _tools/scope.py and dashboard/routes_write.py both delegate to bus.step_control."""
     assert callable(bus.step_control)
     assert set(bus.STEP_CONTROL_OPS) == {
-        "skip", "cancel", "reset_attempts", "unblock", "reset", "retry", "pause", "resume"
+        "skip", "cancel", "reset_attempts", "unblock", "reset", "retry", "pause", "resume", "dispatch"
     }
     tools_src = (ROOT / "_tools" / "scope.py").read_text(encoding="utf-8")
     dash_src = (ROOT / "dashboard" / "routes_write.py").read_text(encoding="utf-8")
