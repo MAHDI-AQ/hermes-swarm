@@ -1352,6 +1352,156 @@ def roster_revive(
         )
     return res
 
+def roster_mark_active(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    child_session: str,
+    *,
+    revive: bool = False,
+    now: float | None = None,
+) -> int:
+    """Atomically transition a roster member to ``active`` inside ``BEGIN IMMEDIATE``.
+
+    When ``revive=True`` and the member is currently ``retired``, requires an open scope and
+    records a revival audit/event entry instead of silently un-retiring via raw SQL.
+    """
+    sid = str(scope_id or "").strip()
+    cs = str(child_session or "").strip()
+    if not sid or not cs or conn is None:
+        return 0
+    ts = float(now) if now is not None else _b._now()
+
+    def _op() -> int:
+        if revive:
+            m = member_row(conn, sid, cs)
+            if m is None:
+                return 0
+            canon_cs = str(m["child_session"])
+            if str(m.get("state") or "").strip().lower() == _b.STATE_RETIRED:
+                scope = _b.scope_get(conn, sid)
+                if scope is None or str(scope.get("state") or "").strip().lower() != "open" or scope.get("closed_ts"):
+                    _write_revive_audit(
+                        conn, sid, m, tool_name="roster_mark_active", decision="deny",
+                        new_state=_b.STATE_ACTIVE, reason="scope_not_open",
+                    )
+                    return 0
+                _write_revive_audit(
+                    conn, sid, m, tool_name="roster_mark_active", decision="allow",
+                    new_state=_b.STATE_ACTIVE, reason="explicit revive=True",
+                )
+            return int(
+                conn.execute(
+                    "UPDATE roster SET state='active', stopped_ts=NULL, last_seen_ts=? WHERE scope_id=? AND child_session=?",
+                    (ts, sid, canon_cs),
+                ).rowcount
+                or 0
+            )
+        return int(
+            conn.execute(
+                "UPDATE roster SET state='active', last_seen_ts=? WHERE scope_id=? AND child_session=? AND state!='retired'",
+                (ts, sid, cs),
+            ).rowcount
+            or 0
+        )
+
+    n = int(_b._run_immediate(conn, _op))
+    if n > 0:
+        _b._partition_sync_member(conn, sid, member_row(conn, sid, cs))
+    return n
+
+
+def roster_mark_cancelled(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    child_session: str,
+    *,
+    now: float | None = None,
+) -> int:
+    """Atomically mark a non-retired roster member ``cancelled`` inside ``BEGIN IMMEDIATE``."""
+    sid = str(scope_id or "").strip()
+    cs = str(child_session or "").strip()
+    if not sid or not cs or conn is None:
+        return 0
+    ts = float(now) if now is not None else _b._now()
+
+    def _op() -> int:
+        return int(
+            conn.execute(
+                "UPDATE roster SET state='cancelled', pending_wake=0, stopped_ts=? "
+                "WHERE scope_id=? AND child_session=? AND state!='retired'",
+                (ts, sid, cs),
+            ).rowcount
+            or 0
+        )
+
+    n = int(_b._run_immediate(conn, _op))
+    if n > 0:
+        _b._partition_sync_member(conn, sid, member_row(conn, sid, cs))
+    return n
+
+
+def roster_mark_paused(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    child_session: str,
+    *,
+    now: float | None = None,
+) -> int:
+    """Atomically mark a non-retired roster member ``paused`` inside ``BEGIN IMMEDIATE``."""
+    sid = str(scope_id or "").strip()
+    cs = str(child_session or "").strip()
+    if not sid or not cs or conn is None:
+        return 0
+    ts = float(now) if now is not None else _b._now()
+
+    def _op() -> int:
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(roster)").fetchall()}
+        pw_set = ", pending_wake=0" if "pending_wake" in cols else ""
+        return int(
+            conn.execute(
+                f"UPDATE roster SET state='paused', last_seen_ts=?{pw_set} "
+                "WHERE scope_id=? AND child_session=? AND state!='retired'",
+                (ts, sid, cs),
+            ).rowcount
+            or 0
+        )
+
+    n = int(_b._run_immediate(conn, _op))
+    if n > 0:
+        _b._partition_sync_member(conn, sid, member_row(conn, sid, cs))
+    return n
+
+
+def roster_resume_paused(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    child_session: str,
+    *,
+    now: float | None = None,
+) -> int:
+    """Atomically transition a ``paused`` roster member back to ``active`` inside ``BEGIN IMMEDIATE``."""
+    sid = str(scope_id or "").strip()
+    cs = str(child_session or "").strip()
+    if not sid or not cs or conn is None:
+        return 0
+    ts = float(now) if now is not None else _b._now()
+
+    def _op() -> int:
+        return int(
+            conn.execute(
+                "UPDATE roster SET state='active', last_seen_ts=? "
+                "WHERE scope_id=? AND child_session=? AND state='paused'",
+                (ts, sid, cs),
+            ).rowcount
+            or 0
+        )
+
+    n = int(_b._run_immediate(conn, _op))
+    if n > 0:
+        _b._partition_sync_member(conn, sid, member_row(conn, sid, cs))
+    return n
+
+
 def resolve_member(conn: sqlite3.Connection, scope_id: str, ref: str) -> dict[str, Any] | None:
     target = (ref or "").strip()
     if not target:
