@@ -4,7 +4,7 @@ version: "0.36.0"
 # the runtime plugin-API generation the code targets. Both are additive: a v1 host ignores them.
 manifest_version: 2
 api_version: 1
-description: "Dynamic, session-bound multi-agent orchestration for Hermes: stays dormant on simple single-step chats and activates Vision-Only Primary + @coordinator teams (time-travel replay & counterfactual fork, flamegraph, pod steering, Artifact Studio, Contract-Net affinity, and opt-in playbooks) across 9 static hive_* tools."
+description: "Multi-agent team orchestration for Hermes that stays out of the way on simple chats and spins up coordinated specialist teams for complex software engineering and knowledge-work projects, with independent verification, shared artifacts, replay/fork history, and live progress views."
 author: Hermes Swarm Contributors
 license: MIT
 homepage: https://github.com/MAHDI-AQ/hermes-swarm
@@ -18,6 +18,8 @@ capabilities:
 # host which config keys this plugin understands.
 config_keys:
   - delegation.backends
+  - delegation.backends.model_map.options
+  - delegation.max_concurrent_children
 provides_tools:
   - hive_scope
   - hive_spawn
@@ -285,8 +287,8 @@ config_schema:
     default: auto
   auto_model_routing:
     type: boolean
-    label: "Auto Model Routing (Reserved)"
-    description: "Reserved/experimental: not yet wired to runtime auto-routing (use delegation_provider_opt_in or advanced-delegation routes for live role routing)."
+    label: "Auto Model Routing (Reserved — not active)"
+    description: "Reserved — not active: not wired to runtime auto-routing (use delegation_provider_opt_in or advanced-delegation routes for live role routing)."
     default: false
   swarm_model_tiers:
     type: object
@@ -342,8 +344,8 @@ config_schema:
     default: ""
   sandbox_backend:
     type: string
-    label: "Sandbox Burst Backend (Reserved)"
-    description: "Reserved/experimental: preserved manifest key, not yet wired to runtime sandbox burst dispatch."
+    label: "Sandbox Burst Backend (Reserved — not active)"
+    description: "Reserved — not active: preserved manifest key, not wired to runtime sandbox burst dispatch."
     choices: [auto, local, docker, ssh, modal, daytona, vercel]
     default: auto
   cross_profile_repo_lock:

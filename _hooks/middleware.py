@@ -704,7 +704,7 @@ def _repair_role_as_tool(
     session_id: str,
     active_swarm: bool,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    if tool_name != "tool_call":
+    if tool_name != "tool_call" or not active_swarm:
         return args, []
     pt = _pre_tool_module()
     if pt is None:
@@ -746,9 +746,6 @@ def _on_tool_request(
         if not tool_name or not isinstance(args, Mapping):
             return None
         sid = str(session_id or "").strip()
-        work = dict(args)
-        entries: list[dict[str, Any]] = []
-        changed = False
 
         rs = _rs_module()
         is_swarm = False
@@ -758,29 +755,24 @@ def _on_tool_request(
                     rs._resolve_swarm_coords(sid) is not None or rs._is_opted_in_ram(sid)
                 )
 
+        # Cold non-swarm sessions short-circuit BEFORE envelope mutation,
+        # role-as-tool repair, IaC classification, and CWD lookup.
+        if not is_swarm:
+            return None
+
+        work = dict(args)
+        entries: list[dict[str, Any]] = []
+        changed = False
+
         # 1. tool_call envelope repair + role-as-tool -> hive_spawn (pre-guardrail).
         if tool_name == "tool_call":
             work2, role_entries = _repair_role_as_tool(
-                tool_name, work, session_id=sid, active_swarm=is_swarm
+                tool_name, work, session_id=sid, active_swarm=True
             )
             if work2 != work:
                 work = work2
                 changed = True
             entries.extend(role_entries)
-
-        # Cold non-swarm sessions short-circuit BEFORE IaC classification and CWD lookup.
-        if not is_swarm:
-            if not changed:
-                return None
-            record_middleware_trace(sid, tool_name, entries, changed=True)
-            names = [str(e.get("name") or "") for e in entries if e.get("name")]
-            reasons = [str(e.get("reason") or "") for e in entries if e.get("reason")]
-            return {
-                "args": work,
-                "source": MIDDLEWARE_SOURCE,
-                "name": names[0] if names else "tool_request",
-                "reason": "; ".join(reasons)[:400] or "hermes-swarm tool_request rewrite",
-            }
 
         # 2. Worktree/path virtualization is owned exclusively by ``_hooks/pre_tool.py``
         #    so every rewrite runs through symlink, NTFS ADS, allowed_paths, and judge guards.

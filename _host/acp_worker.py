@@ -134,7 +134,7 @@ def _supported_kwargs(fn: Any, candidates: Mapping[str, Any]) -> dict[str, Any]:
     try:
         params = inspect.signature(fn).parameters
     except (TypeError, ValueError):
-        return dict(candidates)
+        return {}
     if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
         return dict(candidates)
     return {k: v for k, v in candidates.items() if k in params}

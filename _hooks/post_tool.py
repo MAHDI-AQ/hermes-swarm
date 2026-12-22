@@ -117,10 +117,16 @@ def _record_live_tool_call_after_tool(
     if bump_delta > 0:
         with _rs.LIVE_TELEMETRY_LOCK:
             hit_entry = None
-            for (_, _, sid_k), ent in _rs.LIVE_TELEMETRY.items():
-                if sid_k in (session_id, canon_sid):
-                    hit_entry = ent
-                    break
+            lookup_fn = getattr(_rs, "_lookup_latest_entry_locked", None)
+            if callable(lookup_fn):
+                hit = lookup_fn(session_id, canon_sid)
+                if hit is not None:
+                    hit_entry = hit[1]
+            else:
+                for (_, _, sid_k), ent in _rs.LIVE_TELEMETRY.items():
+                    if sid_k in (session_id, canon_sid):
+                        hit_entry = ent
+                        break
             if hit_entry is None:
                 entry_fn = getattr(_rs, "_telemetry_entry", None)
                 if callable(entry_fn):
