@@ -655,6 +655,7 @@ def _render_handover_entry(
     flipped: list[dict[str, Any]],
     ws_names: list[str],
     findings: list[str],
+    deliverable_root: str = "",
 ) -> str:
     if isinstance(handover, str) and handover.strip():
         return handover.strip()
@@ -695,6 +696,9 @@ def _render_handover_entry(
     if not (summary_clean or completed_lines or state_lines or dead_lines or next_lines or finding_lines):
         return ""
     sections = [f"## Handover — {iso} — scope {scope_id}"]
+    meta_line = layout.format_handover_meta(scope_id=scope_id, deliverable_root=deliverable_root)
+    if meta_line:
+        sections.append(meta_line)
     if summary_clean:
         sections.append(f"### Summary\n{summary_clean}")
     if completed_lines:
@@ -733,8 +737,13 @@ def close_scope_fold(
     next_priority: str = "",
     handover_max_entries: int = layout.DEFAULT_HANDOVER_MAX_ENTRIES,
     remove_mission: bool = True,
+    deliverable_root: str = "",
+    goal: str = "",
 ) -> dict[str, Any]:
     """Close a scope: flip verified ledger items, write HANDOVER/domain brief, GC mission tree."""
+    anchor_root = str(deliverable_root or project_root or "").strip()
+    if not deliverable_root and project_root is not None and goal:
+        anchor_root = layout.resolve_deliverable_root(project_root, goal=goal, allow_missing=True)
     if brain_dir is not None:
         bd = Path(brain_dir).expanduser()
         try:
@@ -742,9 +751,16 @@ def close_scope_fold(
         except OSError as exc:
             return {"ok": False, "error": f"cannot create brain dir: {exc}", "scope_id": str(scope_id)}
     elif project_root is not None:
-        info = layout.ensure_project_brain(project_root, primary_session="", domain=domain)
+        info = layout.ensure_project_brain(
+            project_root,
+            primary_session="",
+            domain=domain,
+            deliverable_root=anchor_root if anchor_root != str(project_root) else None,
+            goal=goal,
+        )
         if not info.get("ok"):
             return info
+        anchor_root = str(info.get("deliverable_root") or anchor_root)
         bd = Path(info["brain_dir"])
     else:
         return {
@@ -851,7 +867,13 @@ def close_scope_fold(
 
     if ram_findings or ram_dead:
         with contextlib.suppress(Exception):
-            layout.flush_ram_brain_to_disk(scope_id, bus_root=bus_root, reason="scope_close")
+            layout.flush_ram_brain_to_disk(
+                scope_id,
+                bus_root=bus_root,
+                project_root=str(project_root or ""),
+                deliverable_root=anchor_root,
+                reason="scope_close",
+            )
 
     ledger_items = ledger.read_ledger(bd)
     domain_slugs: list[str] = []
@@ -923,6 +945,7 @@ def close_scope_fold(
         flipped=flipped_items,
         ws_names=all_ws,
         findings=all_findings,
+        deliverable_root=anchor_root,
     )
     handover_res: dict[str, Any] = {}
     if entry_text:

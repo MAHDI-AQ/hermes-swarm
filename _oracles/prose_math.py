@@ -35,15 +35,20 @@ _EQ_RE = re.compile(
 _TOKEN_RE = re.compile(r"\d[\d,]*(?:\.\d+)?|[+\-*/()]")
 _PCT_RE = re.compile(r"(\d[\d,]*(?:\.\d+)?)\s*%")
 _STRONG_CUE_RE = re.compile(
-    r"\b(?:make\s+up|makes\s+up|making\s+up|makeup|account(?:s|ed|ing)?\s+for|"
-    r"compris(?:e|es|ed|ing)|consist(?:s|ed|ing)?\s+of|breakdown|split|share\s+of|"
-    r"shares\s+of|combined|altogether|portion|segments?|categories|allocation|"
-    r"of\s+the\s+total|of\s+total|of\s+the\s+budget|of\s+budget|of\s+spend|of\s+spending|"
-    r"of\s+revenue|of\s+the\s+pie|of\s+all)\b",
+    r"\b(?:make\s+up|makes\s+up|making\s+up|makeup|"
+    r"compris(?:e|es|ed|ing)|consist(?:s|ed|ing)?\s+of|breakdown|split|allocation|"
+    r"of\s+the\s+budget|of\s+budget|of\s+spend|of\s+spending|"
+    r"of\s+revenue|of\s+the\s+pie)\b",
     re.IGNORECASE,
 )
+_PARTITION_SEP_RE = re.compile(r",|\band\b|;", re.IGNORECASE)
 _STATED_TOTAL_RE = re.compile(
-    r"(?:totals?|totaling|totalled|sums?\s+to|summed|equals?|combined|altogether|which\s+is|=)\s*$",
+    r"(?:totals?|totaling|totalled|sums?\s+to|summed|altogether|which\s+is)\s*$",
+    re.IGNORECASE,
+)
+_ARROW_RE = re.compile(r"->|→")
+_PCT_EQ_OR_ARROW_RE = re.compile(
+    r"(?:->|→)|\d\s*%?\s*(?:[-*×/÷=])\s*\d|\b(?:equals?)\b",
     re.IGNORECASE,
 )
 _PCT_TOL = 0.05
@@ -124,12 +129,20 @@ def _normalize_word_ops(sentence: str) -> str:
 
 
 _TEMPORAL_COMPARE_RE = re.compile(
-    r"\b(?:from\s+\d[\d.]*\s*%|grew\s+(?:from|by|to)|rose\s+(?:from|by|to)|"
-    r"fell\s+(?:from|by|to)|dropped\s+(?:from|by|to)|increased\s+(?:from|by|to)|"
-    r"decreased\s+(?:from|by|to)|up\s+from|down\s+from|compared\s+(?:to|with)|"
-    r"q[1-4]\b|yoy\b|mom\b|year[- ]over[- ]year|month[- ]over[- ]month)\b",
+    r"\b(?:from\s+\d[\d.,]*\s*%|to\s+\d[\d.,]*\s*%|"
+    r"grew\s+(?:from|by|to)|rose(?:\s+(?:from|by|to))?|fell(?:\s+(?:from|by|to))?|"
+    r"dropped|drop(?:s|ping)?|declin\w*|reduc\w*|"
+    r"increased\s+(?:from|by|to)|decreased\s+(?:from|by|to)|"
+    r"up\s+from|down\s+from|compared\s+(?:to|with)|"
+    r"vs\.?|versus|across|(?:19|20)\d{2}|"
+    r"target|baseline|cap|limit|peak|average|overlap\w*|"
+    r"q[1-4]|yoy|mom|year[- ]over[- ]year|month[- ]over[- ]month)\b",
     re.IGNORECASE,
 )
+
+
+def _has_temporal_or_compare(text: str) -> bool:
+    return bool(_TEMPORAL_COMPARE_RE.search(text) or _ARROW_RE.search(text))
 
 
 def _sentence_equations(sentence: str) -> list[dict[str, Any]]:
@@ -166,11 +179,13 @@ def _sentence_equations(sentence: str) -> list[dict[str, Any]]:
 
 
 def _percentage_findings(sentence: str) -> list[dict[str, Any]]:
+    if _has_temporal_or_compare(sentence) or _PCT_EQ_OR_ARROW_RE.search(sentence):
+        return []
     pcts = [(m.start(), m.end(), _to_number(m.group(1))) for m in _PCT_RE.finditer(sentence)]
     if len(pcts) < 2:
         return []
     findings: list[dict[str, Any]] = []
-    last_start, last_end, last_value = pcts[-1]
+    last_start, _last_end, last_value = pcts[-1]
     before_last = sentence[:last_start]
     stated_total = bool(_STATED_TOTAL_RE.search(before_last))
     strong_cue = bool(_STRONG_CUE_RE.search(sentence))
@@ -202,7 +217,7 @@ def _percentage_findings(sentence: str) -> list[dict[str, Any]]:
             })
         return findings
 
-    if strong_cue and not _TEMPORAL_COMPARE_RE.search(sentence):
+    if strong_cue and _PARTITION_SEP_RE.search(sentence):
         total = round(sum(v for _, _, v in pcts), 6)
         if total > 100 + _PCT_TOL:
             findings.append({
@@ -215,6 +230,14 @@ def _percentage_findings(sentence: str) -> list[dict[str, Any]]:
     return findings
 
 
+_BULLET_LINE_RE = re.compile(r"^(?:[-*+]|\d+[.)])\s+")
+_LABEL_PCT_ROW_RE = re.compile(r"^[^:\n]{1,40}:\s*\d[\d,]*(?:\.\d+)?\s*%\s*$")
+_LIST_TOTAL_LINE_RE = re.compile(
+    r"^(?:[-*+]|\d+[.)])?\s*\*{0,2}(?:total|sum)\*{0,2}\s*[:=]?\s*\*{0,2}\d[\d,]*(?:\.\d+)?\s*%",
+    re.IGNORECASE,
+)
+
+
 def _list_block_findings(text: str) -> list[dict[str, Any]]:
     """Catch bullet/list breakdowns followed by a ``Total: N%`` line."""
     findings: list[dict[str, Any]] = []
@@ -224,13 +247,18 @@ def _list_block_findings(text: str) -> list[dict[str, Any]]:
         if not line:
             block = []
             continue
+        is_bullet = bool(_BULLET_LINE_RE.match(line))
+        is_label_row = bool(_LABEL_PCT_ROW_RE.match(line))
         pcts = [_to_number(m.group(1)) for m in _PCT_RE.finditer(line)]
         if not pcts:
             # A non-percentage heading/paragraph breaks the block.
-            if not re.match(r"^(?:[-*+]|\d+[.)])\s+", line):
+            if not is_bullet:
                 block = []
             continue
-        is_total_line = bool(re.match(r"^(?:[-*+]|\d+[.)])?\s*(?:total|sum|overall|combined)\b", line, re.I))
+        if _has_temporal_or_compare(line) or _PCT_EQ_OR_ARROW_RE.search(line):
+            block = []
+            continue
+        is_total_line = bool(_LIST_TOTAL_LINE_RE.match(line))
         if is_total_line and len(pcts) == 1 and len(block) >= 2:
             stated = pcts[0]
             parts_sum = round(sum(v for _, v in block), 6)
@@ -254,11 +282,14 @@ def _list_block_findings(text: str) -> list[dict[str, Any]]:
                     "got": stated,
                     "message": f"percentage shares total {stated:g}% (must be 100% for a whole)",
                 })
+            block = []
         elif is_total_line:
             block = []
             continue
+        elif (is_bullet or is_label_row) and len(pcts) == 1:
+            block.append((line_no, pcts[0]))
         else:
-            block.append((line_no, pcts[-1]))
+            block = []
     return findings
 
 

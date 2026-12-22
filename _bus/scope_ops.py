@@ -270,8 +270,17 @@ def scope_claim_refinery(conn: sqlite3.Connection, scope_id: str, *, work_packet
             " WHERE a.scope_id=? AND a.type='delta'", (scope_id,),
         ).fetchall()
         mut_cnt = sum(1 for r in mut_rows if _b._policies.resolve_role_profile(str(r["role_profile"] or "")).needs_refinery)
-        if mut_cnt == 0 or (require_multi_mutator and mut_cnt < 2 and not conn.execute(
-                "SELECT 1 FROM roster WHERE scope_id=? AND trim(worktree_path)!='' LIMIT 1", (scope_id,)).fetchone()):
+        wt_rows = conn.execute(
+            "SELECT DISTINCT role_profile, trim(worktree_path) AS wt FROM roster"
+            " WHERE scope_id=? AND trim(worktree_path)!=''",
+            (scope_id,),
+        ).fetchall()
+        wt_cnt = len({
+            os.path.normcase(os.path.normpath(str(r["wt"])))
+            for r in wt_rows
+            if _b._policies.resolve_role_profile(str(r["role_profile"] or "")).needs_refinery
+        })
+        if mut_cnt == 0 or (require_multi_mutator and mut_cnt < 2 and wt_cnt < 2):
             return None
         cur = conn.execute(
             "INSERT INTO steps(scope_id, name, role_profile, kind, status, attempt, max_attempts, depends_on_json,"

@@ -2042,6 +2042,45 @@ def _vision_anchor_text(value: Any, scope: Any = None) -> str:
     return ""
 
 
+def _brain_scope_deliverable_root(
+    conn: Any,
+    scope_id: str,
+    scope: Any,
+    project_root: str,
+    *,
+    vision_anchor: Any = None,
+) -> str:
+    """Resolve the deliverable_root subfolder for a scope (never escapes *project_root*)."""
+    root = str(project_root or "").strip()
+    if not root:
+        return ""
+    if isinstance(scope, Mapping):
+        raw_ls = scope.get("loop_spec_json")
+        if isinstance(raw_ls, str) and raw_ls.strip():
+            with contextlib.suppress(Exception):
+                ls = json.loads(raw_ls)
+                if isinstance(ls, Mapping) and str(ls.get("deliverable_root") or "").strip():
+                    return str(ls["deliverable_root"]).strip()
+        elif isinstance(scope.get("deliverable_root"), str) and scope["deliverable_root"].strip():
+            return scope["deliverable_root"].strip()
+    fn = _brain_fn("resolve_deliverable_root")
+    if callable(fn):
+        goal_txt = _vision_anchor_text(vision_anchor, scope)
+        steps_list: list[Any] = []
+        if conn is not None and scope_id:
+            with contextlib.suppress(Exception):
+                rows = conn.execute(
+                    "SELECT work_packet_json FROM steps WHERE scope_id = ?",
+                    (scope_id,),
+                ).fetchall()
+                steps_list = [dict(r) if isinstance(r, Mapping) else {"work_packet_json": r[0]} for r in rows]
+        with contextlib.suppress(Exception):
+            resolved = fn(root, goal=goal_txt, steps=steps_list or None, allow_missing=True)
+            if resolved:
+                return str(resolved)
+    return root
+
+
 def _brain_ensure_project(
     project_root: str,
     *,
@@ -2049,6 +2088,7 @@ def _brain_ensure_project(
     scope_id: str = "",
     scope: Any = None,
     vision_anchor: Any = None,
+    deliverable_root: str = "",
 ) -> dict[str, Any]:
     """Ensure the Tier-1 project brain exists (no-op when ``_brain`` is absent)."""
     root = str(project_root or "").strip()
@@ -2056,17 +2096,26 @@ def _brain_ensure_project(
         root = _brain_scope_project_root(conn, scope_id, scope)
     if not root or not os.path.isdir(root):
         # Never materialize (or create) a project brain for a missing/unwritable root.
-        return {"available": False, "project_dir": "", "result": None}
+        return {"available": False, "project_dir": "", "deliverable_root": "", "result": None}
     fn = _brain_fn("ensure_project_brain")
     if scope is None and conn is not None and scope_id:
         with contextlib.suppress(Exception):
             scope = _rs._scope_get(conn, scope_id) or _rs._bus_mod().scope_get(conn, scope_id)
     primary_session = str((scope or {}).get("owner_session") or "") if isinstance(scope, Mapping) else ""
+    droot = str(deliverable_root or "").strip() or _brain_scope_deliverable_root(
+        conn, scope_id, scope, root, vision_anchor=vision_anchor
+    )
+    vision_txt = _vision_anchor_text(vision_anchor, scope)
     result: Any = None
     if callable(fn):
         with contextlib.suppress(Exception):
-            # Project-durable Tier-1 brain resolves without scope_id so all scopes share it.
-            result = fn(root, primary_session=primary_session)
+            # Project-durable Tier-1 brain resolves without scope_id anchored to deliverable_root.
+            result = fn(
+                root,
+                primary_session=primary_session,
+                deliverable_root=droot if droot != root else None,
+                goal=vision_txt,
+            )
     path = _brain_result_path(
         result,
         ("project_dir", "brain_dir", "project_brain", "project_brain_dir", "path", "root"),
@@ -2075,25 +2124,36 @@ def _brain_ensure_project(
         bd_fn = _brain_fn("brain_dir")
         if callable(bd_fn):
             with contextlib.suppress(Exception):
-                path = str(bd_fn(root))
+                path = str(bd_fn(droot if droot and os.path.isdir(droot) else root))
     if not path:
         path = os.path.join(root, ".swarm", "brain")
-    vision_txt = _vision_anchor_text(vision_anchor, scope)
     if vision_txt and path:
         seed_fn = _brain_fn("seed_north_star_if_placeholder")
         if callable(seed_fn):
             with contextlib.suppress(Exception):
-                seed_fn(path, primary_session=primary_session, vision_anchor=vision_txt)
+                seed_fn(
+                    path,
+                    primary_session=primary_session,
+                    vision_anchor=vision_txt,
+                    deliverable_root=droot if droot != root else "",
+                    scope_id=scope_id,
+                )
     if fn is not None:
+        exclude_root = droot if (droot and os.path.isdir(droot)) else root
         try:
             in_repo_swarm = os.path.normcase(os.path.abspath(path)).startswith(
-                os.path.normcase(os.path.abspath(os.path.join(root, ".swarm")))
+                os.path.normcase(os.path.abspath(os.path.join(exclude_root, ".swarm")))
             )
         except Exception:
             in_repo_swarm = False
         if in_repo_swarm:
-            _brain_add_git_exclude(root)
-    return {"available": fn is not None, "project_dir": path, "result": result if isinstance(result, Mapping) else {}}
+            _brain_add_git_exclude(exclude_root)
+    return {
+        "available": fn is not None,
+        "project_dir": path,
+        "deliverable_root": droot,
+        "result": result if isinstance(result, Mapping) else {},
+    }
 
 
 def _brain_mission_root(scope_id: str) -> str:
@@ -2345,6 +2405,8 @@ def _brain_close_scope_one(
             "mission_removed": removed_mission,
         }
     ensure_info = _brain_ensure_project(project_root, conn=conn, scope_id=sid, scope=scope)
+    droot = str(ensure_info.get("deliverable_root") or project_root or "")
+    anchored_bd = str(ensure_info.get("project_dir") or "")
 
     verified_domains: set[str] = set()
     fold_result: Any = None
@@ -2376,7 +2438,7 @@ def _brain_close_scope_one(
                         outcome=reason,
                         summary=summary,
                     )
-    ledger_entries_pre: list[Any] = _brain_read_ledger(project_root) if project_root else []
+    ledger_entries_pre: list[Any] = _brain_read_ledger(anchored_bd or droot or project_root) if project_root else []
     pre_domains: set[str] = set()
     if verified and conn is not None:
         with contextlib.suppress(Exception):
@@ -2418,6 +2480,9 @@ def _brain_close_scope_one(
                 None,
                 sid,
                 project_root,
+                brain_dir=anchored_bd or None,
+                deliverable_root=droot,
+                goal=_vision_anchor_text(None, scope),
                 verified_ids=list(pre_verified_ids),
                 verified_items=[{"id": i, "verified_by": str(closed_by or "scope_close")} for i in pre_verified_ids],
                 domains=sorted(pre_domains),
@@ -2448,7 +2513,7 @@ def _brain_close_scope_one(
 
     # Explicit ledger flip (idempotent if close_scope_fold already flipped them).
     if project_root:
-        entries = _brain_read_ledger(project_root)
+        entries = _brain_read_ledger(anchored_bd or droot or project_root)
         explicit_ids = sorted(d.split(":", 1)[1] for d in verified_domains if d.startswith("__id__:"))
         domains = {d for d in verified_domains if not d.startswith("__id__:")}
         if not domains and conn is not None and verified:
