@@ -48,12 +48,12 @@ _ATTACHMENT_ITEMS = {
 _ATTACHMENTS_PROP = {
     "type": "array",
     "items": _ATTACHMENT_ITEMS,
-    "description": "Paths, IDs, or {path,kind,name}.",
+    "description": "Paths/IDs/{path,kind,name}.",
 }
 
 _REVIEW_VERDICT_PROPS = {
-    "verdict_data": {"type": "object", "description": "Verdict {target, status, falsifier, gaps, advisories}."},
-    "checks": {"type": "array", "description": "Checks {cmd, exit_code, output_summary}."},
+    "verdict_data": {"type": "object", "description": "{target,status,falsifier,gaps,advisories=non-blocking nits on PASS}."},
+    "checks": {"type": "array", "description": "{cmd,exit_code,output_summary}."},
     "artifacts_produced": _arr(),
     "structured_output": {"type": "object"},
 }
@@ -68,8 +68,8 @@ _STRUCTURED_VERDICT_PROPS = {
 HIVE_SUBMIT = {
     "name": "hive_submit",
     "description": (
-        "Finish step: outcome+summary (builders: done/blocked; judges: pass/fail/needs_info/blocked). "
-        "Also accepts: artifacts, facts, checklist_completed, handoff, files_changed, evidence_refs; metadata flags partial, blocker."
+        "Finish step (done/blocked; judges: pass/fail/needs_info/blocked). "
+        "Also accepts: files, evidence, artifacts, facts, checklist_completed, handoff, partial, blocker."
     ),
     "parameters": {
         "type": "object",
@@ -83,16 +83,16 @@ HIVE_SUBMIT = {
             "target": _s(),
             "targets": _arr(),
             "files": _arr(),
-            "evidence": _arr(),
-            "artifacts": _arr(),
-            "checklist_completed": _arr(),
+            "evidence": {"type": "array", "description": "Real cmd/path, not 'ok'."},
+            "artifacts": {"type": "array", "description": "{name,kind,text}|path."},
+            "checklist_completed": {"type": "array", "description": "Done IDs."},
             "handoff": _o(),
-            "resolved_falsifiers": _arr(),
+            "resolved_falsifiers": {"type": "array", "description": "Fixed falsifiers."},
             "attachments": _ATTACHMENTS_PROP,
-            "claims": {"type": "array"},
+            "claims": {"type": "array", "description": "{text,source}."},
             "facts": {
                 "type": "array",
-                "description": "Typed Blackboard facts [{key, value, kind?, namespace?}] (slug key, <=64 chars).",
+                "description": "Facts [{key,value,kind?,namespace?}] (<=64).",
                 "items": {
                     "type": "object",
                     "properties": {
@@ -113,18 +113,16 @@ HIVE_SUBMIT = {
 HIVE_POST = {
     "name": "hive_post",
     "description": (
-        "Post a board message or decision (@name wakes a teammate, @all broadcasts, human escalates). "
-        "Use kind='need_decision' or decision=true for blockers; resolves closes prior decisions; grant_paths widens scope."
+        "Post message/decision (@name,@all,human). kind='need_decision'/decision=true escalates; resolves closes."
     ),
     "parameters": {
         "type": "object",
         "properties": {
-            "to": {"type": "string", "description": "'@name', '@parent', '@all', 'human'."},
+            "to": {"type": "string", "description": "'@name','@parent','@all','human'."},
             "message": _s(),
             "kind": {
                 "type": "string",
                 "enum": ["info", "need_decision", "verdict", "steer"],
-                "description": "Use need_decision for blockers/escalations.",
             },
             "attachments": _ATTACHMENTS_PROP,
             "reply_to": {"type": "integer"},
@@ -134,7 +132,7 @@ HIVE_POST = {
             "pin": _b(),
             "decision": _b(),
             "resolves": {"type": "integer"},
-            "grant_paths": {"type": "array", "description": "kind='steer' only; 1 live writable teammate; owner/coord; not decision/resolves."},
+            "grant_paths": {"type": "array", "description": "Widen 1 live writable teammate's paths mid-flight (kind='steer', owner/coord, no decision/resolves)."},
         },
     },
 }
@@ -142,8 +140,7 @@ HIVE_POST = {
 HIVE_INBOX = {
     "name": "hive_inbox",
     "description": (
-        "Read board messages and attachments since the last seen seq. "
-        "Filter with channel, thread_id, kinds, from_member, pinned_only; set advance=false to peek without advancing."
+        "Read board messages since last seq; filter or advance=false to peek."
     ),
     "parameters": {
         "type": "object",
@@ -165,10 +162,7 @@ HIVE_INBOX = {
 
 HIVE_MEMORY = {
     "name": "hive_memory",
-    "description": (
-        "Shared blackboard facts: put(key,value,kind), query(query/namespace/since_id), "
-        "verify(fact_id,verdict), dispute(fact_id,reason), retract(fact_id,reason)."
-    ),
+    "description": "Shared facts: put(key,value,kind), query, verify, dispute, retract.",
     "parameters": {
         "type": "object",
         "properties": {
@@ -180,7 +174,7 @@ HIVE_MEMORY = {
                 ],
             },
             "key": _s(),
-            "value": {"description": "Fact value for 'put'."},
+            "value": {"description": "Value."},
             "kind": {
                 "type": "string",
                 "enum": ["env", "port", "schema", "contract", "cmd", "decision", "artifact", "convention", "fact"],
@@ -203,10 +197,7 @@ HIVE_MEMORY = {
 
 HIVE_ARTIFACT = {
     "name": "hive_artifact",
-    "description": (
-        "Versioned artifacts (reports, tables, data, screenshots, diffs, logs): "
-        "publish/list/fetch/slice(start_line,end_line)/annotate(artifact_id,severity,anchor,body)."
-    ),
+    "description": "Artifacts: publish/list/fetch/slice(start_line,end_line)/annotate.",
     "parameters": {
         "type": "object",
         "properties": {
@@ -262,8 +253,8 @@ _STEP_ITEM_SCHEMA = {"type": "object", "properties": _STEP_ITEM_PROPS, "required
 HIVE_TASK = {
     "name": "hive_task",
     "description": (
-        "DAG/task control: claim/split/plan_steps/reparent/skip/requeue/cancel/lease/checkpoint/adopt_winner/pause_step/resume_step. "
-        "request_helper also accepts: helper, brief, paths, workstream, acceptance_cmd, evidence_cmd, objective, read_only."
+        "DAG/tasks: claim/split/plan_steps/reparent/skip/requeue/cancel/lease/checkpoint/adopt_winner/pause_step/resume_step. "
+        "Also accepts: request_helper,helper,brief,paths,workstream,acceptance_cmd,evidence_cmd,objective,read_only."
     ),
     "parameters": {
         "type": "object",
@@ -284,13 +275,12 @@ HIVE_TASK = {
             "brief": _s(),
             "paths": _arr(),
             "subtasks": {"type": "array", "items": _STEP_ITEM_SCHEMA},
-            "steps": {"type": "array", "description": "Alias for subtasks (same item shape)."},
+            "steps": {"type": "array", "description": "Alias of subtasks."},
             "depends_on": _arr(),
             "reason": _s(),
             "op": {
                 "type": "string",
                 "enum": ["renew", "release", "transfer", "history", "wait_status", "wait_cancel"],
-                "description": "wait_status lists parked claim waits.",
             },
             "all": _b(),
             "to": _s(),
@@ -311,10 +301,7 @@ HIVE_TASK = {
 
 HIVE_REVIEW = {
     "name": "hive_review",
-    "description": (
-        "Peer reviews (blinded voting/quorum): open(artifact_ref,reviewers,rubric,quorum_mode), "
-        "critique(severity,body), vote(decision), resolve/status."
-    ),
+    "description": "Peer reviews: open/critique/commit/vote/resolve/status.",
     "parameters": {
         "type": "object",
         "properties": {
@@ -336,6 +323,11 @@ HIVE_REVIEW = {
             "severity": {"type": "string", "enum": ["blocker", "nit"]},
             "target": _s(),
             "body": _s(),
+            "falsifier": _s(),
+            "tool_output": _s(),
+            "verified_tool_output": _s(),
+            "new_evidence": _s(),
+            "evidence_ref": _s(),
             **_REVIEW_VERDICT_PROPS,
         },
         "required": ["action"],
@@ -345,8 +337,8 @@ HIVE_REVIEW = {
 HIVE_SCOPE = {
     "name": "hive_scope",
     "description": (
-        "Launch/control swarms: action='launch'(goal,pin_sources,steps), 0=unlimited budget/limits/set_limits/unfreeze/config/inspect/step_control/member_control. "
-        "Opt: reason,topology,coordinator_opt_in,domain_pack,cwd,max_members,max_epochs,campaign_id,force_new."
+        "Launch/control swarms: launch(goal,pin_sources,steps), 0=unlimited. "
+        "Opt: coordinator_opt_in,domain_pack,max_members,max_epochs,campaign_id,force_new."
     ),
     "parameters": {
         "type": "object",
@@ -368,7 +360,7 @@ HIVE_SCOPE = {
             "summary": _s(),
             "steps": {
                 "type": "array",
-                "description": "Specialist DAG (contract -> parallel -> synthesis -> verifier; <=2KB).",
+                "description": "DAG (contract->parallel->synthesis->verifier;<=2KB).",
                 "items": {
                     "type": "object",
                     "properties": {
@@ -377,6 +369,7 @@ HIVE_SCOPE = {
                         "objective": _s(),
                         "paths": _arr(),
                         "review_paths": _arr(),
+                        "read_only": _b(),
                         "depends_on_indices": {"type": "array", "items": {"type": "integer"}},
                         "depends_on": _arr(),
                         "subscribe_facts": _arr(),
@@ -386,14 +379,25 @@ HIVE_SCOPE = {
                     "required": ["role", "objective"],
                 },
             },
-            "pin_sources": {"type": "array", "description": "Verbatim spec paths."},
+            "pin_sources": {"type": "array", "description": "Spec paths."},
+            "needs_coordinator": _b(),
+            "topology": _s(),
+            "cwd": _s(),
+            "reason": _s(),
             "scope_id": _s(),
-            "target": {"type": ["string", "null"]},
-            "op": _s(),
+            "target": {"type": ["string", "null"], "description": "'all_settled' for retire."},
+            "targets": _arr(),
+            "op": {
+                "type": "string",
+                "description": "step_control:skip|cancel|reset_attempts|unblock|reset|retry|pause|resume|dispatch; member_control:pause|resume|retire|nudge; config:get|set|reset",
+            },
             "key": _s(),
-            "value": {"description": "Config value."},
+            "value": {"description": "Value."},
             "step_id": _i(),
             "member": _s(),
+            "requeue_steps": _b(),
+            "parent_scope_id": _s(),
+            "parent_step_id": _i(),
             "max_tokens": _i(),
             "max_uncached_tokens": _i(),
             "max_cost_usd": {"type": "number"},
@@ -407,9 +411,9 @@ HIVE_SCOPE = {
             "mode": {
                 "type": "string",
                 "enum": ["bounded", "metric", "overnight"],
-                "description": "Campaign mode (opt-in: coordinator_opt_in).",
+                "description": "coordinator_opt_in.",
             },
-            "wait": {"type": "boolean", "default": False, "description": "Block for receipt (false=async)."},
+            "wait": {"type": "boolean", "default": False, "description": "Block for receipt."},
             "force": _b(),
         },
         "required": ["action"],
@@ -445,8 +449,7 @@ _WORKER_ITEM_PROPS = {
 HIVE_SPAWN = {
     "name": "hive_spawn",
     "description": (
-        "Add a persistent @name teammate with role, brief, and disjoint owned paths (or batch-spawn via workers=[...]). "
-        "Optional isolation='auto'|'worktree'|'shared_claims', depends_on, acceptance_cmd, model_tier, race_group, fresh."
+        "Add @name teammate or workers=[...]. Judges (verifier/auditor/breaker/critic/security) are read-only: use review_paths, never paths."
     ),
     "parameters": {
         "type": "object",
@@ -464,14 +467,18 @@ HIVE_SPAWN = {
             "acceptance_cmd": _s(),
             "max_attempts": _i(),
             "contract_schema": _o(),
-            "isolation": {"type": "string", "enum": ["auto", "worktree", "shared_claims"]},
+            "isolation": {
+                "type": "string",
+                "enum": ["auto", "worktree", "shared_claims"],
+                "description": "auto=worktree on git, shared_claims otherwise.",
+            },
             "fresh": _b(),
             "allow_dep_install": _b(),
             "required_fields": _arr(),
             "race_group": _s(),
             "workers": {
                 "type": "array",
-                "description": "Batch: any number of workers.",
+                "description": "Batch.",
                 "items": {
                     "type": "object",
                     "properties": _WORKER_ITEM_PROPS,
@@ -502,16 +509,19 @@ MICRO_SCHEMA_MAX_TOKENS = 800
 
 
 def _micro(name: str, description: str, props: dict, required: tuple[str, ...] = ()) -> dict:
+    params: dict = {"type": "object", "properties": props}
+    if required:
+        params["required"] = list(required)
     return {
         "name": name,
         "description": description,
-        "parameters": {"type": "object", "properties": props, "required": list(required)},
+        "parameters": params,
     }
 
 
 MICRO_SUBMIT = _micro(
     "hive_submit",
-    "Finish step.",
+    "Finish.",
     {
         "outcome": {"type": "string", "enum": ["done", "pass", "fail", "blocked", "needs_info"]},
         "summary": _s(),
@@ -520,24 +530,22 @@ MICRO_SUBMIT = _micro(
         "files": _arr(),
         "evidence": _arr(),
         "artifacts": _arr(),
-        "facts": {
-            "type": "array",
-            "description": "[{key,value,kind?,namespace?}].",
-        },
+        "facts": _arr(),
         "checklist_completed": _arr(),
         "handoff": _o(),
         "resolved_falsifiers": _arr(),
         "attachments": _arr(),
+        "verdict_data": _o(),
     },
 )
 MICRO_POST = _micro(
     "hive_post",
-    "Post (@name/@all).",
+    "Post.",
     {"to": _s(), "message": _s(), "kind": {"type": "string", "enum": ["info", "need_decision", "verdict", "steer"]}, "decision": _b(), "attachments": _arr()},
 )
 MICRO_INBOX = _micro(
     "hive_inbox",
-    "Read inbox.",
+    "Inbox.",
     {"since_seq": _i(), "limit": _i(), "channel": _s(), "thread_id": _s(), "compact": _b()},
 )
 MICRO_MEMORY = _micro(
@@ -568,7 +576,7 @@ MICRO_ARTIFACT = _micro(
 )
 MICRO_TASK = _micro(
     "hive_task",
-    "DAG/claim/split/lease.",
+    "DAG.",
     {
         "action": {
             "type": "string",
@@ -598,7 +606,7 @@ MICRO_REVIEW = _micro(
 )
 MICRO_SCOPE = _micro(
     "hive_scope",
-    "Swarm control.",
+    "Scope.",
     {
         "action": {
             "type": "string",
@@ -618,6 +626,8 @@ MICRO_SCOPE = _micro(
         "goal": _s(),
         "pin_sources": _arr(),
         "steps": _arr(),
+        "needs_coordinator": _b(),
+        "topology": _s(),
         "wait": _b(),
         "summary": _s(),
         "op": _s(),
@@ -630,8 +640,8 @@ MICRO_SCOPE = _micro(
 )
 MICRO_SPAWN = _micro(
     "hive_spawn",
-    "Spawn teammate(s).",
-    {"name": _s(), "role": _s(), "brief": _s(), "paths": _arr(), "workstream": _s(), "read_only": _b(), "workers": _arr(), "scope_id": _s()},
+    "Spawn.",
+    {"name": _s(), "role": _s(), "brief": _s(), "paths": _arr(), "review_paths": _arr(), "depends_on": _arr(), "workstream": _s(), "read_only": _b(), "workers": _arr(), "scope_id": _s()},
 )
 
 MICRO_SCHEMAS: dict[str, dict] = {
