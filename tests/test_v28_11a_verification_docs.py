@@ -159,7 +159,7 @@ def test_auto_selection_from_task_and_files():
     assert postures.select_posture("research the literature and cite sources", ["report.md"])["id"] == "fact_source_check"
     assert postures.select_posture("write an essay for the board", [])["id"] == "dynamic_rubric"
     assert postures.select_posture("", [])["id"] == "flow_off"
-    assert postures.select_posture("", ["deck.pptx"])["id"] == "executable_oracle"
+    assert postures.select_posture("", ["deck.pptx"])["id"] == "dynamic_rubric"
     info = postures.select_posture("", [])
     assert info["source"] == "auto"
     assert postures.should_skip_verification(info) is True
@@ -615,13 +615,13 @@ def test_builtins_build_plan_and_run_plan_wire_doc_auditor(tmp_path):
     plan = builtins.build_plan(["book.xlsx"], tmp_path)
     assert plan["oracle_type"] == "builtin"
     assert plan["kinds"] == ["xlsx"]
-    assert plan["posture"] == "executable_oracle"
+    assert plan["posture"] == "dynamic_rubric"
     result = builtins.run_plan(plan, root=tmp_path, manifest={})
     assert result["ok"] is False
     failed = {(c["file"], c["check"]) for c in result["failed_checks"]}
     assert ("book.xlsx", "static_total") in failed
     assert result["doc_audits"]["book.xlsx"]["ok"] is False
-    assert result["posture"]["id"] == "executable_oracle"
+    assert result["posture"]["id"] == "dynamic_rubric"
     assert result["rubric"] and len(result["rubric"]["criteria"]) == 4
 
     clean = _xlsx_clean(tmp_path / "clean.xlsx")

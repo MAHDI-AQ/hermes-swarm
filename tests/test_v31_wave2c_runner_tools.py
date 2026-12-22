@@ -213,7 +213,7 @@ def test_schemas_parity_for_submit_task_scope():
     for schema in (schemas.HIVE_SUBMIT, schemas.HIVE_TASK, schemas.HIVE_SCOPE):
         assert schema["parameters"].get("additionalProperties") is not False
 
-    assert len(schemas.HIVE_SUBMIT["parameters"]["properties"]) == 19
+    assert len(schemas.HIVE_SUBMIT["parameters"]["properties"]) == 20
     assert len(schemas.HIVE_TASK["parameters"]["properties"]) == 25
     assert len(schemas.HIVE_SCOPE["parameters"]["properties"]) == 25
 

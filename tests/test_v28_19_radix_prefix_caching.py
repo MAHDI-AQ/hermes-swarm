@@ -139,7 +139,9 @@ def test_stratum0_canonical_schema_and_base_are_byte_identical(env):
     st_coder = _make_step(env, sid, "coder", 0, proj)
     st_coord = _make_step(env, sid, "coordinator", 1, proj)
     st_judge = _make_step(env, sid, "verifier", 2, proj)
-    pkts = [work_packet_mod.compile_work_packet(conn, sid, st) for st in (st_coder, st_coord, st_judge)]
+    pkts = [work_packet_mod.compile_work_packet(conn, sid, st, include_schemas=True) for st in (st_coder, st_coord, st_judge)]
+    default_pkt = work_packet_mod.compile_work_packet(conn, sid, st_coder)
+    assert "Canonical hive_* tool schemas" not in default_pkt
     s0 = radix.stratum0_block(include_schemas=True)
     for pkt in pkts:
         assert pkt.startswith(radix.RADIX_STRATUM0_MARKER)
@@ -242,7 +244,7 @@ def test_sixteen_heterogeneous_agents_share_90_pct_prefix(env):
     texts = []
     for idx, role in enumerate(ROLES_16):
         st = _make_step(env, sid, role, idx, proj)
-        texts.append(work_packet_mod.compile_work_packet(conn, sid, st))
+        texts.append(work_packet_mod.compile_work_packet(conn, sid, st, include_schemas=True))
 
     assert len(texts) == 16 and len(set(texts)) == 16
     share = radix.shared_prefix_share_pct(texts)
@@ -366,7 +368,7 @@ def test_telemetry_reports_cross_agent_prefix_share_and_prefill_saved(env):
     radix.reset_radix_stats()
     for idx, role in enumerate(ROLES_16):
         st = _make_step(env, sid, role, idx, proj)
-        work_packet_mod.compile_work_packet(conn, sid, st)
+        work_packet_mod.compile_work_packet(conn, sid, st, include_schemas=True)
 
     summary = telemetry_shared._build_cache_efficiency_summary(
         {"s1": {"pure": 1000, "cached": 500, "cache_write": 0, "output": 200}},

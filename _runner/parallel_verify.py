@@ -163,7 +163,7 @@ except Exception:
         )
     except Exception:
         _JUDGE_ROLE_NAMES = frozenset(
-            {"verifier", "critic", "breaker", "auditor", "security", "judge", "reviewer", "perf"}
+            {"verifier", "critic", "breaker", "auditor", "security", "judge", "reviewer", "warden"}
         )
         _COORDINATOR_ROLE_NAMES = frozenset({"coordinator", "orchestrator", "manager"})
 

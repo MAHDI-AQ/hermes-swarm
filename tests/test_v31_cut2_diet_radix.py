@@ -133,7 +133,7 @@ def test_sixteen_agents_keep_90_pct_prefix_share(env):
     conn = env["conn"]
     radix.reset_radix_stats()
     texts = [
-        work_packet_mod.compile_work_packet(conn, sid, _make_step(env, sid, role, idx, proj))
+        work_packet_mod.compile_work_packet(conn, sid, _make_step(env, sid, role, idx, proj), include_schemas=True)
         for idx, role in enumerate(ROLES_16)
     ]
     assert len(texts) == 16 and len(set(texts)) == 16
