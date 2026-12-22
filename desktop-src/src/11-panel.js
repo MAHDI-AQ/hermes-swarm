@@ -880,7 +880,7 @@ const CommandPalette = memo(function CommandPalette({
         if (typeof onOpenExplorer === 'function') onOpenExplorer()
       }
     })
-    for (const ws of deriveWorkstreamsFallback(d)) {
+    for (const ws of deriveWorkstreamsFallback(d, t)) {
       out.push({
         id: `ws:${ws.id}`,
         section: t('palette.sectionThreads'),

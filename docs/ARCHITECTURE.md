@@ -42,7 +42,7 @@ The block below is generated from this checkout, not transcribed, and it is chec
 CRLF checkout measures exactly like an LF one.
 
 <!-- BEGIN GENERATED INVENTORY (scripts/verify_doc_truth.py — do not edit by hand) -->
-**Measured inventory, `git rev-parse --short HEAD` = `b173765`.** This block is generated from the
+**Measured inventory, `git rev-parse --short HEAD` = `7886a95`.** This block is generated from the
 tree it is committed in; `python scripts/verify_doc_truth.py --write` regenerates it and CI fails
 when it disagrees with the checkout. Line counts are bytes-counted `\n`, so a CRLF checkout
 measures the same as an LF one.
@@ -70,7 +70,7 @@ measures the same as an LF one.
 | `_watchdog/` | 7 | 5,371 |
 | `dashboard/` | 7 | 9,544 |
 | `scripts/` | 10 | 4,419 |
-| `desktop-src/src/` | 33 | 36,784 |
+| `desktop-src/src/` | 33 | 37,869 |
 | `tests/` | 337 | 137,296 |
 | **runtime Python (no tests)** | **227** | **220,433** |
 

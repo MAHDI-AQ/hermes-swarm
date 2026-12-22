@@ -1449,7 +1449,7 @@ try {
           cap.parked === '1' &&
           cap.decode === '4' &&
           cap.context === '200k' &&
-          cap.latency === 'nominal' &&
+          cap.latency === 'Nominal' &&
           cap.wait === '420ms',
         JSON.stringify(cap)
       )
@@ -3249,6 +3249,17 @@ try {
   // Click Dismiss Watchdog on #501 card & Cancel Swarm on #502 card (escalations are displayed newest-first)
   await page.locator('.hsw-esc-card', { hasText: '#501' }).locator('.hsw-esc-btn.is-dismiss').click()
   await page.waitForTimeout(50)
+  await page.locator('.hsw-esc-card', { hasText: '#502' }).locator('.hsw-esc-btn.is-cancel').click()
+  await page.waitForTimeout(50)
+  // First click arms two-step inline confirmation (must NOT send cancel_scope yet).
+  const prematureCancels = await page.evaluate(() =>
+    window.__HSW_TEST.sayCalls.filter(c => c && c.action === 'cancel_scope')
+  )
+  assertCheck(
+    'v11 Watchdog Cancel Swarm requires two-step confirm before sending cancel_scope',
+    prematureCancels.length === 0,
+    JSON.stringify(prematureCancels)
+  )
   await page.locator('.hsw-esc-card', { hasText: '#502' }).locator('.hsw-esc-btn.is-cancel').click()
   await page.waitForTimeout(50)
   const watchdogPayloads = await page.evaluate(() =>
@@ -5637,7 +5648,7 @@ try {
       }))
       const cards = [...document.querySelectorAll('.hsw-ws-card')].map(card => ({
         txt: (card.textContent || '').slice(0, 80),
-        hasPause: card.textContent.includes('Pause Pod'),
+        hasPause: card.textContent.includes('Pause Group'),
         hasWhisper: card.textContent.includes('Whisper')
       }))
       const headerBadge = (document.querySelector('.hsw-live-badge')?.textContent || '').trim()
@@ -5662,7 +5673,7 @@ try {
   const doneCard = ws680.cards.find(c => c.txt.includes('Core Logic'))
   const actCard = ws680.cards.find(c => c.txt.includes('Visual Gameplay'))
   assertCheck(
-    'UX8-02: Cancelled and Done pods hide Pause Pod / Whisper in Chromium; active pod keeps them',
+    'UX8-02: Cancelled and Done pods hide Pause Group / Whisper in Chromium; active pod keeps them',
     Boolean(actCard && canCard && doneCard) &&
       actCard.hasPause &&
       actCard.hasWhisper &&

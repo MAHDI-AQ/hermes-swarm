@@ -777,7 +777,7 @@ const Overview = memo(function Overview({
     if (isClosed) return []
     return Array.isArray(awaiting.internal_escalations) ? awaiting.internal_escalations.slice(-3).reverse() : []
   }, [isClosed, awaiting.internal_escalations])
-  const workstreams = useMemo(() => deriveWorkstreamsFallback(data), [data])
+  const workstreams = useMemo(() => deriveWorkstreamsFallback(data, t), [data, t])
   const steps = data.steps || []
   const claims = (overview.claims_summary && overview.claims_summary.active) || data.claims || []
   const telFor = useMemo(() => {

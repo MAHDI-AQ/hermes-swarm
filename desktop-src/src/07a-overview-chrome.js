@@ -1391,7 +1391,8 @@ const Foot = memo(function Foot({ t, data, telemetry, now = 0, lastSyncMs = 0 })
 
 // ── overview ──────────────────────────────────────────────────────────────
 
-function deriveWorkstreamsFallback(data) {
+function deriveWorkstreamsFallback(data, t = null) {
+  const _tr = typeof t === 'function' ? t : null
   const overview = data.overview || {}
   if (Array.isArray(overview.workstreams) && overview.workstreams.length) {
     return overview.workstreams
@@ -1420,11 +1421,15 @@ function deriveWorkstreamsFallback(data) {
   return [
     {
       id: 'all-work',
-      title: t('overview.defaultWorkstream'),
+      title: _tr ? _tr('overview.defaultWorkstream') : 'Swarm workstream',
       description:
         cancelled > 0
-          ? t('overview.tasksDoneStopped', done, steps.length, cancelled)
-          : t('overview.stepsCompleted', done, steps.length),
+          ? _tr
+            ? _tr('overview.tasksDoneStopped', done, steps.length, cancelled)
+            : `${done}/${steps.length} tasks done (${cancelled} stopped)`
+          : _tr
+            ? _tr('overview.stepsCompleted', done, steps.length)
+            : `${done} of ${steps.length} steps completed`,
       state: active ? 'active' : blocked ? 'blocked' : allStopped ? 'cancelled' : done === steps.length ? 'done' : 'queued',
       has_issues: blocked,
       issue_count: blocked ? steps.filter(s => ['failed', 'blocked', 'error'].includes(String(s.status || s.state || '').toLowerCase())).length : 0,

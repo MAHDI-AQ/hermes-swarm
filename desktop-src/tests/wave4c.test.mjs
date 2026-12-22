@@ -477,12 +477,13 @@ check(
 const settingsCtx = { i18n: { t: k => k }, storage: { get: (k, d) => d, set: () => {} } }
 const settingsHtml = renderToStaticMarkup(h(SwarmSettingsPage, { ctx: settingsCtx }))
 check(
-  'UX-10 the settings page renders all five quick controls plus a collapsed Advanced section',
+  'UX-10 the settings page renders all five quick controls plus collapsed Team & Quality and Expert tiers',
   settingsHtml.includes('data-hsw-settings="root"') &&
     quickKeys.every(k => settingsHtml.includes(`id="hsw-quick-${k}`) && settingsHtml.includes(`data-hsw-setting="${k}"`)) &&
-    settingsHtml.includes('data-hsw-settings-advanced-toggle="closed"') &&
-    /aria-expanded="false"/.test(settingsHtml) &&
-    !settingsHtml.includes('id="hsw-adv-')
+    /<details[^>]*data-hsw-settings-tier="team-quality"[^>]*>/.test(settingsHtml) &&
+    !/<details[^>]*data-hsw-settings-tier="team-quality"[^>]*\bopen\b/.test(settingsHtml) &&
+    /<details[^>]*data-hsw-settings-tier="expert"[^>]*>/.test(settingsHtml) &&
+    !/<details[^>]*data-hsw-settings-tier="expert"[^>]*\bopen\b/.test(settingsHtml)
 )
 check(
   'UI7-03 the settings page renders all ten Limits & Autonomy controls with 0 = unlimited labels',

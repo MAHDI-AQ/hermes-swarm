@@ -863,7 +863,7 @@ check(
   'Capacity strip reads decode slots, context limit, latency class & wait p95 from the payload',
   capField('decode_slots') === '4' &&
     capField('context_limit') === '200k' &&
-    capField('latency_class') === 'nominal' &&
+    capField('latency_class') === 'Nominal' &&
     capField('wait_p95') === '420ms'
 )
 check(
@@ -2579,7 +2579,7 @@ const skeletalV3Html = renderToStaticMarkup(h(surface, { ctx }))
 check(
   'UI-07 a v:3-announced skeletal payload gets the partial-contract notice',
   skeletalV3Html.includes('hsw-version-banner') &&
-    skeletalV3Html.includes('the gateway answered without the v3 state contract')
+    skeletalV3Html.includes('The background service sent an incomplete update')
 )
 
 // UI-03: first-load failure and in-flight load are visible, and a no-room session stays silent.
@@ -2694,7 +2694,7 @@ check(
     pastListHtml.includes('All repos') &&
     pastListHtml.includes('★') &&
     pastListHtml.includes('Inspect') &&
-    pastListHtml.includes('db pruned'),
+    pastListHtml.includes('History archived (details trimmed)'),
   `bytes=${pastListHtml.length}`
 )
 check(
@@ -2917,9 +2917,9 @@ check(
   'v31 ReversibilityStrip renders Undo merge and collapsed AttentionZoneReceipt summary pills by default',
   diagHtml.includes('data-rev-action="undo"') &&
     diagHtml.includes('data-attention-zones="1"') &&
-    diagHtml.includes('1 Red') &&
-    diagHtml.includes('1 Yellow') &&
-    diagHtml.includes('1 Green')
+    diagHtml.includes('1 Needs review') &&
+    diagHtml.includes('1 Worth checking') &&
+    diagHtml.includes('1 Auto-verified')
 )
 diagState.awaiting_approval = true
 const diagApprovalHtml = renderToStaticMarkup(h(surface, { ctx }))
@@ -3636,13 +3636,13 @@ check('INV-S18: required dark-theme .hsw-* classes exist in 12-styles.js (zero u
   const doneBlock = cardBlocks.find(b => b.includes('Core &amp; Logic Verification')) || ''
   check('UX8-02: active pod exposes Pause/Whisper; Cancelled and Done pods hide them',
     Boolean(actBlock && canBlock && doneBlock) &&
-      actBlock.includes('Pause Pod') &&
+      actBlock.includes('Pause Group') &&
       actBlock.includes('Whisper') &&
-      !canBlock.includes('Pause Pod') &&
+      !canBlock.includes('Pause Group') &&
       !canBlock.includes('Whisper') &&
-      !doneBlock.includes('Pause Pod') &&
+      !doneBlock.includes('Pause Group') &&
       !doneBlock.includes('Whisper'),
-    `act=${actBlock.includes('Pause Pod')}, can=${canBlock.includes('Pause Pod')}, done=${doneBlock.includes('Pause Pod')}`
+    `act=${actBlock.includes('Pause Group')}, can=${canBlock.includes('Pause Group')}, done=${doneBlock.includes('Pause Group')}`
   )
 
   // UX8-03: pause_summary reason + stopped step visible in PausedScopeCard, header shows Paused (not Live)

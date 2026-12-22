@@ -2614,7 +2614,12 @@ const stateWord = (t, m) => {
   if (state === 'failed') return t('state.failed')
   if (state === 'review') return t('state.review')
   if (state === 'queued' || state === 'pending') return t('state.queued')
-  return status || state || t('state.unknown')
+  const rawFallback = String(status || state || '').trim()
+  if (rawFallback) {
+    const clean = rawFallback.replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim()
+    return clean ? clean.charAt(0).toUpperCase() + clean.slice(1) : t('state.unknown')
+  }
+  return t('state.unknown')
 }
 
 const label = m => String((m && (m.name || m.role || m.child || m.session)) || '').trim()
@@ -11185,6 +11190,7 @@ function StatusPillBand({ t, data, expanded, onToggle }) {
   const active = Number(counts.active) || 0
   const total = Number(counts.members) || 0
   const closed = Boolean((data.status || {}).closed)
+  const scopeCancelled = isSwarmCancelled(data)
   const needsYou = !closed && Boolean((data.awaiting || {}).needs_you ?? (data.overview || {}).needs_you)
   const avatars = statusPillAvatars(data)
   const overflow = Math.max(0, total - avatars.length)
@@ -11249,7 +11255,15 @@ function StatusPillBand({ t, data, expanded, onToggle }) {
         'diff'
       ),
       closed
-        ? jsx('span', { className: 'hsw-band-count', children: t('band.closed') }, 'closed')
+        ? jsx(
+            'span',
+            {
+              className: cn('hsw-band-count', scopeCancelled && 'is-cancelled'),
+              'data-hsw-cancelled': scopeCancelled ? '1' : '0',
+              children: scopeCancelled ? t('band.cancelled') : t('band.closed')
+            },
+            scopeCancelled ? 'cancelled' : 'closed'
+          )
         : needsYou
           ? jsx(
               'span',
@@ -11321,16 +11335,26 @@ function Band({ t, data, telemetry, expanded, onToggle, offline }) {
         },
         'dot'
       ),
-      jsx(
-        'span',
-        {
-          className: cn('hsw-band-transport', `is-${channel}`),
-          'data-transport': channel,
-          title: t(`transport.${channel}Title`),
-          children: t(`transport.${channel}`)
-        },
-        'transport'
-      ),
+      offline || channel !== 'ws'
+        ? jsx(
+            'span',
+            {
+              className: cn('hsw-band-transport', `is-${channel}`),
+              'data-transport': channel,
+              title: t(`transport.${channel}Title`),
+              children: t(`transport.${channel}`)
+            },
+            'transport'
+          )
+        : jsx(
+            'span',
+            {
+              'data-transport': channel,
+              title: t(`transport.${channel}Title`),
+              'aria-hidden': 'true'
+            },
+            'transport-tip'
+          ),
       jsx('span', { className: 'hsw-band-title', children: t('band.title') }, 'title'),
       jsx('span', { className: 'hsw-mono hsw-band-room', children: short }, 'room'),
       closed
@@ -11719,8 +11743,7 @@ function DiagnosticsBanner({ t, data }) {
 }
 
 // ── panel chrome & scope selector ──────────────────────────────────────────
-const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = null, onExportBundle = null, onOpenPast = null, dir = 'ltr', locale = 'en', onToggleLocale = null, onSetPlacement = null }) {
-  void onOpenPast
+const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = null, onExportBundle = null, dir = 'ltr', locale = 'en', onToggleLocale = null, onSetPlacement = null }) {
   const isRtlLocale = String(locale || '').toLowerCase().startsWith('ar')
   const counts = data.counts || {}
   const headerCounts = data.tree_counts || counts
@@ -11737,6 +11760,7 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
   const isLite = fxMode === 'lite'
   const transport = useSyncExternalStore($transport.subscribe, $transport.get, $transport.get)
   const placement = useUiPlacement()
+  const effectivePlacement = resolveEffectivePlacement(placement)
   const [menuOpen, setMenuOpen] = useState(false)
   const menuWrapRef = useRef(null)
   const moreBtnRef = useRef(null)
@@ -11772,9 +11796,9 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
   }
 
   const placementOptions = [
-    { id: 'sidecar', label: 'Sidecar (Right Panel)' },
-    { id: 'composer', label: 'Composer' },
-    { id: 'chat', label: 'In-Chat Overlay' }
+    { id: 'sidecar', label: t('placement.sidecar') },
+    { id: 'composer', label: t('placement.composer') },
+    { id: 'chat', label: t('placement.chat') }
   ]
 
   const boardCnt = Number(counts.messages) || (data.messages || []).length || 0
@@ -11925,12 +11949,12 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
                                       {
                                         type: 'button',
                                         role: 'menuitemradio',
-                                        'aria-checked': placement === opt.id,
+                                        'aria-checked': effectivePlacement === opt.id,
                                         'data-hsw-placement-opt': opt.id,
-                                        className: cn('hsw-head-menu-item', placement === opt.id && 'is-active'),
+                                        className: cn('hsw-head-menu-item', effectivePlacement === opt.id && 'is-active'),
                                         onClick: () => choosePlacement(opt.id),
                                         children: [
-                                          jsx('span', { className: 'hsw-head-menu-check', 'aria-hidden': 'true', children: placement === opt.id ? '✓' : '' }, 'chk'),
+                                          jsx('span', { className: 'hsw-head-menu-check', 'aria-hidden': 'true', children: effectivePlacement === opt.id ? '✓' : '' }, 'chk'),
                                           jsx('span', { children: opt.label }, 'txt')
                                         ]
                                       },
@@ -12001,25 +12025,6 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
                                     ]
                                   },
                                   'locale'
-                                )
-                              : null,
-                            onOpenPalette
-                              ? jsxs(
-                                  'button',
-                                  {
-                                    type: 'button',
-                                    role: 'menuitem',
-                                    className: 'hsw-head-menu-item',
-                                    onClick: () => {
-                                      setMenuOpen(false)
-                                      onOpenPalette()
-                                    },
-                                    children: [
-                                      jsx('span', { children: t('panel.paletteBtn') }, 'txt'),
-                                      jsx('kbd', { className: 'hsw-kbd', children: '⌘K' }, 'kbd')
-                                    ]
-                                  },
-                                  'pal'
                                 )
                               : null,
                             jsxs(
@@ -12096,6 +12101,17 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
           },
           children: TABS.map((name, idx) => {
             const cnt = tabCount(name)
+            const outboxPendingCnt = (() => {
+              if (name !== 'overview') return 0
+              const raw = Number(
+                (data && (data.outbox_pending_count ?? (data.active_scope && data.active_scope.outbox_pending_count) ?? (data.counts && data.counts.outbox_pending))) ?? 0
+              )
+              if (Number.isFinite(raw) && raw > 0) return raw
+              if (typeof outboxCardsFromData === 'function' && typeof outboxIsPending === 'function') {
+                return outboxCardsFromData(data).filter(outboxIsPending).length
+              }
+              return 0
+            })()
             const origin = name === 'board' ? boardOrigin : name === 'members' ? membersOrigin : name === 'files' ? filesOrigin : null
             const dpVocab = (data && data.domain_pack && data.domain_pack.ui_vocabulary && typeof data.domain_pack.ui_vocabulary === 'object') ? data.domain_pack.ui_vocabulary : null
             const tabLabel = (dpVocab && typeof dpVocab[name] === 'string' && dpVocab[name].trim()) ? dpVocab[name].trim() : t(`tab.${name}`)
@@ -12110,12 +12126,23 @@ const Head = memo(function Head({ t, data, tab, onTab, onClose, onOpenPalette = 
                 'aria-keyshortcuts': idx < 6 ? String(idx + 1) : undefined,
                 tabIndex: tab === name ? 0 : -1,
                 'data-hsw-tab-index': idx + 1,
-                className: cn('hsw-tab', tab === name && 'is-on', name === 'overview' && needsYou && 'has-alert'),
+                className: cn('hsw-tab', tab === name && 'is-on', name === 'overview' && (needsYou || outboxPendingCnt > 0) && 'has-alert'),
                 onClick: () => onTab(name),
                 children: [
                   jsx('span', { children: tabLabel }, 'lbl'),
                   name === 'overview' && needsYou
                     ? jsxs('span', { className: 'hsw-tab-alert', children: [jsx('span', { 'aria-hidden': 'true', children: '!' }, 'g'), jsx('span', { className: 'hsw-sr', children: t('overview.needsYouBadge') }, 'sr')] }, 'alert')
+                    : name === 'overview' && outboxPendingCnt > 0
+                      ? jsx(
+                          'span',
+                          {
+                            className: 'hsw-tab-n hsw-pill-wait',
+                            'data-outbox-tab-badge': String(outboxPendingCnt),
+                            title: t('outbox.pendingCount', outboxPendingCnt),
+                            children: num(outboxPendingCnt)
+                          },
+                          'ob-cnt'
+                        )
                     : cnt > 0
                       ? jsx(
                           AbsorbMetric,
@@ -12407,7 +12434,8 @@ const Foot = memo(function Foot({ t, data, telemetry, now = 0, lastSyncMs = 0 })
 
 // ── overview ──────────────────────────────────────────────────────────────
 
-function deriveWorkstreamsFallback(data) {
+function deriveWorkstreamsFallback(data, t = null) {
+  const _tr = typeof t === 'function' ? t : null
   const overview = data.overview || {}
   if (Array.isArray(overview.workstreams) && overview.workstreams.length) {
     return overview.workstreams
@@ -12436,11 +12464,15 @@ function deriveWorkstreamsFallback(data) {
   return [
     {
       id: 'all-work',
-      title: 'Swarm workstream',
+      title: _tr ? _tr('overview.defaultWorkstream') : 'Swarm workstream',
       description:
         cancelled > 0
-          ? `${done} of ${steps.length} done · ${cancelled} stopped`
-          : `${done} of ${steps.length} steps completed`,
+          ? _tr
+            ? _tr('overview.tasksDoneStopped', done, steps.length, cancelled)
+            : `${done}/${steps.length} tasks done (${cancelled} stopped)`
+          : _tr
+            ? _tr('overview.stepsCompleted', done, steps.length)
+            : `${done} of ${steps.length} steps completed`,
       state: active ? 'active' : blocked ? 'blocked' : allStopped ? 'cancelled' : done === steps.length ? 'done' : 'queued',
       has_issues: blocked,
       issue_count: blocked ? steps.filter(s => ['failed', 'blocked', 'error'].includes(String(s.status || s.state || '').toLowerCase())).length : 0,
@@ -12607,7 +12639,7 @@ const WorkstreamFilterBar = memo(function WorkstreamFilterBar({ t, wsIndex, valu
             type: 'button',
             className: 'hsw-filter-pill hsw-ws-filter-more',
             onClick: () => setShowAll(true),
-            children: `+${hidden} more`
+            children: t('overview.plusMore', hidden)
           }, 'more')
         : wsIndex.list.length > cap
           ? jsx('button', {
@@ -14515,21 +14547,29 @@ const FirstClassWorkstreamsPanel = memo(function FirstClassWorkstreamsPanel({
     try {
       const out = await ctx.rest('/say', {
         method: 'POST',
-        body: {
+        body: withStoredSessionBody(viewer, {
           viewer,
           scope_id: String((rec && rec.scope_id) || fallbackScope || '').trim(),
           action: 'land_workstream',
           workstream: slug
-        }
+        })
       })
       if (out && out.ok) {
-        setNote(`Landed ${slug}${out.landed_count ? ` · ${out.landed_count} branch(es)` : ''}`)
+        const landedLbl = t('overview.landSuccess', slug, out.landed_count || 0)
+        setNote(
+          landedLbl && landedLbl !== 'overview.landSuccess'
+            ? landedLbl
+            : `Landed ${slug}${out.landed_count ? ` · ${out.landed_count} branch(es)` : ''}`
+        )
         if (typeof onMutate === 'function') onMutate()
       } else {
-        setNote(`Land failed for ${slug}: ${(out && out.error) || 'blocked'}`)
+        const errText = (out && out.error) || 'blocked'
+        const failLbl = t('overview.landFailed', slug, errText)
+        setNote(failLbl && failLbl !== 'overview.landFailed' ? failLbl : `Could not land ${slug}: ${errText}`)
       }
-    } catch (err) {
-      setNote(`Land failed for ${slug}`)
+    } catch {
+      const failLbl = t('overview.landFailed', slug, '')
+      setNote(failLbl && failLbl !== 'overview.landFailed' ? failLbl : `Could not land ${slug}.`)
     } finally {
       setBusySlug('')
     }
@@ -14538,7 +14578,13 @@ const FirstClassWorkstreamsPanel = memo(function FirstClassWorkstreamsPanel({
     className: 'hsw-section hsw-ws-firstclass',
     'data-ws-firstclass': '1',
     children: [
-      jsx('div', { className: 'hsw-section-label', children: 'Workstreams · Land now' }, 'lbl'),
+      jsx('div', {
+        className: 'hsw-section-label',
+        children: (() => {
+          const v = t('overview.wsHarvestTitle')
+          return v && v !== 'overview.wsHarvestTitle' ? v : 'Ready to land'
+        })()
+      }, 'lbl'),
       note
         ? jsx('div', { className: 'hsw-ws-fc-note hsw-dim', role: 'status', children: note }, 'note')
         : null,
@@ -14576,7 +14622,7 @@ const FirstClassWorkstreamsPanel = memo(function FirstClassWorkstreamsPanel({
                     className: 'hsw-ws-fc-top',
                     children: [
                       jsx('span', { className: 'hsw-ws-fc-title', children: String((rec && rec.title) || slug) }, 'title'),
-                      jsx('span', { className: 'hsw-pill hsw-ws-fc-state', 'data-ws-state-pill': state, children: state }, 'state'),
+                      jsx('span', { className: 'hsw-pill hsw-ws-fc-state', 'data-ws-state-pill': state, children: state.replace(/[_-]+/g, ' ').replace(/\b\w/g, c => c.toUpperCase()) }, 'state'),
                       jsx('span', {
                         className: cn('hsw-pill hsw-ws-fc-verified', verified ? 'is-ok' : 'is-muted'),
                         'data-ws-verified': verified ? '1' : '0',
@@ -14588,14 +14634,14 @@ const FirstClassWorkstreamsPanel = memo(function FirstClassWorkstreamsPanel({
                     className: 'hsw-ws-fc-meta',
                     children: [
                       jsx('span', { className: 'hsw-mono', 'data-ws-channel': channel, children: channel }, 'ch'),
-                      branch ? jsx('span', { className: 'hsw-mono hsw-muted', 'data-ws-branch': branch, children: `staging ${branch}` }, 'br') : null,
-                      jsx('span', { className: 'hsw-muted', children: `${Number(steps.done || 0)}/${Number(steps.total || 0)} steps` }, 'st')
+                      branch ? jsx('span', { className: 'hsw-mono hsw-muted', 'data-ws-branch': branch, children: t('overview.stagingBranch', branch) }, 'br') : null,
+                      jsx('span', { className: 'hsw-muted', children: t('overview.stepsRatio', Number(steps.done || 0), Number(steps.total || 0)) }, 'st')
                     ]
                   }, 'meta'),
                   globs.length
                     ? jsx('div', {
                         className: 'hsw-ws-fc-globs',
-                        children: jsx('span', { className: 'hsw-muted', children: `owned: ${globs.slice(0, 4).join(', ')}${globs.length > 4 ? '…' : ''}` }, 'g')
+                        children: jsx('span', { className: 'hsw-muted', children: t('overview.ownedGlobs', `${globs.slice(0, 4).join(', ')}${globs.length > 4 ? '…' : ''}`) }, 'g')
                       }, 'globs')
                     : null,
                   jsxs('div', {
@@ -14605,11 +14651,11 @@ const FirstClassWorkstreamsPanel = memo(function FirstClassWorkstreamsPanel({
                       jsx('span', {
                         className: cn('hsw-pill', unlocked ? 'hsw-pill-ok' : 'hsw-pill-wait'),
                         children: unlocked
-                          ? `Contracts approved (${approved}/${required || approved})`
-                          : `Contract gate locked (${pending} pending)`
+                          ? t('overview.contractsApproved', approved, required || approved)
+                          : t('overview.contractsLocked', pending)
                       }, 'gate'),
                       health.progress !== undefined
-                        ? jsx('span', { className: 'hsw-muted', children: `health ${Math.round(Number(health.progress || 0) * 100)}%` }, 'hp')
+                        ? jsx('span', { className: 'hsw-muted', children: t('overview.healthPct', Math.round(Number(health.progress || 0) * 100)) }, 'hp')
                         : null
                     ]
                   }, 'gate'),
@@ -14621,18 +14667,15 @@ const FirstClassWorkstreamsPanel = memo(function FirstClassWorkstreamsPanel({
                         className: 'hsw-btn hsw-ws-land-now',
                         'data-ws-land': '1',
                         'data-ws-land-slug': slug,
-                        'data-ws-land-command': `/swarm land --workstream ${slug}`,
+                        'data-ws-land-command': landAction.command || `/swarm land --workstream ${slug}`,
+                        title: landAction.command || `/swarm land --workstream ${slug}`,
                         disabled,
                         onClick: ev => {
                           ev.stopPropagation()
                           landNow(rec)
                         },
-                        children: busy ? 'Landing…' : 'Land Workstream Now'
-                      }, 'land'),
-                      jsx('span', {
-                        className: 'hsw-muted hsw-mono',
-                        children: landAction.command || `/swarm land --workstream ${slug}`
-                      }, 'cmd')
+                        children: busy ? t('overview.landingBusy') : t('overview.landWorkstreamNow')
+                      }, 'land')
                     ]
                   }, 'actions')
                 ]
@@ -14652,7 +14695,7 @@ const FirstClassWorkstreamsPanel = memo(function FirstClassWorkstreamsPanel({
                     type: 'button',
                     className: 'hsw-more-btn',
                     onClick: () => setFcLimit(v => v + 6),
-                    children: `Show ${Math.min(6, hiddenCount)} more`
+                    children: t('overview.showMorePlus', Math.min(6, hiddenCount))
                   }, 'more')
                 : null,
               fcLimit > 4
@@ -14670,7 +14713,7 @@ const FirstClassWorkstreamsPanel = memo(function FirstClassWorkstreamsPanel({
         ? jsxs('details', {
             className: 'hsw-ws-fc-landed',
             children: [
-              jsx('summary', { className: 'hsw-dim', children: `${landedRecords.length} landed workstream${landedRecords.length === 1 ? '' : 's'}` }, 'sum'),
+              jsx('summary', { className: 'hsw-dim', children: t('overview.landedWorkstreams', landedRecords.length) }, 'sum'),
               jsx('div', { className: 'hsw-dim hsw-mono', children: landedRecords.map(r => String(r.title || r.slug || '')).join(' · ') }, 'list')
             ]
           }, 'fc-landed')
@@ -14685,6 +14728,7 @@ const ShippedSummaryCard = memo(function ShippedSummaryCard({
   viewer = '',
   scopeId = '',
   data,
+  telemetry = null,
   onOpenFiles = null
 }) {
   const [copied, setCopied] = useState(false)
@@ -14721,7 +14765,8 @@ const ShippedSummaryCard = memo(function ShippedSummaryCard({
         data.budget_summary)) ||
     {}
   const usage = budget && budget.usage && typeof budget.usage === 'object' ? budget.usage : {}
-  const teleTotals = (data && data.telemetry && data.telemetry.totals) || {}
+  const liveTeleTotals = (telemetry && telemetry.totals) || null
+  const teleTotals = liveTeleTotals || (data && data.telemetry && data.telemetry.totals) || {}
   const teleSum = (data && data.telemetry_summary) || {}
   const totalTok =
     Number(
@@ -14853,9 +14898,9 @@ const ShippedSummaryCard = memo(function ShippedSummaryCard({
     ]
   })
 })
-return { WorkstreamDetail, wsChipTone, WorkstreamCard, TeamCard, isWatchdogEscalation, isCheckFileEntry, isNoteFileEntry, normalizeFilesData, normalizeBlackboardData, exportSwarmBundle, BlackboardPanel, FirstClassWorkstreamsPanel, ShippedSummaryCard }
+return { WorkstreamDetail, wsChipTone, WorkstreamCard, TeamCard, isWatchdogEscalation, isCheckFileEntry, isNoteFileEntry, normalizeFilesData, normalizeBlackboardData, exportSwarmBundle, BlackboardPanel, wsFirstClassRecords, FirstClassWorkstreamsPanel, ShippedSummaryCard }
 })()
-const { WorkstreamDetail, wsChipTone, WorkstreamCard, TeamCard, isWatchdogEscalation, isCheckFileEntry, isNoteFileEntry, normalizeFilesData, normalizeBlackboardData, exportSwarmBundle, BlackboardPanel, FirstClassWorkstreamsPanel, ShippedSummaryCard } = __HSW_MODULE_14
+const { WorkstreamDetail, wsChipTone, WorkstreamCard, TeamCard, isWatchdogEscalation, isCheckFileEntry, isNoteFileEntry, normalizeFilesData, normalizeBlackboardData, exportSwarmBundle, BlackboardPanel, wsFirstClassRecords, FirstClassWorkstreamsPanel, ShippedSummaryCard } = __HSW_MODULE_14
 
 // ── module 07c-overview-panels.js ──────────────────────────────────────────────────────
 const __HSW_MODULE_15 = (() => {
@@ -15571,6 +15616,8 @@ const Overview = memo(function Overview({
   const [escReplySeq, setEscReplySeq] = useState(null)
   const [escReplyDraft, setEscReplyDraft] = useState('')
   const [escSending, setEscSending] = useState(null)
+  const [wdCancelConfirmSeq, setWdCancelConfirmSeq] = useState(null)
+  const escReplyInputRef = useRef(null)
   const [skipConfirmId, setSkipConfirmId] = useState('')
   const [skipBusyId, setSkipBusyId] = useState('')
   const [taskErr, setTaskErr] = useState('')
@@ -15579,6 +15626,27 @@ const Overview = memo(function Overview({
   const [wsQuery, setWsQuery] = useState('')
   const [teamLimit, setTeamLimit] = useState(0)
   const [settledLimit, setSettledLimit] = useState(10)
+
+  useEffect(() => {
+    if (wdCancelConfirmSeq === null) return undefined
+    const timer = setTimeout(() => setWdCancelConfirmSeq(null), 6000)
+    return () => clearTimeout(timer)
+  }, [wdCancelConfirmSeq])
+
+  useEffect(() => {
+    if (escReplySeq === null) return undefined
+    const id =
+      typeof requestAnimationFrame === 'function'
+        ? requestAnimationFrame(() => {
+            if (escReplyInputRef.current && typeof escReplyInputRef.current.focus === 'function') {
+              try { escReplyInputRef.current.focus() } catch { /* ignore */ }
+            }
+          })
+        : null
+    return () => {
+      if (id && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(id)
+    }
+  }, [escReplySeq])
 
   const overview = data.overview || {}
   const isClosed = Boolean((data.status || {}).closed)
@@ -15590,20 +15658,32 @@ const Overview = memo(function Overview({
   }, [isClosed])
   const awaiting = data.awaiting || {}
   const needsYou = !isClosed && Boolean(awaiting.needs_you ?? overview.needs_you)
-  const humanEscalations = useMemo(() => {
+  const allHumanEscalations = useMemo(() => {
     if (isClosed) return []
     const explicit = Array.isArray(awaiting.human_escalations) ? awaiting.human_escalations : []
-    if (explicit.length) return explicit.slice(-2).reverse()
+    if (explicit.length) return explicit.slice().reverse()
     return (awaiting.escalations_resolved || [])
       .filter(e => e.audience === 'human' && !e.resolved)
-      .slice(-2)
+      .slice()
       .reverse()
   }, [isClosed, awaiting.human_escalations, awaiting.escalations_resolved])
+  const humanEscalations = useMemo(() => allHumanEscalations.slice(0, 2), [allHumanEscalations])
+  const hiddenHumanEscalations = Math.max(0, allHumanEscalations.length - humanEscalations.length)
+  const isApprovalEscalation = esc => {
+    if (!esc || typeof esc !== 'object') return false
+    if (esc.is_approval === true || esc.requires_approval === true) return true
+    const k = String(esc.kind || esc.decision_type || esc.escalation_type || '').toLowerCase()
+    if (k === 'approval' || k === 'permission' || k === 'confirm') return true
+    if (k === 'question' || k === 'open_question' || k === 'clarification') return false
+    const txt = String(esc.summary || esc.body || '').trim()
+    if (/\?\s*$/.test(txt) && !/\b(approve|approval|confirm|allow|authorize)\b/i.test(txt)) return false
+    return true
+  }
   const internalEscalations = useMemo(() => {
     if (isClosed) return []
     return Array.isArray(awaiting.internal_escalations) ? awaiting.internal_escalations.slice(-3).reverse() : []
   }, [isClosed, awaiting.internal_escalations])
-  const workstreams = useMemo(() => deriveWorkstreamsFallback(data), [data])
+  const workstreams = useMemo(() => deriveWorkstreamsFallback(data, t), [data, t])
   const steps = data.steps || []
   const claims = (overview.claims_summary && overview.claims_summary.active) || data.claims || []
   const telFor = useMemo(() => {
@@ -15851,16 +15931,20 @@ const Overview = memo(function Overview({
       ? Math.round(Math.max(0, Number(fxTotals.orchestration_overhead_ratio) || 0) * 1000) / 10
       : null
   const drawerBits = []
+  const trOv = (k, fb, ...args) => {
+    const v = t(k, ...args)
+    return v && v !== k ? v : fb
+  }
   if (capacity && capacity.profile) drawerBits.push(String(capacity.profile))
-  if (auditBase) drawerBits.push(auditAnomaly ? 'audit !' : 'audit ✓')
-  if (overheadPct !== null && Number.isFinite(overheadPct)) drawerBits.push(`${overheadPct}% overhead`)
+  if (auditBase) drawerBits.push(auditAnomaly ? trOv('overview.auditWarning', 'Checks need attention') : trOv('overview.auditOk', 'Checks verified'))
+  if (overheadPct !== null && Number.isFinite(overheadPct)) drawerBits.push(trOv('overview.overheadPct', `${overheadPct}% coordination`, overheadPct))
 
   return jsxs('div', {
     className: 'hsw-rows hsw-overview',
     children: [
       jsx(PausedScopeCard, { t, ctx, viewer, scopeId, data, onMutate }, 'paused-scope'),
       isClosed && !scopeCancelled && ShippedSummaryCard
-        ? jsx(ShippedSummaryCard, { t, ctx, viewer, scopeId, data, onOpenFiles }, 'shipped-summary')
+        ? jsx(ShippedSummaryCard, { t, ctx, viewer, scopeId, data, telemetry, onOpenFiles }, 'shipped-summary')
         : null,
       (() => {
         const bs =
@@ -15884,11 +15968,22 @@ const Overview = memo(function Overview({
           }, 'budget-summary')
         }
         const bDim = String(bs.binding_dim || bs.binding_limit || 'max_tokens')
-        const bUsed = bDim === 'max_uncached_tokens' || bDim === 'max_tokens' ? freshTok : bDim === 'max_cost_usd' ? Number(usage.cost_usd || 0) : totTok
+        const bUsed =
+          bDim === 'max_uncached_tokens'
+            ? freshTok
+            : bDim === 'max_cost_usd'
+              ? Number(usage.cost_usd ?? usage.spent_cost_usd ?? 0)
+              : totTok
         const bCap = Number(limits[bDim] || 0) || 0
         const pctRaw = bs.pct_used !== null && bs.pct_used !== undefined ? Math.min(100, Math.round(Number(bs.pct_used))) : bCap > 0 ? Math.min(100, Math.round((bUsed / bCap) * 100)) : 0
         const usedStr = bDim === 'max_cost_usd' ? `$${bUsed.toFixed(2)}` : fmtK(bUsed)
         const capStr = bDim === 'max_cost_usd' ? `$${bCap.toFixed(2)}` : fmtK(bCap)
+        const bDimLabel =
+          bDim === 'max_uncached_tokens'
+            ? trOv('overview.budgetDimFresh', 'Fresh token limit')
+            : bDim === 'max_cost_usd'
+              ? trOv('overview.budgetDimCost', 'Cost limit')
+              : trOv('overview.budgetDimTotal', 'Total token limit')
         const warn = String(bs.status || '').toLowerCase() === 'warn_80'
         return jsxs('div', {
           className: cn('hsw-budget-summary', warn && 'is-warn'),
@@ -15900,7 +15995,7 @@ const Overview = memo(function Overview({
             }, 't'),
             jsx('span', {
               className: 'hsw-mono hsw-dim',
-              children: jsx('bdi', { dir: 'ltr', children: t('budget.capReadout', pctRaw, bDim, usedStr, capStr) }, 'cb')
+              children: jsx('bdi', { dir: 'ltr', children: t('budget.capReadout', pctRaw, bDimLabel, usedStr, capStr) }, 'cb')
             }, 'lbl'),
             usage.cost_status === 'unknown'
               ? jsx('span', { className: 'hsw-chip hsw-mono', children: t('budget.costUnknown') }, 'cu')
@@ -15959,69 +16054,100 @@ const Overview = memo(function Overview({
                                               },
                                               'chip'
                                             ),
-                                            ctx && viewer
-                                              ? jsxs(
-                                                  'div',
-                                                  {
-                                                    className: 'hsw-esc-actions',
-                                                    children: [
-                                                      jsx(
-                                                        'button',
-                                                        {
-                                                          type: 'button',
-                                                          className: cn('hsw-esc-btn is-approve', handled === 'approved' && 'is-done'),
-                                                          disabled: Boolean(handled || sending),
-                                                          onClick: () =>
-                                                            submitEscalationDecision(esc, t('overview.approveBody', esc.seq), 'approved'),
-                                                          children: handled === 'approved' ? t('overview.approved') : t('overview.approve')
-                                                        },
-                                                        'app'
-                                                      ),
-                                                      jsx(
-                                                        'button',
-                                                        {
-                                                          type: 'button',
-                                                          className: cn('hsw-esc-btn', replyOpen && 'is-open', handled === 'replied' && 'is-done'),
-                                                          disabled: Boolean(handled || sending),
-                                                          onClick: () => {
-                                                            setEscReplySeq(cur => (cur === esc.seq ? null : esc.seq))
-                                                            setEscReplyDraft('')
+                                              ctx && viewer
+                                                ? jsxs(
+                                                    'div',
+                                                    {
+                                                      className: 'hsw-esc-actions',
+                                                      children: [
+                                                        isApprovalEscalation(esc)
+                                                          ? jsx(
+                                                              'button',
+                                                              {
+                                                                type: 'button',
+                                                                className: cn('hsw-esc-btn is-approve', handled === 'approved' && 'is-done'),
+                                                                disabled: Boolean(handled || sending),
+                                                                onClick: () =>
+                                                                  submitEscalationDecision(esc, t('overview.approveBody', esc.seq), 'approved'),
+                                                                children: handled === 'approved' ? t('overview.approved') : t('overview.approve')
+                                                              },
+                                                              'app'
+                                                            )
+                                                          : null,
+                                                        jsx(
+                                                          'button',
+                                                          {
+                                                            type: 'button',
+                                                            className: cn(
+                                                              'hsw-esc-btn',
+                                                              !isApprovalEscalation(esc) && 'is-approve',
+                                                              replyOpen && 'is-open',
+                                                              handled === 'replied' && 'is-done'
+                                                            ),
+                                                            disabled: Boolean(handled || sending),
+                                                            onClick: () => {
+                                                              setEscReplySeq(cur => (cur === esc.seq ? null : esc.seq))
+                                                              setEscReplyDraft('')
+                                                            },
+                                                            children:
+                                                              handled === 'replied'
+                                                                ? t('overview.replied')
+                                                                : isApprovalEscalation(esc)
+                                                                  ? t('feed.reply')
+                                                                  : trOv('overview.answerQuestion', 'Answer')
                                                           },
-                                                          children: handled === 'replied' ? t('overview.replied') : t('feed.reply')
-                                                        },
-                                                        'rep'
-                                                      ),
-                                                      isWatchdogEscalation(esc)
-                                                        ? jsx(
-                                                            'button',
-                                                            {
-                                                              type: 'button',
-                                                              className: cn('hsw-esc-btn is-dismiss', handled === 'dismissed' && 'is-done'),
-                                                              disabled: Boolean(handled || sending),
-                                                              onClick: () => submitWatchdogAction(esc, 'dismiss_watchdog', 'dismissed'),
-                                                              children: handled === 'dismissed' ? t('overview.dismissed') : t('overview.dismissWatchdog')
-                                                            },
-                                                            'wd-dismiss'
-                                                          )
-                                                        : null,
-                                                      isWatchdogEscalation(esc)
-                                                        ? jsx(
-                                                            'button',
-                                                            {
-                                                              type: 'button',
-                                                              className: cn('hsw-esc-btn is-cancel', handled === 'cancelled' && 'is-done'),
-                                                              disabled: Boolean(handled || sending),
-                                                              onClick: () => submitWatchdogAction(esc, 'cancel_scope', 'cancelled'),
-                                                              children: handled === 'cancelled' ? t('overview.cancelled') : t('overview.cancelSwarm')
-                                                            },
-                                                            'wd-cancel'
-                                                          )
-                                                        : null
-                                                    ]
-                                                  },
-                                                  'acts'
-                                                )
-                                              : null
+                                                          'rep'
+                                                        ),
+                                                        isWatchdogEscalation(esc)
+                                                          ? jsx(
+                                                              'button',
+                                                              {
+                                                                type: 'button',
+                                                                className: cn('hsw-esc-btn is-dismiss', handled === 'dismissed' && 'is-done'),
+                                                                disabled: Boolean(handled || sending),
+                                                                onClick: () => submitWatchdogAction(esc, 'dismiss_watchdog', 'dismissed'),
+                                                                children: handled === 'dismissed' ? t('overview.dismissed') : t('overview.dismissWatchdog')
+                                                              },
+                                                              'wd-dismiss'
+                                                            )
+                                                          : null,
+                                                        isWatchdogEscalation(esc)
+                                                          ? jsx(
+                                                              'button',
+                                                              {
+                                                                type: 'button',
+                                                                className: cn('hsw-esc-btn is-cancel', wdCancelConfirmSeq === esc.seq && 'is-confirm', handled === 'cancelled' && 'is-done'),
+                                                                'data-wd-cancel-confirm': wdCancelConfirmSeq === esc.seq ? '1' : '0',
+                                                                disabled: Boolean(handled || sending),
+                                                                onClick: () => {
+                                                                  if (wdCancelConfirmSeq !== esc.seq) {
+                                                                    setWdCancelConfirmSeq(esc.seq)
+                                                                    return
+                                                                  }
+                                                                  setWdCancelConfirmSeq(null)
+                                                                  submitWatchdogAction(esc, 'cancel_scope', 'cancelled')
+                                                                },
+                                                                onKeyDown: ev => {
+                                                                  if (ev.key === 'Escape' && wdCancelConfirmSeq === esc.seq) {
+                                                                    ev.stopPropagation()
+                                                                    setWdCancelConfirmSeq(null)
+                                                                  }
+                                                                },
+                                                                children:
+                                                                  handled === 'cancelled'
+                                                                    ? t('overview.cancelled')
+                                                                    : wdCancelConfirmSeq === esc.seq
+                                                                      ? trOv('overview.confirmCancel', t('budget.confirmCancel'))
+                                                                      : t('overview.cancelSwarm')
+                                                              },
+                                                              'wd-cancel'
+                                                            )
+                                                          : null
+                                                      ]
+                                                    },
+                                                    'acts'
+                                                  )
+                                                : null
                                           ]
                                         },
                                         'row'
@@ -16032,25 +16158,26 @@ const Overview = memo(function Overview({
                                             {
                                               className: 'hsw-esc-reply-row',
                                               children: [
-                                                jsx(
-                                                  'input',
-                                                  {
-                                                    type: 'text',
-                                                    className: 'hsw-say-input',
-                                                    value: escReplyDraft,
-                                                    placeholder: t('overview.replyPlaceholder', esc.seq),
-                                                    'aria-label': t('overview.replyPlaceholder', esc.seq),
-                                                    onChange: ev => setEscReplyDraft(ev.target.value),
-                                                    onKeyDown: ev => {
-                                                      if (isImeComposing(ev)) return
-                                                      if (ev.key === 'Enter' && escReplyDraft.trim()) {
-                                                        ev.preventDefault()
-                                                        submitEscalationDecision(esc, escReplyDraft, 'replied')
+                                                  jsx(
+                                                    'input',
+                                                    {
+                                                      ref: escReplyInputRef,
+                                                      type: 'text',
+                                                      className: 'hsw-say-input',
+                                                      value: escReplyDraft,
+                                                      placeholder: t('overview.replyPlaceholder', esc.seq),
+                                                      'aria-label': t('overview.replyPlaceholder', esc.seq),
+                                                      onChange: ev => setEscReplyDraft(ev.target.value),
+                                                      onKeyDown: ev => {
+                                                        if (isImeComposing(ev)) return
+                                                        if (ev.key === 'Enter' && escReplyDraft.trim()) {
+                                                          ev.preventDefault()
+                                                          submitEscalationDecision(esc, escReplyDraft, 'replied')
+                                                        }
                                                       }
-                                                    }
-                                                  },
-                                                  'inp'
-                                                ),
+                                                    },
+                                                    'inp'
+                                                  ),
                                                 jsx(
                                                   'button',
                                                   {
@@ -16078,7 +16205,20 @@ const Overview = memo(function Overview({
                             },
                             'list'
                           )
-                        : jsx('span', { className: 'hsw-muted', children: t('overview.needsYouHint') }, 'hint')
+                        : jsx('span', { className: 'hsw-muted', children: t('overview.needsYouHint') }, 'hint'),
+                      hiddenHumanEscalations > 0
+                        ? jsx(
+                            'button',
+                            {
+                              type: 'button',
+                              className: 'hsw-link-btn',
+                              'data-hsw-more-waiting': String(hiddenHumanEscalations),
+                              onClick: () => onOpenBoardSeq(allHumanEscalations[2] ? allHumanEscalations[2].seq : null),
+                              children: trOv('overview.moreWaiting', `+${hiddenHumanEscalations} more waiting`, hiddenHumanEscalations)
+                            },
+                            'more-waiting'
+                          )
+                        : null
                     ]
                   },
                   'body'
@@ -16370,6 +16510,23 @@ const Overview = memo(function Overview({
 
       (() => {
         if (!workstreams.length) return null
+        const fcActiveKeys = new Set()
+        if (typeof wsFirstClassRecords === 'function') {
+          for (const rec of wsFirstClassRecords(data)) {
+            if (!rec || String(rec.state || '').toLowerCase() === 'landed') continue
+            for (const k of [rec.slug, rec.workstream, rec.id, rec.title]) {
+              const s = String(k || '').trim().toLowerCase()
+              if (s) fcActiveKeys.add(s)
+            }
+          }
+        }
+        const dedupedWs = fcActiveKeys.size
+          ? workstreams.filter(w => {
+              const candidates = [w && w.slug, w && w.workstream, w && w.id, w && w.title].map(x => String(x || '').trim().toLowerCase()).filter(Boolean)
+              return !candidates.some(c => fcActiveKeys.has(c))
+            })
+          : workstreams
+        if (!dedupedWs.length) return null
         const wsRank = ws => {
           const disp = resolveWorkstreamDisplay(ws, Number(ws.done_only ?? ws.done) || 0, Number(ws.total) || 0, Number(ws.cancelled ?? ws.skipped) || 0)
           const st = String((disp && disp.state) || (ws && (ws.display_state || ws.state || ws.status)) || '').toLowerCase()
@@ -16382,7 +16539,7 @@ const Overview = memo(function Overview({
           if (/cancel|stop/.test(st)) return 5
           return 6
         }
-        const sortedWs = workstreams.slice().sort((a, b) => {
+        const sortedWs = dedupedWs.slice().sort((a, b) => {
           const d = wsRank(a) - wsRank(b)
           return d !== 0 ? d : String(a.title || a.id || '').localeCompare(String(b.title || b.id || ''))
         })
@@ -16403,14 +16560,13 @@ const Overview = memo(function Overview({
         const shownWs = filteredWs.slice(0, effWsCap)
         const hiddenWs = Math.max(0, filteredWs.length - shownWs.length)
         const wsBits = []
-        if (wsCounts.blocked) wsBits.push(`${wsCounts.blocked} blocked`)
-        if (wsCounts.active) wsBits.push(`${wsCounts.active} active`)
-        if (wsCounts.queued) wsBits.push(`${wsCounts.queued} queued`)
+        if (wsCounts.blocked) wsBits.push(trOv('overview.wsBlockedCount', `${wsCounts.blocked} blocked`, wsCounts.blocked))
+        if (wsCounts.active) wsBits.push(trOv('overview.wsActiveCount', `${wsCounts.active} active`, wsCounts.active))
+        if (wsCounts.queued) wsBits.push(trOv('overview.wsQueuedCount', `${wsCounts.queued} queued`, wsCounts.queued))
         if (wsCounts.cancelled) {
-          const cLbl = t('overview.wsCancelledCount', wsCounts.cancelled)
-          wsBits.push(cLbl && cLbl !== 'overview.wsCancelledCount' ? cLbl : `${wsCounts.cancelled} cancelled`)
+          wsBits.push(trOv('overview.wsCancelledCount', `${wsCounts.cancelled} cancelled`, wsCounts.cancelled))
         }
-        if (wsCounts.done) wsBits.push(`${wsCounts.done} done`)
+        if (wsCounts.done) wsBits.push(trOv('overview.wsDoneCount', `${wsCounts.done} done`, wsCounts.done))
         return jsxs(
           'section',
           {
@@ -16492,7 +16648,7 @@ const Overview = memo(function Overview({
                                         ? 'Show 1 more workstream'
                                         : `Show ${hiddenWs} more workstreams`
                                   })()
-                                : 'Show 6 more'
+                                : t('overview.showMorePlus', 6)
                           }, 'more')
                         : null,
                       hiddenWs > 10
@@ -16500,7 +16656,7 @@ const Overview = memo(function Overview({
                             type: 'button',
                             className: 'hsw-more-btn',
                             onClick: () => setWsLimit(filteredWs.length),
-                            children: `Show all ${filteredWs.length}`
+                            children: t('overview.teamShowAll', filteredWs.length)
                           }, 'all')
                         : null,
                       wsLimit > wsDefaultCap
@@ -16564,10 +16720,10 @@ const Overview = memo(function Overview({
           else teamStats.done++
         }
         const teamBits = []
-        if (teamStats.running) teamBits.push(`${teamStats.running} running`)
-        if (teamStats.queued) teamBits.push(`${teamStats.queued} queued`)
-        if (teamStats.done) teamBits.push(`${teamStats.done} done`)
-        if (teamStats.cancelled) teamBits.push(`${teamStats.cancelled} cancelled`)
+        if (teamStats.running) teamBits.push(t('overview.teamRunning', teamStats.running))
+        if (teamStats.queued) teamBits.push(t('overview.teamQueued', teamStats.queued))
+        if (teamStats.done) teamBits.push(t('overview.teamDone', teamStats.done))
+        if (teamStats.cancelled) teamBits.push(t('overview.teamCancelled', teamStats.cancelled))
         const effTeamCap = teamLimit > 0 ? teamLimit : teamDefaultCap
         const useSplit = totalSwarmMembers > collapseThreshold && teamGrouped.settled.length > 0
         const primaryList = (useSplit ? teamGrouped.active : teamPreview)
@@ -16635,7 +16791,7 @@ const Overview = memo(function Overview({
                             type: 'button',
                             className: 'hsw-more-btn',
                             onClick: () => setTeamLimit(v => (v > 0 ? v : teamDefaultCap) + 10),
-                            children: `Show more (+${Math.min(10, hiddenPrimary)})`
+                            children: t('overview.showMorePlus', Math.min(10, hiddenPrimary))
                           }, 'more')
                         : null,
                       allTeamCount <= 30 && hiddenPrimary > 0
@@ -16643,7 +16799,7 @@ const Overview = memo(function Overview({
                             type: 'button',
                             className: 'hsw-more-btn',
                             onClick: () => setTeamLimit(primaryList.length),
-                            children: `Show all ${primaryList.length} agents`
+                            children: t('overview.showAllAgents', primaryList.length)
                           }, 'all')
                         : null,
                       teamLimit > teamDefaultCap
@@ -16659,7 +16815,7 @@ const Overview = memo(function Overview({
                             type: 'button',
                             className: 'hsw-more-btn hsw-more-link',
                             onClick: () => onFilterMembers('all'),
-                            children: `View all ${allTeamCount} in Members →`
+                            children: t('overview.viewAllMembers', allTeamCount)
                           }, 'jump')
                         : null
                     ]
@@ -16702,7 +16858,7 @@ const Overview = memo(function Overview({
                             type: 'button',
                             className: 'hsw-more-btn',
                             onClick: () => setSettledLimit(v => v + 10),
-                            children: `Show more (+${Math.min(10, hiddenSettled)})`
+                            children: t('overview.showMorePlus', Math.min(10, hiddenSettled))
                           }, 'smore')
                         }, 'settled-more')
                       : null
@@ -16714,6 +16870,7 @@ const Overview = memo(function Overview({
         )
       })(),
 
+      jsx(OutboxTray, { t, ctx, viewer, scopeId, data, onMutate }, 'outbox-tray'),
       jsx(ReversibilityStrip, { t, ctx, viewer, scopeId, data, onMutate }, 'rev-strip'),
       jsxs(
         'details',
@@ -16877,7 +17034,21 @@ function CapacityStrip({ t, capacity }) {
         item(
           'latency_class',
           t('capacity.latency'),
-          capacity.latency,
+          (() => {
+            if (!capacity.latency) return ''
+            const key = capacity.latency === 'degraded'
+              ? 'capacity.latencyDegraded'
+              : capacity.latency === 'normal' || capacity.latency === 'ok' || capacity.latency === 'healthy'
+                ? 'capacity.latencyNormal'
+                : ''
+            if (key) {
+              const v = t(key)
+              if (v && v !== key) return v
+              return capacity.latency === 'degraded' ? 'Degraded' : 'Normal'
+            }
+            const clean = capacity.latency.replace(/[_-]+/g, ' ').trim()
+            return clean ? clean.charAt(0).toUpperCase() + clean.slice(1) : ''
+          })(),
           t('capacity.latencyTitle'),
           capacity.degraded ? 'warn' : ''
         ),
@@ -17000,15 +17171,20 @@ function usePastDetail(ctx, viewer, storedSession, swarmId) {
   return { loading: Boolean(q.isLoading) || (!payload && !q.isError), data, error }
 }
 
-const PastSwarmDetail = memo(function PastSwarmDetail({ t, ctx, viewer, storedSession, row, onClose, onPinned, onMutate }) {
+const PastSwarmDetail = memo(function PastSwarmDetail({ t, ctx, viewer, storedSession, row, onClose, onPinned, onMutate, onOpenForked = null }) {
   const swarmId = pastRowId(row)
   const detail = usePastDetail(ctx, viewer, storedSession, swarmId)
   const [forkBusy, setForkBusy] = useState(false)
   const [forkNote, setForkNote] = useState('')
+  const [forkedScopeId, setForkedScopeId] = useState('')
   const [pinBusy, setPinBusy] = useState(false)
+  const [pinErr, setPinErr] = useState('')
   const [pinnedLocal, setPinnedLocal] = useState(null)
   useEffect(() => {
     setPinnedLocal(null)
+    setPinErr('')
+    setForkedScopeId('')
+    setForkNote('')
   }, [swarmId])
   const data = detail.data || null
   const swarm = (data && data.swarm) || row || {}
@@ -17029,6 +17205,11 @@ const PastSwarmDetail = memo(function PastSwarmDetail({ t, ctx, viewer, storedSe
   const togglePin = useCallback(async () => {
     if (!ctx || typeof ctx.rest !== 'function' || pinBusy || !swarmId) return
     setPinBusy(true)
+    setPinErr('')
+    const pinFailMsg = () => {
+      const v = t('past.pinError')
+      return v && v !== 'past.pinError' ? v : 'Could not update pin.'
+    }
     try {
       const res = await ctx.rest('/swarms/pin', {
         method: 'POST',
@@ -17037,36 +17218,41 @@ const PastSwarmDetail = memo(function PastSwarmDetail({ t, ctx, viewer, storedSe
       if (res && res.ok !== false) {
         setPinnedLocal(Boolean(res.pinned))
         if (typeof onPinned === 'function') onPinned(swarmId, Boolean(res.pinned))
+      } else {
+        setPinErr(pinFailMsg())
       }
     } catch {
-      /* the row keeps its last known pin state; the next load is authoritative */
+      setPinErr(pinFailMsg())
     } finally {
       setPinBusy(false)
     }
-  }, [ctx, viewer, storedSession, swarmId, pinned, pinBusy, onPinned])
+  }, [ctx, viewer, storedSession, swarmId, pinned, pinBusy, onPinned, t])
 
   const forkContinue = useCallback(async () => {
     if (!ctx || typeof ctx.rest !== 'function' || forkBusy || !swarmId) return
     setForkBusy(true)
     setForkNote('')
+    setForkedScopeId('')
     try {
+      const headSeq = Number((data && data.head_seq) || row.head_seq || 0)
+      const forkBody = {
+        viewer,
+        stored_session: storedSession || '',
+        swarm: swarmId,
+        scope_id: swarmId,
+        override_goal: String((data && data.goal) || row.goal || '').slice(0, 500) || undefined,
+        steer_note: t('past.forkSteer')
+      }
+      if (Number.isFinite(headSeq) && headSeq > 0) forkBody.at_seq = Math.floor(headSeq)
       const res = await ctx.rest('/fork', {
         method: 'POST',
-        body: {
-          viewer,
-          stored_session: storedSession || '',
-          swarm: swarmId,
-          scope_id: swarmId,
-          // Fork at the archived head: the archive's own board sequence is preserved, and a
-          // missing/unknown head still replays the whole record instead of an empty prefix.
-          at_seq: Number((data && data.head_seq) || row.head_seq || 0) || 2147483647,
-          override_goal: String((data && data.goal) || row.goal || '').slice(0, 500) || undefined,
-          steer_note: t('past.forkSteer')
-        }
+        body: forkBody
       })
       const forked = res && (res.forked_scope_id || res.scope_id || res.fork_scope_id)
       if (res && res.ok !== false && forked) {
-        setForkNote(t('past.forkOk', String(forked)))
+        const fid = String(forked)
+        setForkedScopeId(fid)
+        setForkNote(t('past.forkOk', fid))
         if (typeof onMutate === 'function') onMutate()
       } else {
         const err = String((res && (res.error || res.message)) || '')
@@ -17109,6 +17295,7 @@ const PastSwarmDetail = memo(function PastSwarmDetail({ t, ctx, viewer, storedSe
           }, 'pin')
         ]
       }, 'head'),
+      pinErr ? jsx('div', { className: 'hsw-inline-error', role: 'alert', 'data-past-pin-err': '1', children: pinErr }, 'pin-err') : null,
       detail.loading && !data ? jsx('div', { className: 'hsw-past-empty', children: t('past.loading') }, 'load') : null,
       detail.error ? jsx('div', { className: 'hsw-past-empty is-error', children: detail.error }, 'err') : null,
       jsxs('div', {
@@ -17130,32 +17317,48 @@ const PastSwarmDetail = memo(function PastSwarmDetail({ t, ctx, viewer, storedSe
       Object.keys(steps).length
         ? jsxs('div', { className: 'hsw-past-block', children: [
             jsx('div', { className: 'hsw-past-block-title', children: t('past.steps') }, 't'),
-            jsx('div', { className: 'hsw-past-chips', children: Object.keys(steps).map(k =>
-              jsx('span', { className: 'hsw-past-chip', children: `${k} ${steps[k]}` }, k)
-            ) }, 'c')
+            jsx('div', { className: 'hsw-past-chips', children: Object.keys(steps).map(k => {
+              const stepLbl = String(k || '').replace(/[_-]+/g, ' ').replace(/\b\w/g, c => c.toUpperCase())
+              return jsx('span', { className: 'hsw-past-chip', children: `${stepLbl} ${steps[k]}` }, k)
+            }) }, 'c')
           ] }, 'steps')
         : null,
       scopes.length
         ? jsxs('div', { className: 'hsw-past-block', children: [
             jsx('div', { className: 'hsw-past-block-title', children: t('past.board') }, 't'),
-            jsx('div', { className: 'hsw-past-chips', children: scopes.slice(0, 16).map((sc, i) =>
-              jsx('span', {
+            jsx('div', { className: 'hsw-past-chips', children: scopes.slice(0, 16).map((sc, i) => {
+              const rootLblRaw = t('past.rootScope')
+              const rootLbl = rootLblRaw && rootLblRaw !== 'past.rootScope' ? rootLblRaw : 'Main'
+              const stRaw = String(sc.state || '').trim().toLowerCase()
+              const stLbl =
+                stRaw === 'open'
+                  ? t('past.stateOpen')
+                  : stRaw === 'closed'
+                    ? t('past.stateClosed')
+                    : stRaw === 'cancelled' || stRaw === 'canceled' || stRaw === 'stopped' || stRaw === 'failed'
+                      ? t('past.stateStopped')
+                      : stRaw.replace(/[_-]+/g, ' ').replace(/\b\w/g, c => c.toUpperCase())
+              return jsx('span', {
                 className: 'hsw-past-chip',
-                children: `${sc.depth ? '↳'.repeat(Math.min(Number(sc.depth) || 0, 3)) : 'Root'} ${sc.state || ''}`.trim()
+                children: `${sc.depth ? '↳'.repeat(Math.min(Number(sc.depth) || 0, 3)) : rootLbl} ${stLbl}`.trim()
               }, String(sc.scope_id || i))
-            ) }, 'c')
+            }) }, 'c')
           ] }, 'board')
         : null,
       verdicts.length
         ? jsxs('div', { className: 'hsw-past-block', children: [
             jsx('div', { className: 'hsw-past-block-title', children: t('past.verdicts', verdicts.length) }, 't'),
-            jsx('div', { className: 'hsw-past-rows', children: verdicts.slice(0, 12).map((v, i) =>
-              jsxs('div', { className: 'hsw-past-verdict', children: [
+            jsx('div', { className: 'hsw-past-rows', children: verdicts.slice(0, 12).map((v, i) => {
+              const isSelf = Boolean(v && v.self_verdict)
+              const exactV = String((v && v.verdict) || '').trim().toUpperCase()
+              const vCls = !isSelf && exactV === 'PASS' ? 'hsw-pill-ok' : exactV === 'FAIL' ? 'is-kind-fail' : ''
+              const vLbl = exactV === 'PASS' ? t('v20.rubricPass') : exactV === 'FAIL' ? t('v20.rubricFail') : exactV ? exactV.replace(/[_-]+/g, ' ') : t('past.recorded')
+              return jsxs('div', { className: 'hsw-past-verdict', children: [
                 jsx('span', { className: 'hsw-mono hsw-dim', children: `#${v.step_id || '?'}` }, 's'),
-                jsx('span', { className: 'hsw-past-verdict-word', children: String(v.verdict || t('past.recorded')) }, 'v'),
+                jsx('span', { className: cn('hsw-chip hsw-past-verdict-word', vCls), children: vLbl }, 'v'),
                 jsx('span', { className: 'hsw-dim', children: `@${v.judge || '?'}` }, 'j')
               ] }, `${v.artifact_id || i}`)
-            ) }, 'l')
+            }) }, 'l')
           ] }, 'verdicts')
         : null,
       diffs.length || artifacts.length
@@ -17186,6 +17389,24 @@ const PastSwarmDetail = memo(function PastSwarmDetail({ t, ctx, viewer, storedSe
             title: t('past.forkTitle'),
             children: forkBusy ? t('past.forking') : `⑂ ${t('past.fork')}`
           }, 'fork'),
+          forkedScopeId
+            ? jsx('button', {
+                type: 'button',
+                className: 'hsw-btn hsw-btn-primary',
+                'data-past-open-forked': forkedScopeId,
+                onClick: () => {
+                  if (typeof onOpenForked === 'function') onOpenForked(forkedScopeId)
+                  else {
+                    if (typeof onMutate === 'function') onMutate()
+                    if (typeof onClose === 'function') onClose()
+                  }
+                },
+                children: (() => {
+                  const v = t('past.openForked')
+                  return v && v !== 'past.openForked' ? v : 'Open forked swarm'
+                })()
+              }, 'open-forked')
+            : null,
           forkNote ? jsx('span', { className: 'hsw-past-note', role: 'status', children: forkNote }, 'note') : null
         ]
       }, 'actions')
@@ -17202,7 +17423,8 @@ const PastSwarmsPanel = memo(function PastSwarmsPanel({
   initialRepo = 'current',
   initialSelectedId = '',
   selectedId,
-  onSelect = null
+  onSelect = null,
+  onOpenForked = null
 }) {
   const [repo, setRepo] = useState(initialRepo === 'all' ? 'all' : 'current')
   const [query, setQuery] = useState('')
@@ -17275,7 +17497,8 @@ const PastSwarmsPanel = memo(function PastSwarmsPanel({
       row: selectedRow,
       onClose: () => pick(''),
       onPinned: (id, flag) => setPinOverrides(prev => ({ ...prev, [id]: Boolean(flag) })),
-      onMutate
+      onMutate,
+      onOpenForked
     })
   }
 
@@ -17413,7 +17636,7 @@ const PastSwarmsPanel = memo(function PastSwarmsPanel({
   })
 })
 
-function PastSwarmsDrawer({ t, ctx, viewer, storedSession, onClose, onMutate, initialRepo = 'current' }) {
+function PastSwarmsDrawer({ t, ctx, viewer, storedSession, onClose, onMutate, initialRepo = 'current', onOpenForked = null }) {
   const drawerRef = useRef(null)
   useModalFocusTrap(drawerRef, true, onClose)
   return jsxs('div', {
@@ -17445,7 +17668,7 @@ function PastSwarmsDrawer({ t, ctx, viewer, storedSession, onClose, onMutate, in
               }, 'x')
             ]
           }, 'head'),
-          jsx(PastSwarmsPanel, { t, ctx, viewer, storedSession, onMutate, initialRepo }, 'body')
+          jsx(PastSwarmsPanel, { t, ctx, viewer, storedSession, onMutate, initialRepo, onOpenForked }, 'body')
         ]
       }, 'drawer')
     ]
@@ -17464,9 +17687,10 @@ function SwarmPastAction({ ctx }) {
     (viewer && swarmStatusMap && swarmStatusMap[viewer]) ||
     (storedSession && swarmStatusMap && swarmStatusMap[storedSession]) ||
     null
+  const hasRoom = Boolean(activeEntry && activeEntry.hasRoom)
   const hasOpenSwarm = Boolean(activeEntry && activeEntry.known && activeEntry.open)
   const [open, setOpen] = useState(false)
-  if (!viewer || hasOpenSwarm) return null
+  if (!viewer || hasRoom || hasOpenSwarm) return null
   return jsxs('span', {
     className: 'hsw-past-action',
     children: [
@@ -17692,11 +17916,18 @@ const PausedScopeCard = memo(function PausedScopeCard({ t, ctx, viewer, scopeId 
   const limits = (bs && bs.limits && typeof bs.limits === 'object' && bs.limits) || {}
   const bindingDim = String((bs && (bs.binding_dim || bs.binding_limit)) || '').trim()
   const bindingUsed =
-    bindingDim === 'max_uncached_tokens' || bindingDim === 'max_tokens'
+    bindingDim === 'max_uncached_tokens'
       ? Number(usage.uncached_tokens ?? usage.spent_uncached_tokens) || 0
       : bindingDim === 'max_cost_usd'
         ? Number(usage.cost_usd ?? usage.spent_cost_usd) || 0
         : Number(usage.tokens ?? usage.spent_tokens) || 0
+  const bindingDimLabel = (() => {
+    const dim = bindingDim || 'max_tokens'
+    const key = dim === 'max_uncached_tokens' ? 'overview.budgetDimFresh' : dim === 'max_cost_usd' ? 'overview.budgetDimCost' : 'overview.budgetDimTotal'
+    const v = t(key)
+    if (v && v !== key) return v
+    return dim === 'max_uncached_tokens' ? 'Fresh token limit' : dim === 'max_cost_usd' ? 'Cost limit' : 'Total token limit'
+  })()
   const bindingCap =
     bindingDim && limits[bindingDim] !== undefined
       ? Number(limits[bindingDim]) || 0
@@ -17809,7 +18040,7 @@ const PausedScopeCard = memo(function PausedScopeCard({ t, ctx, viewer, scopeId 
             'data-budget-reason': '1',
             children: jsx('bdi', {
               dir: 'ltr',
-              children: t('budget.freezeReasonLine', bindingDim || 'max_tokens', revFormatCap(bindingDim, bindingUsed), revFormatCap(bindingDim, bindingCap), srcLabel)
+              children: t('budget.freezeReasonLine', bindingDimLabel, revFormatCap(bindingDim, bindingUsed), revFormatCap(bindingDim, bindingCap), srcLabel)
             }, 'br')
           }, 'breason')
         : null,
@@ -17835,7 +18066,7 @@ const PausedScopeCard = memo(function PausedScopeCard({ t, ctx, viewer, scopeId 
                 className: 'hsw-paused-summary-meta hsw-mono',
                 children: [
                   pauseReasonCode
-                    ? jsx('span', { className: 'hsw-chip hsw-mono', children: jsx('bdi', { dir: 'ltr', children: pauseReasonCode }, 'rc') }, 'rcode')
+                    ? jsx('span', { className: 'hsw-chip', title: pauseReasonCode, children: humanReason || t('overview.pauseReasons.unknown') }, 'rcode')
                     : null,
                   pauseIdleSec >= 1
                     ? jsx('span', {
@@ -18307,9 +18538,21 @@ const AttentionZoneReceipt = memo(function AttentionZoneReceipt({
       'data-attention-zones': '1',
       'data-attention-cancelled': '1',
       children: [
-        jsx('span', { className: 'hsw-dim', children: `Stopped summary · ${touched} item${touched === 1 ? '' : 's'}` }, 'txt'),
+        jsx('span', {
+          className: 'hsw-dim',
+          children: (() => {
+            const v = t('overview.rev.stoppedSummary', touched)
+            return v && v !== 'overview.rev.stoppedSummary' ? v : `Stopped summary · ${touched} item${touched === 1 ? '' : 's'}`
+          })()
+        }, 'txt'),
         parkedList.length
-          ? jsx('span', { className: 'hsw-chip hsw-mono', children: `${parkedList.length} follow-up${parkedList.length === 1 ? '' : 's'}` }, 'pf')
+          ? jsx('span', {
+              className: 'hsw-chip hsw-mono',
+              children: (() => {
+                const v = t('overview.rev.followupsCount', parkedList.length)
+                return v && v !== 'overview.rev.followupsCount' ? v : `${parkedList.length} follow-up${parkedList.length === 1 ? '' : 's'}`
+              })()
+            }, 'pf')
           : null
       ]
     })
@@ -18443,7 +18686,7 @@ const AttentionZoneReceipt = memo(function AttentionZoneReceipt({
                 type: 'button',
                 className: 'hsw-more-btn',
                 onClick: () => setZoneLimits(prev => ({ ...prev, [key]: (prev[key] || ATTN_ZONE_CAP) + 5 })),
-                children: `Show ${remaining} more`
+                children: t('overview.showMore', remaining)
               }, 'more')
             : null
         ]
@@ -18475,7 +18718,7 @@ const AttentionZoneReceipt = memo(function AttentionZoneReceipt({
                   type: 'button',
                   className: 'hsw-more-btn',
                   onClick: () => setZoneLimits(prev => ({ ...prev, parked: (prev.parked || ATTN_ZONE_CAP) + 5 })),
-                  children: `Show ${parkedList.length - (zoneLimits.parked || ATTN_ZONE_CAP)} more`
+                  children: t('overview.showMore', parkedList.length - (zoneLimits.parked || ATTN_ZONE_CAP))
                 }, 'pmore')
               : null
           ]
@@ -18511,9 +18754,9 @@ const AttentionZoneReceipt = memo(function AttentionZoneReceipt({
     className: 'hsw-attn-summary-bar',
     children: [
       jsx('span', { className: 'hsw-attn-title', children: t('overview.rev.attnTitle') }, 'title'),
-      redCount > 0 ? jsx('span', { className: 'hsw-attn-count-pill is-red', children: `● ${redCount} Red` }, 'rc') : null,
-      yellowCount > 0 ? jsx('span', { className: 'hsw-attn-count-pill is-yellow', children: `● ${yellowCount} Yellow` }, 'yc') : null,
-      greenCount > 0 ? jsx('span', { className: 'hsw-attn-count-pill is-green', children: `● ${greenCount} Green` }, 'gc') : null
+      redCount > 0 ? jsx('span', { className: 'hsw-attn-count-pill is-red', children: t('overview.rev.zoneRedCount', redCount) }, 'rc') : null,
+      yellowCount > 0 ? jsx('span', { className: 'hsw-attn-count-pill is-yellow', children: t('overview.rev.zoneYellowCount', yellowCount) }, 'yc') : null,
+      greenCount > 0 ? jsx('span', { className: 'hsw-attn-count-pill is-green', children: t('overview.rev.zoneGreenCount', greenCount) }, 'gc') : null
     ]
   }, 'sbar')
 
@@ -18887,7 +19130,14 @@ const OutboxTray = memo(function OutboxTray({
         children: [
           jsx('strong', { children: t('outbox.title') }, 'title'),
           jsx('span', { className: 'hsw-pill hsw-pill-wait', 'data-outbox-count': String(pendingKeys.length), children: t('outbox.pendingCount', pendingKeys.length) }, 'cnt'),
-          jsx('span', { className: 'hsw-dim hsw-mono', children: '.swarm/outbox/' }, 'dir'),
+          jsx('span', {
+            className: 'hsw-dim',
+            title: '.swarm/outbox/',
+            children: (() => {
+              const v = t('outbox.locationHint')
+              return v && v !== 'outbox.locationHint' ? v : 'Staged actions'
+            })()
+          }, 'dir'),
           jsx('span', { className: 'hsw-spacer' }, 'sp'),
           pendingKeys.length
             ? jsx(
@@ -19028,7 +19278,7 @@ const OutboxTray = memo(function OutboxTray({
                     type: 'button',
                     className: 'hsw-more-btn',
                     onClick: () => setOutboxLimit(v => v + 5),
-                    children: `Show ${cards.length - outboxLimit} more`
+                    children: t('overview.showMore', cards.length - outboxLimit)
                   }, 'more')
                 : null,
               outboxLimit > 5
@@ -19045,9 +19295,9 @@ const OutboxTray = memo(function OutboxTray({
     ]
   })
 })
-return { OutboxTray }
+return { outboxCardsFromData, outboxIsPending, OutboxTray }
 })()
-const { OutboxTray } = __HSW_MODULE_19
+const { outboxCardsFromData, outboxIsPending, OutboxTray } = __HSW_MODULE_19
 
 // ── module 08-board.js ──────────────────────────────────────────────────────
 const __HSW_MODULE_20 = (() => {
@@ -19086,12 +19336,24 @@ function resolveInteractionMode(data) {
   return 'pyramid'
 }
 
-function boardRoomText(dir) {
-  return dir === 'rtl' ? AR.boardRoom : EN.boardRoom
+function boardRoomText(t) {
+  const tr = typeof t === 'function' ? t : key => lookupSwarmCopy('en', key) ?? key
+  return {
+    mode: tr('boardRoom.mode'),
+    hint: tr('boardRoom.hint'),
+    targetAll: tr('boardRoom.targetAll'),
+    placeholder: tr('boardRoom.placeholder'),
+    placeholderTo: name => tr('boardRoom.placeholderTo', name),
+    send: tr('boardRoom.send'),
+    sending: tr('boardRoom.sending'),
+    sent: tr('boardRoom.sent'),
+    failed: tr('boardRoom.failed'),
+    needViewer: tr('boardRoom.needViewer')
+  }
 }
 
 const RoomComposer = memo(function RoomComposer({ t, ctx, viewer = '', scopeId, members = [], dir = 'ltr', onMutate = null }) {
-  const copy = boardRoomText(dir)
+  const copy = useMemo(() => boardRoomText(t), [t])
   const draftKey = `${viewer || 'local'}|${scopeId || 'all'}|room`
   const [text, setTextState] = useState(() => getComposerDraft(draftKey))
   const setText = useCallback(val => {
@@ -19234,25 +19496,77 @@ function resolveToLabel(m, memberBySession) {
 // discovery_alert highlighting, handoff/contract cards, a concise/technical log toggle and
 // a /swarm wrap control. Labels and styles live in the shared 13-i18n.js and 12-styles.js catalogs.
 
-function boardV2Text(dir) {
-  return dir === 'rtl' ? AR.boardV2 : EN.boardV2
+function boardV2Text(t) {
+  const tr = typeof t === 'function' ? t : key => lookupSwarmCopy('en', key) ?? key
+  return {
+    logView: tr('boardV2.logView'),
+    concise: tr('boardV2.concise'),
+    technical: tr('boardV2.technical'),
+    channels: tr('boardV2.channels'),
+    allChannels: tr('boardV2.allChannels'),
+    channelGeneral: tr('boardV2.channelGeneral'),
+    reactions: tr('boardV2.reactions'),
+    reactAck: tr('boardV2.reactAck'),
+    reactEyes: tr('boardV2.reactEyes'),
+    reactApproved: tr('boardV2.reactApproved'),
+    reactVeto: tr('boardV2.reactVeto'),
+    reactHold: tr('boardV2.reactHold'),
+    delivery: tr('boardV2.delivery'),
+    deliveryPosted: tr('boardV2.deliveryPosted'),
+    deliveryDelivered: tr('boardV2.deliveryDelivered'),
+    deliveryActed: tr('boardV2.deliveryActed'),
+    mentions: tr('boardV2.mentions'),
+    cc: tr('boardV2.cc'),
+    thread: tr('boardV2.thread'),
+    huddle: tr('boardV2.huddle'),
+    threadToggle: tr('boardV2.threadToggle'),
+    threadSummary: (n, seq) => tr('boardV2.threadSummary', n, seq),
+    huddleSummary: n => tr('boardV2.huddleSummary', n),
+    huddleSummaryMax: (n, max) => tr('boardV2.huddleSummaryMax', n, max),
+    huddleFull: tr('boardV2.huddleFull'),
+    huddleParties: names => tr('boardV2.huddleParties', names),
+    discoveryAlert: tr('boardV2.discoveryAlert'),
+    discoveryHold: tr('boardV2.discoveryHold'),
+    discoveryHint: tr('boardV2.discoveryHint'),
+    handoff: tr('boardV2.handoff'),
+    handoffTo: to => tr('boardV2.handoffTo', to),
+    handoffFiles: tr('boardV2.handoffFiles'),
+    handoffArtifacts: tr('boardV2.handoffArtifacts'),
+    contract: tr('boardV2.contract'),
+    contractApproved: tr('boardV2.contractApproved'),
+    contractPending: tr('boardV2.contractPending'),
+    contractVetoed: tr('boardV2.contractVetoed'),
+    contractCount: (a, r) => tr('boardV2.contractCount', a, r),
+    wrap: tr('boardV2.wrap'),
+    wrapTitle: tr('boardV2.wrapTitle'),
+    wrapReady: tr('boardV2.wrapReady'),
+    wrapHint: tr('boardV2.wrapHint'),
+    kindPing: tr('boardV2.kindPing'),
+    kindHandoff: tr('boardV2.kindHandoff'),
+    kindContract: tr('boardV2.kindContract'),
+    kindDiscoveryAlert: tr('boardV2.kindDiscoveryAlert'),
+    kindProposal: tr('boardV2.kindProposal'),
+    kindBlocker: tr('boardV2.kindBlocker'),
+    kindStatus: tr('boardV2.kindStatus'),
+    techLabel: tr('boardV2.techLabel')
+  }
 }
 
 const BOARD_REACTION_ORDER = ['ack', 'eyes', 'approved', 'veto', 'hold']
 const BOARD_REACTION_ICONS = { ack: '✓', eyes: '👁', approved: '✔', veto: '✖', hold: '✋' }
 const BOARD_CHANNEL_ORDER = { main: 0, general: 0, announcements: 1, contracts: 2, chore: 3 }
 
-function boardKindLabel(t, kind, dir) {
+function boardKindLabel(t, kind, copy = null) {
   const k = String(kind || 'info')
-  const copy = boardV2Text(dir)
+  const c = copy || boardV2Text(t)
   const map = {
-    ping: copy.kindPing,
-    handoff: copy.kindHandoff,
-    contract: copy.kindContract,
-    discovery_alert: copy.kindDiscoveryAlert,
-    proposal: copy.kindProposal,
-    blocker: copy.kindBlocker,
-    status: copy.kindStatus
+    ping: c.kindPing,
+    handoff: c.kindHandoff,
+    contract: c.kindContract,
+    discovery_alert: c.kindDiscoveryAlert,
+    proposal: c.kindProposal,
+    blocker: c.kindBlocker,
+    status: c.kindStatus
   }
   if (map[k]) return map[k]
   if (k === 'info') return t('feed.kindInfo')
@@ -19462,7 +19776,7 @@ const BoardCard = memo(function BoardCard({
   onAsk,
   onClearHighlight
 }) {
-  const boardCopy = copy || boardV2Text(dir)
+  const boardCopy = copy || boardV2Text(t)
   const boardSeq = m.board_seq ?? m.seq
   const kind = String(m.kind || 'info')
   const isTechnical = logView === 'technical'
@@ -19520,7 +19834,7 @@ const BoardCard = memo(function BoardCard({
                   toLabel ? jsx('bdi', { dir: 'ltr', className: 'hsw-feed-to', children: `→ @${toLabel}` }, 'to') : null,
                   m.reply_to_seq ? jsx('span', { className: 'hsw-chip hsw-mono', children: `↩ #${m.reply_to_seq}` }, 'rep') : null,
                   kind && kind !== 'info'
-                    ? jsx('span', { className: cn('hsw-chip', `is-kind-${kind}`), children: boardKindLabel(t, kind, dir) }, 'kind')
+                    ? jsx('span', { className: cn('hsw-chip', `is-kind-${kind}`), children: boardKindLabel(t, kind, boardCopy) }, 'kind')
                     : null,
                   m.woke_recipient ? jsx('span', { className: 'hsw-chip is-kind-woke', children: t('feed.woke') }, 'woke') : null,
                   m.channel && m.channel !== 'main' ? jsx('span', { className: 'hsw-chip', children: `#${m.channel}` }, 'ch') : null,
@@ -19840,7 +20154,7 @@ const Board = memo(function Board({
   // Wave 28.6B: Room only. Pyramid (the default) renders no composer at all — direct bars stay tucked.
   const resolvedMode = String(interactionMode || '').trim().toLowerCase() || resolveInteractionMode(data)
   const roomMode = resolvedMode === 'room'
-  const copy = boardV2Text(dir)
+  const copy = useMemo(() => boardV2Text(t), [t])
   const safeDir = dir === 'rtl' ? 'rtl' : 'ltr'
 
   const memberBySession = useMemo(() => {
@@ -21946,6 +22260,7 @@ function LaneDetail({
   const { mountId } = useContext(PaneContext)
   const [unitBusy, setUnitBusy] = useState('')
   const [unitHint, setUnitHint] = useState('')
+  const [confirmRetire, setConfirmRetire] = useState(false)
   const [tasksExpanded, setTasksExpanded] = useState(false)
   const [artifactsOpen, setArtifactsOpen] = useState(false)
   const [viewMode, setViewMode] = useState('session')
@@ -22232,9 +22547,24 @@ function LaneDetail({
     return () => io.disconnect()
   }, [viewMode, member.session, txHydrated, activeCount > 0])
 
+  useEffect(() => {
+    setConfirmRetire(false)
+  }, [member.session])
+
+  useEffect(() => {
+    if (!confirmRetire) return undefined
+    const timer = setTimeout(() => setConfirmRetire(false), 6000)
+    return () => clearTimeout(timer)
+  }, [confirmRetire])
+
   const handleUnitAction = useCallback(
     async action => {
       if (unitBusy || retired || closed || offline || isRootOwner || !viewer) return
+      if (action === 'retire' && !confirmRetire) {
+        setConfirmRetire(true)
+        return
+      }
+      setConfirmRetire(false)
       setUnitBusy(action)
       setUnitHint('')
       try {
@@ -22267,7 +22597,7 @@ function LaneDetail({
         setUnitBusy('')
       }
     },
-    [unitBusy, retired, closed, isRootOwner, viewer, ctx, effectiveScopeId, member, name, q, onMutate, t]
+    [unitBusy, retired, closed, offline, confirmRetire, isRootOwner, viewer, ctx, effectiveScopeId, member, name, q, onMutate, t]
   )
 
   return jsxs('section', {
@@ -22466,11 +22796,23 @@ function LaneDetail({
                               'button',
                               {
                                 type: 'button',
-                                className: 'hsw-retire-btn',
+                                className: cn('hsw-retire-btn', confirmRetire && 'is-confirm'),
+                                'data-retire-confirm': confirmRetire ? '1' : '0',
                                 disabled: Boolean(unitBusy) || offline,
                                 onClick: () => handleUnitAction('retire'),
+                                onKeyDown: e => {
+                                  if (e.key === 'Escape' && confirmRetire) {
+                                    e.stopPropagation()
+                                    setConfirmRetire(false)
+                                  }
+                                },
                                 title: t('lane.retireHint'),
-                                children: t('lane.retire')
+                                children: confirmRetire
+                                  ? (() => {
+                                      const v = t('overview.confirmRetire')
+                                      return v && v !== 'overview.confirmRetire' ? v : 'Click again to retire'
+                                    })()
+                                  : t('lane.retire')
                               },
                               'retire'
                             )
@@ -23291,195 +23633,216 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, comp
               {
                 className: 'hsw-member-top',
                 children: [
-                  jsx(
-                    'button',
-                    {
-                      type: 'button',
-                      className: 'hsw-member-name hsw-member-name-btn',
-                      onClick: e => {
-                        e.stopPropagation()
-                        onSelect(m)
-                      },
-                      children: jsx('bdi', { dir: 'ltr', children: `@${name}` })
-                    },
-                    'nm'
-                  ),
-                  jsx(
-                    'button',
-                    {
-                      type: 'button',
-                      className: 'hsw-mascot-studio-btn',
-                      title: t('mascot.inspectHint', name),
-                      'aria-label': t('mascot.inspectHint', name),
-                      onClick: e => {
-                        e.stopPropagation()
-                        openMascotInspector(
-                          {
-                            session: m.session || '',
-                            name,
-                            member: m,
-                            tel: mTel,
-                            role: avatarRole,
-                            seed: m.session || name,
-                            animState: actInfo.animState
-                          },
-                          mountId
-                        )
-                      },
-                      children: '✦'
-                    },
-                    'studio'
-                  ),
                   jsxs(
-                    'span',
+                    'div',
                     {
-                      className: cn('hsw-member-state', `is-${stateTone}`),
-                      title: actInfo.waitingOnWorkers.length > 0 && !working
-                        ? actInfo.activityDetail || t('mascot.state.waiting_tool')
-                        : parked
-                          ? t('members.parkedHint')
-                          : undefined,
+                      className: 'hsw-member-head-row',
                       children: [
-                        jsx(StateDot, { m }, 'dot'),
                         jsx(
+                          'button',
+                          {
+                            type: 'button',
+                            className: 'hsw-member-name hsw-member-name-btn',
+                            onClick: e => {
+                              e.stopPropagation()
+                              onSelect(m)
+                            },
+                            children: jsx('bdi', { dir: 'ltr', children: `@${name}` })
+                          },
+                          'nm'
+                        ),
+                        jsx(
+                          'button',
+                          {
+                            type: 'button',
+                            className: 'hsw-mascot-studio-btn',
+                            title: t('mascot.inspectHint', name),
+                            'aria-label': t('mascot.inspectHint', name),
+                            onClick: e => {
+                              e.stopPropagation()
+                              openMascotInspector(
+                                {
+                                  session: m.session || '',
+                                  name,
+                                  member: m,
+                                  tel: mTel,
+                                  role: avatarRole,
+                                  seed: m.session || name,
+                                  animState: actInfo.animState
+                                },
+                                mountId
+                              )
+                            },
+                            children: '✦'
+                          },
+                          'studio'
+                        ),
+                        jsxs(
                           'span',
                           {
-                            children: waitClean ? t('overview.waitingOn', waitClean) : stateWord(t, m)
+                            className: cn('hsw-member-state', `is-${stateTone}`),
+                            title: actInfo.waitingOnWorkers.length > 0 && !working
+                              ? actInfo.activityDetail || t('mascot.state.waiting_tool')
+                              : parked
+                                ? t('members.parkedHint')
+                                : undefined,
+                            children: [
+                              jsx(StateDot, { m }, 'dot'),
+                              jsx(
+                                'span',
+                                {
+                                  children: waitClean ? t('overview.waitingOn', waitClean) : stateWord(t, m)
+                                },
+                                'txt'
+                              )
+                            ]
                           },
-                          'txt'
-                        )
+                          'state'
+                        ),
+                        isOrphanedMember(m)
+                          ? jsxs(
+                              'span',
+                              {
+                                className: 'hsw-orphan-pill',
+                                title: t('members.orphanedHint', m.orphan_reason || (m.runtime_liveness && m.runtime_liveness.orphan_reason) || ''),
+                                children: [
+                                  jsx('span', { children: t('members.orphanedBadge') }, 'olbl'),
+                                  typeof onRecover === 'function'
+                                    ? jsx(
+                                        'button',
+                                        {
+                                          type: 'button',
+                                          className: 'hsw-recover-btn',
+                                          onClick: e => {
+                                            e.stopPropagation()
+                                            onRecover(m)
+                                          },
+                                          children: t('members.recover')
+                                        },
+                                        'orec'
+                                      )
+                                    : null
+                                ]
+                              },
+                              'orphan'
+                            )
+                          : null,
+                        !isStandby && !retired && !settled && !isCancelled && !(actInfo.waitingOnWorkers.length > 0 && !working)
+                          ? jsx(
+                              MascotActivityBubble,
+                              {
+                                t,
+                                animState: actInfo.animState,
+                                detail: liveAct ? '' : actInfo.activityDetail,
+                                toolName: liveAct ? '' : actInfo.toolName
+                              },
+                              'bub'
+                            )
+                          : null,
+                        jsx('span', { className: 'hsw-spacer' }, 'sp'),
+                        unreadCnt > 0
+                          ? jsx(
+                              AbsorbMetric,
+                              {
+                                rawValue: unreadCnt,
+                                format: v => String(Math.round(v)),
+                                deltaFormat: d => Math.round(d),
+                                tone: 'info',
+                                gainTone: 'posts',
+                                placement: 'compact',
+                                animateFrom: unreadOrigin,
+                                metricKey: `mb:${m.session || name}:unread`,
+                                className: 'hsw-pill'
+                              },
+                              'unread'
+                            )
+                          : null
                       ]
                     },
-                    'state'
+                    'head-row'
                   ),
-                  isOrphanedMember(m)
+                  (objective || (isAllView && m.scope_label && m.scope_id) || m.branch_name || m.worktree_branch || activeClaims.length || (Array.isArray(m.activity_bins) && m.activity_bins.length >= 2) || metaNodes.length)
                     ? jsxs(
-                        'span',
+                        'div',
                         {
-                          className: 'hsw-orphan-pill',
-                          title: t('members.orphanedHint', m.orphan_reason || (m.runtime_liveness && m.runtime_liveness.orphan_reason) || ''),
+                          className: 'hsw-member-meta-row',
                           children: [
-                            jsx('span', { children: t('members.orphanedBadge') }, 'olbl'),
-                            typeof onRecover === 'function'
+                            objective ? jsx('span', { className: 'hsw-member-obj', title: objective, children: objective }, 'obj') : null,
+                            isAllView && m.scope_label && m.scope_id
                               ? jsx(
                                   'button',
                                   {
                                     type: 'button',
-                                    className: 'hsw-recover-btn',
+                                    className: 'hsw-chip hsw-scope-chip',
                                     onClick: e => {
                                       e.stopPropagation()
-                                      onRecover(m)
+                                      onSelectScope(m.scope_id)
                                     },
-                                    children: t('members.recover')
+                                    children: m.scope_label
                                   },
-                                  'orec'
+                                  'scope'
+                                )
+                              : null,
+                            m.branch_name || m.worktree_branch
+                              ? jsx(
+                                  'span',
+                                  {
+                                    className: 'hsw-chip hsw-mono hsw-wt-pill',
+                                    'data-worktree-branch': String(m.branch_name || m.worktree_branch),
+                                    title: String(m.branch_name || m.worktree_branch),
+                                    children: ['🌿 ', jsx('bdi', { dir: 'ltr', children: String(m.branch_name || m.worktree_branch).split('/').slice(-1)[0] }, 'br')]
+                                  },
+                                  'wt'
+                                )
+                              : null,
+                            jsx('span', { className: 'hsw-spacer' }, 'sp'),
+                            activeClaims.length
+                              ? jsxs(
+                                  'span',
+                                  {
+                                    className: 'hsw-lock-pill',
+                                    title: activeClaims.map(c => (typeof c === 'string' ? c : (c && (c.item || c.path)) || '')).join(', '),
+                                    children: [
+                                      jsx('span', { 'aria-hidden': 'true', children: '🔒' }, 'ico'),
+                                      jsx(
+                                        'span',
+                                        {
+                                          className: 'hsw-mono',
+                                          children:
+                                            activeClaims.length === 1
+                                              ? jsx('bdi', {
+                                                  dir: 'ltr',
+                                                  children:
+                                                    (typeof activeClaims[0] === 'object' && activeClaims[0].display_path) ||
+                                                    shortPath(typeof activeClaims[0] === 'string' ? activeClaims[0] : (activeClaims[0] && (activeClaims[0].item || activeClaims[0].path)) || '')
+                                                })
+                                              : activeClaims.length
+                                        },
+                                        'it'
+                                      )
+                                    ]
+                                  },
+                                  'claims'
+                                )
+                              : null,
+                            Array.isArray(m.activity_bins) && m.activity_bins.length >= 2
+                              ? jsx(MemberSparkline, { bins: m.activity_bins, tone: working ? 'good' : stateTone }, 'spark')
+                              : null,
+                            metaNodes.length
+                              ? jsx(
+                                  'span',
+                                  {
+                                    className: 'hsw-mono hsw-member-meta',
+                                    children: metaNodes.flatMap((node, idx) =>
+                                      idx > 0 ? [jsx('span', { className: 'hsw-sep', 'aria-hidden': 'true', children: ' · ' }, `sep-${idx}`), node] : [node]
+                                    )
+                                  },
+                                  'meta'
                                 )
                               : null
                           ]
                         },
-                        'orphan'
-                      )
-                    : null,
-                  !isStandby && !retired && !settled && !isCancelled && !(actInfo.waitingOnWorkers.length > 0 && !working)
-                    ? jsx(
-                        MascotActivityBubble,
-                        {
-                          t,
-                          animState: actInfo.animState,
-                          detail: liveAct ? '' : actInfo.activityDetail,
-                          toolName: liveAct ? '' : actInfo.toolName
-                        },
-                        'bub'
-                      )
-                    : null,
-                  objective ? jsx('span', { className: 'hsw-member-obj', title: objective, children: objective }, 'obj') : null,
-                  isAllView && m.scope_label && m.scope_id
-                    ? jsx(
-                        'button',
-                        {
-                          type: 'button',
-                          className: 'hsw-chip hsw-scope-chip',
-                          onClick: e => {
-                            e.stopPropagation()
-                            onSelectScope(m.scope_id)
-                          },
-                          children: m.scope_label
-                        },
-                        'scope'
-                      )
-                    : null,
-                  m.branch_name || m.worktree_branch
-                    ? jsx(
-                        'span',
-                        {
-                          className: 'hsw-chip hsw-mono hsw-wt-pill',
-                          'data-worktree-branch': String(m.branch_name || m.worktree_branch),
-                          title: String(m.branch_name || m.worktree_branch),
-                          children: ['🌿 ', jsx('bdi', { dir: 'ltr', children: String(m.branch_name || m.worktree_branch).split('/').slice(-1)[0] }, 'br')]
-                        },
-                        'wt'
-                      )
-                    : null,
-                  jsx('span', { className: 'hsw-spacer' }, 'sp'),
-                  activeClaims.length
-                    ? jsxs(
-                        'span',
-                        {
-                          className: 'hsw-lock-pill',
-                          title: activeClaims.map(c => (typeof c === 'string' ? c : (c && (c.item || c.path)) || '')).join(', '),
-                          children: [
-                            jsx('span', { 'aria-hidden': 'true', children: '🔒' }, 'ico'),
-                            jsx(
-                              'span',
-                              {
-                                className: 'hsw-mono',
-                                children:
-                                  activeClaims.length === 1
-                                    ? jsx('bdi', {
-                                        dir: 'ltr',
-                                        children:
-                                          (typeof activeClaims[0] === 'object' && activeClaims[0].display_path) ||
-                                          shortPath(typeof activeClaims[0] === 'string' ? activeClaims[0] : (activeClaims[0] && (activeClaims[0].item || activeClaims[0].path)) || '')
-                                      })
-                                    : activeClaims.length
-                              },
-                              'it'
-                            )
-                          ]
-                        },
-                        'claims'
-                      )
-                    : null,
-                  unreadCnt > 0
-                    ? jsx(
-                        AbsorbMetric,
-                        {
-                          rawValue: unreadCnt,
-                          format: v => String(Math.round(v)),
-                          deltaFormat: d => Math.round(d),
-                          tone: 'info',
-                          gainTone: 'posts',
-                          placement: 'compact',
-                          animateFrom: unreadOrigin,
-                          metricKey: `mb:${m.session || name}:unread`,
-                          className: 'hsw-pill'
-                        },
-                        'unread'
-                      )
-                    : null,
-                  Array.isArray(m.activity_bins) && m.activity_bins.length >= 2
-                    ? jsx(MemberSparkline, { bins: m.activity_bins, tone: working ? 'good' : stateTone }, 'spark')
-                    : null,
-                  metaNodes.length
-                    ? jsx(
-                        'span',
-                        {
-                          className: 'hsw-mono hsw-member-meta',
-                          children: metaNodes.flatMap((node, idx) =>
-                            idx > 0 ? [jsx('span', { className: 'hsw-sep', 'aria-hidden': 'true', children: ' · ' }, `sep-${idx}`), node] : [node]
-                          )
-                        },
-                        'meta'
+                        'meta-row'
                       )
                     : null
                 ]
@@ -28113,7 +28476,7 @@ const __HSW_MODULE_26 = (() => {
 //
 // Two contracts live here so the panel, the standalone shell and the verifier can share one set
 // of rules:
-//   1. Cockpit shortcuts `j / k / r / a / u / 1-5 / Esc` never fire while typing in an input,
+//   1. Cockpit shortcuts `j / k / r / a / u / 1-6 / Esc` never fire while typing in an input,
 //      never steal modified chords (Ctrl/Meta/Alt) and are pure functions of the key event.
 //   2. Tabs hydrate lazily: only the active view mounts, first activation is recorded in the
 //      hydration ledger, and the initial standalone boot budget stays below 400 KB compressed.
@@ -28165,7 +28528,7 @@ function isEditableTarget(target) {
 /**
  * Pure cockpit shortcut resolver. Returns `{ type, ... }` or `null`.
  * `j`/`k` step views, `r` refreshes, `a` opens the actions palette, `u` moves the scope up,
- * `1-5` jump to the five primary tabs, `Esc` closes the topmost layer.
+ * `1-6` jump to the six primary tabs (including Past), `Esc` closes the topmost layer.
  */
 function resolveCockpitShortcut(event, options = {}) {
   if (!event || event.defaultPrevented) return null
@@ -28554,7 +28917,10 @@ const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, on
         {
           className: 'hsw-files-tier-bar',
           role: 'tablist',
-          'aria-label': t('files.title'),
+          'aria-label': (() => {
+            const v = t('files.tierAria')
+            return v && v !== 'files.tierAria' ? v : 'Artifact category'
+          })(),
           children: [
             jsxs(
               'button',
@@ -28625,7 +28991,10 @@ const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, on
               {
                 className: 'hsw-triage-bar',
                 role: 'tablist',
-                'aria-label': t('files.title'),
+                'aria-label': (() => {
+                  const v = t('files.filterAria')
+                  return v && v !== 'files.filterAria' ? v : 'Artifact type filter'
+                })(),
                 children: filterOptions.map(opt => {
                   const isEmpty = opt.id !== 'all' && opt.count === 0
                   return jsxs(
@@ -28707,7 +29076,7 @@ const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, on
                               type: 'button',
                               className: 'hsw-btn hsw-more-btn',
                               onClick: () => setLocksExpanded(true),
-                              children: `+${hiddenLocks} more`
+                              children: t('overview.plusMore', hiddenLocks)
                             },
                             'lk-more'
                           )
@@ -28746,7 +29115,7 @@ const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, on
                           {
                             className: 'hsw-files-verdict-row',
                             children: [
-                              jsx('span', { className: cn('hsw-chip hsw-mono', isPass && 'hsw-pill-ok', isFail && 'is-kind-fail'), children: isPass ? 'PASS' : isFail ? 'FAIL' : vd.friendly_kind || t('files.typeCheck') }, 'st'),
+                              jsx('span', { className: cn('hsw-chip hsw-mono', isPass && 'hsw-pill-ok', isFail && 'is-kind-fail'), children: isPass ? t('v20.rubricPass') : isFail ? t('v20.rubricFail') : vd.friendly_kind || t('files.typeCheck') }, 'st'),
                               vProd ? jsx('span', { className: 'hsw-mono hsw-muted', children: jsx('bdi', { dir: 'ltr', children: `@${vProd}` }) }, 'pr') : null,
                               vd.step_id ? jsx('span', { className: 'hsw-mono hsw-dim', children: jsx('bdi', { dir: 'ltr', children: `#${vd.step_id}` }) }, 'sid') : null,
                               vd.body ? jsx('span', { className: 'hsw-dim hsw-ellipsis', children: cleanUiText(String(vd.body)).slice(0, 140) }, 'bd') : null
@@ -28828,7 +29197,7 @@ const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, on
                                   type: 'button',
                                   className: 'hsw-btn hsw-more-btn',
                                   onClick: () => setImagesCap(c => c + FILES_IMAGES_PAGE),
-                                  children: `Show ${Math.min(FILES_IMAGES_PAGE, hiddenImages)} more images (${filteredImages.length} total)`
+                                  children: t('overview.showMore', Math.min(FILES_IMAGES_PAGE, hiddenImages))
                                 },
                                 'im-more'
                               )
@@ -28884,7 +29253,11 @@ const FilesTab = memo(function FilesTab({ t, ctx, viewer = '', scopeId, data, on
                                     'fc'
                                   ),
                                   item.lock_holder
-                                    ? jsx('span', { className: 'hsw-chip', title: `Locked by @${cleanHandle(item.lock_holder)}`, children: `🔒 @${cleanHandle(item.lock_holder)}` }, 'lk')
+                                    ? jsx('span', {
+                                        className: 'hsw-chip',
+                                        title: `${t('files.locksTitle', 1)} · @${cleanHandle(item.lock_holder)}`,
+                                        children: `🔒 @${cleanHandle(item.lock_holder)}`
+                                      }, 'lk')
                                     : null,
                                   Number(item.annotations_count) > 0
                                     ? jsx('span', { className: 'hsw-chip hsw-mono', title: t('files.annotations'), children: `💬 ${Number(item.annotations_count)}` }, 'ac')
@@ -29170,7 +29543,7 @@ const CommandPalette = memo(function CommandPalette({
         if (typeof onOpenExplorer === 'function') onOpenExplorer()
       }
     })
-    for (const ws of deriveWorkstreamsFallback(d)) {
+    for (const ws of deriveWorkstreamsFallback(d, t)) {
       out.push({
         id: `ws:${ws.id}`,
         section: t('palette.sectionThreads'),
@@ -29943,7 +30316,12 @@ const Panel = memo(function Panel({
                   storedSession,
                   onMutate,
                   selectedId: uiAt(ui, uiKey, 'pastSwarm') || '',
-                  onSelect: id => setPastSwarm(uiKey, id)
+                  onSelect: id => setPastSwarm(uiKey, id),
+                  onOpenForked: fid => {
+                    if (fid && typeof onSelectScope === 'function') onSelectScope(fid)
+                    if (typeof onMutate === 'function') onMutate()
+                    onTab('overview')
+                  }
                 })
               : jsx(SwarmSection, {
                 id: 'canvas:graph',
@@ -30029,7 +30407,10 @@ const Panel = memo(function Panel({
           onClose,
           onOpenPalette: () => setPaletteOpen(true),
           onExportBundle: handleExportBundle,
-          onOpenPast: () => setPastOpen(true),
+          onSetPlacement: next =>
+            typeof setPlacementViaController === 'function'
+              ? setPlacementViaController(next, ctx, { persist: true, syncGateway: true })
+              : setUiPlacement(next, { persist: true, storage: ctx && ctx.storage ? ctx.storage : null }),
           dir,
           locale,
           onToggleLocale
@@ -30061,7 +30442,6 @@ const Panel = memo(function Panel({
         },
         'body'
       ),
-      jsx(OutboxTray, { t, ctx, viewer, scopeId, data, onMutate }, 'outbox-tray'),
       jsx(Foot, { t, data, telemetry, now: 0, lastSyncMs }, 'foot'),
       jsx(
         SwarmSection,
@@ -30128,7 +30508,13 @@ const Panel = memo(function Panel({
                 viewer,
                 storedSession,
                 onMutate,
-                onClose: () => setPastOpen(false)
+                onClose: () => setPastOpen(false),
+                onOpenForked: fid => {
+                  setPastOpen(false)
+                  if (fid && typeof onSelectScope === 'function') onSelectScope(fid)
+                  if (typeof onMutate === 'function') onMutate()
+                  onTab('overview')
+                }
               })
             },
             'past'
@@ -30397,9 +30783,9 @@ function SwarmActionButton({ ctx }) {
   })
 }
 
-return { isBinaryArtifact, artifactRenameInfo, Panel, useRootSwarmNotifications, SwarmSurface, SwarmActionButton }
+return { isBinaryArtifact, artifactRenameInfo, CapabilityExplorer, Panel, useRootSwarmNotifications, SwarmSurface, SwarmActionButton }
 })()
-const { isBinaryArtifact, artifactRenameInfo, Panel, useRootSwarmNotifications, SwarmSurface, SwarmActionButton } = __HSW_MODULE_27
+const { isBinaryArtifact, artifactRenameInfo, CapabilityExplorer, Panel, useRootSwarmNotifications, SwarmSurface, SwarmActionButton } = __HSW_MODULE_27
 
 // ── module 11b-resilience.js ──────────────────────────────────────────────────────
 const __HSW_MODULE_28 = (() => {
@@ -32024,11 +32410,6 @@ const CSS = `
 [data-hsw-placement="chat"]{pointer-events:auto;max-width:100%;width:100%}
 [data-hsw-placement="chat"] .hsw-panel{max-height:min(64vh,540px);box-shadow:0 18px 46px rgba(0,0,0,.52)}
 [data-hsw-placement="composer"] .hsw-panel{max-height:72vh}
-@container hsw-root (max-width: 460px){
-  .hsw-head{padding-inline:10px 8px;gap:6px}
-  .hsw-head-scope{display:none}
-  .hsw-tabs{overflow-x:auto}
-}
 
 /* ── Members card/matrix a11y + Mascot Studio trigger + Flamegraph + Fork ─── */
 .hsw-mascot-studio-btn{display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;padding:0;border:1px solid transparent;border-radius:6px;background:transparent;color:var(--ui-accent);font-size:.72rem;line-height:1;cursor:pointer;flex:none}
@@ -32069,6 +32450,8 @@ const CSS = `
 .hsw-attn-summary:hover{background:var(--ui-row-hover-background)}
 .hsw-attn-summary::after{content:'›';margin-inline-start:auto;color:var(--ui-text-quaternary);transition:transform .14s ease}
 .hsw-attn-zones[open]>.hsw-attn-summary::after{transform:rotate(90deg)}
+[dir="rtl"] .hsw-attn-summary::after{transform:scaleX(-1)}
+[dir="rtl"] .hsw-attn-zones[open]>.hsw-attn-summary::after{transform:scaleX(-1) rotate(90deg)}
 .hsw-attn-summary-bar{display:flex;align-items:center;flex-wrap:wrap;gap:6px;min-width:0;flex:1 1 auto}
 .hsw-attn-title{font-size:.72rem;font-weight:650;color:var(--ui-text-primary)}
 .hsw-attn-count-pill{display:inline-flex;align-items:center;gap:4px;padding:1px 7px;border-radius:999px;font-size:.63rem;font-weight:600;border:1px solid var(--ui-stroke-tertiary);white-space:nowrap}
@@ -32146,7 +32529,9 @@ const CSS = `
 
 /* ── 22rem (352px–460px) Sidecar ergonomics ──────────────────────────────── */
 @container hsw-root (max-width: 460px){
-  .hsw-tabs{scrollbar-width:none;white-space:nowrap;gap:8px;padding-inline:10px}
+  .hsw-head{padding-inline:10px 8px;gap:6px}
+  .hsw-head-scope{display:none}
+  .hsw-tabs{overflow-x:auto;scrollbar-width:none;white-space:nowrap;gap:8px;padding-inline:10px}
   .hsw-tabs::-webkit-scrollbar{display:none}
   .hsw-ws-top{flex-direction:column;flex-wrap:nowrap;gap:4px 6px}
   .hsw-ws-row-main{flex:0 0 auto;width:100%;min-width:0}
@@ -32243,6 +32628,23 @@ const CSS = `
 .hsw-bb-more-btn{appearance:none;border:0;background:transparent;color:var(--ui-accent);font:inherit;font-size:.64rem;font-weight:600;padding:0 2px;cursor:pointer;flex:none}
 .hsw-bb-more-btn:hover{text-decoration:underline}
 
+/* ── Wave 3C: empty actions, member rows, settings tiers & inline errors ─── */
+.hsw-empty-actions{display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:8px;margin-top:8px;min-width:0}
+.hsw-member-head-row{display:flex;align-items:center;flex-wrap:wrap;gap:6px;width:100%;min-width:0}
+.hsw-member-meta-row{display:flex;align-items:center;flex-wrap:wrap;gap:4px 8px;width:100%;min-width:0;font-size:.66rem;line-height:1.35;color:var(--ui-text-secondary)}
+.hsw-settings-tier{border:1px solid var(--ui-stroke-tertiary);border-radius:9px;background:color-mix(in srgb,var(--ui-bg-secondary) 82%,var(--hsw-chip-bg-mix));min-width:0;overflow:hidden}
+.hsw-settings-tier-summary{display:flex;align-items:center;gap:8px;min-height:32px;padding:6px 12px;font-size:.74rem;font-weight:650;color:var(--ui-text-primary);cursor:pointer;list-style:none;user-select:none}
+.hsw-settings-tier-summary::-webkit-details-marker{display:none}
+.hsw-settings-tier-summary:hover{background:var(--ui-row-hover-background)}
+.hsw-settings-tier-summary:focus-visible{outline:2px solid var(--ui-accent);outline-offset:-2px}
+.hsw-settings-tier-summary::after{content:'›';margin-inline-start:auto;color:var(--ui-text-quaternary);transition:transform .14s ease}
+.hsw-settings-tier[open]>.hsw-settings-tier-summary::after{transform:rotate(90deg)}
+[dir="rtl"] .hsw-settings-tier-summary::after{transform:scaleX(-1)}
+[dir="rtl"] .hsw-settings-tier[open]>.hsw-settings-tier-summary::after{transform:scaleX(-1) rotate(90deg)}
+.hsw-settings-reserved-badge{display:inline-flex;align-items:center;padding:1px 6px;border-radius:999px;border:1px solid color-mix(in srgb,var(--hsw-warn-fg) 42%,var(--ui-stroke-tertiary));background:color-mix(in srgb,var(--hsw-warn-fg) 10%,var(--ui-bg-secondary));color:var(--hsw-warn-fg);font-size:.6rem;font-weight:650;white-space:nowrap;flex:none}
+.hsw-settings-confirm-bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;padding:8px 10px;border:1px solid color-mix(in srgb,var(--hsw-warn-fg) 45%,var(--ui-stroke-tertiary));border-radius:8px;background:color-mix(in srgb,var(--hsw-warn-fg) 10%,var(--ui-bg-secondary));color:var(--ui-text-primary);font-size:.7rem;line-height:1.35;min-width:0}
+.hsw-inline-error{font-size:.68rem;line-height:1.35;color:var(--hsw-bad-fg);overflow-wrap:anywhere;min-width:0}
+
 `
 
 const STYLE_ID = 'hermes-swarm-surface'
@@ -32319,7 +32721,7 @@ const EN = {
     versionTitle: 'Version mismatch',
     apiLine: (got, want) => `gateway API ${got}, this cockpit expects ${want}`,
     pluginLine: (got, want) => `plugin ${got}, cockpit ${want}`,
-    partialLine: 'the gateway answered without the v3 state contract (counts, roster, status)',
+    partialLine: 'The background service sent an incomplete update (missing counts, roster, or status)',
     versionFix: 'Restart the Hermes gateway (then reopen this chat) so both halves match. Views stay read-only until then.',
     versionPill: (got, want) => `${got}≠${want}`,
     versionBandTitle: (got, want) =>
@@ -32336,7 +32738,7 @@ const EN = {
     counts: (active, total) => `${active}/${total} agents`,
     countsTitle: 'Active teammates out of total team members',
     calls: n => (String(n) === '1' ? '1 step' : `${n} steps`),
-    callsTitle: 'Agent trajectory steps (LLM responses)',
+    callsTitle: 'Progress steps (highest of recorded steps, tool calls, or model calls)',
     callsCompact: n => (String(n) === '1' ? '1 step' : `${n} steps`),
     tokensCompact: n => `${n} tokens`,
     fxFull: 'Motion',
@@ -32350,6 +32752,8 @@ const EN = {
     resize: 'Resize the swarm panel'
   },
   capacity: {
+    latencyNormal: 'Normal',
+    latencyDegraded: 'Degraded',
     label: 'Capacity',
     configured: 'configured',
     unconfigured: 'unconfigured',
@@ -32402,7 +32806,7 @@ const EN = {
     noTasks: 'no tasks',
     progress: (done, total) => `${done}/${total} tasks`,
     yours: 'yours',
-    pruned: 'db pruned',
+    pruned: 'History archived (details trimmed)',
     inspect: 'Inspect',
     inspectTitle: 'Open the archived board, verdicts and diffs',
     back: 'Back',
@@ -32424,7 +32828,10 @@ const EN = {
     forkSteer: 'Continued from a past swarm (Fork / Continue).',
     ownerOnlyTitle: 'History is owner-only',
     ownerOnly: 'A swarm worker cannot read archived boards. Ask the Primary for the record you need.',
-    tombstone: 'The archived database was pruned; metadata, verdict summary and SHAs survive.'
+    tombstone: 'Full transcript expired; summary, checks, and commit links remain.',
+    pinError: err => (err ? `Could not update pin: ${err}` : 'Could not update pin.'),
+    openForked: 'Open branched run',
+    rootScope: 'Main'
   },
   scope: {
     all: 'All teams',
@@ -32515,6 +32922,17 @@ const EN = {
     landingBusy: 'Landing…',
     landWorkstreamNow: 'Land Workstream Now',
     landedWorkstreams: n => (n === 1 ? '1 landed workstream' : `${n} landed workstreams`),
+    budgetDimTotal: 'Total tokens',
+    budgetDimFresh: 'Fresh tokens',
+    budgetDimCost: 'Cost',
+    confirmCancel: 'Confirm cancel',
+    confirmRetire: 'Confirm retire',
+    moreWaiting: n => (Number(n) === 1 ? '1 more waiting' : `${n} more waiting`),
+    answerQuestion: 'Answer question',
+    wsHarvestTitle: 'Workstreams ready to land',
+    wsLandHint: 'Review and merge completed workstreams into your branch.',
+    landSuccess: slug => `Landing requested for ${slug}.`,
+    landFailed: err => `Could not land workstream: ${err}`,
     pauseReasons: {
       paused_user: 'Paused by you',
       user_pause: 'Paused by you',
@@ -32572,12 +32990,13 @@ const EN = {
       zoneRedCount: n => `● ${n} Needs review`,
       zoneYellowCount: n => `● ${n} Worth checking`,
       zoneGreenCount: n => `● ${n} Auto-verified`,
+      followupsCount: n => `${n} follow-up(s)`,
       redZone: 'Red Zone',
       yellowZone: 'Yellow Zone',
       greenZone: 'Green Zone',
       parkedTitle: n => `Parked follow-ups (${n})`,
       parkedItemTitle: n => `Parked follow-up ${n}`,
-      parkedDefaultDetail: 'Flagged by the anti-gold-plating gate',
+      parkedDefaultDetail: 'Set aside as out of scope',
       outOfScope: 'out of scope',
       itemFallback: n => `Item ${n}`,
       approveAll: 'Approve & land',
@@ -32592,8 +33011,8 @@ const EN = {
       chipFailed: 'Action failed',
       undoExternal: 'Undo external',
       undoExternalBusy: 'Compensating…',
-      undoExternalDone: n => `Compensated ${n} external mutation(s)`,
-      undoExternalNoop: 'No external mutations to compensate',
+      undoExternalDone: n => `Undid ${n} external change(s)`,
+      undoExternalNoop: 'No external changes to undo',
       undoExternalFailed: 'External undo failed'
     },
     auditVerifyFailed: 'Audit chain verification failed',
@@ -32649,7 +33068,7 @@ const EN = {
     densityAuto: 'Auto',
     densityCards: 'Cards',
     densityMatrix: 'Matrix',
-    podDefault: 'Core Pod',
+    podDefault: 'Core Team',
     podLead: 'Lead',
     orphanedBadge: 'Interrupted',
     orphanedHint: reason => (reason ? `Session interrupted (${reason}) — click Recover to resume` : 'Session interrupted — click Recover to resume'),
@@ -32799,6 +33218,8 @@ const EN = {
     noEvents: 'No board messages yet — showing current team layout.'
   },
   files: {
+    tierAria: 'Artifact categories',
+    filterAria: 'Filter files',
     title: 'Files & Outputs',
     search: 'Search files, patches, images, checks…',
     filterAll: 'All',
@@ -32853,13 +33274,13 @@ const EN = {
     emptyDeliverablesHint: 'Real project files and proof artifacts appear here. Open Internal Logs for agent plumbing records.'
   },
   brain: {
-    ariaLabel: 'Project brain and leases',
+    ariaLabel: 'Project memory and file locks',
     chip: '🧠 Brain',
     pathLabel: 'brain: ',
     missionLabel: 'mission: ',
-    leases: n => `leases ${n}`,
-    leasesTip: n => `${n} active lease(s) on disk`,
-    ledger: (passed, total) => `ledger ${passed}/${total}`
+    leases: n => (Number(n) === 1 ? '1 active file lock' : `${n} active file locks`),
+    leasesTip: n => `${n} active file lock(s) on disk`,
+    ledger: (passed, total) => `${passed}/${total} checks recorded`
   },
   resilience: {
     sectionFailed: 'This section could not render.',
@@ -32870,7 +33291,7 @@ const EN = {
     quickHint: 'The five switches that change how a swarm launches.',
     advancedTitle: 'Advanced Engine Settings',
     advancedCount: n => `${n} key${n === 1 ? '' : 's'}`,
-    advancedHint: 'Every remaining engine key from the plugin manifest, exactly as declared in plugin.yaml.',
+    advancedHint: 'All advanced engine options for tuning swarm behavior.',
     noAdvanced: 'This install exposes no further engine keys.',
     loading: 'Loading the engine schema from the gateway…',
     offline: 'The desktop gateway did not answer, so only the bundled defaults are shown here. Reconnect, then reopen this page.',
@@ -32884,7 +33305,7 @@ const EN = {
     saveFailed: err => `Save failed: ${err}`,
     reset: 'Reset',
     limitsTitle: 'Limits & Autonomy',
-    limitsHint: '0 = unlimited. Changes persist live via /plugin-config without editing plugin files.',
+    limitsHint: '0 = unlimited. Changes apply immediately to running and future swarms.',
     limitsSave: 'Save Limits',
     limitsSaving: 'Saving limits…',
     limitsSaved: 'Limits saved.',
@@ -32907,6 +33328,14 @@ const EN = {
     validationJsonInvalid: 'invalid JSON',
     validationUnknown: 'unknown field',
     limitsLoadFailed: err => `Could not load runtime limits: ${err}`,
+    tierEssentials: 'Essentials',
+    tierTeamQuality: 'Team & Quality',
+    tierExpert: 'Expert & Engine',
+    reservedBadge: 'Reserved',
+    reservedHint: 'Stored for an upcoming engine feature; changing it has no effect yet.',
+    resetConfirmPrompt: 'Reset all limits to their default values?',
+    resetConfirmBtn: 'Confirm reset',
+    resetCancelBtn: 'Cancel',
     fields: {
       activation_mode: {
         label: 'Activation Mode',
@@ -32977,7 +33406,7 @@ const EN = {
     costUnknown: 'cost unknown',
     sourceLabel: 'Source',
     freezeTitle: 'Budget limit reached',
-    freezeReasonLine: (dim, used, cap, src) => `${dim} (${used}/${cap}${src ? `, source=${src}` : ''})`,
+    freezeReasonLine: (dim, used, cap, src) => `${dim}: ${used} of ${cap}${src ? ` (${src})` : ''}`,
     freezeHint: 'Primary tools remain unlocked. Raise or remove the limit to resume workers, or cancel cleanly.',
     raise2x: '2× Limit & Resume',
     removeLimit: 'Remove Limit (∞) & Resume',
@@ -33110,18 +33539,18 @@ const EN = {
     compareSwipe: 'Swipe',
     compareOnion: 'Onion',
     compareSlider: 'Before / after comparison slider',
-    pausePod: 'Pause Pod',
-    resumePod: 'Resume Pod',
+    pausePod: 'Pause Group',
+    resumePod: 'Resume Group',
     whisperPod: 'Whisper',
-    whisperPlaceholder: 'Steer this pod…',
+    whisperPlaceholder: 'Send guidance to this group…',
     sendWhisper: 'Send',
-    podWhisperSent: 'Pod whisper delivered',
+    podWhisperSent: 'Message sent to group',
     actionFailed: 'Action failed',
     replaySeq: n => `Replay #${n}`,
     replaySnapMeta: (seq, n) => `Snapshot #${seq} · ${n} members`,
-    forkFromSeq: n => `Fork from #${n}`,
-    forkPlaceholder: 'Optional steering note for counterfactual fork…',
-    forkConfirm: 'Create Fork',
+    forkFromSeq: n => `Branch from #${n}`,
+    forkPlaceholder: 'Optional note for this branched run…',
+    forkConfirm: 'Create Branch',
     forkCreated: id => `Forked → ${id}`,
     forkSuccess: n => `Forked from #${n}`,
     flamegraph: 'Flamegraph',
@@ -33187,7 +33616,7 @@ const EN = {
   a11y: {
     label: 'Cockpit accessibility',
     shortcuts: 'Keyboard shortcuts',
-    shortcutsHint: 'j / k next or previous view · 1-5 open Overview, Board, Members, Files, Graph · r refresh · a actions · u scope up · Esc close',
+    shortcutsHint: 'j / k next or previous view · 1-6 open Overview, Board, Members, Files, Graph, Past · r refresh · a actions · u scope up · Esc close',
     tabNext: 'Next view',
     tabPrev: 'Previous view',
     tabOpened: name => `View ${name}`,
@@ -33210,10 +33639,11 @@ const EN = {
     internalWarnings: n => `${n} internal warning(s) recorded`
   },
   outbox: {
-    kindIac: 'IaC plan',
-    kindMcp: 'MCP mutation',
-    kindApi: 'API mutation',
-    kindExternal: 'External mutation',
+    locationHint: 'Pending external actions awaiting your approval',
+    kindIac: 'Infrastructure change',
+    kindMcp: 'Tool action',
+    kindApi: 'External API call',
+    kindExternal: 'External change',
     title: 'Visual Outbox',
     ariaLabel: 'Visual Outbox staging tray',
     pendingCount: n => `${n} pending`,
@@ -33228,16 +33658,16 @@ const EN = {
     approving: 'Approving…',
     rejectSelected: 'Reject selected',
     rejecting: 'Rejecting…',
-    undoExternal: 'Undo external (/swarm undo --external)',
-    compensating: 'Compensating…',
+    undoExternal: 'Undo external changes',
+    compensating: 'Undoing…',
     unavailable: 'Outbox unavailable',
-    approvedNote: (count, compCount) => `Approved & executed ${count} card(s) · ${compCount} compensation descriptor(s)`,
-    approvedDryRunNote: (count, compCount) => `Approved (dry-run — not executed) ${count} card(s) · ${compCount} compensation descriptor(s)`,
+    approvedNote: (count, compCount) => `Approved & executed ${count} card(s) · ${compCount} rollback step(s) saved`,
+    approvedDryRunNote: (count, compCount) => `Approved (dry-run — not executed) ${count} card(s) · ${compCount} rollback step(s) saved`,
     approveFailed: 'Batch approval failed — selection kept for retry',
     rejectedNote: n => `Rejected ${n} card(s)`,
     rejectFailed: 'Reject failed',
-    compensatedNote: n => `Compensated ${n} external mutation(s)`,
-    noCompensation: 'No external mutations to compensate',
+    compensatedNote: n => `Undid ${n} external change(s)`,
+    noCompensation: 'No external changes to undo',
     undoFailed: 'External undo failed',
     approveReason: 'Approved & executed from Visual Outbox tray',
     rejectReason: 'Rejected from Visual Outbox tray'
@@ -33255,7 +33685,7 @@ const EN = {
     sent: 'Sent to the room',
     failed: 'Could not post to the room',
     needViewer: 'Open this chat as its owner to speak in the room',
-    pyramidNote: 'Direct chat is off in Pyramid mode — you talk to Primary.'
+    pyramidNote: 'Direct chat is off in Coordinator mode — you talk to Primary.'
   },
   boardV2: {
     logView: 'Board log view',
@@ -33323,7 +33753,7 @@ const EN = {
     close: 'Close',
     recipePalette: 'Recipe palette (Ctrl+K or ?)',
     roomOn: 'Room composer is on',
-    roomOff: 'Room composer is tucked in Pyramid mode',
+    roomOff: 'Room composer is tucked in Coordinator mode',
     intents: {
       code_ssh_architecture: 'Code & SSH/Architecture',
       devops_incidents: 'DevOps & Incidents',
@@ -33354,6 +33784,8 @@ const EN = {
     emptyTitle: 'No active swarm in this chat',
     emptyDesc: 'Type /swarm <goal> in the chat to launch a team.',
     viewPast: 'View past swarms',
+    startSwarm: 'Start a swarm',
+    recipes: 'Browse recipes',
     cmdSidecar: 'Swarm: Move to Sidecar',
     cmdComposer: 'Swarm: Move to Composer',
     cmdChat: 'Swarm: Move to In-Chat Overlay',
@@ -33406,8 +33838,8 @@ const AR = {
   },
   transport: {
     label: 'القناة الحيّة',
-    ws: 'ws',
-    sse: 'sse',
+    ws: 'مباشر',
+    sse: 'تحديث مستمر',
     poll: 'استطلاع',
     wsTitle: 'اتصال مباشر عبر WebSocket — التحديثات تصل فوراً',
     sseTitle: 'بديل SSE — الاتصال المباشر متوقف والأحداث تُبثّ عبر HTTP',
@@ -33417,7 +33849,7 @@ const AR = {
     versionTitle: 'تعارض في الإصدار',
     apiLine: (got, want) => `واجهة البوابة ${got} واللوحة تتوقع ${want}`,
     pluginLine: (got, want) => `الإضافة ${got} واللوحة ${want}`,
-    partialLine: 'أجابت البوابة دون عقد الحالة v3 (الأعداد وقائمة الأعضاء والحالة)',
+    partialLine: 'أرسلت الخدمة الخلفية تحديثاً غير مكتمل (تنقصه الأعداد أو قائمة الأعضاء أو الحالة)',
     versionFix: 'أعد تشغيل بوابة Hermes ثم افتح هذه المحادثة مجدداً ليتطابق الشقّان. تبقى العروض للقراءة فقط حتى ذلك الحين.',
     versionPill: (got, want) => `${got}≠${want}`,
     versionBandTitle: (got, want) =>
@@ -33434,7 +33866,7 @@ const AR = {
     counts: (active, total) => `${active}/${total} وكلاء`,
     countsTitle: 'الوكلاء النشطون من إجمالي الفريق',
     calls: n => (String(n) === '1' ? 'خطوة واحدة' : `${n} خطوة`),
-    callsTitle: 'خطوات الوكيل (استجابات النموذج)',
+    callsTitle: 'خطوات التقدّم (الأعلى بين الخطوات المسجّلة واستدعاءات الأدوات واستدعاءات النموذج)',
     callsCompact: n => (String(n) === '1' ? 'خطوة واحدة' : `${n} خطوة`),
     tokensCompact: n => `${n} رمز`,
     fxFull: 'حركة',
@@ -33448,6 +33880,8 @@ const AR = {
     resize: 'تغيير ارتفاع لوحة السرب'
   },
   capacity: {
+    latencyNormal: 'عادي',
+    latencyDegraded: 'منخفض',
     label: 'السعة',
     configured: 'مُهيّأة',
     unconfigured: 'غير مُهيّأة',
@@ -33500,7 +33934,7 @@ const AR = {
     noTasks: 'لا مهام',
     progress: (done, total) => `${done}/${total} مهمة`,
     yours: 'لك',
-    pruned: 'قاعدة محذوفة',
+    pruned: 'السجل مؤرشف (التفاصيل مختصرة)',
     inspect: 'فحص',
     inspectTitle: 'افتح اللوحة والنتائج والفروقات المؤرشفة',
     back: 'رجوع',
@@ -33522,7 +33956,10 @@ const AR = {
     forkSteer: 'متابعة من سرب سابق (تفرّع / متابعة).',
     ownerOnlyTitle: 'السجل للمالك فقط',
     ownerOnly: 'لا يستطيع عامل السرب قراءة اللوحات المؤرشفة. اطلب السجل من الرئيسي.',
-    tombstone: 'حُذفت قاعدة البيانات المؤرشفة؛ تبقى البيانات الوصفية وملخص الأحكام والبصمات.'
+    tombstone: 'انتهت صلاحية السجل الكامل؛ يبقى الملخص والفحوصات وروابط التغييرات.',
+    pinError: err => (err ? `تعذّر تحديث التثبيت: ${err}` : 'تعذّر تحديث التثبيت.'),
+    openForked: 'فتح الفرع الجديد',
+    rootScope: 'الرئيسي'
   },
   scope: {
     all: 'كل الفرق',
@@ -33613,6 +34050,17 @@ const AR = {
     landingBusy: 'جارٍ الدمج…',
     landWorkstreamNow: 'دمج مسار العمل الآن',
     landedWorkstreams: n => (n === 1 ? 'مسار عمل مُدمَج واحد' : `${n} مسارات عمل مُدمَجة`),
+    budgetDimTotal: 'إجمالي الرموز',
+    budgetDimFresh: 'الرموز الجديدة',
+    budgetDimCost: 'التكلفة',
+    confirmCancel: 'تأكيد الإلغاء',
+    confirmRetire: 'تأكيد الإنهاء',
+    moreWaiting: n => (Number(n) === 1 ? 'عنصر واحد إضافي بانتظارك' : `${n} عناصر إضافية بانتظارك`),
+    answerQuestion: 'أجب عن السؤال',
+    wsHarvestTitle: 'مسارات عمل جاهزة للدمج',
+    wsLandHint: 'راجع مسارات العمل المكتملة وادمجها في فرعك.',
+    landSuccess: slug => `تم طلب دمج ${slug}.`,
+    landFailed: err => `تعذّر دمج مسار العمل: ${err}`,
     pauseReasons: {
       paused_user: 'أوقفته مؤقتاً',
       user_pause: 'أوقفته مؤقتاً',
@@ -33664,18 +34112,19 @@ const AR = {
       undoDone: n => `تم التراجع عن ${n} مسار — التغييرات الأخرى محفوظة`,
       undoNoop: 'لا شيء للتراجع عنه',
       undoFailed: 'رُفض التراجع',
-      undoConfirm: 'التراجع عن كوميتات هذا السرب؟ التغييرات غير المتعلقة تبقى كما هي.',
+      undoConfirm: 'هل تريد التراجع عن التغييرات المدمجة لهذا السرب؟ التغييرات غير المتعلقة تبقى كما هي.',
       attnAria: 'إيصال مناطق الانتباه',
       attnTitle: 'مناطق الانتباه',
       zoneRedCount: n => `● ${n} بحاجة لمراجعة`,
       zoneYellowCount: n => `● ${n} يستحق الفحص`,
       zoneGreenCount: n => `● ${n} مُتحقَّق تلقائياً`,
+      followupsCount: n => `${n} متابعة`,
       redZone: 'المنطقة الحمراء',
       yellowZone: 'المنطقة الصفراء',
       greenZone: 'المنطقة الخضراء',
       parkedTitle: n => `متابعات مؤجلة (${n})`,
       parkedItemTitle: n => `متابعة مؤجلة ${n}`,
-      parkedDefaultDetail: 'رُصدت بواسطة بوابة منع التوسع الزائد',
+      parkedDefaultDetail: 'تم تأجيله لكونه خارج النطاق',
       outOfScope: 'خارج النطاق',
       itemFallback: n => `عنصر ${n}`,
       approveAll: 'اعتماد ودمج',
@@ -33690,8 +34139,8 @@ const AR = {
       chipFailed: 'تعذّر تنفيذ الإجراء',
       undoExternal: 'تراجع خارجي',
       undoExternalBusy: 'جارٍ التعويض…',
-      undoExternalDone: n => `تم تعويض ${n} تعديل خارجي`,
-      undoExternalNoop: 'لا توجد تعديلات خارجية للتعويض',
+      undoExternalDone: n => `تم التراجع عن ${n} تغيير خارجي`,
+      undoExternalNoop: 'لا توجد تغييرات خارجية للتراجع عنها',
       undoExternalFailed: 'فشل التراجع الخارجي'
     },
     auditVerifyFailed: 'تعذّر التحقق من سلسلة التدقيق',
@@ -33747,7 +34196,7 @@ const AR = {
     densityAuto: 'تلقائي',
     densityCards: 'بطاقات',
     densityMatrix: 'مصفوفة',
-    podDefault: 'المجموعة الأساسية',
+    podDefault: 'الفريق الأساسي',
     podLead: 'قائد',
     orphanedBadge: 'متوقف فجأة',
     orphanedHint: reason => (reason ? `انقطعت الجلسة (${reason}) — اضغط استعادة للمتابعة` : 'انقطعت الجلسة — اضغط استعادة للمتابعة'),
@@ -33897,6 +34346,8 @@ const AR = {
     noEvents: 'لا توجد رسائل بعد — عرض تخطيط الفريق الحالي.'
   },
   files: {
+    tierAria: 'فئات المخرجات',
+    filterAria: 'تصفية الملفات',
     title: 'الملفات والمخرجات',
     search: 'تصفية الملفات، الفروقات، الصور، الفحوصات…',
     filterAll: 'الكل',
@@ -33951,13 +34402,13 @@ const AR = {
     emptyDeliverablesHint: 'تظهر هنا الملفات الفعلية وأدلة التحقق. افتح السجلات الداخلية للسجلات التقنية.'
   },
   brain: {
-    ariaLabel: 'ذاكرة المشروع والأقفال',
+    ariaLabel: 'ذاكرة المشروع وأقفال الملفات',
     chip: '🧠 الذاكرة',
     pathLabel: 'الذاكرة: ',
     missionLabel: 'المهمة: ',
-    leases: n => `الأقفال ${n}`,
-    leasesTip: n => `${n} قفل نشط على القرص`,
-    ledger: (passed, total) => `السجل ${passed}/${total}`
+    leases: n => (Number(n) === 1 ? 'قفل ملف نشط واحد' : `${n} أقفال ملفات نشطة`),
+    leasesTip: n => `${n} قفل ملف نشط على القرص`,
+    ledger: (passed, total) => `${passed}/${total} فحصاً مسجّلاً`
   },
   resilience: {
     sectionFailed: 'تعذّر عرض هذا القسم.',
@@ -33968,7 +34419,7 @@ const AR = {
     quickHint: 'المفاتيح الخمسة التي تغيّر طريقة إطلاق السرب.',
     advancedTitle: 'إعدادات المحرك المتقدمة',
     advancedCount: n => `${n} مفتاح`,
-    advancedHint: 'كل مفاتيح المحرك المتبقية من بيان الإضافة، كما هي معلنة في plugin.yaml.',
+    advancedHint: 'جميع خيارات المحرك المتقدمة لضبط سلوك السرب.',
     noAdvanced: 'لا يكشف هذا التثبيت عن مفاتيح محرك إضافية.',
     loading: 'جارٍ تحميل مخطط المحرك من البوابة…',
     offline: 'لم تستجب بوابة سطح المكتب، لذا تُعرض القيم الافتراضية المضمّنة فقط. أعد الاتصال ثم افتح هذه الصفحة.',
@@ -33982,7 +34433,7 @@ const AR = {
     saveFailed: err => `فشل الحفظ: ${err}`,
     reset: 'إعادة ضبط',
     limitsTitle: 'الحدود والاستقلالية',
-    limitsHint: '0 = بلا حدود. تُطبَّق التغييرات فوراً عبر ‎/plugin-config دون تعديل ملفات الإضافة.',
+    limitsHint: '0 = بلا حدود. تُطبَّق التغييرات فوراً على الأسراب الحالية والمستقبلية.',
     limitsSave: 'حفظ الحدود',
     limitsSaving: 'جارٍ حفظ الحدود…',
     limitsSaved: 'تم حفظ الحدود.',
@@ -34005,6 +34456,14 @@ const AR = {
     validationJsonInvalid: 'صيغة JSON غير صالحة',
     validationUnknown: 'حقل غير معروف',
     limitsLoadFailed: err => `تعذّر تحميل حدود التشغيل: ${err}`,
+    tierEssentials: 'الأساسيات',
+    tierTeamQuality: 'الفريق والجودة',
+    tierExpert: 'إعدادات الخبراء والمحرك',
+    reservedBadge: 'محجوز',
+    reservedHint: 'مخصّص لميزة قادمة في المحرك؛ تغييره لا يؤثر حالياً.',
+    resetConfirmPrompt: 'إعادة ضبط جميع الحدود إلى قيمها الافتراضية؟',
+    resetConfirmBtn: 'تأكيد إعادة الضبط',
+    resetCancelBtn: 'إلغاء',
     fields: {
       activation_mode: {
         label: 'وضع التفعيل',
@@ -34075,7 +34534,7 @@ const AR = {
     costUnknown: 'التكلفة غير معروفة',
     sourceLabel: 'المصدر',
     freezeTitle: 'تم بلوغ حد الميزانية',
-    freezeReasonLine: (dim, used, cap, src) => `${dim} (${used}/${cap}${src ? `، المصدر=${src}` : ''})`,
+    freezeReasonLine: (dim, used, cap, src) => `${dim}: ${used} من ${cap}${src ? ` (${src})` : ''}`,
     freezeHint: 'تبقى أدوات الرئيسي متاحة. ارفع الحد أو أزله لاستئناف الوكلاء، أو ألغِ السرب بهدوء.',
     raise2x: 'مضاعفة الحد (2×) والاستئناف',
     removeLimit: 'إزالة الحد (∞) والاستئناف',
@@ -34208,17 +34667,17 @@ const AR = {
     compareSwipe: 'سحب',
     compareOnion: 'شفافية',
     compareSlider: 'شريط مقارنة قبل وبعد',
-    pausePod: 'إيقاف الخلية',
-    resumePod: 'استئناف الخلية',
+    pausePod: 'إيقاف المجموعة',
+    resumePod: 'استئناف المجموعة',
     whisperPod: 'توجيه',
-    whisperPlaceholder: 'وجّه هذه الخلية…',
+    whisperPlaceholder: 'وجّه هذه المجموعة…',
     sendWhisper: 'إرسال',
-    podWhisperSent: 'تم إرسال التوجيه للخلية',
+    podWhisperSent: 'تم إرسال الرسالة إلى المجموعة',
     actionFailed: 'فشل الإجراء',
     replaySeq: n => `إعادة #${n}`,
     replaySnapMeta: (seq, n) => `لقطة #${seq} · ${n} أعضاء`,
     forkFromSeq: n => `تفريع من #${n}`,
-    forkPlaceholder: 'ملاحظة توجيه اختيارية للتفريع…',
+    forkPlaceholder: 'ملاحظة توجيه اختيارية لهذا الفرع الجديد…',
     forkConfirm: 'إنشاء فرع',
     forkCreated: id => `تم التفريع ← ${id}`,
     forkSuccess: n => `تم التفريع من #${n}`,
@@ -34285,7 +34744,7 @@ const AR = {
   a11y: {
     label: 'إمكانية الوصول إلى غرفة العمليات',
     shortcuts: 'اختصارات لوحة المفاتيح',
-    shortcutsHint: 'j / k العرض التالي أو السابق · 1-5 افتح نظرة عامة، اللوحة، الأعضاء، الملفات، الرسم · r تحديث · a الأوامر · u نطاق أعلى · Esc إغلاق',
+    shortcutsHint: 'j / k العرض التالي أو السابق · 1-6 افتح نظرة عامة، اللوحة، الأعضاء، الملفات، الرسم، السابقة · r تحديث · a الأوامر · u نطاق أعلى · Esc إغلاق',
     tabNext: 'العرض التالي',
     tabPrev: 'العرض السابق',
     tabOpened: name => `العرض ${name}`,
@@ -34308,10 +34767,11 @@ const AR = {
     internalWarnings: n => `تم تسجيل ${n} تحذير داخلي`
   },
   outbox: {
-    kindIac: 'خطة البنية التحتية',
-    kindMcp: 'تعديل MCP',
-    kindApi: 'تعديل واجهة برمجية',
-    kindExternal: 'تعديل خارجي',
+    locationHint: 'إجراءات خارجية معلّقة بانتظار موافقتك',
+    kindIac: 'تغيير بنية تحتية',
+    kindMcp: 'إجراء أداة',
+    kindApi: 'استدعاء واجهة خارجية',
+    kindExternal: 'تغيير خارجي',
     title: 'صندوق الصادر المرئي',
     ariaLabel: 'صينية صندوق الصادر المرئي',
     pendingCount: n => `${n} معلّق`,
@@ -34326,16 +34786,16 @@ const AR = {
     approving: 'جارٍ الاعتماد…',
     rejectSelected: 'رفض المحدد',
     rejecting: 'جارٍ الرفض…',
-    undoExternal: 'تراجع خارجي (/swarm undo --external)',
-    compensating: 'جارٍ التعويض…',
+    undoExternal: 'تراجع عن التغييرات الخارجية',
+    compensating: 'جارٍ التراجع…',
     unavailable: 'صندوق الصادر غير متاح',
-    approvedNote: (count, compCount) => `تم اعتماد وتنفيذ ${count} بطاقة · ${compCount} وصف تعويض`,
-    approvedDryRunNote: (count, compCount) => `تم الاعتماد (تشغيل تجريبي — غير منفّذ) ${count} بطاقة · ${compCount} وصف تعويض`,
+    approvedNote: (count, compCount) => `تم اعتماد وتنفيذ ${count} بطاقة · ${compCount} خطوة تراجع محفوظة`,
+    approvedDryRunNote: (count, compCount) => `تم الاعتماد (تشغيل تجريبي — غير منفّذ) ${count} بطاقة · ${compCount} خطوة تراجع محفوظة`,
     approveFailed: 'فشل الاعتماد الجماعي — تم الاحتفاظ بالتحديد لإعادة المحاولة',
     rejectedNote: n => `تم رفض ${n} بطاقة`,
     rejectFailed: 'فشل الرفض',
-    compensatedNote: n => `تم تعويض ${n} تعديل خارجي`,
-    noCompensation: 'لا توجد تعديلات خارجية للتعويض',
+    compensatedNote: n => `تم التراجع عن ${n} تغيير خارجي`,
+    noCompensation: 'لا توجد تغييرات خارجية للتراجع عنها',
     undoFailed: 'فشل التراجع الخارجي',
     approveReason: 'تم الاعتماد والتنفيذ من صينية صندوق الصادر المرئي',
     rejectReason: 'تم الرفض من صينية صندوق الصادر المرئي'
@@ -34353,7 +34813,7 @@ const AR = {
     sent: 'تم الإرسال إلى الغرفة',
     failed: 'تعذّر الإرسال إلى الغرفة',
     needViewer: 'افتح هذه الدردشة بصفتك مالكها للتحدث في الغرفة',
-    pyramidNote: 'الدردشة المباشرة متوقفة في وضع الهرم — تحدّث مع الرئيسي.'
+    pyramidNote: 'الدردشة المباشرة متوقفة في وضع المنسّق — تتحدث مع الرئيسي فقط.'
   },
   boardV2: {
     logView: 'عرض سجل اللوحة',
@@ -34421,7 +34881,7 @@ const AR = {
     close: 'إغلاق',
     recipePalette: 'لوحة الوصفات (Ctrl+K أو ؟)',
     roomOn: 'محرر الغرفة مُفعّل',
-    roomOff: 'محرر الغرفة مخفي في وضع الهرم',
+    roomOff: 'محرر الغرفة مخفي في وضع المنسّق',
     intents: {
       code_ssh_architecture: 'البرمجة والبنية والاتصال',
       devops_incidents: 'التشغيل والحوادث',
@@ -34452,6 +34912,8 @@ const AR = {
     emptyTitle: 'لا يوجد سرب نشط في هذه المحادثة',
     emptyDesc: 'اكتب ‎/swarm <الهدف> في المحادثة لإطلاق فريق.',
     viewPast: 'عرض الأسراب السابقة',
+    startSwarm: 'ابدأ سرباً',
+    recipes: 'تصفّح الوصفات',
     cmdSidecar: 'السرب: نقل إلى الشريط الجانبي',
     cmdComposer: 'السرب: نقل إلى فوق المحرّر',
     cmdChat: 'السرب: نقل إلى داخل المحادثة',
@@ -34848,6 +35310,15 @@ function SwarmComposerSurface({ ctx, controller = null }) {
 }
 
 // ── 2. Full-height Sidecar surface (Portal tool-panel beside Overview / Classic right pane) ──
+let _activePlacementController = null
+
+function setPlacementViaController(next, ctx = null, opts = { persist: true, syncGateway: true }) {
+  if (_activePlacementController && typeof _activePlacementController.setPlacement === 'function') {
+    return _activePlacementController.setPlacement(next, opts)
+  }
+  return applyPlacementChoice(next, ctx, opts)
+}
+
 function SwarmSidecarSurface({ ctx, controller = null }) {
   const hostT = usePluginI18n(ID)
   const localeState = useCockpitLocale(ctx)
@@ -34862,6 +35333,27 @@ function SwarmSidecarSurface({ ctx, controller = null }) {
   const storedSessionId = focusedStored || standaloneCfg.storedSessionId || ''
   const uiKey = storedSessionId || viewer
   const fxMode = useFxMode()
+  const [emptyExplorerOpen, setEmptyExplorerOpen] = useState(false)
+  const [emptyPastOpen, setEmptyPastOpen] = useState(false)
+
+  const insertEmptyCommand = useCallback(
+    command => {
+      const text = String(command || '').trim()
+      if (!text) return
+      try {
+        if (viewer && host && host.composer && typeof host.composer.insertText === 'function') {
+          const res = host.composer.insertText(viewer, `${text} `, { mode: 'prefix' })
+          if (res && typeof res.catch === 'function') res.catch(() => {})
+        }
+        if (viewer && host && host.composer && typeof host.composer.focus === 'function') {
+          host.composer.focus(viewer)
+        }
+      } catch {
+        /* composer unavailable in stub/SSR */
+      }
+    },
+    [viewer]
+  )
 
   const s = useCockpitSessionData({ ctx, viewer, storedSessionId, uiKey, expanded: true })
   useRootSwarmNotifications(ctx, s.data, t)
@@ -34889,6 +35381,10 @@ function SwarmSidecarSurface({ ctx, controller = null }) {
   }
 
   if (!viewer || (!s.data && isNoRoomQuery(s.query))) {
+    const trEmpty = (k, fb) => {
+      const v = t(k)
+      return v && v !== k ? v : fb
+    }
     return jsxs('div', {
       className: 'hsw-root hsw-sidecar-root',
       dir,
@@ -34900,7 +35396,58 @@ function SwarmSidecarSurface({ ctx, controller = null }) {
         jsx(PanelEmpty, {
           title: t('placement.emptyTitle'),
           description: t('placement.emptyDesc')
-        }, 'empty')
+        }, 'empty'),
+        jsxs('div', {
+          className: 'hsw-empty-actions',
+          children: [
+            jsx('button', {
+              type: 'button',
+              className: 'hsw-btn hsw-btn-primary',
+              'data-hsw-empty-action': 'start',
+              onClick: () => insertEmptyCommand('/swarm'),
+              children: trEmpty('placement.startSwarm', 'Start a swarm')
+            }, 'start'),
+            typeof CapabilityExplorer === 'function'
+              ? jsx('button', {
+                  type: 'button',
+                  className: 'hsw-btn',
+                  'data-hsw-empty-action': 'recipes',
+                  onClick: () => setEmptyExplorerOpen(true),
+                  children: trEmpty('placement.recipes', 'Recipes')
+                }, 'recipes')
+              : null,
+            viewer && typeof PastSwarmsDrawer === 'function'
+              ? jsx('button', {
+                  type: 'button',
+                  className: 'hsw-btn',
+                  'data-hsw-empty-action': 'past',
+                  onClick: () => setEmptyPastOpen(true),
+                  children: t('placement.viewPast')
+                }, 'past')
+              : null
+          ]
+        }, 'empty-actions'),
+        emptyExplorerOpen && typeof CapabilityExplorer === 'function'
+          ? jsx(CapabilityExplorer, {
+              dir,
+              open: emptyExplorerOpen,
+              onClose: () => setEmptyExplorerOpen(false),
+              onInsertCommand: insertEmptyCommand
+            }, 'empty-explorer')
+          : null,
+        emptyPastOpen && viewer && typeof PastSwarmsDrawer === 'function'
+          ? jsx(PastSwarmsDrawer, {
+              t,
+              ctx,
+              viewer,
+              storedSession: storedSessionId,
+              onClose: () => setEmptyPastOpen(false),
+              onOpenForked: () => {
+                setEmptyPastOpen(false)
+                if (typeof s.refetchRef.current === 'function') s.refetchRef.current()
+              }
+            }, 'empty-past')
+          : null
       ]
     })
   }
@@ -35373,6 +35920,7 @@ function createPlacementController({ ctx, getTitle = () => 'Swarm' }) {
     isOpen: () => Boolean(paneDisposer),
     dispose: () => {
       disposed = true
+      if (_activePlacementController === controller) _activePlacementController = null
       try {
         unsubPlacement()
       } catch {
@@ -35390,21 +35938,50 @@ function createPlacementController({ ctx, getTitle = () => 'Swarm' }) {
     }
   }
 
+  _activePlacementController = controller
   return controller
 }
-return { getCurrentPlacement, hasChatOverlayArea, resolveEffectivePlacement, resolveStatusBarArea, resolveComposerTopArea, resolveKanbanBadgesArea, SwarmCompanionPill, SwarmComposerSurface, SwarmSidecarSurface, SwarmChatOverlayInner, SwarmChatOverlaySurface, SwarmStatusBarControl, createPlacementController }
+return { getCurrentPlacement, hasChatOverlayArea, resolveEffectivePlacement, resolveStatusBarArea, resolveComposerTopArea, resolveKanbanBadgesArea, SwarmCompanionPill, SwarmComposerSurface, setPlacementViaController, SwarmSidecarSurface, SwarmChatOverlayInner, SwarmChatOverlaySurface, SwarmStatusBarControl, createPlacementController }
 })()
-const { getCurrentPlacement, hasChatOverlayArea, resolveEffectivePlacement, resolveStatusBarArea, resolveComposerTopArea, resolveKanbanBadgesArea, SwarmCompanionPill, SwarmComposerSurface, SwarmSidecarSurface, SwarmChatOverlayInner, SwarmChatOverlaySurface, SwarmStatusBarControl, createPlacementController } = __HSW_MODULE_31
+const { getCurrentPlacement, hasChatOverlayArea, resolveEffectivePlacement, resolveStatusBarArea, resolveComposerTopArea, resolveKanbanBadgesArea, SwarmCompanionPill, SwarmComposerSurface, setPlacementViaController, SwarmSidecarSurface, SwarmChatOverlayInner, SwarmChatOverlaySurface, SwarmStatusBarControl, createPlacementController } = __HSW_MODULE_31
 
 // ── module 13b-settings.js ──────────────────────────────────────────────────────
 const __HSW_MODULE_32 = (() => {
-// ── Settings ▸ Plugins page (UX-10) ───────────────────────────────────────
+// ── Settings ▸ Plugins page (Progressive 3-Tier IA) ───────────────────────
 
 /**
- * The five engine keys that actually change how a swarm launches, in launch order. Everything else
- * the manifest declares lands in the collapsed Advanced section, generated from the live schema.
+ * The five engine keys that actually change how a swarm launches, in launch order.
+ * Kept exported and matched 1:1 against root `plugin.yaml` (`wave4c.test.mjs`, `copy_parity.test.mjs`).
  */
 const SWARM_QUICK_SETTING_KEYS = ['activation_mode', 'profile', 'max_concurrent_children', 'max_cost_usd_default', 'notify_on_complete']
+
+/**
+ * Tier 2 — Team & Quality keys (collapsed `<details>` by default).
+ * `budget_freeze_action` and `proactive_suggestions` are live runtime-override keys sourced from
+ * `SWARM_CONTROL_LIMIT_FALLBACK` so every control has a single home and backing store.
+ */
+const SWARM_TIER2_SETTING_KEYS = [
+  'interaction_mode',
+  'default_topology',
+  'qa_gate_mode',
+  'require_visual_qa',
+  'isolation_mode',
+  'claims_enforce',
+  'oracle_anti_tamper',
+  'tier3_overnight_policy',
+  'budget_freeze_action',
+  'confirm_above_usd',
+  'proactive_suggestions',
+  'retention_days',
+  'auto_janitor_on_close',
+  'mascot_motion',
+  'default_members_density',
+  'collapse_completed_threshold',
+  'enable_flamegraph_spans'
+]
+
+/** Reserved manifest keys kept for compatibility but not wired to active runtime behavior. */
+const SWARM_RESERVED_SETTING_KEYS = new Set(['auto_model_routing', 'sandbox_backend'])
 
 /**
  * Offline mirror of root `plugin.yaml` for exactly the five quick keys, so the page still
@@ -35546,6 +36123,12 @@ const SWARM_SETTINGS_CACHE_KEY = 'settings.schema.v2'
 
 const SWARM_SETTING_TYPES = new Set(['boolean', 'enum', 'json', 'number', 'secret', 'string'])
 
+function inferNumericStep(name, declared) {
+  if (declared === 'integer') return '1'
+  if (name === 'rsi_max_budget_share' || name.endsWith('_usd') || name.includes('cost_usd')) return '0.01'
+  return 'any'
+}
+
 /** One raw `config_schema` entry (or bundled fallback) in the shape the page renders. */
 function normalizeSwarmSettingField(raw, key) {
   const src = raw && typeof raw === 'object' ? raw : {}
@@ -35553,14 +36136,27 @@ function normalizeSwarmSettingField(raw, key) {
   if (!name) return null
   const declared = String(src.type || '').toLowerCase()
   const choices = Array.isArray(src.choices) ? src.choices.map(c => String(c)) : []
-  const type = src.secret === true || declared === 'secret' ? 'secret' : SWARM_SETTING_TYPES.has(declared) ? declared : choices.length ? 'enum' : 'string'
+  const normalizedType = declared === 'integer' ? 'number' : declared === 'object' ? 'json' : declared
+  const type =
+    src.secret === true || normalizedType === 'secret'
+      ? 'secret'
+      : SWARM_SETTING_TYPES.has(normalizedType)
+        ? normalizedType
+        : choices.length
+          ? 'enum'
+          : 'string'
   const field = {
     choices: choices.length ? choices : type === 'boolean' ? ['true', 'false'] : [],
     description: String(src.description || '').trim(),
     key: name,
     label: String(src.label || src.title || name).trim(),
+    reserved: src.reserved === true || SWARM_RESERVED_SETTING_KEYS.has(name),
     type,
     value: src.value !== undefined ? src.value : src.default
+  }
+  if (type === 'number') {
+    field.step = src.step !== undefined ? String(src.step) : inferNumericStep(name, declared)
+    field.integer = declared === 'integer' || field.step === '1'
   }
   if (Number.isFinite(Number(src.min)) && src.min !== undefined && src.min !== null && src.min !== '') field.min = Number(src.min)
   if (Number.isFinite(Number(src.max)) && src.max !== undefined && src.max !== null && src.max !== '') field.max = Number(src.max)
@@ -35595,16 +36191,153 @@ function resolveSwarmSettingsFields(rawFields) {
   return { advanced, quick }
 }
 
+/** Safe translator wrapper that returns `fallback` when a key has no host or bundle entry yet. */
+function tfFrom(t) {
+  return (key, fallback) => {
+    if (typeof t === 'function') {
+      const out = t(key, fallback)
+      if (typeof out === 'string' && out && out !== key) return out
+    }
+    return fallback
+  }
+}
+
 function localizeSettingField(t, field) {
   if (!field || typeof t !== 'function') return field
   const lk = `settings.fields.${field.key}.label`
   const dk = `settings.fields.${field.key}.desc`
   const lVal = t(lk)
   const dVal = t(dk)
+  const rawLabel = lVal && lVal !== lk ? lVal : field.label
+  const rawDesc = dVal && dVal !== dk ? dVal : field.description
+  const cleanLabel = field.reserved ? String(rawLabel || '').replace(/\s*\(Reserved[^)]*\)\s*$/i, '').trim() : rawLabel
+  const cleanDesc = String(rawDesc || '')
+    .replace(/\bplugin\.yaml\b/gi, 'plugin configuration')
+    .replace(/\/plugin-config\b/gi, 'live runtime settings')
   return {
     ...field,
-    label: lVal && lVal !== lk ? lVal : field.label,
-    description: dVal && dVal !== dk ? dVal : field.description
+    label: cleanLabel || field.key,
+    description: cleanDesc
+  }
+}
+
+const ENUM_CHOICE_COPY = {
+  activation_mode: {
+    dynamic: ['Auto-detect', 'Automatically arms when you ask to launch a swarm.'],
+    explicit: ['Explicit', 'Requires calling the swarm tool or /swarm command.'],
+    slash_only: ['Slash only', 'Only activates when you type /swarm.'],
+    off: ['Off', 'Disables swarm activation.']
+  },
+  profile: {
+    auto: ['Auto', 'Sizes the team from your goal at launch.'],
+    P3: ['P3 · Pocket', 'Small pocket team preset.'],
+    P5: ['P5 · Squad', 'Default squad preset.'],
+    P7: ['P7 · Team', 'Balanced team preset.'],
+    P9: ['P9 · Program', 'Multi-track program preset.'],
+    P12: ['P12 · Studio', 'Studio preset for parallel deliverables.'],
+    P16: ['P16 · Crew', 'Large crew preset.'],
+    P24: ['P24 · Division', 'Division-scale preset.'],
+    P32: ['P32 · Enterprise', 'Enterprise-scale preset.'],
+    P48: ['P48 · Federation', 'Federation-scale preset.'],
+    P64: ['P64 · Corporation', 'Corporation-scale preset.'],
+    P128: ['P128 · Portfolio', 'Portfolio-scale preset.']
+  },
+  interaction_mode: {
+    pyramid: ['Guided', 'You talk with Primary; teammates coordinate internally.'],
+    room: ['Direct room', 'Allows messaging individual teammates directly.']
+  },
+  proactive_suggestions: {
+    off: ['Off', 'No unsolicited suggestions in chat.'],
+    smart: ['Smart', 'Suggests swarm options only for open-ended requests.'],
+    frequent: ['Frequent', 'Suggests next steps on most turns.']
+  },
+  default_topology: {
+    auto: ['Auto', 'Picks the best coordination pattern automatically.'],
+    hub_spoke: ['Hub & Spoke', 'Coordinator directs parallel specialists.'],
+    workstream_pods: ['Pods', 'Independent pods own separate tracks.'],
+    pipeline: ['Pipeline', 'Sequential stages pass work forward.'],
+    adversarial: ['Adversarial', 'Builders paired with independent reviewers.'],
+    research_council: ['Research Council', 'Parallel analysts synthesize findings.'],
+    minimal: ['Minimal', 'Lightest coordination overhead.'],
+    managed: ['Managed', 'Coordinator closely tracks each milestone.'],
+    triad: ['Triad', 'Compact builder, reviewer, and lead trio.']
+  },
+  qa_gate_mode: {
+    strict: ['Strict', 'Independent verification required before closing.'],
+    adaptive: ['Adaptive', 'Scales verification depth to task risk.'],
+    advisory: ['Advisory', 'Reports checks without blocking close.']
+  },
+  mascot_motion: {
+    smooth: ['Smooth', 'Balanced animations.'],
+    minimal: ['Minimal', 'Subtle motion only.'],
+    reduced: ['Reduced', 'Honors low-motion preferences.'],
+    full: ['Full', 'All live animations enabled.'],
+    off: ['Off', 'Static display with no animation.']
+  },
+  default_members_density: {
+    auto: ['Auto', 'Switches layout based on team size.'],
+    cards: ['Cards', 'Rich member cards.'],
+    matrix: ['Matrix', 'Compact grid for large teams.'],
+    compact: ['Compact', 'Dense single-line rows.'],
+    expanded: ['Expanded', 'Full details shown by default.']
+  },
+  budget_freeze_action: {
+    warn: ['Warn only', 'Shows a warning without pausing.'],
+    pause_workers: ['Pause workers', 'Pauses teammates while your tools stay unlocked.'],
+    pause_all: ['Pause all', 'Holds non-settlement tools until resumed.']
+  },
+  claims_enforce: {
+    auto: ['Auto', 'Detects overlapping edits automatically.'],
+    off: ['Off', 'Disables file claim checks.'],
+    warn: ['Warn', 'Flags overlaps without blocking.'],
+    refuse: ['Block', 'Blocks conflicting concurrent edits.']
+  },
+  isolation_mode: {
+    auto: ['Auto', 'Uses isolated git worktrees when available.'],
+    worktree: ['Worktrees', 'Always isolates parallel writers in git worktrees.'],
+    shared_claims: ['Shared claims', 'Coordinates edits in one workspace using file claims.']
+  },
+  tier3_overnight_policy: {
+    queue: ['Queue', 'Holds irreversible actions for your review.'],
+    block: ['Block', 'Refuses irreversible actions automatically.']
+  },
+  rsi_mode: {
+    off: ['Off', 'No post-run analysis.'],
+    shadow: ['Observe', 'Records lessons without changing live behavior.'],
+    active: ['Active', 'Runs guarded improvement proposals with checks.']
+  },
+  sandbox_backend: {
+    auto: ['Auto', 'Selects available backend when activated.'],
+    local: ['Local', 'Local execution.'],
+    docker: ['Docker', 'Docker container backend.'],
+    ssh: ['SSH', 'Remote SSH backend.'],
+    modal: ['Modal', 'Modal backend.'],
+    daytona: ['Daytona', 'Daytona backend.'],
+    vercel: ['Vercel', 'Vercel backend.']
+  },
+  ui_placement: {
+    sidecar: ['Sidecar', 'Dock on the side of the chat.'],
+    composer: ['Composer', 'Compact band above the message box.'],
+    chat: ['Chat', 'Floating overlay inside the conversation.']
+  }
+}
+
+function titleizeToken(raw) {
+  const s = String(raw || '').trim()
+  if (!s) return ''
+  return s
+    .replace(/[_-]+/g, ' ')
+    .replace(/\b[a-z]/g, ch => ch.toUpperCase())
+}
+
+function humanizeSettingChoice(tf, fieldKey, choice) {
+  const table = ENUM_CHOICE_COPY[fieldKey]
+  const entry = table && table[choice]
+  const fallbackLabel = entry ? entry[0] : titleizeToken(choice)
+  const fallbackTip = entry ? entry[1] : `${titleizeToken(fieldKey)}: ${fallbackLabel}`
+  return {
+    label: tf(`settings.choices.${fieldKey}.${choice}.label`, fallbackLabel),
+    tip: tf(`settings.choices.${fieldKey}.${choice}.tip`, fallbackTip)
   }
 }
 
@@ -35624,7 +36357,10 @@ function coerceSwarmSettingValue(field, raw, t = null) {
     return { ok: true, value: on }
   }
   if (field.type === 'number') {
-    if (!text.trim()) return { error: msg('settings.validationNumber', 'expected a number'), ok: false }
+    if (!text.trim()) {
+      if (field.min === 0) return { ok: true, value: 0 }
+      return { error: msg('settings.validationNumber', 'expected a number'), ok: false }
+    }
     const n = Number(text)
     if (!Number.isFinite(n)) return { error: msg('settings.validationNumber', 'expected a number'), ok: false }
     if (field.min !== undefined && n < field.min) return { error: msg('settings.validationMin', `must be ≥ ${field.min}`, field.min), ok: false }
@@ -35666,6 +36402,7 @@ function swarmSettingsValuesFromDraft(fields, draft, t = null) {
   const values = {}
   const errors = []
   for (const field of Array.isArray(fields) ? fields : []) {
+    if (field.reserved) continue
     if (!draft || draft[field.key] === undefined) continue
     const out = coerceSwarmSettingValue(field, draft[field.key], t)
     if (out.ok) values[field.key] = out.value
@@ -35681,6 +36418,7 @@ const SWARM_CONTROL_LIMIT_FALLBACK = [
     description: 'Default whole-scope total token ceiling (0 = unlimited).',
     type: 'number',
     min: 0,
+    step: '1',
     default: 0
   },
   {
@@ -35689,20 +36427,22 @@ const SWARM_CONTROL_LIMIT_FALLBACK = [
     description: 'Default whole-scope fresh/uncached token ceiling (0 = unlimited).',
     type: 'number',
     min: 0,
+    step: '1',
     default: 0
   },
   {
     key: 'launch_tokens_per_seat',
-    label: 'Launch Tokens Per Seat',
-    description: 'Automatic per-seat launch envelope (0 = unlimited / disabled).',
+    label: 'Tokens per Teammate',
+    description: 'Automatic per-teammate starting token envelope (0 = unlimited).',
     type: 'number',
     min: 0,
+    step: '1',
     default: 0
   },
   {
     key: 'budget_freeze_action',
     label: 'Budget Freeze Action',
-    description: 'Action when an explicit budget cap is hit (Primary tools stay unlocked under pause_workers/warn).',
+    description: 'Action when an explicit budget cap is hit. Your own tools stay unlocked unless you pause all.',
     type: 'enum',
     choices: ['warn', 'pause_workers', 'pause_all'],
     default: 'pause_workers'
@@ -35710,7 +36450,7 @@ const SWARM_CONTROL_LIMIT_FALLBACK = [
   {
     key: 'proactive_suggestions',
     label: 'Proactive Suggestions',
-    description: 'Concierge hints in chat (off by default to prevent noise).',
+    description: 'Optional hints in chat suggesting useful swarm commands (off by default).',
     type: 'enum',
     choices: ['off', 'smart', 'frequent'],
     default: 'off'
@@ -35718,9 +36458,10 @@ const SWARM_CONTROL_LIMIT_FALLBACK = [
   {
     key: 'preflight_cap_ms',
     label: 'Preflight Timeout (ms)',
-    description: 'Wall-clock budget for launch preflight probes (0 = no cap).',
+    description: 'Time budget for launch startup checks in milliseconds (0 = no cap).',
     type: 'number',
     min: 0,
+    step: '1',
     default: 2000
   },
   {
@@ -35729,33 +36470,40 @@ const SWARM_CONTROL_LIMIT_FALLBACK = [
     description: 'Maximum model turns per delegated step (0 = unlimited).',
     type: 'number',
     min: 0,
+    step: '1',
     default: 0
   },
   {
     key: 'verifier_green_max_tool_calls',
-    label: 'Verifier Green Tool Cap',
-    description: 'Max probe calls for a verifier pass check (0 = unlimited).',
+    label: 'Reviewer Quick-Check Limit',
+    description: 'Maximum probe calls for a passing review check (0 = unlimited).',
     type: 'number',
     min: 0,
+    step: '1',
     default: 0
   },
   {
     key: 'verifier_red_max_tool_calls',
-    label: 'Verifier Red Tool Cap',
-    description: 'Max probe calls for a verifier failure investigation (0 = unlimited).',
+    label: 'Reviewer Investigation Limit',
+    description: 'Maximum probe calls when investigating a failure (0 = unlimited).',
     type: 'number',
     min: 0,
+    step: '1',
     default: 0
   },
   {
     key: 'maker_hard_max_tool_calls',
-    label: 'Maker Hard Tool Cap',
-    description: 'Hard tool-call ceiling per maker turn (0 = unlimited).',
+    label: 'Builder Tool Call Limit',
+    description: 'Hard tool-call ceiling per builder turn (0 = unlimited).',
     type: 'number',
     min: 0,
+    step: '1',
     default: 0
   }
 ]
+
+const SWARM_CONTROL_LIMIT_KEYS = new Set(SWARM_CONTROL_LIMIT_FALLBACK.map(f => f.key))
+const SWARM_TIER2_KEY_SET = new Set(SWARM_TIER2_SETTING_KEYS)
 
 function resolveSettingsViewer(explicitViewer = '', explicitStored = '') {
   let viewer = String(explicitViewer || '').trim()
@@ -35861,9 +36609,6 @@ async function saveSwarmSettingsValues(values) {
 }
 
 // ── live settings reload (28.21B) ─────────────────────────────────────────
-// `ctx.onEvent('plugin.hermes-swarm.settings.changed', ...)` (registered in 14-index) fans out to
-// the Settings page and any live surface through this registry, so edits saved by one tab/CLI/
-// gateway process appear everywhere without reloading Hermes.
 const swarmSettingsChangedListeners = new Set()
 let swarmSettingsRevision = 0
 
@@ -35914,29 +36659,38 @@ function applySwarmSettingsChanged(payload) {
 }
 
 /** One control per schema type. Never a native <select> (the bundle gate forbids it). */
-function SwarmSettingControl({ t, field, raw, onChange, idPrefix }) {
+function SwarmSettingControl({ t, tf, field, raw, onChange, idPrefix, errorText }) {
   const id = `${idPrefix}-${field.key}`
   const label = field.label || field.key
+  const disabled = Boolean(field.reserved)
+  const errId = errorText ? `${id}-err` : undefined
   if (field.type === 'enum' && field.choices.length) {
     return jsx('div', {
       className: 'hsw-settings-choices',
       role: 'group',
       'aria-label': label,
+      'aria-invalid': errorText ? true : undefined,
+      'aria-describedby': errId,
       'data-hsw-setting': field.key,
-      children: field.choices.map(choice =>
-        jsx(
+      children: field.choices.map(choice => {
+        const display = humanizeSettingChoice(tf, field.key, choice)
+        return jsx(
           'button',
           {
             type: 'button',
             id: `${id}-${choice}`,
             className: cn('hsw-settings-pill', String(raw) === choice && 'is-on'),
             'aria-pressed': String(raw) === choice,
-            onClick: () => onChange(choice),
-            children: choice
+            disabled,
+            title: display.tip,
+            onClick: () => {
+              if (!disabled) onChange(choice)
+            },
+            children: display.label
           },
           choice
         )
-      )
+      })
     })
   }
   if (field.type === 'boolean') {
@@ -35946,9 +36700,13 @@ function SwarmSettingControl({ t, field, raw, onChange, idPrefix }) {
       id,
       className: cn('hsw-settings-toggle', on && 'is-on'),
       'aria-pressed': on,
+      'aria-describedby': errId,
+      disabled,
       'data-hsw-setting': field.key,
-      onClick: () => onChange(on ? 'false' : 'true'),
-      children: on ? (typeof t === 'function' ? t('settings.on') : 'On') : typeof t === 'function' ? t('settings.off') : 'Off'
+      onClick: () => {
+        if (!disabled) onChange(on ? 'false' : 'true')
+      },
+      children: on ? tf('settings.on', 'On') : tf('settings.off', 'Off')
     })
   }
   if (field.type === 'json') {
@@ -35956,10 +36714,15 @@ function SwarmSettingControl({ t, field, raw, onChange, idPrefix }) {
       id,
       className: 'hsw-settings-input hsw-settings-textarea hsw-mono',
       'aria-label': label,
+      'aria-invalid': errorText ? true : undefined,
+      'aria-describedby': errId,
+      disabled,
       'data-hsw-setting': field.key,
       rows: 3,
       value: String(raw ?? ''),
-      onChange: ev => onChange(ev.target.value)
+      onChange: ev => {
+        if (!disabled) onChange(ev.target.value)
+      }
     })
   }
   if (field.type === 'secret') {
@@ -35969,52 +36732,156 @@ function SwarmSettingControl({ t, field, raw, onChange, idPrefix }) {
       'aria-label': label,
       'data-hsw-setting': field.key,
       disabled: true,
-      placeholder: typeof t === 'function' ? t('settings.secretHint') : 'Stored as a credential — edit it in Capabilities',
+      placeholder: tf('settings.secretHint', 'Stored as a credential — edit it in Capabilities'),
       value: ''
     })
   }
+  const isNumber = field.type === 'number'
   return jsx('input', {
     id,
     className: 'hsw-settings-input hsw-mono',
     'aria-label': label,
+    'aria-invalid': errorText ? true : undefined,
+    'aria-describedby': errId,
+    disabled,
     'data-hsw-setting': field.key,
-    inputMode: field.type === 'number' ? 'decimal' : undefined,
-    min: field.type === 'number' && field.min !== undefined ? field.min : undefined,
-    max: field.type === 'number' && field.max !== undefined ? field.max : undefined,
-    step: field.type === 'number' ? 'any' : undefined,
-    type: 'text',
+    inputMode: isNumber ? (field.step === '1' ? 'numeric' : 'decimal') : undefined,
+    min: isNumber && field.min !== undefined ? field.min : undefined,
+    max: isNumber && field.max !== undefined ? field.max : undefined,
+    step: isNumber ? field.step || 'any' : undefined,
+    placeholder: isNumber && field.min === 0 ? tf('settings.unlimitedPlaceholder', '0 = unlimited') : undefined,
+    type: isNumber ? 'number' : 'text',
     value: String(raw ?? ''),
-    onChange: ev => onChange(ev.target.value)
+    onChange: ev => {
+      if (!disabled) onChange(ev.target.value)
+    }
   })
 }
 
-function SwarmSettingRow({ t, field, raw, onChange, idPrefix }) {
+function SwarmSettingRow({ t, tf, field, raw, onChange, idPrefix, errorText }) {
   // Enum choices render one button each; the label points at its first choice so screen readers
   // land on a real element instead of a dangling id.
   const labelFor = field.type === 'enum' && field.choices.length ? `${idPrefix}-${field.key}-${field.choices[0]}` : `${idPrefix}-${field.key}`
+  const isReserved = Boolean(field.reserved)
+  const errId = `${idPrefix}-${field.key}-err`
   return jsxs('div', {
     className: 'hsw-settings-row',
     'data-hsw-setting-row': field.key,
+    'data-hsw-settings-reserved': isReserved ? 'true' : undefined,
     children: [
       jsxs(
         'div',
         {
           className: 'hsw-settings-row-label',
           children: [
-            jsx('label', { htmlFor: labelFor, className: 'hsw-settings-label', children: field.label || field.key }, 'lb'),
-            field.description ? jsx('div', { className: 'hsw-settings-desc hsw-dim', children: field.description }, 'ds') : null
+            jsxs(
+              'label',
+              {
+                htmlFor: labelFor,
+                className: 'hsw-settings-label',
+                children: [
+                  jsx('span', { children: field.label || field.key }, 'txt'),
+                  isReserved
+                    ? jsx(
+                        'span',
+                        {
+                          className: 'hsw-settings-reserved-badge',
+                          children: tf('settings.reservedBadge', 'Reserved')
+                        },
+                        'rsv'
+                      )
+                    : null
+                ]
+              },
+              'lb'
+            ),
+            field.description ? jsx('div', { className: 'hsw-settings-desc hsw-dim', children: field.description }, 'ds') : null,
+            isReserved
+              ? jsx(
+                  'div',
+                  {
+                    className: 'hsw-settings-desc hsw-dim',
+                    children: tf('settings.reservedHint', 'Not active yet — preserved for compatibility.')
+                  },
+                  'rsv-hint'
+                )
+              : null,
+            errorText
+              ? jsx(
+                  'div',
+                  {
+                    id: errId,
+                    className: 'hsw-inline-error',
+                    role: 'alert',
+                    children: errorText
+                  },
+                  'err'
+                )
+              : null
           ]
         },
         'lbl'
       ),
-      jsx('div', { className: 'hsw-settings-row-control', children: jsx(SwarmSettingControl, { idPrefix, field, raw, onChange, t }) }, 'ctl')
+      jsx(
+        'div',
+        {
+          className: 'hsw-settings-row-control',
+          children: jsx(SwarmSettingControl, { idPrefix, field, raw, onChange, t, tf, errorText })
+        },
+        'ctl'
+      )
     ]
   })
 }
 
+/** Partition live schema + live limit fields into 3 progressive tiers with zero duplicates. */
+function buildSettingTiers(groups, controlFields) {
+  const limitByKey = new Map(controlFields.map(f => [f.key, f]))
+  const advByKey = new Map(groups.advanced.map(f => [f.key, f]))
+  const placed = new Set(['ui_placement', ...SWARM_QUICK_SETTING_KEYS])
+
+  const tier2 = []
+  for (const key of SWARM_TIER2_SETTING_KEYS) {
+    if (placed.has(key)) continue
+    if (limitByKey.has(key)) {
+      tier2.push({ field: limitByKey.get(key), store: 'limit' })
+      placed.add(key)
+    } else if (advByKey.has(key)) {
+      tier2.push({ field: advByKey.get(key), store: 'schema' })
+      placed.add(key)
+    }
+  }
+
+  const tier3Limits = []
+  for (const field of controlFields) {
+    if (placed.has(field.key)) continue
+    tier3Limits.push({ field, store: 'limit' })
+    placed.add(field.key)
+  }
+
+  const tier3Schema = []
+  for (const field of groups.advanced) {
+    if (placed.has(field.key)) continue
+    if (SWARM_CONTROL_LIMIT_KEYS.has(field.key)) continue
+    tier3Schema.push({ field, store: 'schema' })
+    placed.add(field.key)
+  }
+
+  return { tier2, tier3Limits, tier3Schema }
+}
+
 /** Settings ▸ Plugins ▸ Hermes Swarm. */
 function SwarmSettingsPage({ ctx }) {
-  const t = usePluginI18n(ID)
+  const hostT = usePluginI18n(ID)
+  const localeState = typeof useCockpitLocale === 'function' ? useCockpitLocale(ctx) : { dir: 'ltr', locale: 'en', override: false, rtl: false }
+  const dir = localeState.dir || 'ltr'
+  const locale = localeState.locale || 'en'
+  const t = useMemo(
+    () => (typeof makeCockpitTranslator === 'function' ? makeCockpitTranslator(hostT, locale, localeState.override) : hostT),
+    [hostT, locale, localeState.override]
+  )
+  const tf = useMemo(() => tfFrom(t), [t])
+
   const cached = useMemo(() => {
     try {
       const raw = ctx && ctx.storage && typeof ctx.storage.get === 'function' ? ctx.storage.get(SWARM_SETTINGS_CACHE_KEY, null) : null
@@ -36023,40 +36890,49 @@ function SwarmSettingsPage({ ctx }) {
       return []
     }
   }, [ctx])
+
   const [fields, setFields] = useState(cached)
   const [schemaStatus, setSchemaStatus] = useState(cached.length ? 'live' : 'pending')
   const [draft, setDraft] = useState({})
-  const [advancedOpen, setAdvancedOpen] = useState(false)
   const [status, setStatus] = useState({ kind: 'idle', text: '' })
+  const [placementError, setPlacementError] = useState('')
+  const [fieldErrors, setFieldErrors] = useState({})
   const [reloadTick, setReloadTick] = useState(0)
   const [delegation, setDelegation] = useState(() => ({ ...SWARM_DELEGATION_VIEW_EMPTY(), loaded: false }))
   const [limitValues, setLimitValues] = useState({})
   const [limitSources, setLimitSources] = useState({})
   const [limitDraft, setLimitDraft] = useState({})
-  const [limitStatus, setLimitStatus] = useState({ kind: 'idle', text: '' })
+  const [limitLoadError, setLimitLoadError] = useState('')
+  const [resetBusy, setResetBusy] = useState(false)
+  const [confirmResetLimits, setConfirmResetLimits] = useState(false)
+  const [limitNotice, setLimitNotice] = useState({ kind: 'idle', text: '' })
+  const [tier2Open, setTier2Open] = useState(false)
+  const [tier3Open, setTier3Open] = useState(false)
+
   const activePlacement = typeof useUiPlacement === 'function' ? useUiPlacement() : 'sidecar'
+  const focusedSid = typeof useSafeAtomValue === 'function' ? useSafeAtomValue(host && host.state ? host.state.focusedSessionId : null) : ''
+  const focusedStored = typeof useSafeAtomValue === 'function' ? useSafeAtomValue(host && host.state ? host.state.focusedStoredSessionId : null) : ''
 
   const onSelectPlacement = useCallback(
     choice => {
-      const next = typeof setUiPlacement === 'function'
-        ? setUiPlacement(choice, { persist: true, storage: ctx && ctx.storage ? ctx.storage : null })
-        : choice
-      // Best-effort gateway sync; surface real errors honestly (UIS-05) instead of swallowing.
+      setPlacementError('')
+      const next =
+        typeof setUiPlacement === 'function'
+          ? setUiPlacement(choice, { persist: true, storage: ctx && ctx.storage ? ctx.storage : null })
+          : choice
+      // Best-effort gateway sync; surface real errors inline beside Placement (UIS-05).
       saveSwarmSettingsValues({ ui_placement: next })
         .then(res => {
           if (res && res.ok === false) {
-            setStatus({ kind: 'error', text: t('settings.placementSaveFailed', res.error || 'gateway_unavailable') })
+            setPlacementError(t('settings.placementSaveFailed', res.error || 'gateway_unavailable'))
           }
         })
         .catch(err => {
-          setStatus({ kind: 'error', text: t('settings.placementSaveFailed', String((err && err.message) || err || 'gateway_unavailable')) })
+          setPlacementError(t('settings.placementSaveFailed', String((err && err.message) || err || 'gateway_unavailable')))
         })
     },
     [ctx, t]
   )
-
-  const focusedSid = typeof useSafeAtomValue === 'function' ? useSafeAtomValue(host && host.state ? host.state.focusedSessionId : null) : ''
-  const focusedStored = typeof useSafeAtomValue === 'function' ? useSafeAtomValue(host && host.state ? host.state.focusedStoredSessionId : null) : ''
 
   useEffect(() => {
     let live = true
@@ -36064,9 +36940,10 @@ function SwarmSettingsPage({ ctx }) {
       const res = await fetchPluginConfigSnapshot(ctx, focusedSid, focusedStored)
       if (!live) return
       if (!res.ok) {
-        setLimitStatus({ kind: 'error', text: t('settings.limitsLoadFailed', res.error || 'gateway_unavailable') })
+        setLimitLoadError(t('settings.limitsLoadFailed', res.error || 'gateway_unavailable'))
         return
       }
+      setLimitLoadError('')
       setLimitValues(res.values || {})
       setLimitSources(res.sources || {})
     })()
@@ -36083,6 +36960,7 @@ function SwarmSettingsPage({ ctx }) {
         const src = limitSources[base.key] || 'default'
         return {
           ...localized,
+          step: base.step || (base.type === 'number' ? '1' : undefined),
           value: curVal,
           source: src,
           description: `${localized.description} (${t('settings.limitsSource', src)})`
@@ -36090,50 +36968,6 @@ function SwarmSettingsPage({ ctx }) {
       }),
     [limitValues, limitSources, t]
   )
-  const limitDraftFor = field => (limitDraft[field.key] !== undefined ? limitDraft[field.key] : swarmSettingDraftValue(field))
-  const dirtyLimitKeys = controlFields.filter(f => limitDraft[f.key] !== undefined && limitDraft[f.key] !== swarmSettingDraftValue(f)).map(f => f.key)
-
-  const onSaveLimits = useCallback(async () => {
-    const { values, errors } = swarmSettingsValuesFromDraft(controlFields, limitDraft, t)
-    if (errors.length) {
-      setLimitStatus({ kind: 'error', text: `${errors[0].label}: ${errors[0].error}` })
-      return
-    }
-    const keys = Object.keys(values)
-    if (!keys.length) {
-      setLimitStatus({ kind: 'idle', text: '' })
-      return
-    }
-    setLimitStatus({ kind: 'saving', text: t('settings.limitsSaving') })
-    let latestValues = { ...limitValues }
-    let latestSources = { ...limitSources }
-    for (const k of keys) {
-      const out = await savePluginConfigOverride(ctx, k, values[k], { viewer: focusedSid, storedSession: focusedStored })
-      if (!out.ok) {
-        setLimitStatus({ kind: 'error', text: t('settings.saveFailed', out.error || 'gateway_unavailable') })
-        return
-      }
-      latestValues = { ...latestValues, ...(out.values || {}), [k]: values[k] }
-      latestSources = { ...latestSources, ...(out.sources || {}) }
-    }
-    setLimitValues(latestValues)
-    setLimitSources(latestSources)
-    setLimitDraft({})
-    setLimitStatus({ kind: 'saved', text: t('settings.limitsSaved') })
-  }, [controlFields, ctx, limitDraft, limitSources, limitValues, t])
-
-  const onResetLimits = useCallback(async () => {
-    setLimitStatus({ kind: 'saving', text: t('settings.limitsSaving') })
-    const out = await savePluginConfigOverride(ctx, null, null, { reset: true, viewer: focusedSid, storedSession: focusedStored })
-    if (!out.ok) {
-      setLimitStatus({ kind: 'error', text: t('settings.saveFailed', out.error || 'gateway_unavailable') })
-      return
-    }
-    setLimitValues(out.values || {})
-    setLimitSources(out.sources || {})
-    setLimitDraft({})
-    setLimitStatus({ kind: 'saved', text: t('settings.limitsSaved') })
-  }, [ctx, t])
 
   const groups = useMemo(() => {
     const raw = resolveSwarmSettingsFields(fields.length ? fields : null)
@@ -36142,7 +36976,13 @@ function SwarmSettingsPage({ ctx }) {
       advanced: raw.advanced.map(f => localizeSettingField(t, f))
     }
   }, [fields, t])
-  const allFields = useMemo(() => [...groups.quick, ...groups.advanced], [groups])
+
+  const schemaEditableFields = useMemo(
+    () => [...groups.quick, ...groups.advanced].filter(f => f.key !== 'ui_placement' && !SWARM_CONTROL_LIMIT_KEYS.has(f.key) && !f.reserved),
+    [groups]
+  )
+
+  const tiers = useMemo(() => buildSettingTiers(groups, controlFields), [groups, controlFields])
 
   useEffect(() => {
     let live = true
@@ -36174,10 +37014,10 @@ function SwarmSettingsPage({ ctx }) {
           return next
         })
       }
-      setStatus({ kind: 'saved', text: t('settings.reloaded') })
+      setStatus({ kind: 'saved', text: tf('settings.reloaded', 'Settings reloaded live from the gateway.') })
       setReloadTick(v => v + 1)
     })
-  }, [t])
+  }, [tf])
 
   useEffect(() => {
     let live = true
@@ -36216,40 +37056,176 @@ function SwarmSettingsPage({ ctx }) {
   }, [ctx, reloadTick])
 
   const draftFor = field => (draft[field.key] !== undefined ? draft[field.key] : swarmSettingDraftValue(field))
-  const dirtyKeys = allFields.filter(field => draft[field.key] !== undefined && draft[field.key] !== swarmSettingDraftValue(field)).map(f => f.key)
+  const limitDraftFor = field => (limitDraft[field.key] !== undefined ? limitDraft[field.key] : swarmSettingDraftValue(field))
+
+  const dirtySchemaFields = schemaEditableFields.filter(field => draft[field.key] !== undefined && draft[field.key] !== swarmSettingDraftValue(field))
+  const dirtyLimitFields = controlFields.filter(field => limitDraft[field.key] !== undefined && limitDraft[field.key] !== swarmSettingDraftValue(field))
+  const dirtySchemaKeys = dirtySchemaFields.map(f => f.key)
+  const dirtyLimitKeys = dirtyLimitFields.map(f => f.key)
+  const totalDirtyCount = dirtySchemaKeys.length + dirtyLimitKeys.length
+  const isSaving = status.kind === 'saving' || resetBusy
 
   const onSave = useCallback(async () => {
-    const { values, errors } = swarmSettingsValuesFromDraft(allFields, draft, t)
-    if (errors.length) {
-      const first = errors[0]
-      setStatus({ kind: 'error', text: `${first.label}: ${first.error}` })
+    const schemaDraft = {}
+    for (const key of dirtySchemaKeys) schemaDraft[key] = draft[key]
+    const limDraft = {}
+    for (const key of dirtyLimitKeys) limDraft[key] = limitDraft[key]
+
+    const schemaParsed = swarmSettingsValuesFromDraft(dirtySchemaFields, schemaDraft, t)
+    const limitParsed = swarmSettingsValuesFromDraft(dirtyLimitFields, limDraft, t)
+    const allErrors = [...schemaParsed.errors, ...limitParsed.errors]
+    if (allErrors.length) {
+      const nextErrMap = {}
+      for (const err of allErrors) nextErrMap[err.key] = err.error
+      setFieldErrors(nextErrMap)
+      const errKeys = new Set(allErrors.map(e => e.key))
+      if (tiers.tier2.some(item => errKeys.has(item.field.key))) setTier2Open(true)
+      if (tiers.tier3Limits.some(item => errKeys.has(item.field.key)) || tiers.tier3Schema.some(item => errKeys.has(item.field.key))) {
+        setTier3Open(true)
+      }
+      setStatus({ kind: 'error', text: `${allErrors[0].label}: ${allErrors[0].error}` })
       return
     }
-    if (!Object.keys(values).length) {
+
+    const schemaKeysToSave = Object.keys(schemaParsed.values)
+    const limitKeysToSave = Object.keys(limitParsed.values)
+    if (!schemaKeysToSave.length && !limitKeysToSave.length) {
+      setFieldErrors({})
       setStatus({ kind: 'idle', text: '' })
       return
     }
-    setStatus({ kind: 'saving', text: t('settings.saving') })
-    const out = await saveSwarmSettingsValues(values)
-    if (!out.ok) {
-      setStatus({ kind: 'error', text: t('settings.saveFailed', out.error || 'gateway_unavailable') })
+
+    setFieldErrors({})
+    setLimitNotice({ kind: 'idle', text: '' })
+    setStatus({ kind: 'saving', text: tf('settings.saving', 'Saving…') })
+
+    let schemaOk = true
+    let schemaErrText = ''
+    if (schemaKeysToSave.length) {
+      const out = await saveSwarmSettingsValues(schemaParsed.values)
+      if (!out.ok) {
+        schemaOk = false
+        schemaErrText = t('settings.saveFailed', out.error || 'gateway_unavailable')
+      } else {
+        setFields(prev => prev.map(field => (schemaParsed.values[field.key] !== undefined ? { ...field, value: schemaParsed.values[field.key] } : field)))
+        setDraft(prev => {
+          const next = { ...prev }
+          for (const k of schemaKeysToSave) delete next[k]
+          return next
+        })
+      }
+    }
+
+    let limitOk = true
+    let limitErrText = ''
+    if (limitKeysToSave.length) {
+      let latestValues = { ...limitValues }
+      let latestSources = { ...limitSources }
+      const savedLimitKeys = []
+      for (const k of limitKeysToSave) {
+        const out = await savePluginConfigOverride(ctx, k, limitParsed.values[k], { viewer: focusedSid, storedSession: focusedStored })
+        if (!out.ok) {
+          limitOk = false
+          limitErrText = t('settings.saveFailed', out.error || 'gateway_unavailable')
+          break
+        }
+        savedLimitKeys.push(k)
+        latestValues = { ...latestValues, ...(out.values || {}), [k]: limitParsed.values[k] }
+        latestSources = { ...latestSources, ...(out.sources || {}) }
+      }
+      if (savedLimitKeys.length) {
+        setLimitValues(latestValues)
+        setLimitSources(latestSources)
+        setLimitDraft(prev => {
+          const next = { ...prev }
+          for (const k of savedLimitKeys) delete next[k]
+          return next
+        })
+      }
+    }
+
+    if (!schemaOk || !limitOk) {
+      setStatus({ kind: 'error', text: schemaErrText || limitErrText })
       return
     }
-    setFields(prev => prev.map(field => (values[field.key] !== undefined ? { ...field, value: values[field.key] } : field)))
-    setDraft({})
-    setStatus({ kind: 'saved', text: t('settings.saved') })
-  }, [allFields, draft, t])
+    setStatus({ kind: 'saved', text: tf('settings.saved', 'Saved — new swarms pick this up immediately.') })
+  }, [ctx, dirtyLimitFields, dirtyLimitKeys, dirtySchemaFields, dirtySchemaKeys, draft, focusedSid, focusedStored, limitDraft, limitSources, limitValues, t, tf, tiers])
 
-  const onReset = useCallback(() => {
+  const onResetDraft = useCallback(() => {
     setDraft({})
+    setLimitDraft({})
+    setFieldErrors({})
+    setConfirmResetLimits(false)
+    setLimitNotice({ kind: 'idle', text: '' })
     setStatus({ kind: 'idle', text: '' })
   }, [])
 
-  const advancedCount = groups.advanced.length
-  const notice = schemaStatus === 'offline' ? t('settings.offline') : schemaStatus === 'pending' ? t('settings.loading') : ''
+  const onResetLimits = useCallback(async () => {
+    setResetBusy(true)
+    setLimitNotice({ kind: 'saving', text: tf('settings.limitsSaving', 'Saving limits…') })
+    const out = await savePluginConfigOverride(ctx, null, null, { reset: true, viewer: focusedSid, storedSession: focusedStored })
+    setResetBusy(false)
+    setConfirmResetLimits(false)
+    if (!out.ok) {
+      setLimitNotice({ kind: 'error', text: t('settings.saveFailed', out.error || 'gateway_unavailable') })
+      return
+    }
+    setLimitLoadError('')
+    setLimitValues(out.values || {})
+    setLimitSources(out.sources || {})
+    setLimitDraft({})
+    setLimitNotice({ kind: 'saved', text: tf('settings.limitsSaved', 'Limits reset to defaults.') })
+  }, [ctx, focusedSid, focusedStored, t, tf])
+
+  const updateSchemaDraft = useCallback((key, value) => {
+    setDraft(prev => ({ ...prev, [key]: value }))
+    setFieldErrors(prev => {
+      if (!prev[key]) return prev
+      const next = { ...prev }
+      delete next[key]
+      return next
+    })
+  }, [])
+
+  const updateLimitDraft = useCallback((key, value) => {
+    setLimitDraft(prev => ({ ...prev, [key]: value }))
+    setFieldErrors(prev => {
+      if (!prev[key]) return prev
+      const next = { ...prev }
+      delete next[key]
+      return next
+    })
+  }, [])
+
+  const renderTierEntry = item => {
+    const isLimit = item.store === 'limit'
+    return jsx(
+      SwarmSettingRow,
+      {
+        field: item.field,
+        idPrefix: isLimit ? 'hsw-limit' : 'hsw-adv',
+        errorText: fieldErrors[item.field.key] || '',
+        onChange: value => (isLimit ? updateLimitDraft(item.field.key, value) : updateSchemaDraft(item.field.key, value)),
+        raw: isLimit ? limitDraftFor(item.field) : draftFor(item.field),
+        t,
+        tf
+      },
+      item.field.key
+    )
+  }
+
+  const notice = schemaStatus === 'offline' ? tf('settings.offline', 'The desktop gateway did not answer, so only the bundled defaults are shown here.') : schemaStatus === 'pending' ? tf('settings.loading', 'Loading settings from the gateway…') : ''
+  const tier2Count = tiers.tier2.length
+  const tier3Count = tiers.tier3Limits.length + tiers.tier3Schema.length
+  const saveLabel = isSaving
+    ? tf('settings.saving', 'Saving…')
+    : totalDirtyCount > 0
+      ? `${tf('settings.save', 'Save')} (${totalDirtyCount})`
+      : tf('settings.save', 'Save')
 
   return jsxs('div', {
     className: 'hsw-section hsw-settings',
+    dir,
     'data-hsw-settings': 'root',
     children: [
       jsxs(
@@ -36257,7 +37233,7 @@ function SwarmSettingsPage({ ctx }) {
         {
           className: 'hsw-settings-head',
           children: [
-            jsx('div', { className: 'hsw-settings-title', children: t('v20.settingsTitle') }, 'ti'),
+            jsx('div', { className: 'hsw-settings-title', children: tf('v20.settingsTitle', 'Hermes Swarm') }, 'ti'),
             jsx('div', { className: 'hsw-dim hsw-settings-version', children: t('v20.settingsDesc', resolvePluginVersion()) }, 'vd')
           ]
         },
@@ -36266,366 +37242,473 @@ function SwarmSettingsPage({ ctx }) {
       notice
         ? jsx('div', { className: 'hsw-settings-notice', role: 'status', 'data-hsw-settings-notice': schemaStatus, children: notice }, 'notice')
         : null,
+      // ── Tier 1 — Essentials (open by default) ─────────────────────────────
       jsxs(
         'section',
         {
           className: 'hsw-settings-group',
-          'aria-labelledby': 'hsw-settings-placement',
-          'data-hsw-setting-row': 'ui_placement',
+          'aria-labelledby': 'hsw-settings-tier1',
+          'data-hsw-settings-tier': 'essentials',
           children: [
-            jsx('h3', { id: 'hsw-settings-placement', className: 'hsw-section-label', children: t('placement.label') }, 'h'),
-            jsx('div', { className: 'hsw-dim hsw-settings-hint', children: t('placement.hint') }, 'hint'),
-            jsx(
-              'div',
-              {
-                className: 'hsw-settings-choices',
-                role: 'radiogroup',
-                'aria-label': t('placement.label'),
-                'data-hsw-setting': 'ui_placement',
-                children: (typeof UI_PLACEMENTS !== 'undefined' && Array.isArray(UI_PLACEMENTS) ? UI_PLACEMENTS : ['sidecar', 'composer', 'chat']).map(choice => {
-                  const selected = activePlacement === choice
-                  const labelText = t(`placement.${choice}`)
-                  const descText = t(`placement.${choice}Desc`)
-                  return jsxs(
-                    'button',
-                    {
-                      type: 'button',
-                      id: `hsw-placement-${choice}`,
-                      role: 'radio',
-                      'aria-checked': selected,
-                      title: descText,
-                      className: cn('hsw-settings-pill', selected && 'is-on'),
-                      'data-hsw-placement-option': choice,
-                      onClick: () => onSelectPlacement(choice),
-                      children: [
-                        jsx('span', { children: labelText }, 'lbl'),
-                        selected ? jsx('span', { className: 'hsw-dim', 'aria-hidden': 'true', children: ' ✓' }, 'chk') : null
-                      ]
-                    },
-                    choice
-                  )
-                })
-              },
-              'choices'
-            ),
-            jsx('div', { className: 'hsw-settings-desc hsw-dim', children: t(`placement.${activePlacement}Desc`) }, 'desc')
-          ]
-        },
-        'placement'
-      ),
-      jsxs(
-        'section',
-        {
-          className: 'hsw-settings-group',
-          'aria-labelledby': 'hsw-settings-limits',
-          'data-hsw-settings-limits': 'root',
-          children: [
-            jsx('h3', { id: 'hsw-settings-limits', className: 'hsw-section-label', children: t('settings.limitsTitle') }, 'h'),
-            jsx('div', { className: 'hsw-dim hsw-settings-hint', children: t('settings.limitsHint') }, 'hint'),
-            ...controlFields.map(field =>
-              jsx(
-                SwarmSettingRow,
-                {
-                  field,
-                  idPrefix: 'hsw-limit',
-                  onChange: value => setLimitDraft(prev => ({ ...prev, [field.key]: value })),
-                  raw: limitDraftFor(field),
-                  t
-                },
-                field.key
-              )
-            ),
+            jsx('h3', { id: 'hsw-settings-tier1', className: 'hsw-section-label', children: tf('settings.tier1Title', 'Essentials') }, 'h'),
+            jsx('div', { className: 'hsw-dim hsw-settings-hint', children: tf('settings.tier1Hint', 'Core controls for where Swarm appears and how new runs launch.') }, 'hint'),
             jsxs(
               'div',
               {
-                className: 'hsw-settings-foot',
+                className: 'hsw-settings-row',
+                'data-hsw-setting-row': 'ui_placement',
                 children: [
-                  limitStatus.text
-                    ? jsx(
-                        'span',
-                        {
-                          className: cn('hsw-settings-status', limitStatus.kind === 'error' && 'is-error', limitStatus.kind === 'saved' && 'is-saved'),
-                          role: limitStatus.kind === 'error' ? 'alert' : 'status',
-                          'data-hsw-limits-status': limitStatus.kind,
-                          children: limitStatus.text
-                        },
-                        'st'
-                      )
-                    : jsx('span', { className: 'hsw-spacer' }, 'sp'),
-                  jsx(
-                    'button',
+                  jsxs(
+                    'div',
                     {
-                      type: 'button',
-                      className: 'hsw-settings-btn',
-                      disabled: limitStatus.kind === 'saving',
-                      'data-hsw-limits-reset': '1',
-                      onClick: onResetLimits,
-                      children: t('settings.limitsReset')
+                      className: 'hsw-settings-row-label',
+                      children: [
+                        jsx('label', { htmlFor: 'hsw-placement-sidecar', className: 'hsw-settings-label', children: tf('placement.label', 'Cockpit Placement') }, 'pl-lbl'),
+                        jsx('div', { className: 'hsw-settings-desc hsw-dim', children: tf('placement.hint', 'Choose where the Swarm cockpit appears in Hermes Desktop.') }, 'pl-hint'),
+                        placementError
+                          ? jsx(
+                              'div',
+                              {
+                                className: 'hsw-inline-error',
+                                role: 'alert',
+                                'data-hsw-placement-error': 'true',
+                                children: placementError
+                              },
+                              'pl-err'
+                            )
+                          : null
+                      ]
                     },
-                    'rst'
+                    'pl-left'
                   ),
                   jsx(
-                    'button',
+                    'div',
                     {
-                      type: 'button',
-                      className: 'hsw-settings-btn is-primary',
-                      disabled: !dirtyLimitKeys.length || limitStatus.kind === 'saving',
-                      'data-hsw-limits-save': dirtyLimitKeys.length ? 'dirty' : 'clean',
-                      onClick: onSaveLimits,
-                      children: limitStatus.kind === 'saving' ? t('settings.limitsSaving') : t('settings.limitsSave')
+                      className: 'hsw-settings-row-control',
+                      children: jsx(
+                        'div',
+                        {
+                          className: 'hsw-settings-choices',
+                          role: 'radiogroup',
+                          'aria-label': tf('placement.label', 'Cockpit Placement'),
+                          'data-hsw-setting': 'ui_placement',
+                          children: (typeof UI_PLACEMENTS !== 'undefined' && Array.isArray(UI_PLACEMENTS) ? UI_PLACEMENTS : ['sidecar', 'composer', 'chat']).map(choice => {
+                            const selected = activePlacement === choice
+                            const humanized = humanizeSettingChoice(tf, 'ui_placement', choice)
+                            const labelText = tf(`placement.${choice}`, humanized.label)
+                            const descText = tf(`placement.${choice}Desc`, humanized.tip)
+                            return jsxs(
+                              'button',
+                              {
+                                type: 'button',
+                                id: `hsw-placement-${choice}`,
+                                role: 'radio',
+                                'aria-checked': selected,
+                                title: descText,
+                                className: cn('hsw-settings-pill', selected && 'is-on'),
+                                'data-hsw-placement-option': choice,
+                                onClick: () => onSelectPlacement(choice),
+                                children: [
+                                  jsx('span', { children: labelText }, 'lbl'),
+                                  selected ? jsx('span', { className: 'hsw-dim', 'aria-hidden': 'true', children: ' ✓' }, 'chk') : null
+                                ]
+                              },
+                              choice
+                            )
+                          })
+                        },
+                        'choices'
+                      )
                     },
-                    'sv'
+                    'pl-right'
                   )
                 ]
               },
-              'lfoot'
-            )
-          ]
-        },
-        'limits'
-      ),
-      jsxs(
-        'section',
-        {
-          className: 'hsw-settings-group',
-          'aria-labelledby': 'hsw-settings-quick',
-          children: [
-            jsx('h3', { id: 'hsw-settings-quick', className: 'hsw-section-label', children: t('settings.quickTitle') }, 'h'),
-            jsx('div', { className: 'hsw-dim hsw-settings-hint', children: t('settings.quickHint') }, 'hint'),
+              'placement'
+            ),
             ...groups.quick.map(field =>
               jsx(
                 SwarmSettingRow,
                 {
                   field,
                   idPrefix: 'hsw-quick',
-                  onChange: value => setDraft(prev => ({ ...prev, [field.key]: value })),
+                  errorText: fieldErrors[field.key] || '',
+                  onChange: value => updateSchemaDraft(field.key, value),
                   raw: draftFor(field),
-                  t
+                  t,
+                  tf
                 },
                 field.key
               )
             )
           ]
         },
-        'quick'
+        'tier1'
       ),
+      // ── Tier 2 — Team & Quality (collapsed by default) ────────────────────
       jsxs(
-        'section',
+        'details',
         {
-          className: 'hsw-settings-group',
-          'aria-labelledby': 'hsw-settings-advanced',
+          className: 'hsw-settings-tier',
+          'data-hsw-settings-tier': 'team-quality',
+          open: tier2Open,
+          onToggle: ev => setTier2Open(Boolean(ev && ev.currentTarget && ev.currentTarget.open)),
           children: [
             jsxs(
-              'button',
+              'summary',
               {
-                type: 'button',
-                id: 'hsw-settings-advanced',
-                className: 'hsw-settings-advanced-toggle',
-                'aria-expanded': advancedOpen,
-                'data-hsw-settings-advanced-toggle': advancedOpen ? 'open' : 'closed',
-                onClick: () => setAdvancedOpen(v => !v),
+                className: 'hsw-settings-tier-summary',
                 children: [
-                  jsx('span', { 'aria-hidden': 'true', className: 'hsw-settings-caret', children: advancedOpen ? '▾' : '▸' }, 'c'),
-                  jsx('span', { children: t('settings.advancedTitle') }, 'lbl'),
-                  jsx('span', { className: 'hsw-mono hsw-dim', children: t('settings.advancedCount', advancedCount) }, 'n')
+                  jsx('span', { children: tf('settings.tier2Title', 'Team & Quality') }, 'lbl'),
+                  jsx('span', { className: 'hsw-mono hsw-dim', children: tier2Count ? String(tier2Count) : '' }, 'cnt')
                 ]
               },
-              'toggle'
+              'sum'
             ),
-            advancedOpen
-              ? jsxs(
-                  'div',
-                  { className: 'hsw-settings-advanced', children: [
-                    jsx('div', { className: 'hsw-dim hsw-settings-hint', children: t('settings.advancedHint') }, 'hint'),
-                    advancedCount
-                      ? jsx('div', {
+            jsxs(
+              'div',
+              {
+                className: 'hsw-settings-group',
+                children: [
+                  jsx('div', { className: 'hsw-dim hsw-settings-hint', children: tf('settings.tier2Hint', 'Team shape, verification gates, safety policies, and desktop display preferences.') }, 'hint'),
+                  tier2Count
+                    ? jsx(
+                        'div',
+                        {
                           className: 'hsw-settings-advanced-list',
-                          children: groups.advanced.map(field =>
-                            jsx(
-                              SwarmSettingRow,
-                              {
-                                field,
-                                idPrefix: 'hsw-adv',
-                                onChange: value => setDraft(prev => ({ ...prev, [field.key]: value })),
-                                raw: draftFor(field),
-                                t
-                              },
-                              field.key
-                            )
-                          )
-                        }, 'list')
-                      : jsx('div', { className: 'hsw-dim hsw-settings-hint', children: t('settings.noAdvanced') }, 'none')
-                  ] },
-                  'body'
-                )
-              : null
-          ]
-        },
-        'advanced'
-      ),
-      jsxs(
-        'section',
-        {
-          className: 'hsw-settings-group hsw-settings-delegation',
-          'aria-labelledby': 'hsw-settings-delegation',
-          'data-hsw-delegation-routes': 'readonly',
-          children: [
-            jsx(
-              'h3',
-              { id: 'hsw-settings-delegation', className: 'hsw-section-label', children: t('settings.delegationTitle') },
-              'h'
-            ),
-            jsx(
-              'div',
-              {
-                className: 'hsw-dim hsw-settings-hint',
-                children: t('settings.delegationHint')
-              },
-              'hint'
-            ),
-            delegation.routes.length
-              ? jsx(
-                  'div',
-                  {
-                    className: 'hsw-settings-delegation-list',
-                    'data-hsw-delegation-list': 'routes',
-                    children: delegation.routes.map(route =>
-                      jsx(
-                        'div',
-                        {
-                          className: 'hsw-settings-row',
-                          'data-hsw-delegation-route': route.name,
-                          children: [
-                            jsx(
-                              'div',
-                              {
-                                className: 'hsw-settings-row-label',
-                                children: [
-                                  jsx(
-                                    'div',
-                                    {
-                                      className: 'hsw-settings-label',
-                                      children: `${route.name}${route.name === delegation.defaultRoute ? t('settings.delegationDefault') : ''}`
-                                    },
-                                    'name'
-                                  ),
-                                  jsx(
-                                    'div',
-                                    {
-                                      className: 'hsw-settings-desc hsw-dim',
-                                      children: [
-                                        route.description,
-                                        route.model ? `${route.provider ? route.provider + '/' : ''}${route.model}` : '',
-                                        route.reasoningEffort ? t('settings.delegationReasoning', route.reasoningEffort) : '',
-                                        route.serviceTier ? t('settings.delegationTier', route.serviceTier) : ''
-                                      ]
-                                        .filter(Boolean)
-                                        .join(' · ')
-                                    },
-                                    'desc'
-                                  )
-                                ]
-                              },
-                              'lbl'
-                            )
-                          ]
+                          children: tiers.tier2.map(renderTierEntry)
                         },
-                        route.name
+                        'list'
                       )
-                    )
-                  },
-                  'routes'
-                )
-              : jsx(
-                  'div',
-                  {
-                    className: 'hsw-dim hsw-settings-hint',
-                    'data-hsw-delegation-empty': 'true',
-                    children:
-                      delegation.loaded && delegation.source === 'unavailable'
-                        ? t('settings.delegationEmptyOffline')
-                        : t('settings.delegationEmptyNone')
-                  },
-                  'noroutes'
-                ),
-            delegation.profiles.length
-              ? jsx(
-                  'div',
-                  {
-                    className: 'hsw-settings-delegation-list',
-                    'data-hsw-delegation-list': 'profiles',
-                    children: delegation.profiles.map(profile =>
-                      jsx(
-                        'div',
-                        {
-                          className: 'hsw-settings-row',
-                          'data-hsw-delegation-profile': profile.name,
-                          children: [
-                            jsx(
-                              'div',
-                              {
-                                className: 'hsw-settings-row-label',
-                                children: [
-                                  jsx(
-                                    'div',
-                                    {
-                                      className: 'hsw-settings-label',
-                                      children: `${profile.name}${profile.name === delegation.defaultProfile ? t('settings.delegationDefault') : ''}`
-                                    },
-                                    'name'
-                                  ),
-                                  profile.description
-                                    ? jsx('div', { className: 'hsw-settings-desc hsw-dim', children: profile.description }, 'desc')
-                                    : null
-                                ]
-                              },
-                              'lbl'
-                            )
-                          ]
-                        },
-                        profile.name
-                      )
-                    )
-                  },
-                  'profiles'
-                )
-              : null,
-            jsxs(
-              'div',
-              {
-                className: 'hsw-settings-delegation-command',
-                children: [
-                  jsx('span', { className: 'hsw-dim', children: t('settings.delegationConfigureCmd') }, 'lbl'),
-                  jsx('code', { className: 'hsw-mono', 'data-hsw-delegation-command': DELEGATION_CONFIG_COMMAND, children: DELEGATION_CONFIG_COMMAND }, 'cmd')
+                    : jsx('div', { className: 'hsw-dim hsw-settings-hint', children: tf('settings.tier2Empty', 'Connect to the gateway to edit team and quality settings.') }, 'empty')
                 ]
               },
-              'cmd'
+              'body'
             )
           ]
         },
-        'delegation'
+        'tier2'
       ),
+      // ── Tier 3 — Expert Budgets, Limits & Opt-Ins (collapsed by default) ──
+      jsxs(
+        'details',
+        {
+          className: 'hsw-settings-tier',
+          'data-hsw-settings-tier': 'expert',
+          open: tier3Open,
+          onToggle: ev => setTier3Open(Boolean(ev && ev.currentTarget && ev.currentTarget.open)),
+          children: [
+            jsxs(
+              'summary',
+              {
+                className: 'hsw-settings-tier-summary',
+                children: [
+                  jsx('span', { children: tf('settings.tier3Title', 'Expert Budgets, Limits & Opt-Ins') }, 'lbl'),
+                  jsx('span', { className: 'hsw-mono hsw-dim', children: tier3Count ? String(tier3Count) : '' }, 'cnt')
+                ]
+              },
+              'sum'
+            ),
+            jsxs(
+              'div',
+              {
+                className: 'hsw-settings-group',
+                children: [
+                  jsx('div', { className: 'hsw-dim hsw-settings-hint', children: tf('settings.tier3Hint', 'Advanced ceilings, live runtime limits, experimental opt-ins, and active delegation routes.') }, 'hint'),
+                  jsxs(
+                    'section',
+                    {
+                      className: 'hsw-settings-group',
+                      'aria-labelledby': 'hsw-settings-limits',
+                      'data-hsw-settings-limits': 'root',
+                      children: [
+                        jsx('h3', { id: 'hsw-settings-limits', className: 'hsw-section-label', children: tf('settings.limitsTitle', 'Live Budgets & Limits') }, 'lh'),
+                        jsx('div', { className: 'hsw-dim hsw-settings-hint', children: tf('settings.liveLimitsHint', '0 = unlimited. Changes apply live without editing files.') }, 'lhint'),
+                        limitLoadError
+                          ? jsx(
+                              'div',
+                              {
+                                className: 'hsw-inline-error',
+                                role: 'alert',
+                                'data-hsw-limits-load-error': 'true',
+                                children: limitLoadError
+                              },
+                              'lerr'
+                            )
+                          : null,
+                        jsx(
+                          'div',
+                          {
+                            className: 'hsw-settings-advanced-list',
+                            children: tiers.tier3Limits.map(renderTierEntry)
+                          },
+                          'llist'
+                        ),
+                        confirmResetLimits
+                          ? jsxs(
+                              'div',
+                              {
+                                className: 'hsw-settings-confirm-bar',
+                                role: 'alertdialog',
+                                'aria-label': tf('settings.limitsResetConfirmTitle', 'Reset all live limits to defaults?'),
+                                'data-hsw-limits-confirm': 'open',
+                                onKeyDown: ev => {
+                                  if (ev && ev.key === 'Escape') setConfirmResetLimits(false)
+                                },
+                                children: [
+                                  jsx('span', { children: tf('settings.limitsResetConfirm', 'This clears all saved live limit overrides and restores defaults.') }, 'msg'),
+                                  jsx(
+                                    'button',
+                                    {
+                                      type: 'button',
+                                      className: 'hsw-settings-btn',
+                                      disabled: resetBusy,
+                                      'data-hsw-limits-confirm-cancel': '1',
+                                      onClick: () => setConfirmResetLimits(false),
+                                      children: tf('settings.cancel', 'Cancel')
+                                    },
+                                    'no'
+                                  ),
+                                  jsx(
+                                    'button',
+                                    {
+                                      type: 'button',
+                                      className: 'hsw-settings-btn is-primary',
+                                      disabled: resetBusy,
+                                      'data-hsw-limits-confirm-yes': '1',
+                                      onClick: onResetLimits,
+                                      children: resetBusy ? tf('settings.limitsSaving', 'Resetting…') : tf('settings.confirmReset', 'Confirm Reset')
+                                    },
+                                    'yes'
+                                  )
+                                ]
+                              },
+                              'lconfirm'
+                            )
+                          : jsxs(
+                              'div',
+                              {
+                                className: 'hsw-settings-foot',
+                                children: [
+                                  limitNotice.text
+                                    ? jsx(
+                                        'span',
+                                        {
+                                          className: cn('hsw-settings-status', limitNotice.kind === 'error' && 'is-error', limitNotice.kind === 'saved' && 'is-saved'),
+                                          role: limitNotice.kind === 'error' ? 'alert' : 'status',
+                                          'data-hsw-limits-status': limitNotice.kind,
+                                          children: limitNotice.text
+                                        },
+                                        'lst'
+                                      )
+                                    : jsx('span', { className: 'hsw-spacer' }, 'lsp'),
+                                  jsx(
+                                    'button',
+                                    {
+                                      type: 'button',
+                                      className: 'hsw-settings-btn',
+                                      disabled: isSaving,
+                                      'data-hsw-limits-reset': '1',
+                                      onClick: () => setConfirmResetLimits(true),
+                                      children: tf('settings.limitsReset', 'Reset Limits to Defaults')
+                                    },
+                                    'lrst'
+                                  )
+                                ]
+                              },
+                              'lfoot'
+                            )
+                      ]
+                    },
+                    'limits-sub'
+                  ),
+                  tiers.tier3Schema.length
+                    ? jsxs(
+                        'section',
+                        {
+                          className: 'hsw-settings-group',
+                          'aria-labelledby': 'hsw-settings-expert-schema',
+                          children: [
+                            jsx('h3', { id: 'hsw-settings-expert-schema', className: 'hsw-section-label', children: tf('settings.expertSchemaTitle', 'Advanced Engine & Opt-Ins') }, 'eh'),
+                            jsx('div', { className: 'hsw-dim hsw-settings-hint', children: tf('settings.expertSchemaHint', 'Fine-grained ceilings, opt-in experiments, and compatibility keys.') }, 'ehint'),
+                            jsx(
+                              'div',
+                              {
+                                className: 'hsw-settings-advanced-list',
+                                children: tiers.tier3Schema.map(renderTierEntry)
+                              },
+                              'elist'
+                            )
+                          ]
+                        },
+                        'expert-sub'
+                      )
+                    : null,
+                  jsxs(
+                    'section',
+                    {
+                      className: 'hsw-settings-group hsw-settings-delegation',
+                      'aria-labelledby': 'hsw-settings-delegation',
+                      'data-hsw-delegation-routes': 'readonly',
+                      children: [
+                        jsx('h3', { id: 'hsw-settings-delegation', className: 'hsw-section-label', children: tf('settings.delegationTitle', 'Advanced Delegation Routes (read-only)') }, 'dh'),
+                        jsx('div', { className: 'hsw-dim hsw-settings-hint', children: tf('settings.delegationHint', 'Active model routes are managed by Hermes. They are shown here for reference only.') }, 'dhint'),
+                        delegation.routes.length
+                          ? jsx(
+                              'div',
+                              {
+                                className: 'hsw-settings-delegation-list',
+                                'data-hsw-delegation-list': 'routes',
+                                children: delegation.routes.map(route =>
+                                  jsx(
+                                    'div',
+                                    {
+                                      className: 'hsw-settings-row',
+                                      'data-hsw-delegation-route': route.name,
+                                      children: jsxs(
+                                        'div',
+                                        {
+                                          className: 'hsw-settings-row-label',
+                                          children: [
+                                            jsxs(
+                                              'div',
+                                              {
+                                                className: 'hsw-settings-label',
+                                                children: [
+                                                  jsx('bdi', { children: route.name }, 'rn'),
+                                                  route.name === delegation.defaultRoute ? tf('settings.delegationDefault', ' · default') : ''
+                                                ]
+                                              },
+                                              'name'
+                                            ),
+                                            jsxs(
+                                              'div',
+                                              {
+                                                className: 'hsw-settings-desc hsw-dim',
+                                                children: [
+                                                  route.description || null,
+                                                  route.model
+                                                    ? jsx('bdi', { children: `${route.description ? ' · ' : ''}${route.provider ? route.provider + '/' : ''}${route.model}` }, 'rm')
+                                                    : null,
+                                                  route.reasoningEffort ? `${route.description || route.model ? ' · ' : ''}${t('settings.delegationReasoning', route.reasoningEffort)}` : null,
+                                                  route.serviceTier ? `${route.description || route.model || route.reasoningEffort ? ' · ' : ''}${t('settings.delegationTier', route.serviceTier)}` : null
+                                                ]
+                                              },
+                                              'desc'
+                                            )
+                                          ]
+                                        },
+                                        'lbl'
+                                      )
+                                    },
+                                    route.name
+                                  )
+                                )
+                              },
+                              'routes'
+                            )
+                          : jsx(
+                              'div',
+                              {
+                                className: 'hsw-dim hsw-settings-hint',
+                                'data-hsw-delegation-empty': 'true',
+                                children:
+                                  delegation.loaded && delegation.source === 'unavailable'
+                                    ? tf('settings.delegationEmptyOffline', 'No active routes were returned by this gateway. Configure them in Hermes.')
+                                    : tf('settings.delegationEmptyNone', 'No active model routes configured.')
+                              },
+                              'noroutes'
+                            ),
+                        delegation.profiles.length
+                          ? jsx(
+                              'div',
+                              {
+                                className: 'hsw-settings-delegation-list',
+                                'data-hsw-delegation-list': 'profiles',
+                                children: delegation.profiles.map(profile =>
+                                  jsx(
+                                    'div',
+                                    {
+                                      className: 'hsw-settings-row',
+                                      'data-hsw-delegation-profile': profile.name,
+                                      children: jsxs(
+                                        'div',
+                                        {
+                                          className: 'hsw-settings-row-label',
+                                          children: [
+                                            jsxs(
+                                              'div',
+                                              {
+                                                className: 'hsw-settings-label',
+                                                children: [
+                                                  jsx('bdi', { children: profile.name }, 'pn'),
+                                                  profile.name === delegation.defaultProfile ? tf('settings.delegationDefault', ' · default') : ''
+                                                ]
+                                              },
+                                              'name'
+                                            ),
+                                            profile.description ? jsx('div', { className: 'hsw-settings-desc hsw-dim', children: profile.description }, 'desc') : null
+                                          ]
+                                        },
+                                        'lbl'
+                                      )
+                                    },
+                                    profile.name
+                                  )
+                                )
+                              },
+                              'profiles'
+                            )
+                          : null,
+                        jsxs(
+                          'div',
+                          {
+                            className: 'hsw-settings-delegation-command',
+                            children: [
+                              jsx('span', { className: 'hsw-dim', children: tf('settings.delegationConfigureCmd', 'Configure in Hermes: ') }, 'lbl'),
+                              jsx('code', { className: 'hsw-mono', 'data-hsw-delegation-command': DELEGATION_CONFIG_COMMAND, children: jsx('bdi', { children: DELEGATION_CONFIG_COMMAND }, 'cmd-bdi') }, 'cmd')
+                            ]
+                          },
+                          'cmd'
+                        )
+                      ]
+                    },
+                    'delegation'
+                  )
+                ]
+              },
+              'body'
+            )
+          ]
+        },
+        'tier3'
+      ),
+      // ── Unified Save Bar (single coherent Save + inline status) ───────────
       jsxs(
         'div',
         {
           className: 'hsw-settings-foot',
           children: [
             status.text
-              ? jsx('span', {
-                  className: cn('hsw-settings-status', status.kind === 'error' && 'is-error', status.kind === 'saved' && 'is-saved'),
-                  role: status.kind === 'error' ? 'alert' : 'status',
-                  'data-hsw-settings-status': status.kind,
-                  children: status.text
-                }, 'st')
+              ? jsx(
+                  'span',
+                  {
+                    className: cn('hsw-settings-status', status.kind === 'error' && 'is-error', status.kind === 'saved' && 'is-saved'),
+                    role: status.kind === 'error' ? 'alert' : 'status',
+                    'data-hsw-settings-status': status.kind,
+                    children: status.text
+                  },
+                  'st'
+                )
               : jsx('span', { className: 'hsw-spacer' }, 'sp'),
             jsx(
               'button',
               {
                 type: 'button',
                 className: 'hsw-settings-btn',
-                disabled: !dirtyKeys.length || status.kind === 'saving',
-                onClick: onReset,
-                children: t('settings.reset')
+                disabled: !totalDirtyCount || isSaving,
+                onClick: onResetDraft,
+                children: tf('settings.reset', 'Reset')
               },
               'reset'
             ),
@@ -36634,10 +37717,10 @@ function SwarmSettingsPage({ ctx }) {
               {
                 type: 'button',
                 className: 'hsw-settings-btn is-primary',
-                'data-hsw-settings-save': dirtyKeys.length ? 'dirty' : 'clean',
-                disabled: !dirtyKeys.length || status.kind === 'saving',
+                'data-hsw-settings-save': totalDirtyCount ? 'dirty' : 'clean',
+                disabled: !totalDirtyCount || isSaving,
                 onClick: onSave,
-                children: status.kind === 'saving' ? t('settings.saving') : t('settings.save')
+                children: saveLabel
               },
               'save'
             )
@@ -36648,9 +37731,9 @@ function SwarmSettingsPage({ ctx }) {
     ]
   })
 }
-return { SWARM_QUICK_SETTING_KEYS, SWARM_QUICK_SETTING_FALLBACK, DELEGATION_CONFIG_COMMAND, normalizeDelegationRoutes, normalizeSwarmSettingField, resolveSwarmSettingsFields, coerceSwarmSettingValue, SWARM_CONTROL_LIMIT_FALLBACK, saveSwarmSettingsValues, currentSwarmSettingsRevision, subscribeSwarmSettingsChanged, applySwarmSettingsChanged, SwarmSettingsPage }
+return { SWARM_QUICK_SETTING_KEYS, SWARM_TIER2_SETTING_KEYS, SWARM_RESERVED_SETTING_KEYS, SWARM_QUICK_SETTING_FALLBACK, DELEGATION_CONFIG_COMMAND, normalizeDelegationRoutes, normalizeSwarmSettingField, resolveSwarmSettingsFields, coerceSwarmSettingValue, SWARM_CONTROL_LIMIT_FALLBACK, saveSwarmSettingsValues, currentSwarmSettingsRevision, subscribeSwarmSettingsChanged, applySwarmSettingsChanged, SwarmSettingsPage }
 })()
-const { SWARM_QUICK_SETTING_KEYS, SWARM_QUICK_SETTING_FALLBACK, DELEGATION_CONFIG_COMMAND, normalizeDelegationRoutes, normalizeSwarmSettingField, resolveSwarmSettingsFields, coerceSwarmSettingValue, SWARM_CONTROL_LIMIT_FALLBACK, saveSwarmSettingsValues, currentSwarmSettingsRevision, subscribeSwarmSettingsChanged, applySwarmSettingsChanged, SwarmSettingsPage } = __HSW_MODULE_32
+const { SWARM_QUICK_SETTING_KEYS, SWARM_TIER2_SETTING_KEYS, SWARM_RESERVED_SETTING_KEYS, SWARM_QUICK_SETTING_FALLBACK, DELEGATION_CONFIG_COMMAND, normalizeDelegationRoutes, normalizeSwarmSettingField, resolveSwarmSettingsFields, coerceSwarmSettingValue, SWARM_CONTROL_LIMIT_FALLBACK, saveSwarmSettingsValues, currentSwarmSettingsRevision, subscribeSwarmSettingsChanged, applySwarmSettingsChanged, SwarmSettingsPage } = __HSW_MODULE_32
 
 // ── module 14-index.js ──────────────────────────────────────────────────────
 const __HSW_MODULE_33 = (() => {
@@ -36944,7 +38027,9 @@ const HermesSwarmPlugin = {
         decorate: card => {
           const id = String((card && (card.swarm_id || card.scope_id)) || '').trim()
           if (!id) return null
-          return { label: `Swarm ${id.slice(0, 8)}`, tone: 'blue' }
+          const rawTitle = String((card && (card.goal_title || card.swarm_title || card.goal || card.title)) || '').trim()
+          const cleanTitle = rawTitle ? rawTitle.replace(/\s+/g, ' ').slice(0, 42) : ''
+          return { label: cleanTitle || `Swarm ${id.slice(0, 8)}`, tone: 'blue' }
         }
       }
     })
@@ -36986,5 +38071,5 @@ return { __HSW_DEFAULT_EXPORT__ }
 const { __HSW_DEFAULT_EXPORT__ } = __HSW_MODULE_33
 
 // ── exports ──────────────────────────────────────────────────────────────
-export { rootNotificationKey, deriveNotifySnapshot, deriveRootSwarmTransitions, observeRootSwarmState, flushRootSwarmNotifications, resetRootSwarmNotifications, isRtlLocale, resolveTextDir, compareStatePatchOrder, mergeStatePatch, mergeTranscriptData, PX_SIZE, MASCOT_VIEWBOX, MASCOT_STATES, IDLE_VARIANTS, CORE_INK, WORKSTATION_SURFACE, SKIN_TONES, FACE_STYLES, HAIR_RAMPS, CODER_PERSONAS, MASCOT_ROLES, normalizeAvatarRole, getMemberPersona, getPersonaMeta, getAvatarPalette, resolveIdleVariant, resolveAvatarAnimState, createPixelGrid, createPixelGrid64, setPx, fillRect, drawSprite, compileGridToPaths, buildCharacterLayers, buildWorkstationLayers, createReactPixelMascot, createReactMascotGlyph, attachPixelMascotWaapi, collectMascotWaapiAnims, attachMascotWaapi, getMascotMicroDataUri, RoleAvatar, splitUnifiedDiff, windowDiffHunks, ShippedSummaryCard, resolveInteractionMode, LaneDetail, GraphTab, COCKPIT_SHORTCUT_KEYS, TAB_NUMBER_KEYS, LAZY_TAB_BOOT_BUDGET_BYTES, LAZY_TAB_KEYS, LAZY_TAB_HYDRATION, isEditableTarget, resolveCockpitShortcut, isImeComposing, trapDialogTabKey, cycleCockpitTab, resolveTablistNavigation, parentScopeOf, markTabHydrated, isTabHydrated, hydratedTabCount, hydratedTabKeys, subscribeTabHydration, resetTabHydration, isBinaryArtifact, artifactRenameInfo, SwarmSectionFallback, SwarmSectionBoundary, SwarmSection, lookupSwarmCopy, hasChatOverlayArea, resolveEffectivePlacement, SwarmCompanionPill, SwarmComposerSurface, SwarmSidecarSurface, SwarmChatOverlaySurface, SwarmStatusBarControl, createPlacementController, SWARM_QUICK_SETTING_KEYS, SWARM_QUICK_SETTING_FALLBACK, DELEGATION_CONFIG_COMMAND, normalizeDelegationRoutes, normalizeSwarmSettingField, resolveSwarmSettingsFields, coerceSwarmSettingValue, SWARM_CONTROL_LIMIT_FALLBACK, currentSwarmSettingsRevision, subscribeSwarmSettingsChanged, applySwarmSettingsChanged, SwarmSettingsPage }
+export { rootNotificationKey, deriveNotifySnapshot, deriveRootSwarmTransitions, observeRootSwarmState, flushRootSwarmNotifications, resetRootSwarmNotifications, isRtlLocale, resolveTextDir, compareStatePatchOrder, mergeStatePatch, mergeTranscriptData, PX_SIZE, MASCOT_VIEWBOX, MASCOT_STATES, IDLE_VARIANTS, CORE_INK, WORKSTATION_SURFACE, SKIN_TONES, FACE_STYLES, HAIR_RAMPS, CODER_PERSONAS, MASCOT_ROLES, normalizeAvatarRole, getMemberPersona, getPersonaMeta, getAvatarPalette, resolveIdleVariant, resolveAvatarAnimState, createPixelGrid, createPixelGrid64, setPx, fillRect, drawSprite, compileGridToPaths, buildCharacterLayers, buildWorkstationLayers, createReactPixelMascot, createReactMascotGlyph, attachPixelMascotWaapi, collectMascotWaapiAnims, attachMascotWaapi, getMascotMicroDataUri, RoleAvatar, splitUnifiedDiff, windowDiffHunks, ShippedSummaryCard, resolveInteractionMode, LaneDetail, GraphTab, COCKPIT_SHORTCUT_KEYS, TAB_NUMBER_KEYS, LAZY_TAB_BOOT_BUDGET_BYTES, LAZY_TAB_KEYS, LAZY_TAB_HYDRATION, isEditableTarget, resolveCockpitShortcut, isImeComposing, trapDialogTabKey, cycleCockpitTab, resolveTablistNavigation, parentScopeOf, markTabHydrated, isTabHydrated, hydratedTabCount, hydratedTabKeys, subscribeTabHydration, resetTabHydration, isBinaryArtifact, artifactRenameInfo, SwarmSectionFallback, SwarmSectionBoundary, SwarmSection, lookupSwarmCopy, hasChatOverlayArea, resolveEffectivePlacement, SwarmCompanionPill, SwarmComposerSurface, SwarmSidecarSurface, SwarmChatOverlaySurface, SwarmStatusBarControl, createPlacementController, SWARM_QUICK_SETTING_KEYS, SWARM_TIER2_SETTING_KEYS, SWARM_RESERVED_SETTING_KEYS, SWARM_QUICK_SETTING_FALLBACK, DELEGATION_CONFIG_COMMAND, normalizeDelegationRoutes, normalizeSwarmSettingField, resolveSwarmSettingsFields, coerceSwarmSettingValue, SWARM_CONTROL_LIMIT_FALLBACK, currentSwarmSettingsRevision, subscribeSwarmSettingsChanged, applySwarmSettingsChanged, SwarmSettingsPage }
 export default __HSW_DEFAULT_EXPORT__

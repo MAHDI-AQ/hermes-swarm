@@ -85,6 +85,8 @@ const EN = {
     resize: 'Resize the swarm panel'
   },
   capacity: {
+    latencyNormal: 'Normal',
+    latencyDegraded: 'Degraded',
     label: 'Capacity',
     configured: 'configured',
     unconfigured: 'unconfigured',
@@ -161,7 +163,8 @@ const EN = {
     ownerOnly: 'A swarm worker cannot read archived boards. Ask the Primary for the record you need.',
     tombstone: 'Full transcript expired; summary, checks, and commit links remain.',
     pinError: err => (err ? `Could not update pin: ${err}` : 'Could not update pin.'),
-    openForked: 'Open branched run'
+    openForked: 'Open branched run',
+    rootScope: 'Main'
   },
   scope: {
     all: 'All teams',
@@ -261,6 +264,8 @@ const EN = {
     answerQuestion: 'Answer question',
     wsHarvestTitle: 'Workstreams ready to land',
     wsLandHint: 'Review and merge completed workstreams into your branch.',
+    landSuccess: slug => `Landing requested for ${slug}.`,
+    landFailed: err => `Could not land workstream: ${err}`,
     pauseReasons: {
       paused_user: 'Paused by you',
       user_pause: 'Paused by you',
@@ -318,6 +323,7 @@ const EN = {
       zoneRedCount: n => `● ${n} Needs review`,
       zoneYellowCount: n => `● ${n} Worth checking`,
       zoneGreenCount: n => `● ${n} Auto-verified`,
+      followupsCount: n => `${n} follow-up(s)`,
       redZone: 'Red Zone',
       yellowZone: 'Yellow Zone',
       greenZone: 'Green Zone',
@@ -545,6 +551,8 @@ const EN = {
     noEvents: 'No board messages yet — showing current team layout.'
   },
   files: {
+    tierAria: 'Artifact categories',
+    filterAria: 'Filter files',
     title: 'Files & Outputs',
     search: 'Search files, patches, images, checks…',
     filterAll: 'All',
@@ -964,6 +972,7 @@ const EN = {
     internalWarnings: n => `${n} internal warning(s) recorded`
   },
   outbox: {
+    locationHint: 'Pending external actions awaiting your approval',
     kindIac: 'Infrastructure change',
     kindMcp: 'Tool action',
     kindApi: 'External API call',
@@ -1204,6 +1213,8 @@ const AR = {
     resize: 'تغيير ارتفاع لوحة السرب'
   },
   capacity: {
+    latencyNormal: 'عادي',
+    latencyDegraded: 'منخفض',
     label: 'السعة',
     configured: 'مُهيّأة',
     unconfigured: 'غير مُهيّأة',
@@ -1280,7 +1291,8 @@ const AR = {
     ownerOnly: 'لا يستطيع عامل السرب قراءة اللوحات المؤرشفة. اطلب السجل من الرئيسي.',
     tombstone: 'انتهت صلاحية السجل الكامل؛ يبقى الملخص والفحوصات وروابط التغييرات.',
     pinError: err => (err ? `تعذّر تحديث التثبيت: ${err}` : 'تعذّر تحديث التثبيت.'),
-    openForked: 'فتح الفرع الجديد'
+    openForked: 'فتح الفرع الجديد',
+    rootScope: 'الرئيسي'
   },
   scope: {
     all: 'كل الفرق',
@@ -1380,6 +1392,8 @@ const AR = {
     answerQuestion: 'أجب عن السؤال',
     wsHarvestTitle: 'مسارات عمل جاهزة للدمج',
     wsLandHint: 'راجع مسارات العمل المكتملة وادمجها في فرعك.',
+    landSuccess: slug => `تم طلب دمج ${slug}.`,
+    landFailed: err => `تعذّر دمج مسار العمل: ${err}`,
     pauseReasons: {
       paused_user: 'أوقفته مؤقتاً',
       user_pause: 'أوقفته مؤقتاً',
@@ -1437,6 +1451,7 @@ const AR = {
       zoneRedCount: n => `● ${n} بحاجة لمراجعة`,
       zoneYellowCount: n => `● ${n} يستحق الفحص`,
       zoneGreenCount: n => `● ${n} مُتحقَّق تلقائياً`,
+      followupsCount: n => `${n} متابعة`,
       redZone: 'المنطقة الحمراء',
       yellowZone: 'المنطقة الصفراء',
       greenZone: 'المنطقة الخضراء',
@@ -1664,6 +1679,8 @@ const AR = {
     noEvents: 'لا توجد رسائل بعد — عرض تخطيط الفريق الحالي.'
   },
   files: {
+    tierAria: 'فئات المخرجات',
+    filterAria: 'تصفية الملفات',
     title: 'الملفات والمخرجات',
     search: 'تصفية الملفات، الفروقات، الصور، الفحوصات…',
     filterAll: 'الكل',
@@ -2083,6 +2100,7 @@ const AR = {
     internalWarnings: n => `تم تسجيل ${n} تحذير داخلي`
   },
   outbox: {
+    locationHint: 'إجراءات خارجية معلّقة بانتظار موافقتك',
     kindIac: 'تغيير بنية تحتية',
     kindMcp: 'إجراء أداة',
     kindApi: 'استدعاء واجهة خارجية',
