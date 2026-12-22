@@ -2,7 +2,7 @@
 //
 // Two contracts live here so the panel, the standalone shell and the verifier can share one set
 // of rules:
-//   1. Cockpit shortcuts `j / k / r / a / u / 1-5 / Esc` never fire while typing in an input,
+//   1. Cockpit shortcuts `j / k / r / a / u / 1-6 / Esc` never fire while typing in an input,
 //      never steal modified chords (Ctrl/Meta/Alt) and are pure functions of the key event.
 //   2. Tabs hydrate lazily: only the active view mounts, first activation is recorded in the
 //      hydration ledger, and the initial standalone boot budget stays below 400 KB compressed.
@@ -54,7 +54,7 @@ export function isEditableTarget(target) {
 /**
  * Pure cockpit shortcut resolver. Returns `{ type, ... }` or `null`.
  * `j`/`k` step views, `r` refreshes, `a` opens the actions palette, `u` moves the scope up,
- * `1-5` jump to the five primary tabs, `Esc` closes the topmost layer.
+ * `1-6` jump to the six primary tabs (including Past), `Esc` closes the topmost layer.
  */
 export function resolveCockpitShortcut(event, options = {}) {
   if (!event || event.defaultPrevented) return null

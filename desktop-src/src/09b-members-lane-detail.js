@@ -23,6 +23,7 @@ export function LaneDetail({
   const { mountId } = useContext(PaneContext)
   const [unitBusy, setUnitBusy] = useState('')
   const [unitHint, setUnitHint] = useState('')
+  const [confirmRetire, setConfirmRetire] = useState(false)
   const [tasksExpanded, setTasksExpanded] = useState(false)
   const [artifactsOpen, setArtifactsOpen] = useState(false)
   const [viewMode, setViewMode] = useState('session')
@@ -309,9 +310,24 @@ export function LaneDetail({
     return () => io.disconnect()
   }, [viewMode, member.session, txHydrated, activeCount > 0])
 
+  useEffect(() => {
+    setConfirmRetire(false)
+  }, [member.session])
+
+  useEffect(() => {
+    if (!confirmRetire) return undefined
+    const timer = setTimeout(() => setConfirmRetire(false), 6000)
+    return () => clearTimeout(timer)
+  }, [confirmRetire])
+
   const handleUnitAction = useCallback(
     async action => {
       if (unitBusy || retired || closed || offline || isRootOwner || !viewer) return
+      if (action === 'retire' && !confirmRetire) {
+        setConfirmRetire(true)
+        return
+      }
+      setConfirmRetire(false)
       setUnitBusy(action)
       setUnitHint('')
       try {
@@ -344,7 +360,7 @@ export function LaneDetail({
         setUnitBusy('')
       }
     },
-    [unitBusy, retired, closed, isRootOwner, viewer, ctx, effectiveScopeId, member, name, q, onMutate, t]
+    [unitBusy, retired, closed, offline, confirmRetire, isRootOwner, viewer, ctx, effectiveScopeId, member, name, q, onMutate, t]
   )
 
   return jsxs('section', {
@@ -543,11 +559,23 @@ export function LaneDetail({
                               'button',
                               {
                                 type: 'button',
-                                className: 'hsw-retire-btn',
+                                className: cn('hsw-retire-btn', confirmRetire && 'is-confirm'),
+                                'data-retire-confirm': confirmRetire ? '1' : '0',
                                 disabled: Boolean(unitBusy) || offline,
                                 onClick: () => handleUnitAction('retire'),
+                                onKeyDown: e => {
+                                  if (e.key === 'Escape' && confirmRetire) {
+                                    e.stopPropagation()
+                                    setConfirmRetire(false)
+                                  }
+                                },
                                 title: t('lane.retireHint'),
-                                children: t('lane.retire')
+                                children: confirmRetire
+                                  ? (() => {
+                                      const v = t('overview.confirmRetire')
+                                      return v && v !== 'overview.confirmRetire' ? v : 'Click again to retire'
+                                    })()
+                                  : t('lane.retire')
                               },
                               'retire'
                             )

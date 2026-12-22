@@ -288,7 +288,9 @@ const HermesSwarmPlugin = {
         decorate: card => {
           const id = String((card && (card.swarm_id || card.scope_id)) || '').trim()
           if (!id) return null
-          return { label: `Swarm ${id.slice(0, 8)}`, tone: 'blue' }
+          const rawTitle = String((card && (card.goal_title || card.swarm_title || card.goal || card.title)) || '').trim()
+          const cleanTitle = rawTitle ? rawTitle.replace(/\s+/g, ' ').slice(0, 42) : ''
+          return { label: cleanTitle || `Swarm ${id.slice(0, 8)}`, tone: 'blue' }
         }
       }
     })

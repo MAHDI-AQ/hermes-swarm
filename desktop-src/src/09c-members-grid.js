@@ -393,195 +393,216 @@ const MemberCard = memo(function MemberCard({ t, m, tel, isAllView, active, comp
               {
                 className: 'hsw-member-top',
                 children: [
-                  jsx(
-                    'button',
-                    {
-                      type: 'button',
-                      className: 'hsw-member-name hsw-member-name-btn',
-                      onClick: e => {
-                        e.stopPropagation()
-                        onSelect(m)
-                      },
-                      children: jsx('bdi', { dir: 'ltr', children: `@${name}` })
-                    },
-                    'nm'
-                  ),
-                  jsx(
-                    'button',
-                    {
-                      type: 'button',
-                      className: 'hsw-mascot-studio-btn',
-                      title: t('mascot.inspectHint', name),
-                      'aria-label': t('mascot.inspectHint', name),
-                      onClick: e => {
-                        e.stopPropagation()
-                        openMascotInspector(
-                          {
-                            session: m.session || '',
-                            name,
-                            member: m,
-                            tel: mTel,
-                            role: avatarRole,
-                            seed: m.session || name,
-                            animState: actInfo.animState
-                          },
-                          mountId
-                        )
-                      },
-                      children: '✦'
-                    },
-                    'studio'
-                  ),
                   jsxs(
-                    'span',
+                    'div',
                     {
-                      className: cn('hsw-member-state', `is-${stateTone}`),
-                      title: actInfo.waitingOnWorkers.length > 0 && !working
-                        ? actInfo.activityDetail || t('mascot.state.waiting_tool')
-                        : parked
-                          ? t('members.parkedHint')
-                          : undefined,
+                      className: 'hsw-member-head-row',
                       children: [
-                        jsx(StateDot, { m }, 'dot'),
                         jsx(
+                          'button',
+                          {
+                            type: 'button',
+                            className: 'hsw-member-name hsw-member-name-btn',
+                            onClick: e => {
+                              e.stopPropagation()
+                              onSelect(m)
+                            },
+                            children: jsx('bdi', { dir: 'ltr', children: `@${name}` })
+                          },
+                          'nm'
+                        ),
+                        jsx(
+                          'button',
+                          {
+                            type: 'button',
+                            className: 'hsw-mascot-studio-btn',
+                            title: t('mascot.inspectHint', name),
+                            'aria-label': t('mascot.inspectHint', name),
+                            onClick: e => {
+                              e.stopPropagation()
+                              openMascotInspector(
+                                {
+                                  session: m.session || '',
+                                  name,
+                                  member: m,
+                                  tel: mTel,
+                                  role: avatarRole,
+                                  seed: m.session || name,
+                                  animState: actInfo.animState
+                                },
+                                mountId
+                              )
+                            },
+                            children: '✦'
+                          },
+                          'studio'
+                        ),
+                        jsxs(
                           'span',
                           {
-                            children: waitClean ? t('overview.waitingOn', waitClean) : stateWord(t, m)
+                            className: cn('hsw-member-state', `is-${stateTone}`),
+                            title: actInfo.waitingOnWorkers.length > 0 && !working
+                              ? actInfo.activityDetail || t('mascot.state.waiting_tool')
+                              : parked
+                                ? t('members.parkedHint')
+                                : undefined,
+                            children: [
+                              jsx(StateDot, { m }, 'dot'),
+                              jsx(
+                                'span',
+                                {
+                                  children: waitClean ? t('overview.waitingOn', waitClean) : stateWord(t, m)
+                                },
+                                'txt'
+                              )
+                            ]
                           },
-                          'txt'
-                        )
+                          'state'
+                        ),
+                        isOrphanedMember(m)
+                          ? jsxs(
+                              'span',
+                              {
+                                className: 'hsw-orphan-pill',
+                                title: t('members.orphanedHint', m.orphan_reason || (m.runtime_liveness && m.runtime_liveness.orphan_reason) || ''),
+                                children: [
+                                  jsx('span', { children: t('members.orphanedBadge') }, 'olbl'),
+                                  typeof onRecover === 'function'
+                                    ? jsx(
+                                        'button',
+                                        {
+                                          type: 'button',
+                                          className: 'hsw-recover-btn',
+                                          onClick: e => {
+                                            e.stopPropagation()
+                                            onRecover(m)
+                                          },
+                                          children: t('members.recover')
+                                        },
+                                        'orec'
+                                      )
+                                    : null
+                                ]
+                              },
+                              'orphan'
+                            )
+                          : null,
+                        !isStandby && !retired && !settled && !isCancelled && !(actInfo.waitingOnWorkers.length > 0 && !working)
+                          ? jsx(
+                              MascotActivityBubble,
+                              {
+                                t,
+                                animState: actInfo.animState,
+                                detail: liveAct ? '' : actInfo.activityDetail,
+                                toolName: liveAct ? '' : actInfo.toolName
+                              },
+                              'bub'
+                            )
+                          : null,
+                        jsx('span', { className: 'hsw-spacer' }, 'sp'),
+                        unreadCnt > 0
+                          ? jsx(
+                              AbsorbMetric,
+                              {
+                                rawValue: unreadCnt,
+                                format: v => String(Math.round(v)),
+                                deltaFormat: d => Math.round(d),
+                                tone: 'info',
+                                gainTone: 'posts',
+                                placement: 'compact',
+                                animateFrom: unreadOrigin,
+                                metricKey: `mb:${m.session || name}:unread`,
+                                className: 'hsw-pill'
+                              },
+                              'unread'
+                            )
+                          : null
                       ]
                     },
-                    'state'
+                    'head-row'
                   ),
-                  isOrphanedMember(m)
+                  (objective || (isAllView && m.scope_label && m.scope_id) || m.branch_name || m.worktree_branch || activeClaims.length || (Array.isArray(m.activity_bins) && m.activity_bins.length >= 2) || metaNodes.length)
                     ? jsxs(
-                        'span',
+                        'div',
                         {
-                          className: 'hsw-orphan-pill',
-                          title: t('members.orphanedHint', m.orphan_reason || (m.runtime_liveness && m.runtime_liveness.orphan_reason) || ''),
+                          className: 'hsw-member-meta-row',
                           children: [
-                            jsx('span', { children: t('members.orphanedBadge') }, 'olbl'),
-                            typeof onRecover === 'function'
+                            objective ? jsx('span', { className: 'hsw-member-obj', title: objective, children: objective }, 'obj') : null,
+                            isAllView && m.scope_label && m.scope_id
                               ? jsx(
                                   'button',
                                   {
                                     type: 'button',
-                                    className: 'hsw-recover-btn',
+                                    className: 'hsw-chip hsw-scope-chip',
                                     onClick: e => {
                                       e.stopPropagation()
-                                      onRecover(m)
+                                      onSelectScope(m.scope_id)
                                     },
-                                    children: t('members.recover')
+                                    children: m.scope_label
                                   },
-                                  'orec'
+                                  'scope'
+                                )
+                              : null,
+                            m.branch_name || m.worktree_branch
+                              ? jsx(
+                                  'span',
+                                  {
+                                    className: 'hsw-chip hsw-mono hsw-wt-pill',
+                                    'data-worktree-branch': String(m.branch_name || m.worktree_branch),
+                                    title: String(m.branch_name || m.worktree_branch),
+                                    children: ['🌿 ', jsx('bdi', { dir: 'ltr', children: String(m.branch_name || m.worktree_branch).split('/').slice(-1)[0] }, 'br')]
+                                  },
+                                  'wt'
+                                )
+                              : null,
+                            jsx('span', { className: 'hsw-spacer' }, 'sp'),
+                            activeClaims.length
+                              ? jsxs(
+                                  'span',
+                                  {
+                                    className: 'hsw-lock-pill',
+                                    title: activeClaims.map(c => (typeof c === 'string' ? c : (c && (c.item || c.path)) || '')).join(', '),
+                                    children: [
+                                      jsx('span', { 'aria-hidden': 'true', children: '🔒' }, 'ico'),
+                                      jsx(
+                                        'span',
+                                        {
+                                          className: 'hsw-mono',
+                                          children:
+                                            activeClaims.length === 1
+                                              ? jsx('bdi', {
+                                                  dir: 'ltr',
+                                                  children:
+                                                    (typeof activeClaims[0] === 'object' && activeClaims[0].display_path) ||
+                                                    shortPath(typeof activeClaims[0] === 'string' ? activeClaims[0] : (activeClaims[0] && (activeClaims[0].item || activeClaims[0].path)) || '')
+                                                })
+                                              : activeClaims.length
+                                        },
+                                        'it'
+                                      )
+                                    ]
+                                  },
+                                  'claims'
+                                )
+                              : null,
+                            Array.isArray(m.activity_bins) && m.activity_bins.length >= 2
+                              ? jsx(MemberSparkline, { bins: m.activity_bins, tone: working ? 'good' : stateTone }, 'spark')
+                              : null,
+                            metaNodes.length
+                              ? jsx(
+                                  'span',
+                                  {
+                                    className: 'hsw-mono hsw-member-meta',
+                                    children: metaNodes.flatMap((node, idx) =>
+                                      idx > 0 ? [jsx('span', { className: 'hsw-sep', 'aria-hidden': 'true', children: ' · ' }, `sep-${idx}`), node] : [node]
+                                    )
+                                  },
+                                  'meta'
                                 )
                               : null
                           ]
                         },
-                        'orphan'
-                      )
-                    : null,
-                  !isStandby && !retired && !settled && !isCancelled && !(actInfo.waitingOnWorkers.length > 0 && !working)
-                    ? jsx(
-                        MascotActivityBubble,
-                        {
-                          t,
-                          animState: actInfo.animState,
-                          detail: liveAct ? '' : actInfo.activityDetail,
-                          toolName: liveAct ? '' : actInfo.toolName
-                        },
-                        'bub'
-                      )
-                    : null,
-                  objective ? jsx('span', { className: 'hsw-member-obj', title: objective, children: objective }, 'obj') : null,
-                  isAllView && m.scope_label && m.scope_id
-                    ? jsx(
-                        'button',
-                        {
-                          type: 'button',
-                          className: 'hsw-chip hsw-scope-chip',
-                          onClick: e => {
-                            e.stopPropagation()
-                            onSelectScope(m.scope_id)
-                          },
-                          children: m.scope_label
-                        },
-                        'scope'
-                      )
-                    : null,
-                  m.branch_name || m.worktree_branch
-                    ? jsx(
-                        'span',
-                        {
-                          className: 'hsw-chip hsw-mono hsw-wt-pill',
-                          'data-worktree-branch': String(m.branch_name || m.worktree_branch),
-                          title: String(m.branch_name || m.worktree_branch),
-                          children: ['🌿 ', jsx('bdi', { dir: 'ltr', children: String(m.branch_name || m.worktree_branch).split('/').slice(-1)[0] }, 'br')]
-                        },
-                        'wt'
-                      )
-                    : null,
-                  jsx('span', { className: 'hsw-spacer' }, 'sp'),
-                  activeClaims.length
-                    ? jsxs(
-                        'span',
-                        {
-                          className: 'hsw-lock-pill',
-                          title: activeClaims.map(c => (typeof c === 'string' ? c : (c && (c.item || c.path)) || '')).join(', '),
-                          children: [
-                            jsx('span', { 'aria-hidden': 'true', children: '🔒' }, 'ico'),
-                            jsx(
-                              'span',
-                              {
-                                className: 'hsw-mono',
-                                children:
-                                  activeClaims.length === 1
-                                    ? jsx('bdi', {
-                                        dir: 'ltr',
-                                        children:
-                                          (typeof activeClaims[0] === 'object' && activeClaims[0].display_path) ||
-                                          shortPath(typeof activeClaims[0] === 'string' ? activeClaims[0] : (activeClaims[0] && (activeClaims[0].item || activeClaims[0].path)) || '')
-                                      })
-                                    : activeClaims.length
-                              },
-                              'it'
-                            )
-                          ]
-                        },
-                        'claims'
-                      )
-                    : null,
-                  unreadCnt > 0
-                    ? jsx(
-                        AbsorbMetric,
-                        {
-                          rawValue: unreadCnt,
-                          format: v => String(Math.round(v)),
-                          deltaFormat: d => Math.round(d),
-                          tone: 'info',
-                          gainTone: 'posts',
-                          placement: 'compact',
-                          animateFrom: unreadOrigin,
-                          metricKey: `mb:${m.session || name}:unread`,
-                          className: 'hsw-pill'
-                        },
-                        'unread'
-                      )
-                    : null,
-                  Array.isArray(m.activity_bins) && m.activity_bins.length >= 2
-                    ? jsx(MemberSparkline, { bins: m.activity_bins, tone: working ? 'good' : stateTone }, 'spark')
-                    : null,
-                  metaNodes.length
-                    ? jsx(
-                        'span',
-                        {
-                          className: 'hsw-mono hsw-member-meta',
-                          children: metaNodes.flatMap((node, idx) =>
-                            idx > 0 ? [jsx('span', { className: 'hsw-sep', 'aria-hidden': 'true', children: ' · ' }, `sep-${idx}`), node] : [node]
-                          )
-                        },
-                        'meta'
+                        'meta-row'
                       )
                     : null
                 ]
