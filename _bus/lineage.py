@@ -1364,42 +1364,93 @@ def lineage_db_for_relpath(
         return None
 
 
-def _capsule_totals(conn: sqlite3.Connection, scope_id: str) -> tuple[float, int]:
-    """Read cost/token totals out of a close capsule when the v9 capsule column exists."""
+def _capsule_totals_with_status(conn: sqlite3.Connection, scope_id: str) -> tuple[float, int, str]:
+    """Read cost, token totals, and honest ``cost_status`` from close capsule + FinOps forensics."""
+    cost = 0.0
+    cost_status = "unknown"
+    tokens = 0
+    cap: dict[str, Any] = {}
     try:
         cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(scopes)").fetchall()}
     except sqlite3.Error:
-        return 0.0, 0
-    if "close_capsule_json" not in cols:
-        return 0.0, 0
-    try:
-        row = conn.execute("SELECT close_capsule_json FROM scopes WHERE scope_id=?", (scope_id,)).fetchone()
-    except sqlite3.Error:
-        return 0.0, 0
-    raw = str((row[0] if row is not None else "") or "").strip()
-    if not raw:
-        return 0.0, 0
-    try:
-        cap = json.loads(raw)
-    except Exception:
-        return 0.0, 0
-    if not isinstance(cap, dict):
-        return 0.0, 0
-    totals = cap.get("totals") if isinstance(cap.get("totals"), dict) else cap
-    cost = 0.0
-    tokens = 0
-    with contextlib.suppress(TypeError, ValueError):
-        cost = float(totals.get("cost_usd") or 0.0)
-    with contextlib.suppress(TypeError, ValueError):
-        tokens = int(totals.get("total_tokens") or 0)
-    if not tokens:
-        members = cap.get("members")
-        if isinstance(members, list):
-            for m in members:
-                if isinstance(m, dict):
+        cols = set()
+    if "close_capsule_json" in cols:
+        try:
+            row = conn.execute("SELECT close_capsule_json FROM scopes WHERE scope_id=?", (scope_id,)).fetchone()
+            raw = str((row[0] if row is not None else "") or "").strip()
+            if raw:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    cap = parsed
+        except Exception:
+            cap = {}
+    if cap:
+        totals = cap.get("totals") if isinstance(cap.get("totals"), dict) else cap
+        raw_cs = str(totals.get("cost_status") or "").strip().lower()
+        with contextlib.suppress(TypeError, ValueError):
+            cost = float(totals.get("cost_usd") or 0.0)
+        if cost > 0.0:
+            cost_status = "estimated" if raw_cs in ("estimated", "api_equiv_estimated") else "priced"
+        else:
+            rep = 0.0
+            est = 0.0
+            with contextlib.suppress(TypeError, ValueError):
+                rep = float(totals.get("reported_cost_usd") or 0.0)
+            with contextlib.suppress(TypeError, ValueError):
+                est = float(totals.get("estimated_api_equiv_usd") or 0.0)
+            if rep > 0.0:
+                cost, cost_status = rep, "priced"
+            elif est > 0.0:
+                cost, cost_status = est, "estimated"
+        with contextlib.suppress(TypeError, ValueError):
+            tokens = int(totals.get("total_tokens") or 0)
+        if not tokens:
+            members = cap.get("members")
+            if isinstance(members, list):
+                for m in members:
+                    if not isinstance(m, dict):
+                        continue
+                    mt = 0
                     with contextlib.suppress(TypeError, ValueError):
-                        tokens += int(m.get("total_tokens") or 0)
-    return max(0.0, cost), max(0, tokens)
+                        mt = int(m.get("total_tokens") or 0)
+                    if not mt:
+                        with contextlib.suppress(TypeError, ValueError):
+                            mt = (
+                                int(m.get("input_tokens") or 0)
+                                + int(m.get("cached_tokens") or 0)
+                                + int(m.get("cache_write_tokens") or 0)
+                                + int(m.get("output_tokens") or 0)
+                            )
+                    tokens += max(0, mt)
+    # Fall back to persisted FinOps forensics (scope_metrics.forensics) when capsule has zeros.
+    if cost <= 0.0 or tokens <= 0:
+        try:
+            fx_fn = getattr(_b, "finops_scope_report", None)
+            fx_rep = dict(fx_fn(conn, scope_id) or {}) if callable(fx_fn) else {}
+            fx_tot = fx_rep.get("totals") if isinstance(fx_rep.get("totals"), dict) else {}
+            if cost <= 0.0 and fx_tot:
+                fx_rep_c = float(fx_tot.get("reported_cost_usd") or 0.0)
+                fx_est_c = float(fx_tot.get("estimated_api_equiv_usd") or 0.0)
+                if fx_rep_c > 0.0:
+                    cost, cost_status = fx_rep_c, "priced"
+                elif fx_est_c > 0.0:
+                    cost, cost_status = fx_est_c, "estimated"
+            if tokens <= 0 and fx_tot:
+                tokens = (
+                    int(fx_tot.get("tokens_in") or 0)
+                    + int(fx_tot.get("tokens_out") or 0)
+                    + int(fx_tot.get("cache_read") or 0)
+                    + int(fx_tot.get("cache_write") or 0)
+                )
+        except Exception:
+            pass
+    return max(0.0, cost), max(0, tokens), (cost_status if cost > 0.0 else "unknown")
+
+
+def _capsule_totals(conn: sqlite3.Connection, scope_id: str) -> tuple[float, int]:
+    """Read cost/token totals out of a close capsule (with forensics fallback)."""
+    cost, tokens, _status = _capsule_totals_with_status(conn, scope_id)
+    return cost, tokens
 
 
 def _landed_sha(conn: sqlite3.Connection, root_swarm_id: str) -> str:

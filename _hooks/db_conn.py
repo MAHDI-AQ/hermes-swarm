@@ -474,15 +474,22 @@ class _ScopeUsageBuffer:
     def _new_bucket() -> dict[str, Any]:
         return {
             "cost_usd": 0.0,
+            "cost_status": "unknown",
             "uncached_tokens": 0,
             "cache_read_tokens": 0,
             "cache_write_tokens": 0,
             "reasoning_tokens": 0,
             "total_tokens": 0,
             "wall_seconds": 0.0,
+            "compute_seconds": 0.0,
             "files_changed": 0,
+            "files_changed_paths": set(),
+            "write_calls": 0,
             "loc_churn": 0,
             "tool_errors": 0,
+            "command_nonzero": 0,
+            "policy_blocks": 0,
+            "tool_failures": 0,
             "spans": [],
             "last_flush_ts": 0.0,
             "warned_logged": False,
@@ -556,11 +563,18 @@ class _ScopeUsageBuffer:
                     b["usage"] = {}
                     b["limits"] = {}
                     b["cost_usd"] = 0.0
+                    b["cost_status"] = "unknown"
                     b["uncached_tokens"] = 0
                     b["wall_seconds"] = 0.0
+                    b["compute_seconds"] = 0.0
                     b["files_changed"] = 0
+                    b["files_changed_paths"] = set()
+                    b["write_calls"] = 0
                     b["loc_churn"] = 0
                     b["tool_errors"] = 0
+                    b["command_nonzero"] = 0
+                    b["policy_blocks"] = 0
+                    b["tool_failures"] = 0
                     b["cached_ts"] = now_m
                     b["db_sig"] = cur_sig
                     _set_scope_budget_frozen(sc, "")
@@ -731,15 +745,22 @@ class _ScopeUsageBuffer:
         db_path: str = "",
         conn: Any = None,
         cost_usd: float = 0.0,
+        cost_status: str = "",
         uncached_tokens: int = 0,
         cache_read_tokens: int = 0,
         cache_write_tokens: int = 0,
         reasoning_tokens: int = 0,
         total_tokens: int = 0,
         wall_seconds: float = 0.0,
+        compute_seconds: float = 0.0,
         files_changed: int = 0,
+        files_changed_paths: list[str] | tuple[str, ...] | None = None,
+        write_calls: int = 0,
         loc_churn: int = 0,
         tool_errors: int = 0,
+        command_nonzero: int = 0,
+        policy_blocks: int = 0,
+        tool_failures: int = 0,
         span_event: Mapping[str, Any] | None = None,
         force: bool = False,
     ) -> str | None:
@@ -752,15 +773,22 @@ class _ScopeUsageBuffer:
         now_m = time.monotonic()
 
         d_cost = max(0.0, float(cost_usd or 0.0))
+        d_cs = str(cost_status or "").strip().lower()
         d_tok = max(0, int(uncached_tokens or 0))
         d_cr = max(0, int(cache_read_tokens or 0))
         d_cw = max(0, int(cache_write_tokens or 0))
         d_rs = max(0, int(reasoning_tokens or 0))
         d_tot = max(0, int(total_tokens or 0))
         d_wall = max(0.0, float(wall_seconds or 0.0))
+        d_comp = max(0.0, float(compute_seconds or 0.0))
         d_files = max(0, int(files_changed or 0))
+        d_paths = [str(p).strip() for p in (files_changed_paths or ()) if str(p or "").strip()]
+        d_writes = max(0, int(write_calls or 0))
         d_loc = max(0, int(loc_churn or 0))
         d_err = max(0, int(tool_errors or 0))
+        d_cnz = max(0, int(command_nonzero or 0))
+        d_pblk = max(0, int(policy_blocks or 0))
+        d_tfail = max(0, int(tool_failures or 0))
 
         need_ro_seed = False
         with self._lock:
@@ -781,15 +809,30 @@ class _ScopeUsageBuffer:
             if b["last_flush_ts"] <= 0.0:
                 b["last_flush_ts"] = now_m
             b["cost_usd"] += d_cost
+            if d_cost > 0.0 and d_cs:
+                if d_cs in ("priced", "reported"):
+                    b["cost_status"] = "priced"
+                elif d_cs in ("estimated", "api_equiv_estimated") and b.get("cost_status") != "priced":
+                    b["cost_status"] = "estimated"
             b["uncached_tokens"] += d_tok
             b["cache_read_tokens"] = int(b.get("cache_read_tokens") or 0) + d_cr
             b["cache_write_tokens"] = int(b.get("cache_write_tokens") or 0) + d_cw
             b["reasoning_tokens"] = int(b.get("reasoning_tokens") or 0) + d_rs
             b["total_tokens"] = int(b.get("total_tokens") or 0) + d_tot
             b["wall_seconds"] += d_wall
+            b["compute_seconds"] = float(b.get("compute_seconds") or 0.0) + d_comp
             b["files_changed"] += d_files
+            if d_paths:
+                pset = b.setdefault("files_changed_paths", set())
+                for dp in d_paths:
+                    if len(pset) < 512:
+                        pset.add(dp)
+            b["write_calls"] = int(b.get("write_calls") or 0) + d_writes
             b["loc_churn"] += d_loc
             b["tool_errors"] += d_err
+            b["command_nonzero"] = int(b.get("command_nonzero") or 0) + d_cnz
+            b["policy_blocks"] = int(b.get("policy_blocks") or 0) + d_pblk
+            b["tool_failures"] = int(b.get("tool_failures") or 0) + d_tfail
             if isinstance(span_event, Mapping) and span_event.get("event_type"):
                 spans = b["spans"]
                 if len(spans) < _BUDGET_MAX_PENDING_SPANS:
@@ -868,19 +911,27 @@ class _ScopeUsageBuffer:
             if not force and (now_m - float(b["last_flush_ts"] or 0.0)) < self._flush_interval_s:
                 return None
             d_cost = float(b["cost_usd"])
+            d_cs = str(b.get("cost_status") or "")
             d_tok = int(b["uncached_tokens"])
             d_cr = int(b.get("cache_read_tokens") or 0)
             d_cw = int(b.get("cache_write_tokens") or 0)
             d_rs = int(b.get("reasoning_tokens") or 0)
             d_tot = int(b.get("total_tokens") or 0)
             d_wall = float(b["wall_seconds"])
+            d_comp = float(b.get("compute_seconds") or 0.0)
             d_files = int(b["files_changed"])
+            d_paths = list(b.get("files_changed_paths") or ())
+            d_writes = int(b.get("write_calls") or 0)
             d_loc = int(b["loc_churn"])
             d_err = int(b["tool_errors"])
+            d_cnz = int(b.get("command_nonzero") or 0)
+            d_pblk = int(b.get("policy_blocks") or 0)
+            d_tfail = int(b.get("tool_failures") or 0)
             spans = list(b["spans"])
             has_num = bool(
                 d_cost > 0.0 or d_tok > 0 or d_cr > 0 or d_cw > 0 or d_rs > 0 or d_tot > 0
-                or d_wall > 0.0 or d_files > 0 or d_loc > 0 or d_err > 0
+                or d_wall > 0.0 or d_comp > 0.0 or d_files > 0 or d_paths or d_writes > 0
+                or d_loc > 0 or d_err > 0 or d_cnz > 0 or d_pblk > 0 or d_tfail > 0
             )
             bus_m = _bus_mod()
             finops_ops: list[Any] = []
@@ -894,15 +945,22 @@ class _ScopeUsageBuffer:
                 return None
             # Drain optimistically under lock
             b["cost_usd"] = 0.0
+            b["cost_status"] = "unknown"
             b["uncached_tokens"] = 0
             b["cache_read_tokens"] = 0
             b["cache_write_tokens"] = 0
             b["reasoning_tokens"] = 0
             b["total_tokens"] = 0
             b["wall_seconds"] = 0.0
+            b["compute_seconds"] = 0.0
             b["files_changed"] = 0
+            b["files_changed_paths"] = set()
+            b["write_calls"] = 0
             b["loc_churn"] = 0
             b["tool_errors"] = 0
+            b["command_nonzero"] = 0
+            b["policy_blocks"] = 0
+            b["tool_failures"] = 0
             b["spans"] = []
             b["last_flush_ts"] = now_m
 
@@ -920,15 +978,27 @@ class _ScopeUsageBuffer:
             with self._lock:
                 b_rest = self._get_or_create_locked(target_key)
                 b_rest["cost_usd"] += d_cost
+                if d_cs == "priced" or (d_cs == "estimated" and b_rest.get("cost_status") != "priced"):
+                    b_rest["cost_status"] = d_cs
                 b_rest["uncached_tokens"] += d_tok
                 b_rest["cache_read_tokens"] = int(b_rest.get("cache_read_tokens") or 0) + d_cr
                 b_rest["cache_write_tokens"] = int(b_rest.get("cache_write_tokens") or 0) + d_cw
                 b_rest["reasoning_tokens"] = int(b_rest.get("reasoning_tokens") or 0) + d_rs
                 b_rest["total_tokens"] = int(b_rest.get("total_tokens") or 0) + d_tot
                 b_rest["wall_seconds"] += d_wall
+                b_rest["compute_seconds"] = float(b_rest.get("compute_seconds") or 0.0) + d_comp
                 b_rest["files_changed"] += d_files
+                if d_paths:
+                    pset = b_rest.setdefault("files_changed_paths", set())
+                    for dp in d_paths:
+                        if len(pset) < 512:
+                            pset.add(dp)
+                b_rest["write_calls"] = int(b_rest.get("write_calls") or 0) + d_writes
                 b_rest["loc_churn"] += d_loc
                 b_rest["tool_errors"] += d_err
+                b_rest["command_nonzero"] = int(b_rest.get("command_nonzero") or 0) + d_cnz
+                b_rest["policy_blocks"] = int(b_rest.get("policy_blocks") or 0) + d_pblk
+                b_rest["tool_failures"] = int(b_rest.get("tool_failures") or 0) + d_tfail
                 if spans:
                     b_rest["spans"] = (spans + b_rest["spans"])[:_BUDGET_MAX_PENDING_SPANS]
             if finops_ops and hasattr(bus_m, "finops_restore_pending"):
@@ -958,6 +1028,13 @@ class _ScopeUsageBuffer:
                         _sig_p = {}
                         _has_varkw = False
                     for _tk, _tv in (
+                        ("cost_status", d_cs),
+                        ("compute_seconds", d_comp),
+                        ("files_changed_paths", d_paths or None),
+                        ("write_calls", d_writes),
+                        ("command_nonzero", d_cnz),
+                        ("policy_blocks", d_pblk),
+                        ("tool_failures", d_tfail),
                         ("cache_read_tokens", d_cr),
                         ("cache_write_tokens", d_cw),
                         ("reasoning_tokens", d_rs),
@@ -998,15 +1075,27 @@ class _ScopeUsageBuffer:
             with self._lock:
                 b_rest = self._get_or_create_locked(target_key)
                 b_rest["cost_usd"] += d_cost
+                if d_cs == "priced" or (d_cs == "estimated" and b_rest.get("cost_status") != "priced"):
+                    b_rest["cost_status"] = d_cs
                 b_rest["uncached_tokens"] += d_tok
                 b_rest["cache_read_tokens"] = int(b_rest.get("cache_read_tokens") or 0) + d_cr
                 b_rest["cache_write_tokens"] = int(b_rest.get("cache_write_tokens") or 0) + d_cw
                 b_rest["reasoning_tokens"] = int(b_rest.get("reasoning_tokens") or 0) + d_rs
                 b_rest["total_tokens"] = int(b_rest.get("total_tokens") or 0) + d_tot
                 b_rest["wall_seconds"] += d_wall
+                b_rest["compute_seconds"] = float(b_rest.get("compute_seconds") or 0.0) + d_comp
                 b_rest["files_changed"] += d_files
+                if d_paths:
+                    pset = b_rest.setdefault("files_changed_paths", set())
+                    for dp in d_paths:
+                        if len(pset) < 512:
+                            pset.add(dp)
+                b_rest["write_calls"] = int(b_rest.get("write_calls") or 0) + d_writes
                 b_rest["loc_churn"] += d_loc
                 b_rest["tool_errors"] += d_err
+                b_rest["command_nonzero"] = int(b_rest.get("command_nonzero") or 0) + d_cnz
+                b_rest["policy_blocks"] = int(b_rest.get("policy_blocks") or 0) + d_pblk
+                b_rest["tool_failures"] = int(b_rest.get("tool_failures") or 0) + d_tfail
                 if spans:
                     b_rest["spans"] = (spans + b_rest["spans"])[:_BUDGET_MAX_PENDING_SPANS]
             if finops_ops and hasattr(bus_m, "finops_restore_pending"):

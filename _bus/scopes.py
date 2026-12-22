@@ -824,28 +824,49 @@ def _main_db_path(conn: sqlite3.Connection | None) -> str:
 
 
 def host_state_db_path(conn: sqlite3.Connection | None = None) -> str:
-    """Locate the host ``state.db`` beside ``conn``'s bus root (empty when no readable store)."""
+    """Locate the host ``state.db`` beside ``conn``'s bus root (empty when no readable store).
+
+    Checks ``conn``'s own directory tree first (walking up to ``plugin-data``'s parent for both
+    canonical ``plugin-data/hermes-swarm/state/...`` and legacy ``plugin-data/swarm-bus/...``
+    layouts) before falling back to ``$HERMES_HOME/state.db``.
+    """
     candidates: list[Path] = []
-    env_home = os.environ.get("HERMES_HOME", "").strip()
-    if env_home:
-        candidates.append(Path(env_home) / "state.db")
     db_file = _main_db_path(conn)
     if db_file:
         try:
+            p = Path(db_file).resolve()
+            for anc in (p, *p.parents):
+                if anc.name == "plugin-data":
+                    candidates.append(anc.parent / "state.db")
+                    break
+        except OSError:
+            pass
+        try:
             bus_root = Path(_b.swarm_bus_root(db_file)).resolve()
-            candidates.append(bus_root.parent.parent / "state.db")
-            candidates.append(bus_root / "state.db")
+            candidates.extend((
+                bus_root.parent.parent.parent / "state.db",
+                bus_root.parent.parent / "state.db",
+                bus_root / "state.db",
+            ))
         except Exception:
             pass
         try:
             p = Path(db_file).resolve()
-            candidates.extend((p.parent.parent / "state.db", p.parent / "state.db"))
+            candidates.extend((p.parent / "state.db", p.parent.parent / "state.db", p.parent.parent.parent / "state.db"))
         except OSError:
             pass
+    env_home = os.environ.get("HERMES_HOME", "").strip()
+    if env_home:
+        candidates.append(Path(env_home) / "state.db")
+    seen: set[str] = set()
     for cand in candidates:
+        key = str(cand)
+        if key in seen:
+            continue
+        seen.add(key)
         try:
             if cand.is_file():
-                return str(cand)
+                return key
         except OSError:
             continue
     return ""
@@ -1147,6 +1168,7 @@ def _build_one_capsule(
         "tool_calls": 0,
         "turns": 0,
         "cost_usd": 0.0,
+        "cost_status": "unknown",
         "members": 0,
     }
     members: list[dict[str, Any]] = []
@@ -1166,18 +1188,30 @@ def _build_one_capsule(
         if not cs:
             continue
         u = usage.get(cs) or (usage.get(tip) if tip else None) or {}
+        fx_m = fx_seats.get(cs) if isinstance(fx_seats, Mapping) else {}
+        fx_m = fx_m if isinstance(fx_m, Mapping) else {}
         deliverables = _member_deliverables(conn, sid, cs)
         posts = _member_posts(conn, sid, cs)
         step_rows = _member_step_rows(conn, sid, cs)
         turns = list(u.get("turns") or [])
-        input_tokens = int(_session_usage_value(u, "input_tokens"))
-        cached_tokens = int(_session_usage_value(u, "cache_read_tokens", "cached_tokens"))
-        cache_write_tokens = int(_session_usage_value(u, "cache_write_tokens"))
-        output_tokens = int(_session_usage_value(u, "output_tokens"))
-        reasoning_tokens = int(_session_usage_value(u, "reasoning_tokens"))
+        input_tokens = int(_session_usage_value(u, "input_tokens")) or int(fx_m.get("tokens_in") or 0)
+        cached_tokens = int(_session_usage_value(u, "cache_read_tokens", "cached_tokens")) or int(fx_m.get("cache_read") or 0)
+        cache_write_tokens = int(_session_usage_value(u, "cache_write_tokens")) or int(fx_m.get("cache_write") or 0)
+        output_tokens = int(_session_usage_value(u, "output_tokens")) or int(fx_m.get("tokens_out") or 0)
+        reasoning_tokens = int(_session_usage_value(u, "reasoning_tokens")) or int(fx_m.get("reasoning_tokens") or 0)
         calls = int(_session_usage_value(u, "api_call_count", "calls"))
         tool_calls = int(_session_usage_value(u, "tool_call_count", "tool_calls"))
         cost_usd = round(_session_usage_value(u, "estimated_cost_usd", "cost_usd"), 6)
+        m_cost_status = "priced" if cost_usd > 0.0 else "unknown"
+        if cost_usd <= 0.0 and fx_m:
+            fx_rep = float(fx_m.get("reported_cost_usd") or 0.0)
+            fx_est = float(fx_m.get("estimated_api_equiv_usd") or 0.0)
+            if fx_rep > 0.0:
+                cost_usd = round(fx_rep, 6)
+                m_cost_status = "priced"
+            elif fx_est > 0.0:
+                cost_usd = round(fx_est, 6)
+                m_cost_status = "estimated"
         turns_total = int(u.get("turns_total") or len(turns) or len(posts))
         model = str(u.get("model") or r["model"] or "").strip()[:120]
         total_tokens = input_tokens + cached_tokens + cache_write_tokens + output_tokens
@@ -1209,8 +1243,9 @@ def _build_one_capsule(
             "tool_calls": tool_calls,
             "turns": turns_total,
             "cost_usd": cost_usd,
-            "forensics": dict(fx_seats.get(cs) or {}) if isinstance(fx_seats, Mapping) else {},
-            "source": "state_db" if u else "roster",
+            "cost_status": m_cost_status,
+            "forensics": dict(fx_m),
+            "source": "state_db" if u else ("forensics" if fx_m else "roster"),
             "deliverables": [
                 {"name": d["name"], "type": d["type"], "step_id": d["step_id"], "sha256": d["sha256"]}
                 for d in deliverables[:8]
@@ -1227,10 +1262,21 @@ def _build_one_capsule(
         totals["tool_calls"] += tool_calls
         totals["turns"] += turns_total
         totals["cost_usd"] = round(float(totals["cost_usd"]) + cost_usd, 6)
+        if m_cost_status == "priced":
+            totals["cost_status"] = "priced"
+        elif m_cost_status == "estimated" and totals["cost_status"] != "priced":
+            totals["cost_status"] = "estimated"
     totals["members"] = len(members)
     fx_tot: Mapping[str, Any] = forensics.get("totals") if isinstance(forensics.get("totals"), Mapping) else {}
     totals["reported_cost_usd"] = round(float(fx_tot.get("reported_cost_usd") or 0.0), 6)
     totals["estimated_api_equiv_usd"] = round(float(fx_tot.get("estimated_api_equiv_usd") or 0.0), 6)
+    if float(totals["cost_usd"] or 0.0) <= 0.0:
+        if totals["reported_cost_usd"] > 0.0:
+            totals["cost_usd"] = totals["reported_cost_usd"]
+            totals["cost_status"] = "priced"
+        elif totals["estimated_api_equiv_usd"] > 0.0:
+            totals["cost_usd"] = totals["estimated_api_equiv_usd"]
+            totals["cost_status"] = "estimated"
     totals["domain_tool_calls"] = int(fx_tot.get("domain_tool_calls") or 0)
     totals["protocol_tool_calls"] = int(fx_tot.get("protocol_tool_calls") or 0)
     totals["protocol_rejections_count"] = int(fx_tot.get("protocol_rejections_count") or 0)
