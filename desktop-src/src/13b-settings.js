@@ -1,10 +1,13 @@
 // ── Settings ▸ Plugins page (Progressive 3-Tier IA) ───────────────────────
 
 /**
- * The five engine keys that actually change how a swarm launches, in launch order.
- * Kept exported and matched 1:1 against root `plugin.yaml` (`wave4c.test.mjs`, `copy_parity.test.mjs`).
+ * The four engine keys that actually change how a swarm launches, in launch order.
+ * USD cost-cap keys stay `default: 0` in `plugin.yaml` for compatibility and are hidden from the UI.
  */
-export const SWARM_QUICK_SETTING_KEYS = ['activation_mode', 'profile', 'max_concurrent_children', 'max_cost_usd_default', 'notify_on_complete']
+export const SWARM_QUICK_SETTING_KEYS = ['activation_mode', 'profile', 'max_concurrent_children', 'notify_on_complete']
+
+/** Deprecated/hidden USD cap keys (default 0 = off; omitted from Settings UI to avoid clutter). */
+export const SWARM_HIDDEN_SETTING_KEYS = new Set(['max_cost_usd_default', 'confirm_above_usd'])
 
 /**
  * Tier 2 — Team & Quality keys (collapsed `<details>` by default).
@@ -21,7 +24,6 @@ export const SWARM_TIER2_SETTING_KEYS = [
   'oracle_anti_tamper',
   'tier3_overnight_policy',
   'budget_freeze_action',
-  'confirm_above_usd',
   'proactive_suggestions',
   'retention_days',
   'auto_janitor_on_close',
@@ -52,13 +54,6 @@ export const SWARM_QUICK_SETTING_FALLBACK = {
     default: 16,
     description: 'Leaf-only concurrent worker semaphore (0 = unlimited); coordinator and @lead wakes never wait for leaf slots.',
     label: 'Max Concurrent Workers',
-    min: 0,
-    type: 'number'
-  },
-  max_cost_usd_default: {
-    default: 0,
-    description: 'Default USD spend cap for autonomous campaigns (0 = unlimited).',
-    label: 'Default Campaign Cost Cap (USD)',
     min: 0,
     type: 'number'
   },
@@ -238,7 +233,7 @@ export function resolveSwarmSettingsFields(rawFields) {
     return fallback || null
   }).filter(Boolean)
   const quickKeys = new Set(quick.map(f => f.key))
-  const advanced = live.filter(f => !quickKeys.has(f.key))
+  const advanced = live.filter(f => !quickKeys.has(f.key) && !SWARM_HIDDEN_SETTING_KEYS.has(f.key))
   return { advanced, quick }
 }
 
@@ -889,7 +884,7 @@ function SwarmSettingRow({ t, tf, field, raw, onChange, idPrefix, errorText }) {
 function buildSettingTiers(groups, controlFields) {
   const limitByKey = new Map(controlFields.map(f => [f.key, f]))
   const advByKey = new Map(groups.advanced.map(f => [f.key, f]))
-  const placed = new Set(['ui_placement', ...SWARM_QUICK_SETTING_KEYS])
+  const placed = new Set(['ui_placement', ...SWARM_QUICK_SETTING_KEYS, ...SWARM_HIDDEN_SETTING_KEYS])
 
   const tier2 = []
   for (const key of SWARM_TIER2_SETTING_KEYS) {

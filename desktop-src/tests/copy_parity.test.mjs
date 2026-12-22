@@ -120,8 +120,8 @@ const missingSettingCopy = allSettingKeys.filter(
     !(`settings.fields.${k}.desc` in arFlat)
 )
 check(
-  'R7-07 all 15 Settings quick + limit keys localized in EN and AR',
-  quickKeys.length === 5 && limitKeys.length === 10 && missingSettingCopy.length === 0,
+  'R7-07 all 14 Settings quick + limit keys localized in EN and AR',
+  quickKeys.length === 4 && limitKeys.length === 10 && missingSettingCopy.length === 0,
   `quick=${quickKeys.length}, limit=${limitKeys.length}, missing=${missingSettingCopy.join(',')}`
 )
 

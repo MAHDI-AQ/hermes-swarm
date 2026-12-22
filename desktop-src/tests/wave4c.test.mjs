@@ -379,9 +379,9 @@ check('OBS-10 the boundary is transparent when nothing throws', happyHtml === '<
 check('OBS-10 a boundary resets when its section key changes (tab/swarm switch)', /componentDidUpdate[\s\S]{0,240}resetKey/.test(source))
 
 // ── UX-10: settings page ───────────────────────────────────────────────────
-check('UX-10 exactly five quick controls are declared, in launch order', SWARM_QUICK_SETTING_KEYS.length === 5)
-const quickKeys = ['activation_mode', 'profile', 'max_concurrent_children', 'max_cost_usd_default', 'notify_on_complete']
-check('UX-10 the quick keys are the five specified engine switches', quickKeys.every(k => SWARM_QUICK_SETTING_KEYS.includes(k)) && SWARM_QUICK_SETTING_KEYS.length === quickKeys.length)
+check('UX-10 exactly four quick controls are declared (USD cost cap hidden), in launch order', SWARM_QUICK_SETTING_KEYS.length === 4)
+const quickKeys = ['activation_mode', 'profile', 'max_concurrent_children', 'notify_on_complete']
+check('UX-10 the quick keys are the four specified engine switches', quickKeys.every(k => SWARM_QUICK_SETTING_KEYS.includes(k)) && SWARM_QUICK_SETTING_KEYS.length === quickKeys.length)
 
 // Parity against the manifest: the bundled offline mirror must never drift from plugin.yaml.
 const yaml = readFileSync(join(REPO, 'plugin.yaml'), 'utf8')
@@ -461,8 +461,15 @@ const fullSchema = yamlKeys.map(key => {
   }
 })
 const groups = resolveSwarmSettingsFields(fullSchema)
-check('UX-10 the quick group renders 5 controls and the advanced group the remaining 23', groups.quick.length === 5 && groups.advanced.length === yamlKeys.length - 5, `${groups.quick.length}/${groups.advanced.length}`)
-check('UX-10 the five quick controls keep launch order', groups.quick.map(f => f.key).join(',') === quickKeys.join(','))
+const hiddenUsdKeys = ['max_cost_usd_default', 'confirm_above_usd']
+check(
+  'UX-10 the quick group renders 4 controls and hides deprecated USD cost-cap keys from Settings',
+  groups.quick.length === 4 &&
+    groups.advanced.length === yamlKeys.length - 4 - hiddenUsdKeys.length &&
+    hiddenUsdKeys.every(k => !groups.quick.some(f => f.key === k) && !groups.advanced.some(f => f.key === k)),
+  `${groups.quick.length}/${groups.advanced.length}`
+)
+check('UX-10 the four quick controls keep launch order', groups.quick.map(f => f.key).join(',') === quickKeys.join(','))
 check('UX-10 no advanced key is also a quick key', groups.advanced.every(f => !quickKeys.includes(f.key)))
 check(
   'UX-10 enum/number/boolean values coerce and validate',
