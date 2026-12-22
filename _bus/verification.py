@@ -555,7 +555,8 @@ def format_retry_directives(
 def verdict_record(conn: sqlite3.Connection, scope_id: str, step_id: int, attempt: int,
                    judge_session: str, verdict: str, body: str = "", evidence_refs: list[str] | None = None, *,
                    standalone: bool = False, verdict_data: dict[str, Any] | None = None,
-                   post_message: bool = True, coalesced_targets: list[int] | None = None) -> dict[str, Any]:
+                   post_message: bool = True, coalesced_targets: list[int] | None = None,
+                   git_tree_sha: str = "", content_sha256: str = "", snapshot_digest: str = "") -> dict[str, Any]:
     """Record PASS/FAIL verdict; allows dynamic can_judge roles while enforcing anti-self-judge and surfacing model-family parity.
 
     A FAIL that carries structured ``verdict_data`` (``failed_checks`` / ``falsifier``) is
@@ -627,6 +628,9 @@ def verdict_record(conn: sqlite3.Connection, scope_id: str, step_id: int, attemp
             )
             if fail_brief:
                 eff_body = fail_brief
+        eff_tree_sha = str(git_tree_sha or "").strip()
+        eff_content_sha = str(content_sha256 or snapshot_digest or "").strip().lower()
+        eff_snap_digest = str(snapshot_digest or "").strip().lower()
         art_meta = {
             "verdict": word,
             "evidence_refs": list(evidence_refs or []),
@@ -636,6 +640,12 @@ def verdict_record(conn: sqlite3.Connection, scope_id: str, step_id: int, attemp
             "self_verdict": self_verdict,
             "verifies": not self_verdict,
         }
+        if eff_tree_sha:
+            art_meta["git_tree_sha"] = eff_tree_sha
+        if eff_content_sha:
+            art_meta["content_sha256"] = eff_content_sha
+        if eff_snap_digest:
+            art_meta["snapshot_digest"] = eff_snap_digest
         if vdata:
             art_meta["verdict_data"] = vdata
         if coalesced_targets:
@@ -653,8 +663,10 @@ def verdict_record(conn: sqlite3.Connection, scope_id: str, step_id: int, attemp
             advisories = [" ".join(raw_adv.split())[:300]]
         if advisories:
             art_meta["advisories"] = advisories
+        # Note: keep content_sha256/snapshot_digest inside meta_json (NOT artifacts.sha256)
+        # so two distinct judges verifying the same snapshot never deduplicate into one row.
         art = _b.artifact_add(conn, scope_id, canon, "verdict", type_value="verdict", body=eff_body[:_b.MAX_ARTIFACT_BODY],
-                           meta=art_meta, step_id=int(step_id), attempt=att)
+                           meta=art_meta, step_id=int(step_id), attempt=att, git_tree_sha=eff_tree_sha)
         msg_id_val, bseq_val = 0, 0
         if post_message:
             msg_ref = _b.post_msg(conn, scope_id, canon, _b._resolve_sender_name(conn, scope_id, canon, scope=scope, member=jm), "verdict",
@@ -670,6 +682,8 @@ def verdict_record(conn: sqlite3.Connection, scope_id: str, step_id: int, attemp
                 "message_id": msg_id_val, "board_seq": bseq_val,
                 "same_model_family": same_fam, "author_model_family": author_fam, "judge_model_family": judge_fam,
                 "self_verdict": self_verdict, "verifies": not self_verdict,
+                **({"git_tree_sha": eff_tree_sha} if eff_tree_sha else {}),
+                **({"content_sha256": eff_content_sha} if eff_content_sha else {}),
                 **({"advisories": advisories} if advisories else {}),
                 **({"retry_brief": fail_brief} if fail_brief else {})}
     return _b._run_immediate(conn, _op)
@@ -1577,12 +1591,59 @@ def _independent_judge_verdicts(conn: sqlite3.Connection, scope_id: str, step: d
     owner_aliases = _scope_alias_set(conn, alias_scopes, owner) if owner else set()
     author = str(step.get("child_session") or "").strip()
     author_aliases = _scope_alias_set(conn, alias_scopes, author) if author else set()
-    rows = conn.execute(
-        "SELECT producer_session, meta_json, body, attempt FROM artifacts"
+    step_id_int = int(step.get("step_id") or 0)
+    att_floor = max(0, int(attempt or 0))
+    direct_rows = conn.execute(
+        "SELECT id, step_id, producer_session, meta_json, body, attempt, git_tree_sha, created_ts FROM artifacts"
         " WHERE scope_id=? AND step_id=? AND type='verdict'"
-        " ORDER BY attempt DESC, version DESC, id DESC",
-        (scope_id, int(step.get("step_id") or 0)),
+        + (" AND attempt>=?" if att_floor > 0 else "")
+        + " ORDER BY attempt DESC, version DESC, id DESC",
+        (scope_id, step_id_int, att_floor) if att_floor > 0 else (scope_id, step_id_int),
     ).fetchall()
+    # v0.36.1 (Bug #5A): also credit an independent non-self verdict recorded on another step
+    # whose git_tree_sha OR content_sha256/snapshot_digest matches this step's latest delta digest,
+    # with verdict.created_ts >= delta.created_ts (and ordered newest-first so any later FAIL wins).
+    matched_rows: list[Any] = []
+    if step_id_int > 0:
+        d_sql = (
+            "SELECT git_tree_sha, meta_json, created_ts FROM artifacts"
+            " WHERE scope_id=? AND step_id=? AND type='delta'"
+            + (" AND attempt>=?" if att_floor > 0 else "")
+            + " ORDER BY attempt DESC, version DESC, id DESC LIMIT 1"
+        )
+        d_params: tuple[Any, ...] = (scope_id, step_id_int, att_floor) if att_floor > 0 else (scope_id, step_id_int)
+        delta_row = conn.execute(d_sql, d_params).fetchone()
+        if delta_row is not None:
+            d_meta = _b._parse_meta(delta_row["meta_json"])
+            d_tree = str(delta_row["git_tree_sha"] or d_meta.get("git_tree_sha") or "").strip()
+            d_csha = str(d_meta.get("content_sha256") or d_meta.get("snapshot_digest") or "").strip().lower()
+            d_ts = float(delta_row["created_ts"] or 0.0)
+            if d_tree or d_csha:
+                other_rows = conn.execute(
+                    "SELECT id, step_id, producer_session, meta_json, body, attempt, git_tree_sha, created_ts FROM artifacts"
+                    " WHERE scope_id=? AND step_id!=? AND type='verdict'"
+                    " ORDER BY created_ts DESC, id DESC",
+                    (scope_id, step_id_int),
+                ).fetchall()
+                for orow in other_rows:
+                    o_meta = _b._parse_meta(orow["meta_json"])
+                    if o_meta.get("self_verdict") or o_meta.get("verifies") is False:
+                        continue
+                    o_ts = float(orow["created_ts"] or 0.0)
+                    if o_ts < d_ts:
+                        continue
+                    o_tree = str(orow["git_tree_sha"] or o_meta.get("git_tree_sha") or "").strip()
+                    o_csha = str(o_meta.get("content_sha256") or o_meta.get("snapshot_digest") or "").strip().lower()
+                    tree_match = bool(d_tree and o_tree and d_tree == o_tree)
+                    csha_match = bool(d_csha and o_csha and d_csha == o_csha)
+                    if tree_match or csha_match:
+                        matched_rows.append(orow)
+    # Merge direct + digest-matched verdicts newest first so a newer FAIL always overrides an older PASS.
+    rows = sorted(
+        [*direct_rows, *matched_rows],
+        key=lambda r: (float(r["created_ts"] or 0.0), int(r["id"] or 0)),
+        reverse=True,
+    )
     out: list[dict[str, Any]] = []
     seen_judges: set[str] = set()
     for r in rows:
@@ -1621,6 +1682,7 @@ def _independent_judge_verdicts(conn: sqlite3.Connection, scope_id: str, step: d
                 "attempt": max(1, int(r["attempt"] or 1)),
                 "meta": meta,
                 "model_family": str(meta.get("judge_model_family") or ""),
+                **({"digest_matched": True} if int(r["step_id"] or 0) != step_id_int else {}),
             }
         )
     return out

@@ -2801,6 +2801,14 @@ def compile_work_packet(
         lines.append("COMPASS: $SWARM_LEASE_DIR/COMPASS.md (skip unless resuming).")
     lines.append(guidance)
     if is_coordinator_role(profile.name) and not bool(scope.get("parent_scope_id")):
+        _lp_coord = _json_loads(scope.get("loop_spec_json"), {})
+        _initial_plan = _lp_coord.get("initial_plan") if isinstance(_lp_coord, dict) else None
+        if isinstance(_initial_plan, list) and _initial_plan:
+            _ip_text = ""
+            if _packets is not None and hasattr(_packets, "coordinator") and hasattr(_packets.coordinator, "format_initial_plan"):
+                _ip_text = str(_packets.coordinator.format_initial_plan(_initial_plan) or "").strip()
+            if _ip_text:
+                lines.append(_ip_text)
         _coord_rules = [
             "Coordinator scaling & lifecycle rules:",
             "- Follow the QA taxonomy below (it is the single gate ladder); pre-wire edges_json for QA->Fix cycles, and advance epochs via campaign_next_epoch.",

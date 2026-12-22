@@ -784,6 +784,18 @@ def _hive_spawn_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "",
         read_only = True
 
     eff = _t._driver.resolve_effective_write_policy(profile, allowed_paths=allowed_paths, read_only=read_only)
+    # v0.36.1 (Bug #2, EL-02): never silently strip explicit paths=[...] into review_paths
+    # on a read-only non-judge role (briefer, researcher, stewards, etc.) when read_only is None.
+    if not profile.can_judge and allowed_paths and read_only is None and not eff.can_write:
+        return _t._fail(
+            f"role {profile.name!r} is read-only by default; paths={allowed_paths!r} cannot be assigned "
+            "as writable paths without read_only=false (zero silent strip per EL-02).",
+            error_code="readonly_role_write_paths_forbidden",
+            next=(
+                "Pass read_only=false to explicitly grant scoped writes, pass review_paths=[...] "
+                "for read-only inspection, or choose a writable role (e.g. coder, writer, analyst)."
+            ),
+        )
     if race_group and eff.can_write:
         return _t._fail("race_group is only allowed for read-only steps (set read_only=true or use a read-only role)")
     review_paths = list(dict.fromkeys([*explicit_review_paths, *(eff.review_paths if not eff.can_write else [])]))

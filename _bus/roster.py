@@ -487,50 +487,104 @@ def _extract_workspace_root(scope: dict[str, Any], member: dict[str, Any], step_
             return txt
     return ""
 
-def _validate_grant_paths(clean_add: list[str], ws_root: str) -> str:
+_GRANT_PATHS_REQUIRED: dict[str, Any] = {
+    "kind": "steer",
+    "single_live_teammate": True,
+    "authority_sender": True,
+    "disallow_with": ["decision", "resolves", "cross_scope_parent"],
+    "writable_role": True,
+    "within_workspace_root": True,
+    "no_claim_conflicts": True,
+}
+
+
+def _collect_grant_path_errors(clean_add: list[str], ws_root: str) -> list[str]:
     if not clean_add:
-        return "add_paths must be a non-empty list of concrete paths"
+        return ["add_paths must be a non-empty list of concrete paths"]
+    errs: list[str] = []
     abs_root: Path | None = Path(ws_root).resolve() if ws_root else None
     for raw in clean_add:
         if "\x00" in raw or "\n" in raw or "\r" in raw:
-            return f"invalid characters in path {raw!r}"
+            errs.append(f"invalid characters in path {raw!r}")
+            continue
         if "*" in raw or "?" in raw:
-            return f"wildcards are not allowed in grant_paths ({raw!r}); specify concrete file or subdirectory paths"
+            errs.append(f"wildcards are not allowed in grant_paths ({raw!r}); specify concrete file or subdirectory paths")
+            continue
         norm_slash = raw.replace("\\", "/").strip()
         if norm_slash in ("", ".", "./", "/", "//") or norm_slash.startswith("//") or re.match(r"^[A-Za-z]:/?$", norm_slash):
-            return f"bare drive or root paths cannot be granted ({raw!r})"
+            errs.append(f"bare drive or root paths cannot be granted ({raw!r})")
+            continue
         parts = [pt for pt in norm_slash.split("/") if pt and pt != "."]
         if any(pt == ".." for pt in parts) or re.search(r"(?:^|[\\/])\.\.(?:[\\/]|$)", raw):
-            return f"path traversal ('..') is not allowed in grant_paths ({raw!r})"
+            errs.append(f"path traversal ('..') is not allowed in grant_paths ({raw!r})")
+            continue
         low_slash = norm_slash.lower().rstrip("/") + "/"
         if any(low_slash.startswith(sp) for sp in _SYS_GRANT_PREFIXES):
-            return f"system path cannot be granted ({raw!r})"
+            errs.append(f"system path cannot be granted ({raw!r})")
+            continue
         if abs_root is not None:
             is_abs = Path(raw).is_absolute() or bool(re.match(r"^[A-Za-z]:[/\\]", raw))
             try:
                 resolved = Path(raw).resolve() if is_abs else (abs_root / raw).resolve()
             except Exception:
-                return f"unresolvable path {raw!r}"
+                errs.append(f"unresolvable path {raw!r}")
+                continue
             if resolved == abs_root or abs_root not in resolved.parents:
-                return f"path {raw!r} is outside scope workspace_root ({ws_root!r})"
-    return ""
+                errs.append(f"path {raw!r} is outside scope workspace_root ({ws_root!r})")
+    return errs
+
+
+def _validate_grant_paths(clean_add: list[str], ws_root: str) -> str:
+    errs = _collect_grant_path_errors(clean_add, ws_root)
+    return errs[0] if errs else ""
+
+
+def _grant_role_writable(prof: Any) -> bool:
+    if prof is None or prof.name in _NON_WRITABLE_GRANT_ROLES:
+        return False
+    if prof.allow_write_by_default:
+        return True
+    # v0.36.1 (Bug #2): analyst stays read-only by default but may receive scoped deliverable paths.
+    return bool(prof.name == "analyst" and prof.allow_scoped_write)
+
+
+def _grant_error_payload(errors: list[str], *, conflicts: list[Any] | None = None) -> dict[str, Any]:
+    deduped = list(dict.fromkeys(str(e).strip() for e in errors if str(e).strip()))
+    payload: dict[str, Any] = {
+        "ok": False,
+        "error_code": "grant_paths_invalid",
+        "error": "; ".join(deduped),
+        "errors": deduped,
+        "required": dict(_GRANT_PATHS_REQUIRED),
+        "allowed_paths": [],
+    }
+    if conflicts:
+        payload["conflicts"] = conflicts
+    return payload
+
 
 def grant_member_paths(conn: sqlite3.Connection, scope_id: str, session_id: str, add_paths: list[str]) -> dict[str, Any]:
     """Atomically validate and merge add_paths into roster.allowed_paths_json and active steps.work_packet_json."""
     if not isinstance(add_paths, (list, tuple, set)):
-        return {"ok": False, "error": "add_paths must be a non-empty list of paths", "allowed_paths": []}
-    clean_add = [str(p or "").strip() for p in add_paths if str(p or "").strip()]
-    if not clean_add or len(clean_add) != len(list(add_paths)):
-        return {"ok": False, "error": "add_paths cannot be empty or contain blank entries", "allowed_paths": []}
+        return _grant_error_payload(["add_paths must be a non-empty list of paths"])
+    raw_add_list = list(add_paths)
+    clean_add = [str(p or "").strip() for p in raw_add_list if str(p or "").strip()]
+    if not clean_add or len(clean_add) != len(raw_add_list):
+        return _grant_error_payload(["add_paths cannot be empty or contain blank entries"])
+
     def _op() -> dict[str, Any]:
+        errors: list[str] = []
+        conflicts: list[Any] = []
         scope = _b.scope_get(conn, scope_id)
         if scope is None or scope.get("state") == "closed" or scope.get("closed_ts"):
-            return {"ok": False, "error": f"scope {scope_id!r} is missing or closed", "allowed_paths": []}
+            errors.append(f"scope {scope_id!r} is missing or closed")
+            return _grant_error_payload(errors)
         m = member_row(conn, scope_id, session_id) or resolve_member(conn, scope_id, session_id)
         if m is None:
-            return {"ok": False, "error": f"member {session_id!r} not found in scope {scope_id!r}", "allowed_paths": []}
+            errors.append(f"member {session_id!r} not found in scope {scope_id!r}")
+            return _grant_error_payload(errors)
         if m.get("state") == _b.STATE_RETIRED:
-            return {"ok": False, "error": f"member {m.get('role_name') or session_id!r} is retired", "allowed_paths": []}
+            errors.append(f"member {m.get('role_name') or session_id!r} is retired")
         canon = str(m["child_session"])
         tip = str(m.get("tip_session_id") or "")
         rel_ids = tuple(dict.fromkeys(x for x in (canon, session_id, tip) if x))
@@ -541,34 +595,30 @@ def grant_member_paths(conn: sqlite3.Connection, scope_id: str, session_id: str,
         ).fetchall()
         raw_role = str(m.get("role_profile") or "").strip().lower()
         prof = _b._policies.resolve_role_profile(raw_role or "coder")
-        if prof.name in _NON_WRITABLE_GRANT_ROLES or not prof.allow_write_by_default:
-            return {
-                "ok": False,
-                "error": f"Cannot grant writable paths to read-only role {prof.name!r}; spawn or promote to a writable role instead",
-                "allowed_paths": [],
-            }
+        if not _grant_role_writable(prof):
+            errors.append(
+                f"Cannot grant writable paths to read-only role {prof.name!r}; spawn or promote to a writable role instead"
+            )
         for sr in step_rows:
             s_prof = _b._policies.resolve_role_profile(str(sr["role_profile"] or prof.name))
             pkt = _b._parse_meta(sr["work_packet_json"])
-            if pkt.get("read_only") is True or s_prof.name in _NON_WRITABLE_GRANT_ROLES or not s_prof.allow_write_by_default:
-                return {
-                    "ok": False,
-                    "error": f"Cannot grant writable paths to read-only role {s_prof.name!r}; spawn or promote to a writable role instead",
-                    "allowed_paths": [],
-                }
+            if pkt.get("read_only") is True or not _grant_role_writable(s_prof):
+                errors.append(
+                    f"Cannot grant writable paths to read-only role {s_prof.name!r}; spawn or promote to a writable role instead"
+                )
         ws_root = _extract_workspace_root(scope, m, step_rows)
-        val_err = _validate_grant_paths(clean_add, ws_root)
-        if val_err:
-            return {"ok": False, "error": val_err, "allowed_paths": []}
-        conflicts = [c for c in _b.claim_conflicts_prefix(conn, scope_id, canon, clean_add) if c.get("holder_session") not in rel_ids]
+        val_errs = _collect_grant_path_errors(clean_add, ws_root)
+        if val_errs:
+            errors.extend(val_errs)
+        try:
+            conflicts = [c for c in _b.claim_conflicts_prefix(conn, scope_id, canon, clean_add) if c.get("holder_session") not in rel_ids]
+        except Exception:
+            conflicts = []
         if conflicts:
             holder_lbl = conflicts[0].get("holder_label") or conflicts[0].get("holder_session") or "another teammate"
-            return {
-                "ok": False,
-                "error": f"claim conflict granting {clean_add!r}: already held by {holder_lbl}",
-                "conflicts": conflicts,
-                "allowed_paths": [],
-            }
+            errors.append(f"claim conflict granting {clean_add!r}: already held by {holder_lbl}")
+        if errors:
+            return _grant_error_payload(errors, conflicts=conflicts or None)
         try:
             cur_paths = json.loads(m.get("allowed_paths_json") or "[]")
             if not isinstance(cur_paths, list):

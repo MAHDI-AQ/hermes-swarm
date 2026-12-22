@@ -1799,6 +1799,54 @@ def mark_steer_delivered(conn: sqlite3.Connection, scope_id: str, msg_ids: list[
                 pass
     return n
 
+def is_ticket_resolved(
+    conn: sqlite3.Connection | None,
+    scope_id: str,
+    ticket: int = 0,
+    step_id: int = 0,
+) -> bool:
+    """True if an escalation ticket (need_decision message) or linked step escalation is resolved."""
+    if conn is None or not scope_id:
+        return False
+    tid = int(ticket or 0)
+    sid = int(step_id or 0)
+    if tid <= 0 and sid <= 0:
+        return False
+    if tid > 0:
+        try:
+            mrow = conn.execute(
+                "SELECT resolved_ts FROM messages WHERE scope_id=? AND kind='need_decision'"
+                " AND (id=? OR board_seq=?) ORDER BY id DESC LIMIT 1",
+                (scope_id, tid, tid),
+            ).fetchone()
+        except Exception:
+            try:
+                mrow = conn.execute(
+                    "SELECT resolved_ts FROM messages WHERE scope_id=? AND kind='need_decision'"
+                    " AND id=? LIMIT 1",
+                    (scope_id, tid),
+                ).fetchone()
+            except Exception:
+                mrow = None
+        if mrow is not None and mrow["resolved_ts"] is not None:
+            return True
+    if sid > 0:
+        try:
+            srow = conn.execute(
+                "SELECT escalation_json FROM steps WHERE scope_id=? AND step_id=? LIMIT 1",
+                (scope_id, sid),
+            ).fetchone()
+        except Exception:
+            srow = None
+        if srow is not None:
+            esc = _b._parse_meta(srow["escalation_json"])
+            if isinstance(esc, dict) and esc:
+                state_s = str(esc.get("state") or "").strip().lower()
+                if state_s and state_s != "open":
+                    return True
+    return False
+
+
 def unread_mentions_for(conn: sqlite3.Connection, scope_id: str, session_id: str, *, after_seq: int = 0, include_broadcast: bool = False) -> list[dict[str, Any]]:
     """Return unread direct/@mention messages for session_id (excludes @all unless include_broadcast=True)."""
     if not (scope_id and session_id):
@@ -1817,6 +1865,9 @@ def unread_mentions_for(conn: sqlite3.Connection, scope_id: str, session_id: str
     out: list[dict[str, Any]] = []
     for r in rows:
         d = dict(r)
+        # v0.36.1 (Bug #5B): already-resolved need_decision tickets must not generate stale wakes.
+        if str(d.get("kind") or "").strip().lower() == "need_decision" and d.get("resolved_ts") is not None:
+            continue
         to_s = str(d.get("to_session") or "")
         mentions = set(_parse_json_list(d.get("mentions_json")))
         cc_mentions = set(_parse_json_list(d.get("cc_mentions_json")))

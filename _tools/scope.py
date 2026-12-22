@@ -2097,6 +2097,19 @@ def _primary_steps_subtasks(
                 review_paths = list(step_paths)
             step_paths = []
         else:
+            if step_paths and raw.get("read_only") is None:
+                _s_prof = None
+                with contextlib.suppress(Exception):
+                    _s_prof = _t._driver.resolve_role_profile(role)
+                if _s_prof is not None and not _s_prof.can_judge:
+                    _s_eff = _t._driver.resolve_effective_write_policy(_s_prof, allowed_paths=step_paths, read_only=None)
+                    if not _s_eff.can_write:
+                        raise ValueError(
+                            f"role {_s_prof.name!r} is read-only by default; paths={step_paths!r} cannot be assigned "
+                            "as writable paths without read_only=false (zero silent strip per EL-02). "
+                            "Pass read_only=false to explicitly grant scoped writes, use review_paths=[...], "
+                            "or choose a writable role."
+                        )
             if not step_paths and callable(infer_fn):
                 with contextlib.suppress(Exception):
                     step_paths = list(infer_fn(raw) or [])
@@ -2301,13 +2314,21 @@ def _scope_action_launch(
         and auto_team
         and _pre_needs_coord_raw is not None
         and not bool(_t._parse_bool(_pre_needs_coord_raw, True))
-        and not _primary_steps_subtasks(_pre_steps_raw if isinstance(_pre_steps_raw, list) else [], goal=goal, paths=paths)
     ):
-        return _t._fail(
-            "steps are required when needs_coordinator=False",
-            error_code="missing_steps",
-            next="Pass steps=[{role, persona, objective, paths, spec_sections, depends_on_indices, evidence_cmd}] or set needs_coordinator=True.",
-        )
+        try:
+            _pre_subtasks = _primary_steps_subtasks(_pre_steps_raw if isinstance(_pre_steps_raw, list) else [], goal=goal, paths=paths)
+        except ValueError as exc:
+            return _t._fail(
+                str(exc),
+                error_code="readonly_role_write_paths_forbidden",
+                next="Pass read_only=false, use review_paths=[...], or choose a writable role.",
+            )
+        if not _pre_subtasks:
+            return _t._fail(
+                "steps are required when needs_coordinator=False",
+                error_code="missing_steps",
+                next="Pass steps=[{role, persona, objective, paths, spec_sections, depends_on_indices, evidence_cmd}] or set needs_coordinator=True.",
+            )
 
     # 1. Open exactly as hive_scope(open) does: opt-in gate, repo guard, oracle preflight.
     scope = _open_scope_impl(
@@ -2386,6 +2407,25 @@ def _scope_action_launch(
     for _opt_flag in ("operator_opt_in", "allow_coordinator", "coordinator_opt_in"):
         if _t._parse_bool(args.get(_opt_flag), False):
             lp_patch[_opt_flag] = True
+    initial_plan_specs: list[dict[str, Any]] = []
+    if needs_coordinator and contract.get("steps"):
+        _ip_domain = str(contract.get("domain") or "")
+        try:
+            initial_plan_specs = _primary_steps_subtasks(
+                list(contract.get("steps") or []),
+                goal=goal,
+                paths=paths,
+                domain=_ip_domain,
+            )
+        except ValueError as exc:
+            return _t._fail(
+                str(exc),
+                error_code="readonly_role_write_paths_forbidden",
+                scope_id=scope_id,
+                next="Pass read_only=false, use review_paths=[...], or choose a writable role.",
+            )
+        if initial_plan_specs:
+            lp_patch["initial_plan"] = initial_plan_specs
     lp_patch["launch_contract"] = {
         "needs_coordinator": needs_coordinator,
         "topology": topology_contract,
@@ -2394,6 +2434,7 @@ def _scope_action_launch(
         "allow_spec_tester": bool(contract.get("allow_spec_tester")),
         "origins": list(contract.get("origins") or []),
         "steps": len(contract.get("steps") or []),
+        **({"initial_plan_steps": len(initial_plan_specs)} if initial_plan_specs else {}),
     }
     # 2. Size the team. For a Primary Lean Direct Graph (needs_coordinator=False) do NOT run
     #    Python estimate_profile guessing; size the pocket honestly from the admitted disjoint
@@ -2587,11 +2628,13 @@ def _scope_action_launch(
         # v0.33.1 (9-C): do NOT pre-create auto_placeholder coder-1/coder-2/verifier-1 steps
         # when @coordinator owns DAG planning — prevents zombie skipped/stopped placeholder rows
         # in PausedScopeCard and Tasks progress counts.
+        # v0.36.1 (Bug #3): preserve Primary's non-empty steps as loop_spec.initial_plan.
         plan = {
             "planned": False,
             "created_step_ids": [],
             "auto_placeholders": False,
             "deferred_to_coordinator": True,
+            **({"initial_plan_steps": len(initial_plan_specs)} if initial_plan_specs else {}),
             "error": "",
         }
 
@@ -2690,10 +2733,34 @@ def _scope_action_launch(
         dispatch["attempted"] = True
         dispatch["role"] = str(first.get("role") or "coder")
         dispatch["name"] = str(first.get("name") or "coordinator")
+        coord_brief = goal
+        if needs_coordinator and initial_plan_specs:
+            _ip_lines = [
+                "Initial plan from Primary (initial_plan):",
+                "Preserve concrete constraints from initial_plan (endpoints, entities, port/env vars, output folder) unless you escalate a trade-off or blocker.",
+            ]
+            for _idx_ip, _sp in enumerate(initial_plan_specs[:24]):
+                _nm_ip = str(_sp.get("name") or _sp.get("lane_key") or f"step-{_idx_ip + 1}")
+                _rl_ip = str(_sp.get("role") or "coder")
+                _ob_ip = " ".join(str(_sp.get("objective") or "").split())[:400]
+                _pt_ip = _sp.get("allowed_paths") or _sp.get("paths") or []
+                _dp_ip = _sp.get("depends_on_indices") or _sp.get("depends_on") or []
+                _ev_ip = str(_sp.get("evidence_cmd") or "").strip()[:160]
+                _seg = [f"- [{_idx_ip}] @{_nm_ip} ({_rl_ip})"]
+                if _pt_ip:
+                    _seg.append("paths=" + ",".join(str(p) for p in _pt_ip[:8]))
+                if _dp_ip:
+                    _seg.append("deps=" + ",".join(str(d) for d in _dp_ip[:8]))
+                if _ev_ip:
+                    _seg.append(f"check={_ev_ip}")
+                if _ob_ip:
+                    _seg.append(f"— {_ob_ip}")
+                _ip_lines.append(" ".join(_seg))
+            coord_brief = f"{goal}\n\n" + "\n".join(_ip_lines)
         spawn_args: dict[str, Any] = {
             "name": dispatch["name"],
             "role": dispatch["role"],
-            "brief": goal,
+            "brief": coord_brief,
             "objective": goal,
             "paths": list(paths) if paths else None,
         }
