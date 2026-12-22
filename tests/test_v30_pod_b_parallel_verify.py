@@ -674,7 +674,7 @@ def test_sixteen_agents_keep_90_pct_shared_prefix_after_judge_edits(env):
                 "project_root": str(proj),
             },
         )
-        texts.append(work_packet_mod.compile_work_packet(conn, sid, st))
+        texts.append(work_packet_mod.compile_work_packet(conn, sid, st, include_schemas=True))
     assert len(texts) == 16 and len(set(texts)) == 16
     share = radix.shared_prefix_share_pct(texts)
     assert share >= 90.0, f"16-agent prefix share {share}% < 90%"

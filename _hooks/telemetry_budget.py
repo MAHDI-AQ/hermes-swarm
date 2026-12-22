@@ -1089,12 +1089,18 @@ def compute_cost_breakdown(
     if est_raw is not None:
         with contextlib.suppress(TypeError, ValueError):
             estimated = max(0.0, float(est_raw))
-    if reported is not None:
+    if reported is not None and reported > 0.0:
         basis = "reported"
-    elif estimated is not None:
+        eff_cost_status = "priced"
+    elif estimated is not None and estimated > 0.0:
         basis = "api_equiv_estimated"
+        eff_cost_status = "estimated"
+    elif reported is not None:
+        basis = "reported"
+        eff_cost_status = str(priced.get("status") or "") if isinstance(priced, Mapping) else ""
     else:
         basis = "unavailable"
+        eff_cost_status = str(priced.get("status") or "") if isinstance(priced, Mapping) else ""
     usage_priced = priced.get("usage_priced") if isinstance(priced, Mapping) else None
     if not isinstance(usage_priced, Mapping):
         usage_priced = {
@@ -1111,7 +1117,7 @@ def compute_cost_breakdown(
         "estimated_api_equiv_usd": round(estimated, 6) if estimated is not None else None,
         "cost_basis": basis,
         "cost_source": str(priced.get("source") or "") if isinstance(priced, Mapping) else "",
-        "cost_status": str(priced.get("status") or "") if isinstance(priced, Mapping) else "",
+        "cost_status": eff_cost_status,
         "cost_label": str(priced.get("label") or "") if isinstance(priced, Mapping) else "",
         "pricing_reason": (
             str(priced.get("reason") or "") if isinstance(priced, Mapping) and priced.get("reason") else ""
@@ -2101,13 +2107,23 @@ def _on_post_api_request_inner(
         # re-running _compute_api_request_cost_usd + price_usage_via_host (3x redundant pricing!).
         rep_delta = cost_breakdown.get("reported_cost_usd")
         est_delta = cost_breakdown.get("estimated_api_equiv_usd")
-        cost_info: tuple[str, float] | None = None
+        rep_val: float | None = None
+        est_val: float | None = None
         if rep_delta is not None:
             with contextlib.suppress(TypeError, ValueError):
-                cost_info = ("delta", max(0.0, float(rep_delta)))
-        elif est_delta is not None:
+                rep_val = max(0.0, float(rep_delta))
+        if est_delta is not None:
             with contextlib.suppress(TypeError, ValueError):
-                cost_info = ("delta", max(0.0, float(est_delta)))
+                est_val = max(0.0, float(est_delta))
+        cost_info: tuple[str, float] | None = None
+        if rep_val is not None and rep_val > 0.0:
+            cost_info = ("delta", rep_val)
+        elif est_val is not None and est_val > 0.0:
+            cost_info = ("delta", est_val)
+        elif rep_val is not None:
+            cost_info = ("delta", rep_val)
+        elif est_val is not None:
+            cost_info = ("delta", est_val)
         else:
             db_cost_fn = getattr(_rs, "_state_db_session_cost", None)
             if callable(db_cost_fn):
@@ -2156,9 +2172,13 @@ def _on_post_api_request_inner(
             entry["estimated_api_equiv_usd"] = round(
                 float(entry.get("estimated_api_equiv_usd") or 0.0) + float(est_delta or 0.0), 6
             )
-            if rep_delta is not None:
+            if rep_val is not None and rep_val > 0.0:
                 entry["cost_basis"] = "reported"
-            elif est_delta is not None:
+            elif est_val is not None and est_val > 0.0:
+                entry["cost_basis"] = "api_equiv_estimated"
+            elif rep_val is not None:
+                entry["cost_basis"] = "reported"
+            elif est_val is not None:
                 entry["cost_basis"] = "api_equiv_estimated"
             if cost_info is not None:
                 c_kind, c_val = cost_info

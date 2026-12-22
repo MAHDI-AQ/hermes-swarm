@@ -134,7 +134,7 @@ HIVE_POST = {
             "pin": _b(),
             "decision": _b(),
             "resolves": {"type": "integer"},
-            "grant_paths": {"type": "array"},
+            "grant_paths": {"type": "array", "description": "kind='steer' only; 1 live writable teammate; owner/coord; not decision/resolves."},
         },
     },
 }
@@ -341,8 +341,8 @@ HIVE_REVIEW = {
 HIVE_SCOPE = {
     "name": "hive_scope",
     "description": (
-        "Launch/control swarms (0=unlimited): budget/limits/set_limits/unfreeze/config/inspect/step_control/member_control. "
-        "Opt: reason, topology, coordinator_opt_in, domain_pack, cwd, max_members, max_epochs, campaign_id, force_new."
+        "Launch/control swarms: action='launch'(goal,pin_sources,steps), 0=unlimited budget/limits/set_limits/unfreeze/config/inspect/step_control/member_control. "
+        "Opt: reason,topology,coordinator_opt_in,domain_pack,cwd,max_members,max_epochs,campaign_id,force_new."
     ),
     "parameters": {
         "type": "object",
@@ -611,6 +611,8 @@ MICRO_SCOPE = _micro(
         "target": {"type": ["string", "null"]},
         "scope_id": _s(),
         "goal": _s(),
+        "pin_sources": _arr(),
+        "steps": _arr(),
         "wait": _b(),
         "summary": _s(),
         "op": _s(),

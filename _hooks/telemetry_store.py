@@ -342,11 +342,16 @@ def _compute_api_request_cost_usd(
     session_ids: tuple[str, ...] = (),
 ) -> tuple[str, float] | None:
     """Return ('delta', amount) or ('total', session_total) from usage, pricing table, or state.db."""
+    zero_fallback: float | None = None
     for k in ("estimated_cost_usd", "cost_usd", "cost"):
         raw = usage_dict.get(k)
         if raw is not None:
             try:
-                return "delta", float(raw)
+                val = float(raw)
+                if val > 0.0:
+                    return "delta", val
+                if zero_fallback is None:
+                    zero_fallback = val
             except (TypeError, ValueError):
                 pass
 
@@ -388,11 +393,19 @@ def _compute_api_request_cost_usd(
                 )
                 amt = getattr(cost_res, "amount_usd", None)
                 if amt is not None:
-                    return "delta", float(amt)
+                    amt_f = float(amt)
+                    if amt_f > 0.0:
+                        return "delta", amt_f
+                    if zero_fallback is None:
+                        zero_fallback = amt_f
         except Exception as exc:
             logger.debug("usage_pricing cost estimation skipped: %s", exc)
 
     db_total = _state_db_session_cost(session_ids)
+    if db_total is not None and float(db_total) > 0.0:
+        return "total", float(db_total)
+    if zero_fallback is not None:
+        return "delta", zero_fallback
     if db_total is not None:
         return "total", float(db_total)
     return None
@@ -442,6 +455,12 @@ def get_live_telemetry(root_swarm_id: str = "") -> dict[str, Any]:
                 + float(row.get("estimated_api_equiv_usd") or 0.0),
                 6,
             )
+            if float(sess_bucket.get("reported_cost_usd") or 0.0) > 0.0:
+                sess_bucket["cost_basis"] = "reported"
+            elif float(sess_bucket.get("estimated_api_equiv_usd") or 0.0) > 0.0:
+                sess_bucket["cost_basis"] = "api_equiv_estimated"
+            elif row.get("cost_basis") and not sess_bucket.get("cost_basis"):
+                sess_bucket["cost_basis"] = str(row.get("cost_basis"))
         scope_bucket = by_scope.get(scid)
         if scope_bucket is None:
             scope_bucket = {**_empty_telemetry_bucket(), "scope_id": scid}
