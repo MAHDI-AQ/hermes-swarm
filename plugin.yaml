@@ -73,13 +73,13 @@ config_schema:
   interaction_mode:
     type: string
     label: "Human Interaction Mode"
-    description: "Who the human interacts with while a swarm runs: pyramid (default) keeps interaction strictly User <-> Primary <-> @coordinator (subagents never message the human directly; needs_you only for genuine ambiguity or Tier-3 approvals), while room (opt-in) unlocks direct human/agent and group-room interaction like /swarm say @agent."
+    description: "Who the human interacts with while a swarm runs: pyramid (default) keeps interaction strictly User <-> Primary <-> @coordinator (subagents never message the human directly; needs_you only for genuine ambiguity or high-impact approvals), while room (opt-in) unlocks direct human/agent and group-room interaction like /swarm say @agent."
     choices: [pyramid, room]
     default: pyramid
   proactive_suggestions:
     type: string
     label: "Proactive Suggestions"
-    description: "How Primary's concierge pitches 2-3 concrete next-step options: off (default) disables proactive pitches, smart pitches only for open-ended cold requests, frequent pitches at most turns."
+    description: "Whether Primary suggests 2-3 concrete next-step options: off (default) disables suggestions, smart suggests only for open-ended cold requests, frequent suggests on most turns."
     choices: [smart, frequent, "off"]
     default: "off"
   max_concurrent_children:
@@ -156,7 +156,7 @@ config_schema:
   collapse_completed_threshold:
     type: integer
     label: "Collapse Completed Threshold"
-    description: "Collapse settled/completed teammates when total swarm members exceed this count (0 = never auto-collapse)."
+    description: "Collapse finished agents when total swarm members exceed this count (0 = never auto-collapse)."
     default: 12
     min: 0
   max_cost_usd_default:
@@ -251,14 +251,14 @@ config_schema:
     min: 0
   maker_soft_tool_call_reminder:
     type: integer
-    label: "Tier-1 Maker Soft Tool-Call Reminder"
-    description: "Soft wrap reminder threshold for Tier-1 makers (0 = off)."
+    label: "Builder Soft Tool-Call Reminder"
+    description: "Soft wrap-up reminder threshold for single-builder tasks (0 = off)."
     default: 0
     min: 0
   maker_hard_max_tool_calls:
     type: integer
-    label: "Tier-1 Maker Hard Tool-Call Cap"
-    description: "Hard submit gate threshold for Tier-1 makers (0 = unlimited)."
+    label: "Builder Hard Tool-Call Cap"
+    description: "Hard submit threshold for single-builder tasks (0 = unlimited)."
     default: 0
     min: 0
   max_step_turns:
@@ -288,7 +288,7 @@ config_schema:
   auto_model_routing:
     type: boolean
     label: "Auto Model Routing (Reserved — not active)"
-    description: "Reserved — not active: not wired to runtime auto-routing (use delegation_provider_opt_in or advanced-delegation routes for live role routing)."
+    description: "Reserved — not active: not wired to runtime auto-routing (use delegation_provider_opt_in or configured delegation routes for live role routing)."
     default: false
   swarm_model_tiers:
     type: object
@@ -298,7 +298,7 @@ config_schema:
   delegation_provider_opt_in:
     type: boolean
     label: "Opt-In Swarm DelegationProvider"
-    description: "Advanced: register the legacy hermes-swarm DelegationProvider for swarm_model_tiers role routing. Off by default so advanced-delegation stays the sole owner of delegation routing."
+    description: "Advanced: register the legacy hermes-swarm delegation provider for swarm_model_tiers role routing. Off by default so the host delegation router remains the sole owner of delegation routing."
     default: false
   notify_on_complete:
     type: boolean
@@ -325,7 +325,7 @@ config_schema:
   playbooks_opt_in:
     type: boolean
     label: "Opt-In Reflexion Playbooks"
-    description: "Enable isolated playbooks.db rule injection (max 3 sanitized bullets <=120 tokens) and post-run rule mining; never touches MEMORY.md."
+    description: "Enable isolated lesson-rule injection (max 3 sanitized bullets <=120 tokens) and post-run lesson mining without modifying global user memory."
     default: false
   enable_flamegraph_spans:
     type: boolean
@@ -361,14 +361,14 @@ config_schema:
     default: sidecar
   rsi_mode:
     type: string
-    label: "RSI Steward Mode"
-    description: "Recursive Self-Improvement mode for the Steward Guild (off: zero overhead no-op, shadow: default — observe outcomes and record proposals/lessons without mutating live files or prompts, active: full 3-run canary-guarded loop)."
+    label: "Self-Improvement Mode"
+    description: "Self-improvement mode for maintenance stewards (off: no-op; shadow: default — observe outcomes and record proposals/lessons without modifying live files or prompts; active: full canary-guarded loop)."
     choices: ["off", "shadow", "active"]
     default: "shadow"
   rsi_max_budget_share:
     type: number
-    label: "RSI Max Budget Share"
-    description: "Maximum fraction of run budget the Steward Guild may spend (0.0 disables paid RSI steps; default 0.03 = 3%)."
+    label: "Self-Improvement Budget Share"
+    description: "Maximum fraction of run budget maintenance stewards may spend (0.0 disables paid steps; default 0.03 = 3%)."
     default: 0.03
     min: 0.0
     max: 1.0

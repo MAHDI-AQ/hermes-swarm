@@ -197,7 +197,7 @@ def _is_swarm_or_opted_in(session_id: str) -> bool:
 
 
 _PRIMARY_SCOPE_UNRESOLVED_BLOCK_MSG = (
-    "[swarm] Vision-Only Primary: this session is armed but its swarm scope could not be resolved "
+    "[swarm] Primary (orchestrator): this session is armed but its swarm scope could not be resolved "
     "(a rotated compaction or restart can detach the scope binding). Mutating tools stay fail-closed so "
     "the swarm cannot be bypassed. Re-attach with `hive_scope(action='status')`, or leave the swarm with "
     "`hive_scope(action='close')` / `/swarm off` to restore your normal tools."
@@ -3164,10 +3164,10 @@ def _claim_fence_block_message(failure: Mapping[str, Any], *, project_root: str 
     reclaim = f"hive_task(action='lease', op='renew', paths=[{item!r}])"
     if code == "stale_lease_gen":
         return (
-            f"[swarm] Stale claim lease (stale_lease_gen) on {item!r}: your lease was generation "
-            f"{int(failure.get('caller_lease_gen') or 0)} but the path is now at generation "
-            f"{int(failure.get('observed_lease_gen') or 0)} ({action or 'claim'} by {holder or 'another teammate'}). "
-            "Your delayed write would overwrite work you never saw. Re-read the current file, re-claim it with "
+            f"[swarm] Outdated file claim on {item!r}: your claim was superseded "
+            f"(version {int(failure.get('caller_lease_gen') or 0)} -> {int(failure.get('observed_lease_gen') or 0)}, "
+            f"{action or 'claim'} by {holder or 'another teammate'}). "
+            "Your write would overwrite newer changes. Re-read the current file, re-claim it with "
             f"`{reclaim}`, and retry the edit against the current tree."
         )
     if code == "claim_conflict":
@@ -3178,9 +3178,9 @@ def _claim_fence_block_message(failure: Mapping[str, Any], *, project_root: str 
             "Coordinate via hive_post or wait for release before editing."
         )
     return (
-        f"[swarm] No live claim (claim_not_held) on {item!r}: {int(failure.get('newer_records') or 0)} claim "
-        f"record(s) for this path (latest {action or 'claim'} by {holder or 'another teammate'}) landed after your "
-        "attempt started and you hold no lease on it. Re-read the file, claim it with "
+        f"[swarm] You do not hold a claim on {item!r}: {int(failure.get('newer_records') or 0)} newer claim "
+        f"update(s) (latest {action or 'claim'} by {holder or 'another teammate'}) landed after your "
+        "attempt started. Re-read the file, claim it with "
         f"`{reclaim}`, then retry the edit."
     )
 
@@ -3315,10 +3315,10 @@ def _unknown_tool_block_message(entry: Mapping[str, Any], role_profile: str, *, 
     reason = getattr(posture, "reason", "")
     name = str(entry.get("name") or "tool")
     return (
-        f"[swarm] `{name}` is not a host built-in or hive_* tool and declares no readOnlyHint, "
-        f"so it defaults to mutating (rule {rule}). {why}"
+        f"[swarm] `{name}` is not a built-in or hive_* tool and does not declare read-only access, "
+        f"so it is treated as mutating. {why}"
         + (f" ({reason})" if reason else "")
-        + " Publish the read-only annotation for it, or run it from a mutating-capable role."
+        + " Mark it read-only in tool metadata, or run it from a writable role."
     )
 
 
@@ -3358,10 +3358,10 @@ def _unknown_tool_approval_gate(
         return {
             "action": "approve",
             "message": (
-                f"[swarm] Unknown/third-party tool `{name}` ({reason}) is treated as mutating "
-                f"(rule swarm:unknown-tool:mutating) and needs a parameter-bound approval "
-                f"(sha256={a_hash[:12]}). Approve once to run exactly this payload, or have the "
-                "tool declare readOnlyHint=True for read-only lanes."
+                f"[swarm] Unrecognized tool `{name}` ({reason}) is treated as mutating "
+                f"and needs a one-time approval for this exact payload "
+                f"(sha256={a_hash[:12]}). Approve once to run it, or mark the tool "
+                "read-only in tool metadata for read-only roles."
             ),
             "rule_key": f"swarm:unknown-tool:{a_hash[:16]}",
         }
@@ -4019,14 +4019,14 @@ def _check_seat_budgets_and_readonly(
                 continue
             if _judge_report_write_eligible(cn, raw_wa, ctx_info):
                 continue
-            role_lbl = "spec_test_author" if ctx_info.get("is_spec_test_author") else (ctx_info.get("role_profile") or "verifier")
+            role_lbl = "test-author (read-only on repo)" if ctx_info.get("is_spec_test_author") else (ctx_info.get("role_profile") or "verifier")
             return _block_pre_tool_call(
                 session_id,
                 coords,
                 cn,
                 f"[swarm] Read-only role '{role_lbl}' cannot call `{cn}`. "
-                "Judge read-only against the diff/precomputed bundle and submit your verdict via `hive_submit`.",
-                role=role_lbl,
+                "Review read-only against the diff/precomputed checks and submit your verdict via `hive_submit`.",
+                role=str(ctx_info.get("role_profile") or "verifier"),
             )
 
     if not is_domain_call:
@@ -4189,7 +4189,7 @@ def _check_primary_polling_lock(
         session_id,
         coords,
         poll_tool,
-        f"Active wait=True baton scope is running; call hive_scope(action='resume', scope_id='{scope_id}', wait=True) immediately instead of polling.",
+        f"A swarm run is already waiting for completion; call hive_scope(action='resume', scope_id='{scope_id}', wait=True) instead of polling.",
         event_type="polling_lock",
     )
 
@@ -4431,8 +4431,8 @@ def _on_pre_tool_call_inner(
                         return _block_pre_tool_call(
                             session_id, coords, b_tool,
                             f"[swarm] `{b_tool}` failed {streak + 1} consecutive times with identical arguments. "
-                            "SPIN DETECTED — log the ruled-out hypothesis in NOTES.md under 'Ruled-Out Dead Ends', "
-                            "pivot strategy, or escalate via `hive_post(kind='need_decision', to='@parent', decision=True, message=...)` "
+                            "SPIN DETECTED — record the ruled-out hypothesis in your reasoning or via hive_post, "
+                            "pivot strategy, or escalate via `hive_post(kind='need_decision', to='@coordinator', decision=True, message=...)` "
                             "(or `hive_submit(outcome='blocked', summary=...)`).",
                         )
                     # Legacy semantic normalized-error breaker. Wave 28.5 guarantees it NEVER counts
@@ -4448,9 +4448,9 @@ def _on_pre_tool_call_inner(
                         return _block_pre_tool_call(
                             session_id, coords, b_tool,
                             f"[swarm] `{b_tool}` repeated the same normalized error {err_streak} consecutive times{hint}. "
-                            "SPIN DETECTED — log the ruled-out hypothesis in NOTES.md under 'Ruled-Out Dead Ends' "
+                            "SPIN DETECTED — record the ruled-out hypothesis in your reasoning or via hive_post "
                             "and pivot strategy; do not repeat this command. If blocked, call "
-                            "`hive_post(kind='need_decision', to='@parent', decision=True, message=...)` "
+                            "`hive_post(kind='need_decision', to='@coordinator', decision=True, message=...)` "
                             "(or `hive_submit(outcome='blocked', summary=...)`).",
                         )
                 # A Worker spin intervention recorded by post_tool blocks only the NEXT identical tuple.
@@ -4800,7 +4800,7 @@ def _on_pre_tool_call_inner(
                                 unknown_mutating[0],
                                 role_profile or "primary",
                                 why=(
-                                    "A Vision-Only Primary never runs an unmodelled tool itself: "
+                                    "Primary (orchestrator) does not run unrecognized tools directly: "
                                     "route it to @coordinator via `hive_spawn` / `hive_post`."
                                 ),
                             ),
@@ -4953,7 +4953,7 @@ def _on_pre_tool_call_inner(
                             session_id, coords, e["name"],
                             f"[swarm] Judge inspection tree is {wt_raw!r}: `{str(e['cmd'] or '')[:90]}` would run "
                             "code against the stale project root, not the candidate commit. Run it inside your "
-                            f"inspection worktree (`cd {wt_raw} && ...` or terminal(cwd={wt_raw!r})), which holds "
+                            f"inspection worktree (`terminal(cwd={wt_raw!r})`), which holds "
                             "the tree under review.",
                         )
                 _member_allowed_toolsets: list[str] | None = None

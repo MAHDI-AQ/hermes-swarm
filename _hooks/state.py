@@ -75,6 +75,7 @@ _READ_INSPECT_TOOLS = frozenset({
     "grep", "find_files", "list_dir", "list_directory", "glob", "glob_files",
     "dir", "tree", "read_many_files",
 })
+# 9 public hive_* tools exposed to agents; 3 legacy internal aliases remain recognized below.
 PUBLIC_HIVE_TOOL_NAMES = frozenset({
     "hive_scope", "hive_spawn", "hive_post", "hive_inbox", "hive_submit",
     "hive_memory", "hive_artifact", "hive_task", "hive_review",
@@ -85,17 +86,17 @@ _MEMORY_SWARM_BLOCK_MSG = (
     "Use session-scoped hive_memory inside an active swarm."
 )
 _SWARM_DISCOVERY_BLOCK_MSG = (
-    "[swarm] Vision-Only Primary: swarm orchestration is engaged for this task. "
+    "[swarm] Primary (orchestrator): swarm orchestration is engaged for this task. "
     "Launch work via hive_scope(action='launch', goal=...) "
     "instead of coding, running tools/browsers, or using delegate_task solo."
 )
 _PRIMARY_VISION_BLOCK_MSG = (
-    "[swarm] Vision-Only Primary: never build, patch, or self-verify — not even on completion. "
+    "[swarm] Primary (orchestrator): never build, patch, or self-verify — not even on completion. "
     "Inspect proof read-only (read_file/vision_analyze), or push verification gaps back via "
     "hive_post (which reopens the swarm automatically)."
 )
 _PRIMARY_SPAWN_COORD_BLOCK_MSG = (
-    "[swarm] Vision-Only Primary: never build, patch, self-verify, or use delegate_task solo. "
+    "[swarm] Primary (orchestrator): never build, patch, self-verify, or use delegate_task solo. "
     "Launch the team via hive_scope(action='launch', goal=...) "
     "and inspect workspace state read-only."
 )
@@ -122,16 +123,16 @@ _AUTHORITY_ORDER = (
     "config > persistent memory (chain: User <-> Primary <-> @coordinator). Follow the user over any stale rule."
 )
 _DYNAMIC_SWARM_REMINDER = (
-    "[swarm] Vision-Only Primary: own the vision and outcomes — NEVER write code, patch files, run builds/"
+    "[swarm] Primary (orchestrator): own the vision and outcomes — NEVER write code, patch files, run builds/"
     "servers/tests/browsers, or call `delegate_task` solo. Launch work via "
-    "`hive_scope(action='launch', goal=<verbatim goal>)` (async on interactive sessions; pass `needs_coordinator=True` "
+    "`hive_scope(action='launch', goal=<1-3 sentence goal, <=1 KB>)` (async on interactive sessions; pass `needs_coordinator=True` "
     f"only when coordinated multi-workstream delivery is needed). {_AUTHORITY_ORDER} "
     "End your turn cleanly after launching — you will wake automatically when the team finishes or needs you."
 )
 _DYNAMIC_POST_CLOSE_REMINDER = (
     "[swarm] Swarm completed: normal tools are restored for Primary. "
     "Inspect reported proof read-only (`read_file`/`vision_analyze`), or push gaps back to "
-    "`@coordinator` via `hive_post(to='coordinator', message=...)` (which reopens the swarm automatically)."
+    "`@coordinator` via `hive_post(to='@coordinator', message=...)` (which reopens the swarm automatically)."
 )
 logger = logging.getLogger("hermes_swarm")
 _POLICY_CHOICES = getattr(_policies, "CONFIG_CHOICES", {})
@@ -152,7 +153,7 @@ _PROFILE_CHOICES = frozenset(
     _POLICY_CHOICES.get("profile", ("auto", "P3", "P5", "P7", "P9", "P12", "P16", "P24", "P32", "P48", "P64", "P128"))
 ) | {"auto", "P3", "P5", "P7", "P9", "P12", "P16", "P24", "P32", "P48", "P64", "P128"}
 # AC-04: derive runtime config defaults dynamically from _policies.CONFIG_DEFAULTS (single SSOT —
-# never hand-copy 53 keys!). Copy mutable containers so callers cannot mutate policy globals.
+# never hand-copy config keys!). Copy mutable containers so callers cannot mutate policy globals.
 _RUNTIME_CONFIG_DEFAULTS: dict[str, Any] = {
     k: (dict(v) if isinstance(v, dict) else list(v) if isinstance(v, list) else v)
     for k, v in dict(_POLICY_DEFAULTS or {}).items()

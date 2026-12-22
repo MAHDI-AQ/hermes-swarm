@@ -716,7 +716,7 @@ def _format_wake_message(msg: Any, *, directive: bool = False) -> str:
         kind = str(msg.get("kind") or "steer").strip().lower() or "steer"
         line = f"[{kind}] @{sender}: {snippet}{att_suffix}"
         if kind == "discovery_alert":
-            return "⚠️ Hold On! " + line
+            return "Notice: " + line
         if kind == "ping":
             return line + " (1-turn answer; no step reset)"
         return line
@@ -866,7 +866,7 @@ def _wake_teammate_impl(
     if not scope or sc_state in ("closed", "closing", "cancelled", "canceled", "retired") or scope.get("closed_ts"):
         return {"ok": False, "woke": False, "error": f"scope {m_scope_id!r} is {sc_state or 'closed'}"}
     if _is_scope_stopped_by_user(m_scope_id, scope, conn=c):
-        return {"ok": False, "woke": False, "stopped": True, "error": f"scope {m_scope_id!r} is stopped/suspended"}
+        return {"ok": False, "woke": False, "stopped": True, "error": f"scope {m_scope_id!r} is paused or stopped"}
 
     # SILENT-05: a paused pod is intentionally idle. Waking it would restart work the operator
     # parked, so the wake is acknowledged and dropped (typed, non-error) instead of dispatched.
@@ -1121,7 +1121,7 @@ def _wake_teammate_impl(
                 m_scope_id,
                 step_id=int(step_id or 0),
                 asked_by=canon_sid,
-                question=f"[Wake Breaker] @{role_name}: {trip_reason}",
+                question=f"[Wake limit reached] @{role_name}: {trip_reason}",
                 tried=wakeup_text[:300],
                 audience="coordinator",
             )
@@ -1135,7 +1135,7 @@ def _wake_teammate_impl(
                     root_id,
                     m_scope_id,
                     holder,
-                    f"[Wake Breaker in {m_scope_id}] @{role_name}: {trip_reason}",
+                    f"[Wake limit reached in {m_scope_id}] @{role_name}: {trip_reason}",
                     ctx=ctx,
                     audience=(
                         "primary"
@@ -1433,7 +1433,7 @@ def _wake_teammate_impl(
     if claim_notes:
         lines.append("Paths currently held by other teammates: " + "; ".join(claim_notes))
     if is_one_turn:
-        lines.append("Ping (1-turn micro-question): answer in one turn, then resume your current step; do not reset it.")
+        lines.append("Quick question (answer in one turn, then resume your current step): do not reset your step.")
     if wakeup_text:
         lines.append(wakeup_text)
     if unread:
@@ -1442,7 +1442,7 @@ def _wake_teammate_impl(
         # the display cap, so a wall of progress notes can never bury a human steer.
         if inbox_render["directive_lines"]:
             lines.append(
-                "Priority directives (obey these before anything else):\n"
+                "Priority updates:\n"
                 + "\n".join(inbox_render["directive_lines"])
             )
         unread_lines = list(inbox_render["chatter_lines"])
