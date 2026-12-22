@@ -56,11 +56,35 @@ def budget_check(conn: sqlite3.Connection, root_swarm_id: str, scope_id: str) ->
     """Atomic tree-wide and scope-local live member cap check under BEGIN IMMEDIATE."""
     return _b._run_immediate(conn, lambda: _budget_snapshot(conn, root_swarm_id, scope_id))
 
+def _ensure_campaign_pause_reason_column(conn: sqlite3.Connection) -> bool:
+    """Idempotently ensure ``campaigns.pause_reason`` exists on legacy/pre-migration DBs."""
+    try:
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(campaigns)").fetchall()}
+    except sqlite3.Error:
+        return False
+    if "pause_reason" in cols:
+        return True
+    try:
+        conn.execute("ALTER TABLE campaigns ADD COLUMN pause_reason TEXT NOT NULL DEFAULT ''")
+        return True
+    except sqlite3.Error:
+        return False
+
+
+def _campaign_has_pause_reason_column(conn: sqlite3.Connection) -> bool:
+    try:
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(campaigns)").fetchall()}
+        return "pause_reason" in cols
+    except sqlite3.Error:
+        return False
+
+
 def _format_campaign(r: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
     d = dict(r)
     d["target_metric"] = _b._parse_meta(d.get("target_metric_json"))
     inv = _b._decode_json_val(d.get("invariants_json"))
     d["invariants"] = inv if isinstance(inv, list) else []
+    d.setdefault("pause_reason", "")
     return d
 
 def _format_epoch(r: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
@@ -180,7 +204,7 @@ def campaign_update(conn: sqlite3.Connection, campaign_id: str, **fields: Any) -
     allowed = {
         "scope_id", "root_swarm_id", "owner_session", "goal", "mode", "state",
         "max_epochs", "max_wall_seconds", "max_cost_usd", "base_branch", "campaign_branch",
-        "current_epoch", "total_cost_usd", "capsule_text", "morning_digest", "ended_ts",
+        "current_epoch", "total_cost_usd", "capsule_text", "morning_digest", "pause_reason", "ended_ts",
     }
     updates = {k: v for k, v in fields.items() if k in allowed}
     if not campaign_id:
@@ -189,6 +213,12 @@ def campaign_update(conn: sqlite3.Connection, campaign_id: str, **fields: Any) -
     def _op() -> dict[str, Any]:
         if campaign_get(conn, campaign_id) is None:
             return {"ok": False, "error": f"campaign {campaign_id!r} not found"}
+        if "pause_reason" in updates:
+            updates["pause_reason"] = str(updates["pause_reason"] or "").strip()[:400]
+            if not _ensure_campaign_pause_reason_column(conn):
+                updates.pop("pause_reason", None)
+        elif updates.get("state") == "active" and _campaign_has_pause_reason_column(conn):
+            updates["pause_reason"] = ""
         updates["updated_ts"] = _b._now()
         if updates.get("state") in ("completed", "converged", "cancelled") and "ended_ts" not in updates:
             updates["ended_ts"] = _b._now()
@@ -266,7 +296,14 @@ def epoch_close(
             "SELECT metric_value FROM epochs WHERE campaign_id=? AND epoch_num<? AND metric_value IS NOT NULL ORDER BY epoch_num DESC LIMIT 1",
             (campaign_id, ep_n),
         ).fetchone()
-        m_val = float(metric_value) if metric_value is not None else None
+        m_val: float | None = None
+        if metric_value is not None and not isinstance(metric_value, bool):
+            try:
+                _mv_f = float(metric_value)
+                if math.isfinite(_mv_f):
+                    m_val = _mv_f
+            except (TypeError, ValueError):
+                m_val = None
         m_delta = (m_val - float(prev_m["metric_value"])) if (m_val is not None and prev_m is not None and prev_m["metric_value"] is not None) else None
         now = _b._now()
         ep_cost = max(0.0, float(cost_usd or 0.0))
