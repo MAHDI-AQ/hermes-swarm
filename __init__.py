@@ -334,6 +334,57 @@ def _register_native_surfaces(ctx: Any) -> dict[str, Any]:
                 out["rpc"].append(name)
             except Exception as exc:
                 out["errors"][f"rpc:{name}"] = f"{type(exc).__name__}: {exc}"
+        # Register plugin.hermes-swarm.delegation_routes at plugin load time (idempotent with
+        # commands._ensure_v28_services via commands._V28_RPC_REGISTERED WeakSet).
+        v28_reg = getattr(_commands, "_V28_RPC_REGISTERED", None)
+        already_deleg = False
+        if v28_reg is not None:
+            try:
+                already_deleg = ctx in v28_reg
+            except TypeError:
+                already_deleg = bool(getattr(ctx, "_hsw_v28_rpc_registered", False))
+        if already_deleg:
+            out["rpc"].append("delegation_routes")
+        else:
+            dc_mod = None
+            ext_resolver = getattr(_commands, "_host_extension_module", None)
+            if callable(ext_resolver):
+                try:
+                    dc_mod = ext_resolver("delegation_compat")
+                except Exception:
+                    dc_mod = None
+            if dc_mod is None:
+                try:
+                    dc_mod = _import_host_submodule("delegation_compat")
+                except Exception:
+                    dc_mod = None
+            snap_fn = getattr(dc_mod, "active_routes_snapshot", None) if dc_mod is not None else None
+            if callable(snap_fn):
+                def _delegation_routes_rpc(
+                    params: Any = None,
+                    *,
+                    session_id: str = "",
+                    _bound_ctx: Any = ctx,
+                    _bound_dc: Any = dc_mod,
+                    **_: Any,
+                ) -> dict[str, Any]:
+                    return _bound_dc.active_routes_snapshot(_bound_ctx)
+
+                try:
+                    reg_rpc("delegation_routes", _delegation_routes_rpc)
+                    if v28_reg is not None:
+                        try:
+                            v28_reg.add(ctx)
+                        except TypeError:
+                            try:
+                                setattr(ctx, "_hsw_v28_rpc_registered", True)
+                            except Exception:
+                                pass
+                    out["rpc"].append("delegation_routes")
+                except Exception as exc:
+                    out["errors"]["rpc:delegation_routes"] = f"{type(exc).__name__}: {exc}"
+            else:
+                out["errors"]["rpc:delegation_routes"] = "delegation_compat unavailable"
     else:
         out["errors"]["rpc"] = "host has no register_rpc"
 

@@ -225,6 +225,53 @@ router.post("/plugin-config")(_routes_write.plugin_config_post)
 # but never mounted; mount it on the gateway router (owner-authenticated, typed refusals).
 router.post("/artifact/inline-edit")(_routes_write.artifact_inline_edit)
 
+_UI_LANDING_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Hermes Swarm Cockpit</title>
+<style>
+  body{font-family:system-ui,-apple-system,sans-serif;max-width:42rem;margin:3rem auto;padding:0 1.25rem;line-height:1.5;color:#1f2937;background:#f9fafb}
+  main{background:#fff;border:1px solid #e5e7eb;border-radius:10px;padding:1.5rem 1.75rem}
+  h1{margin:0 0 .5rem;font-size:1.35rem}
+  p{margin:.5rem 0}
+  code{background:#f3f4f6;padding:.15rem .35rem;border-radius:4px;font-size:.92em}
+  ul{margin:.75rem 0 0;padding-left:1.25rem}
+  li{margin:.3rem 0}
+</style>
+</head>
+<body>
+<main>
+  <h1>Hermes Swarm Cockpit</h1>
+  <p>The Hermes Swarm API is active. Open the <strong>Swarm</strong> sidecar panel inside Hermes Desktop for the live board, timeline, and artifact viewer.</p>
+  <ul>
+    <li>Board state JSON: <code>/api/plugins/hermes-swarm/state</code></li>
+    <li>Live event stream: <code>/api/plugins/hermes-swarm/events</code></li>
+    <li>CLI status: <code>hermes swarm status</code></li>
+  </ul>
+</main>
+</body>
+</html>
+"""
+
+
+def ui_landing() -> Response:
+    """Lightweight landing page for ``hermes swarm open-ui`` (static HTML, zero external deps)."""
+    return Response(
+        content=_UI_LANDING_HTML,
+        status_code=200,
+        media_type="text/html; charset=utf-8",
+        headers={
+            "cache-control": "no-store",
+            "x-content-type-options": "nosniff",
+            "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'",
+        },
+    )
+
+
+router.api_route("/ui", methods=_READ_METHODS)(ui_landing)
+
 # --- unmatched-route envelope -------------------------------------------------------------
 # FastAPI/Starlette answer a wrong method with 405 {"detail": "Method Not Allowed"} and an
 # unknown path with 404 {"detail": "Not Found"}: neither carries ok/error_code, so a client

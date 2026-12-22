@@ -21,6 +21,8 @@ import os
 import re
 import threading
 import time
+import weakref
+from collections import OrderedDict
 from typing import Any, Callable, Mapping
 
 __all__ = [
@@ -550,8 +552,27 @@ def _make_platform_factory(platform: str, pattern: str, allowed_actors: Any = No
             "handles": _handles,
         }
         # Recorded so adapter-level rewire/tests can observe the wired factory without
-        # depending on a specific SDK object shape.
-        _WIRED_HANDLERS[_handler_key(native, platform)] = descriptor
+        # depending on a specific SDK object shape. Locked + weakref-keyed (bounded LRU
+        # fallback for non-weakrefable objects) to avoid id() reuse and unbounded growth (EL-17).
+        with _WIRED_LOCK:
+            try:
+                per_native = _WIRED_HANDLERS.get(native)
+                if per_native is None:
+                    per_native = {}
+                    _WIRED_HANDLERS[native] = per_native
+                per_native[platform] = descriptor
+                while len(_WIRED_HANDLERS) > _WIRED_HANDLERS_CAP:
+                    try:
+                        oldest_native = next(iter(_WIRED_HANDLERS))
+                    except (StopIteration, RuntimeError):
+                        break
+                    _WIRED_HANDLERS.pop(oldest_native, None)
+            except TypeError:
+                key = _handler_key(native, platform)
+                _WIRED_FALLBACK[key] = descriptor
+                _WIRED_FALLBACK.move_to_end(key)
+                while len(_WIRED_FALLBACK) > _WIRED_HANDLERS_CAP:
+                    _WIRED_FALLBACK.popitem(last=False)
         for attr in ("register_plugin_callback", "register_plugin_handler"):
             register = getattr(adapter, attr, None)
             if callable(register):
@@ -568,7 +589,9 @@ def _make_platform_factory(platform: str, pattern: str, allowed_actors: Any = No
 
 
 _WIRED_LOCK = threading.Lock()
-_WIRED_HANDLERS: dict[str, dict[str, Any]] = {}
+_WIRED_HANDLERS_CAP = 256
+_WIRED_HANDLERS: weakref.WeakKeyDictionary[Any, dict[str, dict[str, Any]]] = weakref.WeakKeyDictionary()
+_WIRED_FALLBACK: OrderedDict[str, dict[str, Any]] = OrderedDict()
 
 
 def _handler_key(native: Any, platform: str) -> str:
@@ -578,7 +601,11 @@ def _handler_key(native: Any, platform: str) -> str:
 def wired_handlers() -> dict[str, dict[str, Any]]:
     """Snapshot of factories wired to native clients (diagnostics/tests)."""
     with _WIRED_LOCK:
-        return dict(_WIRED_HANDLERS)
+        out: dict[str, dict[str, Any]] = dict(_WIRED_FALLBACK)
+        for native_obj, per_platform in list(_WIRED_HANDLERS.items()):
+            for plat, desc in per_platform.items():
+                out[_handler_key(native_obj, plat)] = desc
+        return out
 
 
 def register_slack_handlers(ctx: Any, *, allowed_actors: Any = None) -> dict[str, Any]:
