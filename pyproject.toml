@@ -14,7 +14,7 @@
 [project]
 name = "hermes-swarm"
 # Kept in lockstep with root plugin.yaml via scripts/bump_version.py (verified by tests/test_versions.py).
-version = "0.36.0"
+version = "0.36.1"
 description = "Dynamic, session-bound multi-agent orchestration for Hermes: Vision-Only Primary + @coordinator teams over the 9 hive_* tools."
 requires-python = ">=3.11"
 license = { text = "MIT" }
