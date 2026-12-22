@@ -1,4 +1,4 @@
-"""Primary seat packet composer (Vision & Planning, folderless by default)."""
+"""Primary agent packet composer (orchestrator, folderless by default)."""
 
 from __future__ import annotations
 
@@ -47,7 +47,7 @@ def primary_turn1_launch_instructions(*, composer_paste: bool = False, pref_line
 def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
     c = {**(ctx or {}), **overrides}
     lines = [
-        "How your seat works:",
+        "How your role works:",
         "- Make ONE hive_* call on interactive sessions (async; end your turn immediately with a concise 1-line "
         "status — you wake automatically when the team finishes or needs you; use wait=True only in one-shot mode): "
         "for any multi-part software engineering or knowledge-work mission (research, analysis, audit, docs), ALWAYS decompose into parallel specialists via "
@@ -69,7 +69,7 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
 
 
 def compose(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
-    """Render a Primary seat packet (goal/constraints/acceptance + seat guidance)."""
+    """Render a Primary agent packet (goal/constraints/acceptance + guidance)."""
     c = {**(ctx or {}), **overrides}
     parts: list[str] = [header(c)]
     goal = _s(c.get("goal") or c.get("objective"))

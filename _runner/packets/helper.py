@@ -1,4 +1,4 @@
-"""Wave 28.18 — Helper seat packet composer (stateless ``< 600``-token micro-packet)."""
+"""Wave 28.18 — Helper agent packet composer (stateless ``< 600``-token micro-packet)."""
 
 from __future__ import annotations
 

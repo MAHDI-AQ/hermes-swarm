@@ -3,7 +3,7 @@
 The engine keeps a tiny per-session tool-call counter and, every
 ``recitation_interval_calls`` completed tool calls (default ``5``, silent through 30 calls on an active Tier-1 scope, ``0 = off``) —
 or immediately after a compaction / a ``> 12 KB`` spilled terminal output — renders
-a crisp (``<= 160`` token) ``[COMPASS & FOCUS PULSE]`` from the live desk files:
+a crisp (``<= 160`` token) ``[Task reminder]`` from the live desk files:
 
 * ``Primary``      -> ``NORTH_STAR.md`` active milestone + ``ledger.json`` pass count
 * ``@coordinator`` -> ``coordinator/FOCUS.md`` + ``PLAN.json`` progress + blockers
@@ -521,12 +521,12 @@ def _primary_pulse(project_root: str) -> list[str]:
             if isinstance(items, list) and items:
                 passed = sum(1 for it in items if isinstance(it, dict) and it.get("passes"))
                 ledger_counts = f"{passed}/{len(items)} verified"
-    lines = ["[COMPASS & FOCUS PULSE] Primary"]
+    lines = ["[Task reminder] Primary"]
     if north:
-        lines.append(f"North Star: {north}")
+        lines.append(f"Goal: {north}")
     if ledger_counts:
         lines.append(f"Ledger: {ledger_counts}")
-    lines.append("Seat: Vision & Planning while a swarm runs — steer @coordinator; do not code/build solo.")
+    lines.append("Role: stay high-level while the swarm runs — steer @coordinator; do not code/build solo.")
     return lines
 
 
@@ -558,7 +558,7 @@ def _coordinator_pulse(mission_dir: str, scope: Any = None) -> list[str]:
             focus = _flat(raw_anchor.get("goal") or raw_anchor.get("objective") or "", 130)
         elif raw_anchor:
             focus = _flat(raw_anchor, 130)
-    lines = ["[COMPASS & FOCUS PULSE] @coordinator"]
+    lines = ["[Task reminder] @coordinator"]
     if focus:
         lines.append(f"Focus: {focus}")
     if plan_summary:
@@ -587,7 +587,7 @@ def _lead_pulse(workstream_dir: str, *, lane_statuses: str = "") -> list[str]:
             elif not first_pending:
                 first_pending = _flat(m.group(2), 76)
         contracts = _first_section_line(plan_txt, ("interface contracts", "contracts"), limit=120)
-    lines = ["[COMPASS & FOCUS PULSE] @lead"]
+    lines = ["[Task reminder] @lead"]
     if checklist_total:
         pend = f"; next: {first_pending}" if first_pending else ""
         lines.append(f"WS plan: {checklist_done}/{checklist_total} checklist done{pend}")
@@ -643,7 +643,7 @@ def _worker_pulse(lease_dir: str, *, is_helper: bool = False, ram_view: dict[str
             done_n = sum(1 for it in items if it.get("done"))
             remaining = [str(it.get("item") or "").strip() for it in items if not it.get("done") and str(it.get("item") or "").strip()]
     label = "Helper" if is_helper else "Worker"
-    lines = [f"[COMPASS & FOCUS PULSE] {label}"]
+    lines = [f"[Task reminder] {label}"]
     if objective:
         lines.append(f"Objective: {objective}")
     if allowed:
@@ -678,7 +678,7 @@ def build_pulse(
     lane_statuses: str = "",
     is_helper: bool = False,
 ) -> str:
-    """Render a compact ``<= 160`` token ``[COMPASS & FOCUS PULSE]`` for the seat."""
+    """Render a compact ``<= 160`` token ``[Task reminder]`` for the agent."""
     kind = str(role_kind or "worker").strip().lower()
     ram_view: dict[str, Any] = {}
     ram_mode = False

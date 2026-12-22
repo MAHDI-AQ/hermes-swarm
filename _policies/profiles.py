@@ -53,7 +53,7 @@ COORDINATOR_ROLE_NAMES: frozenset[str] = frozenset({"coordinator", "orchestrator
 _COORDINATOR_ROLE_NAMES = COORDINATOR_ROLE_NAMES
 # JUDGE_ROLE_NAMES is derived from ROLE_PROFILES below so capability flags stay single-SSOT.
 HELPER_ROLE_NAMES: frozenset[str] = frozenset(
-    {"briefer", "chore", "toolsmith", "secretary", "refinery", "steward", "stewards", "helper"}
+    {"briefer", "chore", "toolsmith", "secretary", "steward", "stewards", "helper"}
 )
 _HELPER_ROLE_NAMES = HELPER_ROLE_NAMES
 
@@ -73,6 +73,7 @@ class RoleProfile:
     """Capability & policy profile for a swarm role."""
 
     name: str
+    description: str = ""
     hermes_role: str = "researcher"
     can_manage: bool = False
     allow_write_by_default: bool = False
@@ -136,6 +137,7 @@ class RoleProfile:
 ROLE_PROFILES: dict[str, RoleProfile] = {
     "coordinator": RoleProfile(
         name="coordinator",
+        description="Root team manager: splits work into parallel tasks, unblocks agents, and closes verified scopes.",
         hermes_role="orchestrator",
         can_manage=True,
         allow_write_by_default=True,
@@ -155,6 +157,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
     ),
     "lead": RoleProfile(
         name="lead",
+        description="Workstream manager inside a larger team: owns one domain's checklist, contracts, and agents.",
         hermes_role="orchestrator",
         can_manage=True,
         allow_write_by_default=True,
@@ -174,6 +177,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
     ),
     "briefer": RoleProfile(
         name="briefer",
+        description="Read-only helper: gathers context and summarizes status, docs, or web findings.",
         hermes_role="researcher",
         can_manage=False,
         allow_write_by_default=False,
@@ -193,6 +197,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
     ),
     "architect": RoleProfile(
         name="architect",
+        description="Design specialist: defines system structure, interfaces, schemas, and cross-file contracts.",
         hermes_role="architect",
         can_manage=False,
         allow_write_by_default=True,
@@ -212,6 +217,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
     ),
     "strategist": RoleProfile(
         name="strategist",
+        description="Planning advisor: frames trade-offs, options, risks, and decision memos in docs.",
         hermes_role="researcher",
         can_manage=False,
         allow_write_by_default=True,
@@ -231,6 +237,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
     ),
     "librarian": RoleProfile(
         name="librarian",
+        description="Knowledge curator: organizes project notes, reference docs, and vault indexes.",
         hermes_role="researcher",
         can_manage=False,
         allow_write_by_default=True,
@@ -250,6 +257,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
     ),
     "researcher": RoleProfile(
         name="researcher",
+        description="Read-only investigator: gathers facts, sources, and evidence without editing deliverables.",
         hermes_role="researcher",
         can_manage=False,
         allow_write_by_default=False,
@@ -269,6 +277,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
     ),
     "coder": RoleProfile(
         name="coder",
+        description="Implementation builder: writes, refactors, and tests source code inside owned paths.",
         hermes_role="coder",
         can_manage=False,
         allow_write_by_default=True,
@@ -288,6 +297,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
     ),
     "debugger": RoleProfile(
         name="debugger",
+        description="Root-cause fixer: reproduces bugs, isolates failures, and applies minimal targeted patches.",
         hermes_role="coder",
         can_manage=False,
         allow_write_by_default=True,
@@ -307,6 +317,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
     ),
     "security": RoleProfile(
         name="security",
+        description="Read-only security reviewer: audits code and configs for vulnerabilities and auth flaws.",
         hermes_role="reviewer",
         can_manage=False,
         allow_write_by_default=False,
@@ -327,6 +338,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
     ),
     "perf": RoleProfile(
         name="perf",
+        description="Performance builder: profiles bottlenecks, runs benchmarks, and implements optimizations.",
         hermes_role="coder",
         can_manage=False,
         allow_write_by_default=True,
@@ -346,6 +358,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
     ),
     "devops": RoleProfile(
         name="devops",
+        description="Infrastructure and CI builder: maintains builds, scripts, packaging, and deployment configs.",
         hermes_role="coder",
         can_manage=False,
         allow_write_by_default=True,
@@ -365,6 +378,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
     ),
     "designer": RoleProfile(
         name="designer",
+        description="UI/UX builder: crafts layouts, styles, components, and visual assets with browser checks.",
         hermes_role="coder",
         can_manage=False,
         allow_write_by_default=True,
@@ -384,6 +398,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
     ),
     "documenter": RoleProfile(
         name="documenter",
+        description="Documentation writer: authors guides, READMEs, specs, office docs, and release notes.",
         hermes_role="coder",
         can_manage=False,
         allow_write_by_default=True,
@@ -403,6 +418,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
     ),
     "editor": RoleProfile(
         name="editor",
+        description="Editorial writer: tightens copy, tone, clarity, grammar, and translations across docs.",
         hermes_role="coder",
         can_manage=False,
         allow_write_by_default=True,
@@ -422,6 +438,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
     ),
     "auditor": RoleProfile(
         name="auditor",
+        description="Read-only fact and compliance reviewer: verifies claims, citations, numbers, and rules.",
         hermes_role="reviewer",
         can_manage=False,
         allow_write_by_default=False,
@@ -442,6 +459,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
     ),
     "verifier": RoleProfile(
         name="verifier",
+        description="Read-only quality verifier: checks completed work against specs and tests before pass.",
         hermes_role="reviewer",
         can_manage=False,
         allow_write_by_default=False,
@@ -462,6 +480,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
     ),
     "breaker": RoleProfile(
         name="breaker",
+        description="Read-only adversarial tester: probes edge cases, failure paths, and negative constraints.",
         hermes_role="reviewer",
         can_manage=False,
         allow_write_by_default=False,
@@ -482,6 +501,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
     ),
     "critic": RoleProfile(
         name="critic",
+        description="Read-only design and UX reviewer: critiques usability, clarity, accessibility, and craft.",
         hermes_role="reviewer",
         can_manage=False,
         allow_write_by_default=False,
@@ -503,6 +523,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
     ),
     "refinery": RoleProfile(
         name="refinery",
+        description="Integration coder: merges parallel branches, resolves conflicts, and runs combined checks.",
         hermes_role="coder",
         can_manage=False,
         allow_write_by_default=True,
@@ -522,6 +543,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
     ),
     "secretary": RoleProfile(
         name="secretary",
+        description="Notes helper: writes meeting digests, board summaries, and concise status logs in docs.",
         hermes_role="researcher",
         can_manage=False,
         allow_write_by_default=True,
@@ -541,6 +563,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
     ),
     "chore": RoleProfile(
         name="chore",
+        description="Maintenance builder: performs small cleanup, formatting, dependency, and hygiene fixes.",
         hermes_role="coder",
         can_manage=False,
         allow_write_by_default=True,
@@ -560,6 +583,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
     ),
     "planner": RoleProfile(
         name="planner",
+        description="Task planner: breaks goals into milestones, DAG steps, and acceptance checklists in docs.",
         hermes_role="researcher",
         can_manage=False,
         allow_write_by_default=True,
@@ -579,6 +603,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
     ),
     "analyst": RoleProfile(
         name="analyst",
+        description="Read-only analyst: inspects data, metrics, pricing, and trade-offs without modifying deliverables.",
         hermes_role="researcher",
         can_manage=False,
         allow_write_by_default=False,
@@ -598,6 +623,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
     ),
     "synthesizer": RoleProfile(
         name="synthesizer",
+        description="Synthesis writer: merges multiple sources or drafts into one coherent report or brief.",
         hermes_role="researcher",
         can_manage=False,
         allow_write_by_default=True,
@@ -621,6 +647,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
     # 3-run canary ledger before promotion.
     "kaizen": RoleProfile(
         name="kaizen",
+        description="Off-path config updater: proposes safe .swarm/project.yaml adjustments from run patterns.",
         hermes_role="researcher",
         can_manage=False,
         allow_write_by_default=False,
@@ -643,6 +670,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
     ),
     "cartographer": RoleProfile(
         name="cartographer",
+        description="Off-path docs indexer: updates .swarm/wiki and domain maps after completed runs.",
         hermes_role="researcher",
         can_manage=False,
         allow_write_by_default=False,
@@ -665,6 +693,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
     ),
     "coach": RoleProfile(
         name="coach",
+        description="Off-path memory updater: records role lessons in .swarm/roles/*.memory.md after retries.",
         hermes_role="researcher",
         can_manage=False,
         allow_write_by_default=False,
@@ -687,6 +716,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
     ),
     "calibrator": RoleProfile(
         name="calibrator",
+        description="Off-path rubric updater: refines .swarm/rubrics/*.md from missed-defect findings.",
         hermes_role="reviewer",
         can_manage=False,
         allow_write_by_default=False,
@@ -709,6 +739,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
     ),
     "alchemist": RoleProfile(
         name="alchemist",
+        description="Off-path staging drafter: prepares candidate workflow drafts under .swarm/staging.",
         hermes_role="coder",
         can_manage=False,
         allow_write_by_default=False,
@@ -731,6 +762,7 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
     ),
     "warden": RoleProfile(
         name="warden",
+        description="Off-path read-only policy gate: reviews steward proposals before promotion.",
         hermes_role="reviewer",
         can_manage=False,
         allow_write_by_default=False,

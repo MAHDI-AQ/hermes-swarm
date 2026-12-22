@@ -802,11 +802,11 @@ def shift_start_packet(
                 ):
                     if item not in dead and not _is_placeholder_line(item):
                         dead.append(item)
-    # Zero-placeholder guard: never emit a fake [SHIFT-START ORIENTATION] banner when
+    # Zero-placeholder guard: never emit a fake [Resume summary] banner when
     # the project brain has only empty/template files (e.g., empty ledger.json).
     body_parts: list[str] = []
     if milestone and not _is_placeholder_line(milestone):
-        body_parts.append(f"North Star: {milestone}")
+        body_parts.append(f"Goal: {milestone}")
     if latest_summary and not _is_placeholder_line(latest_summary):
         body_parts.append("Latest handover: " + latest_summary)
     if pending_parts:
@@ -817,7 +817,7 @@ def shift_start_packet(
         body_parts.append("Exact next priority: " + next_txt)
     if not body_parts:
         return ""
-    parts = ["[SHIFT-START ORIENTATION — durable project brain]", *body_parts]
+    parts = ["[Resume summary]", *body_parts]
     if latest_summary or pending_parts:
         parts.append("Continue from this handover; verify ledger acceptance checks before flipping passes.")
     text = "\n".join(parts)

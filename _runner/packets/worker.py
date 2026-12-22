@@ -1,4 +1,4 @@
-"""Wave 28.18 — Worker seat packet composer (zero git/pytest jargon in non-code scopes)."""
+"""Wave 28.18 — Worker agent packet composer (zero git/pytest jargon in non-code scopes)."""
 
 from __future__ import annotations
 
@@ -118,7 +118,7 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
     return "\n".join(lines)
 
 def compose(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
-    """Render a Worker seat packet (header + sections + guidance)."""
+    """Render a Worker agent packet (header + sections + guidance)."""
     c = {**(ctx or {}), **overrides}
     non_code = bool(c.get("is_non_code")) or bool(c.get("folderless"))
     parts: list[str] = [header(c)]

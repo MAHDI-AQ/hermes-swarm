@@ -1,4 +1,4 @@
-"""Wave 28.18 — Judge seat packet composer (candidate cwd, diff + tamper alert, rubric/oracle, blinding)."""
+"""Wave 28.18 — Judge agent packet composer (candidate cwd, diff + tamper alert, rubric/oracle, blinding)."""
 
 from __future__ import annotations
 
@@ -316,7 +316,7 @@ def review_sections(ctx: dict[str, Any] | None = None, **overrides: Any) -> list
     tamper = c.get("test_tamper") or c.get("tamper_findings")
     tamper_list = _listify(tamper)
     if tamper_list:
-        banner = ["Test-Tamper Alert — [TEST-TAMPER ALERT] test changes can hide regressions:"]
+        banner = ["[TEST-TAMPER ALERT] test changes can hide regressions:"]
         banner.extend(f"- {item}" for item in tamper_list[:8])
         banner.append("- Confirm every test edit is legitimate before PASS; deleted assertions or new skips are a FAIL.")
         sections.append("\n".join(banner))
@@ -331,8 +331,8 @@ def review_sections(ctx: dict[str, Any] | None = None, **overrides: Any) -> list
     # Wave 29.4 — Source-Obligation Falsification Matrix.
     obligations = c.get("obligations") or c.get("source_obligations") or c.get("obligation_matrix")
     obligation_lines: list[str] = [
-        "Obligation Falsification Matrix — probe the explicit spec clauses: " + "; ".join(item.split(" (")[0] for item in obligation_classes) + ".",
-        "- On a violated clause submit FAIL with verdict_data={failed_checks, falsifier:'<file>:<line> — observed vs clause', source_clause}.",
+        "Requirement Checks — verify the explicit spec clauses: " + "; ".join(item.split(" (")[0] for item in obligation_classes) + ".",
+        "- On a violated clause submit FAIL with verdict_data={failed_checks, falsifier:'<file>:<line> — failing case / repro vs clause', source_clause}.",
     ]
     if isinstance(obligations, (list, tuple)) and obligations:
         obligation_lines.append("Extracted source obligations:")
@@ -357,7 +357,7 @@ def review_sections(ctx: dict[str, Any] | None = None, **overrides: Any) -> list
                 obligation_lines.append(f"- {str(gap)[:240]}")
     findings = c.get("obligation_findings") or c.get("falsifiers") or c.get("obligation_falsifiers")
     if isinstance(findings, (list, tuple)) and findings:
-        obligation_lines.append("Existing falsifiers / failed obligations (do not ignore):")
+        obligation_lines.append("Previously reported failing cases / repros (do not ignore):")
         for item in findings[:8]:
             if isinstance(item, dict):
                 obligation_lines.append(
