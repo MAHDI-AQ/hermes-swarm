@@ -71,6 +71,29 @@ def run(room, case: Case) -> None:
         "Synthesize the research notes into notes.md from sources.md",
         paths=["notes.md", "appendix.md"],
         profile="P5",
+        extra={
+            "steps": [
+                {
+                    "name": "coder-1",
+                    "role": "coder",
+                    "objective": "Synthesize notes.md from sources.md",
+                    "paths": ["notes.md"],
+                },
+                {
+                    "name": "coder-2",
+                    "role": "coder",
+                    "objective": "Write appendix.md evidence log",
+                    "paths": ["appendix.md"],
+                },
+                {
+                    "name": "verifier-1",
+                    "role": "verifier",
+                    "objective": "Verify notes.md citations and doc oracle",
+                    "review_paths": ["notes.md", "appendix.md"],
+                    "depends_on_indices": [0, 1],
+                },
+            ]
+        },
     )
     case.profile = str((payload.get("profile") or {}).get("profile") or "P5")
     case.check("launch_ok_in_non_git", bool(payload.get("ok")), as_json(payload)[:400])

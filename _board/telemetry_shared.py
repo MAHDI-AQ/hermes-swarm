@@ -220,6 +220,7 @@ def _new_tele_entry(sid: str) -> dict[str, Any]:
         "tool_calls": 0,
         "cost": 0.0,
         "cost_usd": 0.0,
+        "cost_status": "unknown",
         "proc": 0,
         "tokens": 0,
         "rateLimitErrors": 0,
@@ -249,6 +250,13 @@ def _finalize_tele_entry(entry: dict[str, Any]) -> dict[str, Any]:
     cost = round(float(entry.get("cost") or 0.0), 6)
     entry["cost"] = cost
     entry["cost_usd"] = cost
+    cur_cs = str(entry.get("cost_status") or "").strip().lower()
+    if cost <= 0.0:
+        entry["cost_status"] = "unknown"
+    elif cur_cs in ("priced", "estimated"):
+        entry["cost_status"] = cur_cs
+    else:
+        entry["cost_status"] = "priced"
     span = max(0.0, float(entry.get("last") or 0) - float(entry.get("first") or 0))
     denom = pure + cached
     rate = (cached / denom) if denom else 0.0
@@ -348,6 +356,7 @@ def _empty_tele_totals() -> dict[str, Any]:
         "tool_calls": 0,
         "cost": 0.0,
         "cost_usd": 0.0,
+        "cost_status": "unknown",
         "rateLimitErrors": 0,
         "cacheHitRate": 0.0,
         "cache_hit_pct": 0.0,
@@ -362,15 +371,53 @@ def _add_tele_totals(dst: dict[str, Any], src: dict[str, Any]) -> None:
     src_cost = src.get("cost")
     if src_cost is None:
         src_cost = src.get("cost_usd", 0.0)
-    dst["cost"] = round(float(dst.get("cost", 0.0) or 0.0) + float(src_cost or 0.0), 6)
+    src_cost_f = float(src_cost or 0.0)
+    dst["cost"] = round(float(dst.get("cost", 0.0) or 0.0) + src_cost_f, 6)
     dst["cost_usd"] = dst["cost"]
+    if src_cost_f > 0.0:
+        dst["cost_status"] = _merge_cost_status(dst.get("cost_status"), src.get("cost_status") or "priced")
     denom = int(dst["pure"]) + int(dst["cached"])
     rate = (int(dst["cached"]) / denom) if denom else 0.0
     dst["cacheHitRate"] = rate
     dst["cache_hit_pct"] = round(rate * 100.0, 1) if (denom > 0 and int(dst["cached"]) > 0) else 0.0
 
 
+def _merge_cost_status(current: Any, incoming: Any) -> str:
+    """Precedence: ``priced`` (reported provider USD) > ``estimated`` > ``unknown``."""
+    cur = str(current or "").strip().lower()
+    inc = str(incoming or "").strip().lower()
+    if cur == "priced" or inc == "priced":
+        return "priced"
+    if cur == "estimated" or inc == "estimated":
+        return "estimated"
+    return "unknown"
+
+
+def _price_usage_helper() -> Any:
+    """Lazy resolver for ``_hooks.telemetry_budget.price_usage_via_host`` (zero import cycles)."""
+    pkg = str(__package__ or "").partition(".")[0]
+    candidates = []
+    if pkg:
+        candidates.append(f"{pkg}._hooks.telemetry_budget")
+    candidates.extend(["_hooks.telemetry_budget", "hermes_swarm._hooks.telemetry_budget", "packages.plugin._hooks.telemetry_budget"])
+    for name in candidates:
+        mod = sys.modules.get(name)
+        fn = getattr(mod, "price_usage_via_host", None) if mod is not None else None
+        if callable(fn):
+            return fn
+    for name in candidates:
+        try:
+            mod = importlib.import_module(name)
+            fn = getattr(mod, "price_usage_via_host", None)
+            if callable(fn):
+                return fn
+        except Exception:
+            pass
+    return None
+
+
 def _merge_live_entry_into(target: dict[str, Any], live_entry: dict[str, Any]) -> None:
+    live_cost_status = ""
     for k_dst, k_src in (
         ("pure", "input_tokens"),
         ("cached", "cache_read_tokens"),
@@ -391,20 +438,48 @@ def _merge_live_entry_into(target: dict[str, Any], live_entry: dict[str, Any]) -
                 int(live_entry.get("tool_calls") or 0),
                 int(live_entry.get("calls") or live_entry.get("api_calls") or live_entry.get("api_call_count") or 0),
             )
-        if k_dst == "cost" and not val:
-            for alt_ck in ("reported_cost_usd", "estimated_api_equiv_usd", "estimated_cost_usd"):
-                alt_v = live_entry.get(alt_ck)
-                if alt_v is None:
-                    continue
+        if k_dst == "cost":
+            base_cost_f = 0.0
+            try:
+                base_cost_f = float(val or 0.0)
+            except (TypeError, ValueError):
+                base_cost_f = 0.0
+            if base_cost_f > 0.0:
+                basis_low = str(live_entry.get("cost_basis") or "").strip().lower()
+                st_low = str(live_entry.get("cost_status") or "").strip().lower()
+                rep_pos = False
                 try:
-                    if float(alt_v) > 0.0:
-                        val = alt_v
-                        break
+                    rep_pos = float(live_entry.get("reported_cost_usd") or 0.0) > 0.0
                 except (TypeError, ValueError):
-                    continue
+                    rep_pos = False
+                est_pos = False
+                try:
+                    est_pos = float(live_entry.get("estimated_api_equiv_usd") or 0.0) > 0.0
+                except (TypeError, ValueError):
+                    est_pos = False
+                if rep_pos:
+                    live_cost_status = "priced"
+                elif basis_low == "api_equiv_estimated" or st_low == "estimated" or (est_pos and not rep_pos):
+                    live_cost_status = "estimated"
+                else:
+                    live_cost_status = "priced"
+            else:
+                for alt_ck in ("reported_cost_usd", "estimated_api_equiv_usd", "estimated_cost_usd"):
+                    alt_v = live_entry.get(alt_ck)
+                    if alt_v is None:
+                        continue
+                    try:
+                        if float(alt_v) > 0.0:
+                            val = alt_v
+                            live_cost_status = "priced" if alt_ck == "reported_cost_usd" else "estimated"
+                            break
+                    except (TypeError, ValueError):
+                        continue
         val = val or 0
         if k_dst == "cost":
             target[k_dst] = max(float(target.get(k_dst) or 0.0), float(val))
+            if live_cost_status:
+                target["cost_status"] = _merge_cost_status(target.get("cost_status"), live_cost_status)
         else:
             target[k_dst] = max(int(target.get(k_dst) or 0), int(val))
     explicit_tok = int(live_entry.get("tokens") or live_entry.get("proc") or 0)
@@ -504,7 +579,9 @@ def collect_room_telemetry(
     reader, owned_reader = _state_reader(state_conn) if s_list else (None, False)
     if s_list and reader is not None:
         try:
-            for sid, per_model in (reader.usage_by_session_model(s_list) or {}).items():
+            price_fn = _price_usage_helper()
+            per_model_by_sid: dict[str, list[Any]] = dict(reader.usage_by_session_model(s_list) or {})
+            for sid, per_model in per_model_by_sid.items():
                 entry = db_by_raw.setdefault(str(sid), _new_tele_entry(str(sid)))
                 for row in per_model or ():
                     model = str(row.get("model") or "")
@@ -516,7 +593,10 @@ def collect_room_telemetry(
                     entry["out"] += int(row.get("output_tokens") or 0)
                     entry["reasoning"] += int(row.get("reasoning_tokens") or 0)
                     entry["calls"] += int(row.get("api_call_count") or 0)
-                    entry["cost"] += float(row.get("estimated_cost_usd") or 0.0)
+                    row_cost = float(row.get("estimated_cost_usd") or 0.0)
+                    entry["cost"] += row_cost
+                    if row_cost > 0.0:
+                        entry["cost_status"] = _merge_cost_status(entry.get("cost_status"), "priced")
                     if row.get("first_seen") is not None:
                         entry["first"] = min(x for x in (entry["first"], row["first_seen"]) if x is not None)
                     if row.get("last_seen") is not None:
@@ -529,7 +609,10 @@ def collect_room_telemetry(
                 if "tool_call_count" in row:
                     entry["tool_calls"] = max(int(entry.get("tool_calls") or 0), int(row.get("tool_call_count") or 0))
                 if "estimated_cost_usd" in row:
-                    entry["cost"] = max(float(entry.get("cost") or 0.0), float(row.get("estimated_cost_usd") or 0.0))
+                    sess_cost = float(row.get("estimated_cost_usd") or 0.0)
+                    if sess_cost > 0.0:
+                        entry["cost"] = max(float(entry.get("cost") or 0.0), sess_cost)
+                        entry["cost_status"] = _merge_cost_status(entry.get("cost_status"), "priced")
                 for k_dst, k_col in (
                     ("pure", "input_tokens"),
                     ("cached", "cache_read_tokens"),
@@ -539,6 +622,42 @@ def collect_room_telemetry(
                 ):
                     if k_col in row:
                         entry[k_dst] = max(int(entry.get(k_dst) or 0), int(row.get(k_col) or 0))
+            # Tightening #5: re-price zero-cost state.db per-model token rows via host pricing as "estimated"
+            if callable(price_fn):
+                for sid, per_model in per_model_by_sid.items():
+                    entry = db_by_raw.get(str(sid))
+                    if entry is None or float(entry.get("cost") or 0.0) > 0.0:
+                        continue
+                    re_total = 0.0
+                    for row in per_model or ():
+                        model = str(row.get("model") or "").strip()
+                        if not model:
+                            continue
+                        try:
+                            priced = price_fn(
+                                {
+                                    "input_tokens": int(row.get("input_tokens") or 0),
+                                    "output_tokens": int(row.get("output_tokens") or 0),
+                                    "cache_read_tokens": int(row.get("cache_read_tokens") or 0),
+                                    "cache_write_tokens": int(row.get("cache_write_tokens") or 0),
+                                    "reasoning_tokens": int(row.get("reasoning_tokens") or 0),
+                                    "request_count": max(1, int(row.get("api_call_count") or 1)),
+                                },
+                                model=model,
+                            )
+                        except Exception:
+                            priced = None
+                        amt = priced.get("cost_usd") if isinstance(priced, Mapping) and priced.get("ok") else None
+                        if amt is not None:
+                            try:
+                                amt_f = float(amt)
+                                if amt_f > 0.0:
+                                    re_total += amt_f
+                            except (TypeError, ValueError):
+                                pass
+                    if re_total > 0.0:
+                        entry["cost"] = round(re_total, 6)
+                        entry["cost_status"] = "estimated"
             # Trajectory step count floor: every executed tool call (read/write/patch/terminal)
             # and every assistant turn in state.db counts as a real agent step.
             if state_conn is not None and s_list:
@@ -612,7 +731,10 @@ def collect_room_telemetry(
                     merged = _new_tele_entry(canon)
                 for k in ("pure", "cached", "cacheWrite", "out", "reasoning", "calls", "steps", "tool_calls"):
                     merged[k] = int(merged[k]) + int(db_t.get(k) or 0)
-                merged["cost"] = float(merged["cost"]) + float(db_t.get("cost") or 0.0)
+                db_cost_v = float(db_t.get("cost") or 0.0)
+                merged["cost"] = float(merged["cost"]) + db_cost_v
+                if db_cost_v > 0.0:
+                    merged["cost_status"] = _merge_cost_status(merged.get("cost_status"), db_t.get("cost_status") or "priced")
                 for md in db_t.get("models") or []:
                     if md not in merged["models"]:
                         merged["models"].append(md)
@@ -634,6 +756,7 @@ def collect_room_telemetry(
                 "tool_calls": int(merged["tool_calls"]),
                 "tokens": int(merged["proc"]),
                 "cost_usd": round(float(merged["cost"]), 4),
+                "cost_status": str(merged.get("cost_status") or "unknown"),
             }
             token_parts[canon] = {
                 "pure": int(merged["pure"]),
@@ -652,10 +775,69 @@ def collect_room_telemetry(
             ct = by_canonical.get(cs)
             if ct:
                 _add_tele_totals(dst, ct)
+    # Fold persisted scope_metrics.forensics cost (survives gateway restarts) when live/DB cost is 0.0.
+    fx_reports: dict[str, dict[str, Any]] = {}
+    if bus_conn is not None and sids_list:
+        try:
+            fx_data = collect_room_forensics(bus_conn, sids_list, rid)
+            if isinstance(fx_data.get("by_scope_reports"), Mapping):
+                fx_reports = {str(k): dict(v) for k, v in fx_data["by_scope_reports"].items() if isinstance(v, Mapping)}
+        except Exception:
+            fx_reports = {}
+
     for sid in list(by_scope):
         lsc = live_scopes.get(sid)
         if isinstance(lsc, dict) and not sessions_by_scope.get(sid):
             _merge_live_entry_into(by_scope[sid], lsc)
+        if float(by_scope[sid].get("cost") or 0.0) <= 0.0:
+            fx_rep = fx_reports.get(sid) or {}
+            if fx_rep.get("found"):
+                fx_tot = fx_rep.get("totals") if isinstance(fx_rep.get("totals"), Mapping) else {}
+                fx_rep_cost = float(fx_tot.get("reported_cost_usd") or 0.0)
+                fx_est_cost = float(fx_tot.get("estimated_api_equiv_usd") or 0.0)
+                if fx_rep_cost > 0.0 or fx_est_cost > 0.0:
+                    chosen_cost = fx_rep_cost if fx_rep_cost > 0.0 else fx_est_cost
+                    chosen_status = "priced" if fx_rep_cost > 0.0 else "estimated"
+                    by_scope[sid]["cost"] = round(chosen_cost, 6)
+                    by_scope[sid]["cost_usd"] = by_scope[sid]["cost"]
+                    by_scope[sid]["cost_status"] = chosen_status
+                    fx_seats = fx_rep.get("seats") if isinstance(fx_rep.get("seats"), list) else []
+                    for seat in fx_seats:
+                        if not isinstance(seat, Mapping):
+                            continue
+                        s_id = str(seat.get("session_id") or "").strip()
+                        if not s_id:
+                            continue
+                        s_canon = tip_map.get(s_id, s_id)
+                        s_rep = float(seat.get("reported_cost_usd") or 0.0)
+                        s_est = float(seat.get("estimated_api_equiv_usd") or 0.0)
+                        s_chosen = s_rep if s_rep > 0.0 else s_est
+                        s_status = "priced" if s_rep > 0.0 else ("estimated" if s_est > 0.0 else "unknown")
+                        if s_chosen > 0.0:
+                            ct = by_canonical.setdefault(s_canon, _new_tele_entry(s_canon))
+                            if float(ct.get("cost") or 0.0) <= 0.0:
+                                ct["cost"] = round(s_chosen, 6)
+                                ct["cost_usd"] = ct["cost"]
+                                ct["cost_status"] = s_status
+                                _finalize_tele_entry(ct)
+                                simple_by_session[s_canon] = {
+                                    "calls": int(ct["calls"]),
+                                    "steps": int(ct["steps"]),
+                                    "tool_calls": int(ct["tool_calls"]),
+                                    "tokens": int(ct["proc"]),
+                                    "cost_usd": round(float(ct["cost"]), 4),
+                                    "cost_status": str(ct.get("cost_status") or "unknown"),
+                                }
+                                token_parts.setdefault(
+                                    s_canon,
+                                    {
+                                        "pure": int(ct["pure"]),
+                                        "cached": int(ct["cached"]),
+                                        "cache_write": int(ct["cacheWrite"]),
+                                        "output": int(ct["out"]),
+                                        "reasoning": int(ct["reasoning"]),
+                                    },
+                                )
         _rst = _radix_scope_stats(sid)
         if _rst and int(_rst.get("agents") or 0) > 0:
             by_scope[sid]["cross_agent_prefix_share_pct"] = float(
@@ -663,6 +845,14 @@ def collect_room_telemetry(
             )
             by_scope[sid]["prefill_tokens_saved"] = int(_rst.get("prefill_tokens_saved") or 0)
     scope_costs = {sid: round(float(t.get("cost") or 0.0), 4) for sid, t in by_scope.items()}
+    scope_cost_statuses = {
+        sid: (
+            str(t.get("cost_status") or "unknown")
+            if float(t.get("cost") or 0.0) > 0.0
+            else "unknown"
+        )
+        for sid, t in by_scope.items()
+    }
 
     return {
         "by_raw_session": by_raw_session,
@@ -671,6 +861,7 @@ def collect_room_telemetry(
         "token_parts": token_parts,
         "by_scope": by_scope,
         "scope_costs": scope_costs,
+        "scope_cost_statuses": scope_cost_statuses,
         "live_scopes": live_scopes,
         "live_sessions": live_sessions,
         "tip_to_canonical": tip_map,
@@ -779,7 +970,15 @@ def _build_cache_efficiency_summary(
     calls_total = sum(int((v or {}).get("calls") or 0) for v in tele_map.values())
     tool_calls_total = sum(int((v or {}).get("tool_calls") or 0) for v in tele_map.values())
     cost_total = round(sum(float((v or {}).get("cost_usd") or 0.0) for v in tele_map.values()), 4)
-    cost_status = "priced" if cost_total > 0.0 else "unknown"
+    cost_status = "unknown"
+    if cost_total > 0.0:
+        for v in tele_map.values():
+            if float((v or {}).get("cost_usd") or 0.0) <= 0.0:
+                continue
+            v_cs = str((v or {}).get("cost_status") or "").strip().lower()
+            cost_status = _merge_cost_status(cost_status, v_cs or "priced")
+        if cost_status == "unknown":
+            cost_status = "priced"
     # Wave 28.19: cross-agent Radix prefix sharing observed from compiled work packets.
     _radix = _radix_default_stats(scope_ids)
     cross_agent_prefix_share_pct = round(

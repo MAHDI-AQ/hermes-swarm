@@ -35,7 +35,7 @@ def primary_turn1_launch_instructions(*, composer_paste: bool = False, pref_line
         "You are Primary. Launch on Turn 1 with ONE call:\n"
         "- Interactive (`wait=False`): `hive_scope(action='launch', goal=<1-3 sentence goal>, pin_sources=[...], steps=[...])` "
         "(post a 1-line status and wait; `wait=True` one-shot only).\n"
-        "- `pin_sources`-first: keep `goal` <=1 KB; pass attached `@file:<path>` specs in `pin_sources=[...]` instead of copying them into `goal` or `steps[].objective` (<=2 KB each).\n"
+        "- `pin_sources`-first: keep `goal` <=1 KB; pass attached spec file paths in `pin_sources=[...]` instead of copying them into `goal` or `steps[].objective` (<=2 KB each).\n"
         "- Parallel specialists by default (software or knowledge-work: research, analysis, audit, docs): `steps=[{name, role, objective, paths, review_paths, depends_on_indices}]` "
         "(Wave-0 contract -> Wave-1 disjoint specialists -> integration/synthesis -> read-only verifier with `review_paths`) or `needs_coordinator=True` (`coordinator_opt_in=True`). "
         "Omit `steps` only for tiny 1-2 file/single-unit tasks.\n"
@@ -53,7 +53,7 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
         "hive_scope(action='launch', goal='<concise 1-3 sentence goal>', pin_sources=[...], steps=[{name, role, objective, paths, review_paths, depends_on_indices}]) "
         "(Wave-0 contract/outline -> Wave-1 parallel disjoint specialists -> integration/synthesis -> read-only verifier with review_paths) "
         "or needs_coordinator=True (with coordinator_opt_in=True). "
-        "Keep `goal` <=1 KB and each step objective <=2 KB (scope + acceptance; pass attached `@file` specs in `pin_sources` or a Wave-0 contract instead of duplicating essays). "
+        "Keep `goal` <=1 KB and each step objective <=2 KB (scope + acceptance; pass referenced file paths in `pin_sources` or a Wave-0 contract instead of duplicating essays). "
         "Omit steps ONLY for trivial 1-2 file fixes ([maker -> verifier]).",
         "- If a blocking launch returns status='continue_wait', call hive_scope(action='resume', scope_id=<scope_id>, wait=True) immediately. "
         "Call ONLY hive_scope(action='launch', ...) on Turn 1 — never batch hive_scope(action='status') in the same turn. "

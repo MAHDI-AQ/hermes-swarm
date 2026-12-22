@@ -123,6 +123,23 @@ def run(room, case: Case) -> None:
         "Close the v28.0 residuals and prove every live wiring site",
         paths=["src/app.py"],
         profile="P5",
+        extra={
+            "steps": [
+                {
+                    "name": "coder-1",
+                    "role": "coder",
+                    "objective": "Close the v28.0 residuals in src/app.py",
+                    "paths": ["src/app.py"],
+                },
+                {
+                    "name": "verifier-1",
+                    "role": "verifier",
+                    "objective": "Verify src/app.py returns 2",
+                    "review_paths": ["src/app.py"],
+                    "depends_on_indices": [0],
+                },
+            ]
+        },
     )
     case.profile = str((payload.get("profile") or {}).get("profile") or "P5")
 
@@ -459,7 +476,7 @@ def run(room, case: Case) -> None:
         "fric07_live_notify_wakes_coordinator_once_per_batch",
         first_notify.get("woke") is True
         and second_notify.get("coalesced") is True
-        and second_notify.get("reason") == "coalesced_cross_sender_coordinator_wake"
+        and second_notify.get("reason") == "coalesced_coordinator_wake"
         and wake_calls == [coord_sess],
         as_json({"first": first_notify, "second": second_notify, "wakes": wake_calls})[:400],
     )

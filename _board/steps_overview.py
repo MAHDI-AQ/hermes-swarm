@@ -226,7 +226,18 @@ def _build_budget_summary(
         else _safe_float(d_usage.get("cost_usd", b_usage.get("cost_usd", b_dict.get("cost_usd"))))
     )
     eff_cost = round(max(0.0, eff_cost), 4)
-    raw_cost_status = "priced" if eff_cost > 0.0 else "unknown"
+    in_cost_status = str(
+        ts.get("cost_status")
+        or d_usage.get("cost_status")
+        or b_usage.get("cost_status")
+        or ""
+    ).strip().lower()
+    if eff_cost <= 0.0:
+        raw_cost_status = "unknown"
+    elif in_cost_status == "estimated":
+        raw_cost_status = "estimated"
+    else:
+        raw_cost_status = "priced"
 
     eff_wall = round(
         max(0.0, float(wall_seconds) if wall_seconds is not None else _safe_float(d_usage.get("wall_seconds", b_usage.get("wall_seconds")))),
