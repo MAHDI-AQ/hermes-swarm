@@ -2144,6 +2144,44 @@ def _provisioning_lines(packet: dict | None, project_root: str = "") -> list[str
     return lines
 
 
+_NON_CODE_DOMAIN_FAMILIES = frozenset(
+    {
+        "science", "legal", "strategy", "creative", "education",
+        "localization", "executive", "research", "planning", "design", "writing",
+    }
+)
+_NON_CODE_DOMAIN_IDS = frozenset(
+    {
+        "science.lit", "legal.compliance", "strategy.product",
+        "creative.studio", "edu.curriculum", "l10n.global", "exec.cos",
+    }
+)
+_NON_CODE_DOMAIN_FALLBACKS = frozenset({"research", "planning", "design", "writing", "ops"})
+
+
+def _is_non_code_domain(profile: str) -> bool:
+    """Resolve non-code status against canonical ``domain_packs.py`` families plus fallback labels."""
+    low = str(profile or "").strip().lower()
+    if not low or low in ("auto", "general", "software"):
+        return False
+    if low in _NON_CODE_DOMAIN_IDS or low in _NON_CODE_DOMAIN_FALLBACKS:
+        return True
+    try:
+        from .. import domain_packs as _dp
+
+        packs = getattr(_dp, "BUILTIN_DOMAIN_PACKS", None) or {}
+        pack = packs.get(low)
+        if isinstance(pack, dict):
+            fam = str(pack.get("domain_family") or "").strip().lower()
+            if fam in _NON_CODE_DOMAIN_FAMILIES:
+                return True
+            if fam in ("engineering", "quant", "ops", "hardware"):
+                return False
+    except Exception:
+        pass
+    return low in _NON_CODE_DOMAIN_FAMILIES
+
+
 def compile_work_packet(
     conn: Any,
     scope_id: str,
@@ -2304,10 +2342,14 @@ def compile_work_packet(
             ptr = f"{rd.get('name', 'notes')}" + (f" [{paths}]" if paths else "") + (f": {snippet}" if snippet else "")
             context_ptrs.append(ptr)
 
+    _dom_loop = _json_loads(scope.get("loop_spec_json"), {}) or {}
     _dom_candidates = (
         scope.get("domain_profile"),
+        scope.get("domain_pack"),
         packet.get("domain_profile"),
-        (_json_loads(scope.get("loop_spec_json"), {}) or {}).get("domain_profile"),
+        packet.get("domain_pack"),
+        _dom_loop.get("domain_profile"),
+        _dom_loop.get("domain_pack"),
         packet.get("domain"),
     )
     _dom_profile = ""
@@ -2316,7 +2358,7 @@ def compile_work_packet(
         if _cs and _cs not in ("auto", "general"):
             _dom_profile = _cs
             break
-    is_non_code = _dom_profile in ("research", "planning", "design", "writing", "ops")
+    is_non_code = _is_non_code_domain(_dom_profile)
     ro_shell_line = (
         "- Read-only assignment: do NOT write or modify files, redirect shell output, or launch background '&' commands.\n"
         if not eff.can_write
@@ -2708,9 +2750,10 @@ def compile_work_packet(
             f"Workspace root (DELIVERABLE_ROOT, read-only): {project_root_pkt}. "
             f"SCRATCH_DIR / QA_OUTPUT: {scratch_dir or '<own_scratch>'}."
         )
-    if profile.name in ("verifier", "critic", "auditor") and _scope_has_python_toolchain(conn, scope, scope_id):
+    _is_judge_role = bool(getattr(profile, "can_judge", False))
+    if _is_judge_role and _scope_has_python_toolchain(conn, scope, scope_id):
         lines.append(f"- QA runtime: Run project .venv python/pytest with PYTHONDONTWRITEBYTECODE=1 -p no:cacheprovider -o cache_dir={scratch_dir or '<own_scratch>'}.")
-    if profile.name in ("verifier", "critic", "auditor", "researcher") and bool(getattr(profile, "allow_scratch_write", True)):
+    if (_is_judge_role or profile.name == "researcher") and seat != "judge" and bool(getattr(profile, "allow_scratch_write", True)):
         lines.append(
             f"- Read-only project: write probes/reports ONLY in {scratch_dir or '<own_scratch>'}; publish via hive_artifact or attachments."
         )
@@ -2722,10 +2765,11 @@ def compile_work_packet(
     if tree_entries:
         lines.append("Workspace files:\n" + ", ".join(tree_entries))
     if not jargon_free_scope:
+        _split_hint = "" if is_coordinator_role(profile.name) else "; split >600-900 LOC"
         lines.append(
             "Hygiene: patch; process_manage kills bg; temp=$SCRATCH_DIR (never /tmp); "
             "Win Node ESM: pathToFileURL(p).href; "
-            'facts=[{"key":"...","value":"...","kind":"..."}]; split >600-900 LOC.\n'
+            f'facts=[{{"key":"...","value":"...","kind":"..."}}]{_split_hint}.\n'
             "Proof: visual/web=shots+console; CLI=transcript+exit; API=req/resp; library/data=test/bench; docs/research=citations+rubric."
         )
     else:
@@ -2759,8 +2803,6 @@ def compile_work_packet(
     if is_coordinator_role(profile.name) and not bool(scope.get("parent_scope_id")):
         _coord_rules = [
             "Coordinator scaling & lifecycle rules:",
-            "- Wave-0 contract-first parallelism: pin one tiny shared interface contract (types/exports/paths) before launching builders so disjoint lanes run concurrently, never serially.",
-            "- Decompose modules projected >600-900 LOC into cohesive files across parallel seats.",
             "- Follow the QA taxonomy below (it is the single gate ladder); pre-wire edges_json for QA->Fix cycles, and advance epochs via campaign_next_epoch.",
         ]
         if not is_non_code:
@@ -2772,8 +2814,6 @@ def compile_work_packet(
                 "- For complex topologies, non-SWE domains, or 10+ agent @lead pods, load on demand via skill_view('hermes-swarm:swarm', file_path='references/topologies.md' | 'references/domain-playbooks.md' | 'references/qa-and-verification.md').",
                 "- If >= 6 lanes, >= 2 distinct domains, or reopened feedback arises, consider Coordinator Helpers "
                 "(@planner / @lead via parent_scope_id / @secretary) rather than serializing all rounds alone.",
-                "- Reuse warm teammates on follow-up rounds with hive_spawn(name='existing', role=..., brief=...) "
-                "instead of spawning throwaway clones.",
                 "- Retire finished teammates in one batch via hive_scope(action='retire', target='all_settled') (or targets=[...]).",
             ]
         )
@@ -2788,7 +2828,6 @@ def compile_work_packet(
         lines.append(
             "Verification:\n"
             "- Verify core journeys/invariants/claims once (targeted, non-redundant; no exhaustive sweeps).\n"
-            "- Omit verdict_data.falsifier on PASS — never put 'none' or summary prose inside falsifier.\n"
             + _vis_line
         )
     if is_coordinator_role(profile.name) or profile.can_judge:
@@ -2817,9 +2856,9 @@ def compile_work_packet(
         # Stratum 0 is emitted in-packet only for project scopes (a folderless scope keeps its
         # lean packet budget; the launch bridge still prepends the identical Stratum 0 block).
         if project_root_pkt:
-            # EL-08: callers with native tools pass include_schemas=False (matching hermes_bridge._build_child_kwargs);
-            # default preserves historical behavior for callers expecting full S0 tool-schema dumps.
-            eff_inc_schemas = (not jargon_free_scope) if include_schemas is None else bool(include_schemas)
+            # EL-08: default to include_schemas=False for native-tool launches so we never build
+            # 12.8 KB of JSON schemas only for hermes_bridge._build_child_kwargs to strip them out.
+            eff_inc_schemas = False if include_schemas is None else bool(include_schemas)
             s0 = _radix.stratum0_block(include_schemas=eff_inc_schemas)
             if s0:
                 parts.append(s0)
@@ -2859,11 +2898,13 @@ def compile_work_packet(
         text = _clip(text, WORK_PACKET_MAX_CHARS)
     if _radix is not None and shared_prefix_chars > 0:
         with contextlib.suppress(Exception):
+            _meas_shared, _meas_total = _radix.measure_radix_prefix(text)
+            _eff_shared = _meas_shared if _meas_shared > 0 else min(shared_prefix_chars, len(text))
             _radix.record_compiled(
                 scope_id,
                 f"{step_id}:{lane_key}",
-                shared_prefix_chars=min(shared_prefix_chars, len(text)),
-                total_chars=len(text),
+                shared_prefix_chars=_eff_shared,
+                total_chars=_meas_total or len(text),
             )
     return text
 

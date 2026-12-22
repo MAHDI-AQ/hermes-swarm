@@ -87,6 +87,7 @@ HIVE_SUBMIT = {
             "artifacts": _arr(),
             "checklist_completed": _arr(),
             "handoff": _o(),
+            "resolved_falsifiers": _arr(),
             "attachments": _ATTACHMENTS_PROP,
             "claims": {"type": "array"},
             "facts": {
@@ -340,9 +341,8 @@ HIVE_REVIEW = {
 HIVE_SCOPE = {
     "name": "hive_scope",
     "description": (
-        "Launch & control swarms (0=unlimited; Primary never locked): "
-        "budget/limits/set_limits/unfreeze/config/inspect/step_control/member_control. "
-        "Loose-In: reason, topology, needs_coordinator, coordinator_opt_in, profile, domain_pack, cwd, project_root, max_members, max_epochs, campaign_id, target_metric, backlog_items, approval_id, decision, pin_budget_chars, force_new."
+        "Launch/control swarms (0=unlimited): budget/limits/set_limits/unfreeze/config/inspect/step_control/member_control. "
+        "Opt: reason, topology, coordinator_opt_in, domain_pack, cwd, max_members, max_epochs, campaign_id, force_new."
     ),
     "parameters": {
         "type": "object",
@@ -360,11 +360,11 @@ HIVE_SCOPE = {
                     "ack_root_changes", "history", "inspect_archive", "capabilities",
                 ],
             },
-            "goal": {"type": "string", "description": "launch/open task spec."},
+            "goal": _s(),
             "summary": _s(),
             "steps": {
                 "type": "array",
-                "description": "Parallel specialist DAG (Wave-0 contract -> disjoint specialists -> synthesis/integration -> read-only verifier; objective <=2KB).",
+                "description": "Specialist DAG (Wave-0 -> disjoint -> synthesis -> verifier; <=2KB).",
                 "items": {
                     "type": "object",
                     "properties": {
@@ -381,12 +381,12 @@ HIVE_SCOPE = {
                     "required": ["role", "objective"],
                 },
             },
-            "pin_sources": {"type": "array", "description": "Spec/contract paths pinned verbatim."},
+            "pin_sources": {"type": "array", "description": "Verbatim spec paths."},
             "scope_id": _s(),
             "target": {"type": ["string", "null"]},
             "op": _s(),
             "key": _s(),
-            "value": {"description": "Config value."},
+            "value": {},
             "step_id": _i(),
             "member": _s(),
             "max_tokens": _i(),
@@ -402,9 +402,9 @@ HIVE_SCOPE = {
             "mode": {
                 "type": "string",
                 "enum": ["bounded", "metric", "overnight"],
-                "description": "Campaign mode; coordinator opt-in uses coordinator_opt_in=true.",
+                "description": "Campaign mode (opt-in: coordinator_opt_in).",
             },
-            "wait": {"type": "boolean", "default": False, "description": "launch/resume: block for receipt (false interactive, true oneshot)."},
+            "wait": {"type": "boolean", "default": False, "description": "Block for receipt (false=async)."},
             "force": _b(),
         },
         "required": ["action"],
@@ -506,7 +506,7 @@ def _micro(name: str, description: str, props: dict, required: tuple[str, ...] =
 
 MICRO_SUBMIT = _micro(
     "hive_submit",
-    "Finish: outcome+summary (+artifacts/facts/handoff).",
+    "Finish step.",
     {
         "outcome": {"type": "string", "enum": ["done", "pass", "fail", "blocked", "needs_info"]},
         "summary": _s(),
@@ -517,21 +517,22 @@ MICRO_SUBMIT = _micro(
         "artifacts": _arr(),
         "facts": {
             "type": "array",
-            "description": "[{key, value, kind?, namespace?}] (slug key, <=64 chars).",
+            "description": "[{key,value,kind?,namespace?}].",
         },
         "checklist_completed": _arr(),
         "handoff": _o(),
+        "resolved_falsifiers": _arr(),
         "attachments": _arr(),
     },
 )
 MICRO_POST = _micro(
     "hive_post",
-    "Post message (@name wakes; @all broadcasts).",
+    "Post (@name/@all).",
     {"to": _s(), "message": _s(), "kind": {"type": "string", "enum": ["info", "need_decision", "verdict", "steer"]}, "decision": _b(), "attachments": _arr()},
 )
 MICRO_INBOX = _micro(
     "hive_inbox",
-    "Read board messages.",
+    "Read inbox.",
     {"since_seq": _i(), "limit": _i(), "channel": _s(), "thread_id": _s(), "compact": _b()},
 )
 MICRO_MEMORY = _micro(
@@ -562,7 +563,7 @@ MICRO_ARTIFACT = _micro(
 )
 MICRO_TASK = _micro(
     "hive_task",
-    "DAG/claim/split/plan_steps/lease/helper.",
+    "DAG/claim/split/lease.",
     {
         "action": {
             "type": "string",
@@ -592,7 +593,7 @@ MICRO_REVIEW = _micro(
 )
 MICRO_SCOPE = _micro(
     "hive_scope",
-    "Manage & control swarms.",
+    "Swarm control.",
     {
         "action": {
             "type": "string",
@@ -614,7 +615,7 @@ MICRO_SCOPE = _micro(
         "summary": _s(),
         "op": _s(),
         "key": _s(),
-        "value": {"description": "Config value."},
+        "value": {},
         "step_id": _i(),
         "member": _s(),
     },
@@ -703,7 +704,7 @@ except Exception:
         )
     except Exception:
         _MANAGER_ROLE_NAMES = frozenset({"coordinator", "lead"})
-        _JUDGE_ROLE_NAMES = frozenset({"verifier", "critic", "breaker", "auditor", "security", "judge", "reviewer", "perf"})
+        _JUDGE_ROLE_NAMES = frozenset({"verifier", "critic", "breaker", "auditor", "security", "judge", "reviewer"})
 
 _MODE_ALIASES = {
     "p4-ring": "p4_ring", "p4ring": "p4_ring", "p4": "p4_ring",

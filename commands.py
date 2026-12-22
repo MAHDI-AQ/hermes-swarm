@@ -421,6 +421,22 @@ def _lightweight_workspace_status(project_root: str) -> tuple[str, bool]:
     return ("existing git repo" if has_git else "existing workspace"), False
 
 
+def _strip_opt_in_flags(raw: str) -> tuple[bool, bool, str]:
+    """Strip ``--coordinator`` and ``--campaign`` opt-in flags from ``/swarm`` arguments."""
+    coordinator = False
+    campaign = False
+    rest: list[str] = []
+    for word in (raw or "").split():
+        low = word.lower()
+        if low in ("--coordinator", "--with-coordinator"):
+            coordinator = True
+        elif low == "--campaign":
+            campaign = True
+        else:
+            rest.append(word)
+    return coordinator, campaign, " ".join(rest).strip()
+
+
 def _primary_dispatch_content(
     goal: str,
     facts_text: str,
@@ -428,6 +444,8 @@ def _primary_dispatch_content(
     topology: str = "",
     run_mode: str = "",
     workspace_status: str = "",
+    coordinator_opt_in: bool = False,
+    campaign_opt_in: bool = False,
 ) -> str:
     """The Primary turn delivered by ``/swarm <goal>``: lean Turn-1 launch dispatch."""
     prefs: list[str] = []
@@ -435,6 +453,10 @@ def _primary_dispatch_content(
         prefs.append(f"pinned topology preference from --mode: {topology}")
     if run_mode in ("room", "pyramid"):
         prefs.append(f"pinned interaction preference: {run_mode}")
+    if coordinator_opt_in:
+        prefs.append("coordinator opt-in from --coordinator: pass needs_coordinator=True, coordinator_opt_in=True")
+    if campaign_opt_in:
+        prefs.append("campaign opt-in from --campaign: open a multi-round campaign via campaign_open")
     pref_line = ("Pinned run preferences: " + "; ".join(prefs) + "\n") if prefs else ""
     clean_facts = str(facts_text or "").strip()
     if len(clean_facts) > 1200:
@@ -505,6 +527,8 @@ def _launch_swarm(
     run_mode: str = "",
     topology: str = "",
     workflow: str = "",
+    coordinator_opt_in: bool = False,
+    campaign_opt_in: bool = False,
 ) -> str:
     route_key = (inject_key or "").strip() or _rs._session_env_key()
     if not route_key:
@@ -615,7 +639,7 @@ def _launch_swarm(
             if callable(mark):
                 mark(session, slash_or_skill=True, user_armed=True)
 
-    has_prefs = bool(topology) or run_mode in ("room", "pyramid")
+    has_prefs = bool(topology) or run_mode in ("room", "pyramid") or coordinator_opt_in or campaign_opt_in
     project_root = ""
     with contextlib.suppress(Exception):
         project_root = str(_command_cwd(ctx) or "")
@@ -640,6 +664,8 @@ def _launch_swarm(
         topology=topology,
         run_mode=run_mode,
         workspace_status=ws_status,
+        coordinator_opt_in=coordinator_opt_in,
+        campaign_opt_in=campaign_opt_in,
     )
     delivered = False
     try:
@@ -5954,6 +5980,8 @@ def _make_swarm_launch_handler(ctx: Any):
         run_mode: str = "",
         topology: str = "",
         workflow: str = "",
+        coordinator_opt_in: bool = False,
+        campaign_opt_in: bool = False,
     ) -> str:
         low = raw.lower()
         if not raw or low in {"help", "?"}:
@@ -6010,6 +6038,8 @@ def _make_swarm_launch_handler(ctx: Any):
             run_mode=run_mode,
             topology=topology,
             workflow=workflow,
+            coordinator_opt_in=coordinator_opt_in,
+            campaign_opt_in=campaign_opt_in,
         )
 
     def handler(raw_args: str = "", *, session_key: str = "", session_id: str = "") -> str:
@@ -6018,22 +6048,31 @@ def _make_swarm_launch_handler(ctx: Any):
         run_mode, raw = _strip_interaction_flags(raw)
         raw_topology, raw = _strip_topology_flags(raw)
         workflow, raw = _strip_workflow_flag(raw)
+        coordinator_opt_in, campaign_opt_in, raw = _strip_opt_in_flags(raw)
         topology = ""
         if raw_topology:
             topology, topo_err = _normalize_topology_arg(raw_topology)
             if topo_err:
                 return topo_err
-        if not raw and (run_mode or topology) and not workflow:
+        if not raw and (run_mode or topology or coordinator_opt_in or campaign_opt_in) and not workflow:
             bits = []
             if run_mode:
                 bits.append(f"interaction mode {run_mode}")
             if topology:
                 bits.append(f"orchestration topology {topology}")
+            if coordinator_opt_in:
+                bits.append("coordinator opt-in")
+            if campaign_opt_in:
+                bits.append("campaign opt-in")
             flag = ""
             if run_mode:
                 flag += "--room " if run_mode == "room" else "--pyramid "
             if topology:
                 flag += f"--mode {topology} "
+            if coordinator_opt_in:
+                flag += "--coordinator "
+            if campaign_opt_in:
+                flag += "--campaign "
             return (
                 f"hermes-swarm: {' · '.join(bits)} for the next /swarm run.\n"
                 f"  add a goal: /swarm {flag}<goal>"
@@ -6052,6 +6091,8 @@ def _make_swarm_launch_handler(ctx: Any):
                     run_mode=run_mode,
                     topology=topology,
                     workflow=workflow,
+                    coordinator_opt_in=coordinator_opt_in,
+                    campaign_opt_in=campaign_opt_in,
                 )
             )
         return _dispatch(
@@ -6061,6 +6102,8 @@ def _make_swarm_launch_handler(ctx: Any):
             run_mode=run_mode,
             topology=topology,
             workflow=workflow,
+            coordinator_opt_in=coordinator_opt_in,
+            campaign_opt_in=campaign_opt_in,
         )
 
     handler.busy_policy = QOL_BUSY_POLICY  # type: ignore[attr-defined]

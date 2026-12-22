@@ -1232,6 +1232,98 @@ def _validate_citation_oracle_claims(
         return f"Citation oracle claim #{idx + 1} references unverified/nonexistent source {src_v!r}."
     return None
 
+_ECHO_LIST_CAP = 8
+_ECHO_STR_CAP = 240
+_ECHO_VERDICT_STR_CAP = 500
+_ECHO_STRUCT_OUT_CAP = 1024
+
+
+def _compact_echo_item(item: Any, str_cap: int = _ECHO_STR_CAP) -> Any:
+    """Compact one attachment / inline-artifact / check entry for tool return echoes."""
+    if isinstance(item, dict):
+        out: dict[str, Any] = {}
+        for k, v in item.items():
+            if k in ("body", "content", "raw", "stdout", "stderr") and isinstance(v, str) and len(v) > str_cap:
+                out[k] = v[:str_cap] + "…"
+                out["truncated"] = True
+            elif isinstance(v, str) and len(v) > str_cap:
+                out[k] = v[: max(1, str_cap - 1)] + "…"
+            else:
+                out[k] = v
+        return out
+    if isinstance(item, str) and len(item) > str_cap:
+        return item[: max(1, str_cap - 1)] + "…"
+    return item
+
+
+def _cap_verifier_echo(
+    structured_bundle: dict[str, Any] | None,
+    inline_artifacts: list[Any] | None,
+    stored_atts: list[Any] | None,
+) -> dict[str, Any]:
+    """Bound verifier ``hive_submit`` echo payloads without mutating persisted records (EL-22)."""
+    echo: dict[str, Any] = {}
+    sb = structured_bundle if isinstance(structured_bundle, dict) else {}
+    if isinstance(sb.get("verdict_data"), dict):
+        vd_echo: dict[str, Any] = {}
+        vd_trunc = False
+        for k, v in sb["verdict_data"].items():
+            if isinstance(v, list):
+                if len(v) > _ECHO_LIST_CAP:
+                    vd_trunc = True
+                vd_echo[k] = [_compact_echo_item(x, _ECHO_STR_CAP) for x in v[:_ECHO_LIST_CAP]]
+            elif isinstance(v, str) and len(v) > _ECHO_VERDICT_STR_CAP:
+                vd_echo[k] = v[: _ECHO_VERDICT_STR_CAP - 1] + "…"
+                vd_trunc = True
+            else:
+                vd_echo[k] = v
+        echo["verdict_data"] = vd_echo
+        if vd_trunc:
+            echo["verdict_data_truncated"] = True
+    if isinstance(sb.get("checks"), list):
+        checks = sb["checks"]
+        echo["checks"] = [_compact_echo_item(c, _ECHO_STR_CAP) for c in checks[:_ECHO_LIST_CAP]]
+        if len(checks) > _ECHO_LIST_CAP:
+            echo["checks_count"] = len(checks)
+            echo["checks_truncated"] = True
+    elif "checks" in sb:
+        echo["checks"] = sb["checks"]
+    if isinstance(sb.get("artifacts_produced"), list):
+        ap = sb["artifacts_produced"]
+        echo["artifacts_produced"] = [_compact_echo_item(x, _ECHO_STR_CAP) for x in ap[:_ECHO_LIST_CAP]]
+        if len(ap) > _ECHO_LIST_CAP:
+            echo["artifacts_produced_count"] = len(ap)
+            echo["artifacts_produced_truncated"] = True
+    elif "artifacts_produced" in sb:
+        echo["artifacts_produced"] = sb["artifacts_produced"]
+    if "structured_output" in sb:
+        so = sb["structured_output"]
+        try:
+            so_json = json.dumps(so, ensure_ascii=False, default=str)
+        except Exception:
+            so_json = str(so)
+        if len(so_json) > _ECHO_STRUCT_OUT_CAP:
+            echo["structured_output"] = {"preview": so_json[:_ECHO_STRUCT_OUT_CAP - 1] + "…"}
+            echo["structured_output_chars"] = len(so_json)
+            echo["structured_output_truncated"] = True
+        else:
+            echo["structured_output"] = so
+    for k, v in sb.items():
+        if k not in ("verdict_data", "checks", "artifacts_produced", "structured_output"):
+            echo[k] = _compact_echo_item(v, _ECHO_STR_CAP)
+    if inline_artifacts:
+        echo["inline_artifacts"] = [_compact_echo_item(a, _ECHO_STR_CAP) for a in inline_artifacts[:_ECHO_LIST_CAP]]
+        if len(inline_artifacts) > _ECHO_LIST_CAP:
+            echo["inline_artifacts_count"] = len(inline_artifacts)
+            echo["inline_artifacts_truncated"] = True
+    if stored_atts:
+        echo["attachments"] = [_compact_echo_item(a, _ECHO_STR_CAP) for a in stored_atts[:_ECHO_LIST_CAP]]
+        if len(stored_atts) > _ECHO_LIST_CAP:
+            echo["attachments_count"] = len(stored_atts)
+            echo["attachments_truncated"] = True
+    return echo
+
+
 def _wake_coordinator_on_leaf_submit(
     conn: Any,
     scope_id: str,
@@ -2850,15 +2942,14 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                 outcome=str(verdict_val or "").lower() or "verdict",
                 summary=summary,
             )
+        _ver_echo = _cap_verifier_echo(structured_bundle, inline_artifacts, stored_atts)
         return _t._ok(
             scope_id=scope_id,
             step_id=step_id,
             target_step_id=target_step_id,
             verdict=verdict_val,
             **({"review_pass": review_pass, "convergence_advisory": True} if convergence_advisory else {}),
-            **structured_bundle,
-            **({"inline_artifacts": inline_artifacts} if inline_artifacts else {}),
-            **({"attachments": stored_atts} if stored_atts else {}),
+            **_ver_echo,
             next="End your turn cleanly now unless another task is active.",
         )
 

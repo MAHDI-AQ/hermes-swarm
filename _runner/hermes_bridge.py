@@ -1758,6 +1758,8 @@ def _build_child_kwargs(
     max_tokens: int | None = None,
     max_iterations: int | None = None,
     max_step_turns: int | None = None,
+    scope_id: str | None = None,
+    agent_key: str | None = None,
 ) -> dict[str, Any]:
     """Keyword-only argument dict matching agent.subagents.results._build_child_preserving_parent_tools."""
     iterations = int(max_iterations) if max_iterations else _resolve_child_max_iterations(parent_agent)
@@ -1778,6 +1780,20 @@ def _build_child_kwargs(
     # (@coordinator, coders, judges, helpers) when the host already passes native tools=[].
     # Dumping all 9 hive_* JSON schemas into @coordinator broke KV-cache sharing at byte ~2.5K!
     context = _radix_context_prefix(context, include_schemas=False)
+    # Recompute Radix telemetry against final transmitted bytes (overwrites any pre-strip entry).
+    if _radix is not None and scope_id and isinstance(context, str) and context.strip():
+        with contextlib.suppress(Exception):
+            _meas_fn = getattr(_radix, "measure_radix_prefix", None)
+            if callable(_meas_fn):
+                _shared_chars, _total_chars = _meas_fn(context)
+                if _shared_chars > 0:
+                    _ak = str(agent_key or subagent_id or session_id or role or "agent").strip()
+                    _radix.record_compiled(
+                        str(scope_id).strip(),
+                        _ak,
+                        shared_prefix_chars=_shared_chars,
+                        total_chars=_total_chars,
+                    )
     kw: dict[str, Any] = {
         "task_index": 0,
         "goal": goal,
