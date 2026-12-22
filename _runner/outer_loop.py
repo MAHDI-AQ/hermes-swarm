@@ -6,6 +6,7 @@ import contextlib
 import importlib
 import inspect
 import json
+import math
 import os
 import re
 import sys
@@ -823,14 +824,25 @@ def _auto_retire_settled_waiting_seats(
     *,
     exclude_sessions: Any = (),
     max_retire: int = 0,
+    target_state: str = "retired",
+    preserve_warm_judges: bool = False,
 ) -> list[str]:
-    """Auto-retire ``waiting`` non-coordinator seats whose work is fully settled and unescalated."""
+    """Auto-retire ``waiting`` non-coordinator seats whose work is fully settled and unescalated.
+
+    Defaults to ``target_state='retired'`` for member-cap recovery. Wave transitions and step
+    completions pass ``target_state='dormant', preserve_warm_judges=True`` so settled builders
+    stop inflating ``tree_live`` while remaining revivable via ``roster_try_wake`` and keeping
+    the warmest judge seat ready for reuse.
+    """
     if conn is None or not scope_id:
         return []
+    eff_target = str(target_state or "retired").strip().lower()
+    if eff_target not in ("retired", "dormant"):
+        eff_target = "retired"
     excluded = {str(s).strip() for s in (exclude_sessions or ()) if str(s or "").strip()}
     try:
         rows = conn.execute(
-            "SELECT child_session, role_name, role_profile, state, COALESCE(pending_wake, 0) AS pw, last_seen_ts "
+            "SELECT child_session, role_name, role_profile, state, COALESCE(pending_wake, 0) AS pw, last_seen_ts, started_ts "
             "FROM roster WHERE scope_id = ? AND state = 'waiting' ORDER BY COALESCE(last_seen_ts, 0) ASC, started_ts ASC",
             (scope_id,),
         ).fetchall()
@@ -838,6 +850,21 @@ def _auto_retire_settled_waiting_seats(
         return []
     if not rows:
         return []
+    warm_judge_cs = ""
+    if preserve_warm_judges:
+        with contextlib.suppress(Exception):
+            j_rows = conn.execute(
+                "SELECT child_session, role_profile FROM roster "
+                "WHERE scope_id = ? AND state != 'retired' "
+                "ORDER BY COALESCE(last_seen_ts, 0) DESC, started_ts DESC",
+                (scope_id,),
+            ).fetchall()
+            for jr in j_rows:
+                j_cs = str(jr["child_session"] or "").strip()
+                j_rp = str(jr["role_profile"] or "").strip().lower()
+                if j_cs and resolve_role_profile(j_rp).can_judge:
+                    warm_judge_cs = j_cs
+                    break
     retired: list[str] = []
     ordered = sorted(
         rows,
@@ -853,6 +880,8 @@ def _auto_retire_settled_waiting_seats(
         if not cs or cs in excluded or cs.startswith(("spawning:", "pending-")):
             continue
         if is_coordinator_role(rp) or rp in ("coordinator", "lead"):
+            continue
+        if warm_judge_cs and cs == warm_judge_cs:
             continue
         if int(r["pw"] or 0) > 0:
             continue
@@ -893,12 +922,29 @@ def _auto_retire_settled_waiting_seats(
             ).fetchone()
             if unresolved_msg is not None:
                 continue
-        _retire_member_preserving_waiting(
-            conn,
-            scope_id,
-            cs,
-            summary="auto-retired settled waiting seat for member cap",
-        )
+        if eff_target == "dormant":
+            now_ts = time.time()
+
+            def _mark_dormant(_cs: str = cs, _now: float = now_ts) -> None:
+                conn.execute(
+                    "UPDATE roster SET state = 'dormant', pending_wake = 0, "
+                    "stopped_ts = COALESCE(stopped_ts, ?), last_seen_ts = ? "
+                    "WHERE scope_id = ? AND child_session = ? AND state = 'waiting'",
+                    (_now, _now, scope_id, _cs),
+                )
+                conn.execute(
+                    "DELETE FROM claims WHERE scope_id = ? AND holder_session = ?",
+                    (scope_id, _cs),
+                )
+
+            _db_write(conn, _mark_dormant)
+        else:
+            _retire_member_preserving_waiting(
+                conn,
+                scope_id,
+                cs,
+                summary="auto-retired settled waiting seat for member cap",
+            )
         retired.append(cs)
         if max_retire > 0 and len(retired) >= max_retire:
             break
@@ -2362,18 +2408,51 @@ def _baton_integrate_scope_worktrees(
         return {"ok": False, "error": f"integration failed: {exc}", "error_code": "integration_error"}
 
 
+def _is_internal_or_scratch_deliverable(raw: Any, meta: Any = None) -> bool:
+    """True when an artifact/path entry is internal bookkeeping or scratch debris (EL-24)."""
+    s = str(raw or "").strip()
+    if not s:
+        return True
+    low = s.lower()
+    if low == "completion-receipt.json" or low.startswith(("scope_digest:", "structured-output-")):
+        return True
+    if isinstance(meta, dict):
+        kind = str(meta.get("kind") or "").strip().lower()
+        if kind in ("structured_output", "completion_receipt", "scope_digest"):
+            return True
+    norm = s.replace("\\", "/").lower()
+    if "/scratch/" in norm or norm.startswith("scratch/") or norm.endswith("/scratch"):
+        return True
+    return False
+
+
+def _anchor_deliverable_path(raw: str, anchor_root: str) -> str:
+    """Anchor a relative deliverable path to ``anchor_root`` so Primary never searches $HOME."""
+    s = str(raw or "").strip()
+    root = str(anchor_root or "").strip()
+    if not s or not root:
+        return s
+    if "://" in s or os.path.isabs(s) or (len(s) >= 2 and s[1] == ":" and s[0].isalpha()):
+        return s
+    base = root.replace("\\", "/").rstrip("/")
+    rel = s.replace("\\", "/")
+    while rel.startswith("./"):
+        rel = rel[2:]
+    return f"{base}/{rel}" if rel else base
+
+
 def _collect_close_deliverables(
     conn: Any,
     scope_id: str,
     steps: list[dict[str, Any]],
     integration: dict[str, Any] | None = None,
 ) -> list[str]:
-    """Collect deduplicated deliverable paths from integration output, step packets, and artifacts."""
+    """Collect deduplicated real deliverable paths (excluding raw allowed_paths, scratch, and internal blobs)."""
     seen: list[str] = []
 
-    def _add(val: Any) -> None:
+    def _add(val: Any, meta: Any = None) -> None:
         s = str(val or "").strip()
-        if not s or s in ("completion-receipt.json",) or s.startswith("scope_digest:"):
+        if _is_internal_or_scratch_deliverable(s, meta):
             return
         if s not in seen:
             seen.append(s)
@@ -2388,7 +2467,7 @@ def _collect_close_deliverables(
         pkt = _json_loads(st.get("work_packet_json"), {})
         if not isinstance(pkt, dict):
             continue
-        for k in ("deliverables", "files_changed", "allowed_paths"):
+        for k in ("deliverables", "files_changed"):
             vals = pkt.get(k)
             if isinstance(vals, (list, tuple)):
                 for item in vals:
@@ -2396,11 +2475,11 @@ def _collect_close_deliverables(
     if conn is not None and scope_id:
         with contextlib.suppress(Exception):
             for ar in conn.execute(
-                "SELECT name FROM artifacts WHERE scope_id = ? "
+                "SELECT name, meta_json FROM artifacts WHERE scope_id = ? "
                 "AND type IN ('file', 'deliverable', 'output', 'report') ORDER BY id ASC LIMIT 50",
                 (scope_id,),
             ).fetchall():
-                _add(ar["name"])
+                _add(ar["name"], _json_loads(ar["meta_json"], {}))
     return seen
 
 
@@ -2617,6 +2696,7 @@ def _baton_verified_close(
     verified_step_id: int,
     verdict_text: str = "",
     verdict_art: dict | None = None,
+    verifier_step_id: int = 0,
 ) -> dict[str, Any] | None:
     """Zero-token verifier PASS completion: integrate, receipt, close verified, resume Primary once."""
     scope_id = str(scope.get("scope_id") or "")
@@ -2708,7 +2788,8 @@ def _baton_verified_close(
         {int(b.get("step_id") or 0) for b in builders if int(b.get("step_id") or 0) > 0}
         or {int(verified_step_id)}
     )
-    _verifier_sid = int((verdict_art or {}).get("step_id") or 0)
+    # Never read verdict_art["step_id"] — in the DB that column holds the verified BUILDER id.
+    _verifier_sid = int(verifier_step_id or 0)
     if _verifier_sid <= 0:
         for _st in steps:
             if resolve_role_profile(str(_st.get("role_profile") or "")).can_judge and str(_st.get("status") or "").lower() == "done":
@@ -2724,6 +2805,41 @@ def _baton_verified_close(
         + (f". {verdict_text}" if verdict_text else ""),
         400,
     ) or "Verified close by Python baton engine."
+    # Route active multi-epoch campaigns through _campaign_round_complete BEFORE closing scope.
+    campaign_res: dict[str, Any] | None = None
+    with contextlib.suppress(Exception):
+        campaign_res = _campaign_round_complete(
+            ctx,
+            conn,
+            scope,
+            steps,
+            scope_digest=summary_txt,
+            integration=integration,
+        )
+    if isinstance(campaign_res, dict) and campaign_res:
+        camp_act = str(campaign_res.get("action") or "")
+        camp_state = str(campaign_res.get("state") or "").strip().lower()
+        should_close_scope = camp_act == "campaign_round_stopped" and camp_state in ("completed", "converged")
+        if not should_close_scope:
+            out_camp: dict[str, Any] = {
+                "ok": True,
+                "action": camp_act or "campaign_round_advanced",
+                "scope_id": scope_id,
+                "verified_step_id": int(verified_step_id),
+                "verifier_step_id": _verifier_sid,
+                "covered_builder_step_ids": _covered_ids,
+                "closed": False,
+                "verified": True,
+                "integration": integration,
+                "campaign": campaign_res,
+                "baton_engine": True,
+            }
+            if camp_state == "paused":
+                out_camp["paused"] = True
+                out_camp["state"] = "paused"
+                out_camp["pause_reason"] = str(campaign_res.get("pause_reason") or "")
+                out_camp["breakers"] = list(campaign_res.get("breakers") or [])
+            return out_camp
     close_fn = getattr(_bus, "scope_close", None)
     if not callable(close_fn):
         return None
@@ -2815,8 +2931,10 @@ def _baton_verified_close(
         _ws_lines.append(f"Project root: {proj}")
     elif proj and not space_path:
         _ws_lines.append(f"Project root: {proj}")
+    _anchor_root = space_path or proj
     if deliverables:
-        _ws_lines.append("Deliverables: " + ", ".join(deliverables[:20]))
+        _disp_deliv = [_anchor_deliverable_path(d, _anchor_root) for d in deliverables[:20]]
+        _ws_lines.append("Deliverables: " + ", ".join(_disp_deliv))
     _ws_block = ("\n\n" + "\n".join(_ws_lines)) if _ws_lines else ""
     primary_message = (
         f"[System note: swarm {' '.join(_hdr_parts)}]\n"
@@ -2859,6 +2977,7 @@ def _baton_verified_close(
         "primary_resumed": primary_resumed,
         "turns_used": 3,
         "baton_engine": True,
+        **({"campaign": campaign_res} if campaign_res else {}),
     }
 
 
@@ -3018,6 +3137,250 @@ def _campaign_round_digest(
     return _clip("\n".join(lines), 4000)
 
 
+def _finite_number(val: Any) -> float | None:
+    """Return finite float value (excluding bools), else ``None``."""
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _campaign_backlog_batch_size(camp: dict) -> int:
+    tm = camp.get("target_metric") if isinstance(camp.get("target_metric"), dict) else {}
+    try:
+        n = int(tm.get("epoch_batch_size") or tm.get("batch_size") or 1)
+    except (TypeError, ValueError):
+        n = 1
+    return max(1, min(n, 10))
+
+
+def _campaign_round_steps(conn: Any, scope_id: str, steps: list[dict], ep_row: dict | None) -> list[dict]:
+    """Return steps belonging to the current epoch so telemetry never bleeds across rounds."""
+    all_steps = [s for s in (steps or []) if isinstance(s, dict)]
+    if not all_steps:
+        return []
+    accounted = _campaign_round_accounted_step(conn, scope_id)
+    if accounted > 0:
+        fresh = [s for s in all_steps if int(s.get("step_id") or 0) > accounted]
+        if fresh:
+            return fresh
+    started = float((ep_row or {}).get("started_ts") or 0.0)
+    if started > 0.0:
+        by_ts = [s for s in all_steps if (float(s.get("ended_ts") or 0.0) + _ROUND_TIE_SLACK_S) >= started]
+        if by_ts:
+            return by_ts
+    return all_steps
+
+
+def _collect_campaign_epoch_telemetry(
+    conn: Any,
+    scope: dict,
+    scope_id: str,
+    cid: str,
+    cur_ep: int,
+    steps: list[dict],
+    *,
+    ep_row: dict | None = None,
+    integration: dict[str, Any] | None = None,
+    camp: dict | None = None,
+) -> dict[str, Any]:
+    """Extract real epoch delta telemetry for ``epoch_close`` breakers (cost, files, errors, metric, sha)."""
+    fresh_scope = (_bus.scope_get(conn, scope_id) if hasattr(_bus, "scope_get") else None) or scope or {}
+    root_id = str(fresh_scope.get("root_swarm_id") or scope_id)
+    round_steps = _campaign_round_steps(conn, scope_id, steps, ep_row)
+    round_step_ids = {int(s.get("step_id") or 0) for s in round_steps if int(s.get("step_id") or 0) > 0}
+    integ = integration if isinstance(integration, dict) else {}
+
+    # 1. Incremental cost_usd for this epoch (avoid double-counting cumulative scope spend).
+    bud_cost = 0.0
+    bbs_fn = getattr(_bus, "build_budget_summary", None)
+    if callable(bbs_fn):
+        with contextlib.suppress(Exception):
+            bs = bbs_fn(fresh_scope) or {}
+            bud_cost = float(((bs.get("usage") or {}) if isinstance(bs, dict) else {}).get("cost_usd") or 0.0)
+    fx_cost = 0.0
+    fx_fn = getattr(_bus, "finops_scope_report", None)
+    if callable(fx_fn):
+        with contextlib.suppress(Exception):
+            fx = fx_fn(conn, scope_id) or {}
+            fx_tot = (fx.get("totals") or {}) if isinstance(fx, dict) else {}
+            rep_c = float(fx_tot.get("reported_cost_usd") or 0.0)
+            est_c = float(fx_tot.get("estimated_api_equiv_usd") or 0.0)
+            fx_cost = rep_c if rep_c > 0.0 else est_c
+    scope_cum_cost = max(0.0, bud_cost, fx_cost)
+    same_scope_prior_cost = 0.0
+    with contextlib.suppress(Exception):
+        row_c = conn.execute(
+            "SELECT COALESCE(SUM(cost_usd), 0.0) AS total FROM epochs "
+            "WHERE campaign_id = ? AND scope_id = ? AND epoch_num < ?",
+            (str(cid), str(scope_id), int(cur_ep)),
+        ).fetchone()
+        if row_c is not None:
+            same_scope_prior_cost = max(0.0, float(row_c["total"] or 0.0))
+    ep_cost = round(max(0.0, scope_cum_cost - same_scope_prior_cost), 6)
+
+    # 2. Clean files_changed for this round (no allowed_paths, no internal/scratch).
+    files_changed: list[str] = []
+
+    def _add_file(val: Any) -> None:
+        s = str(val or "").strip()
+        if _is_internal_or_scratch_deliverable(s):
+            return
+        if s not in files_changed:
+            files_changed.append(s)
+
+    for k in ("changed_files", "files", "landed_files", "deliverables"):
+        vals = integ.get(k)
+        if isinstance(vals, (list, tuple)):
+            for item in vals:
+                _add_file(item)
+    for st in round_steps:
+        pkt = _json_loads(st.get("work_packet_json"), {})
+        if not isinstance(pkt, dict):
+            continue
+        for k in ("files_changed", "deliverables"):
+            vals = pkt.get(k)
+            if isinstance(vals, (list, tuple)):
+                for item in vals:
+                    _add_file(item)
+
+    # 3. error_signature (packets, FAIL verdicts, or integration errors).
+    error_sig = str(integ.get("error_signature") or integ.get("apply_error") or "").strip()
+    if not error_sig:
+        for st in reversed(round_steps):
+            pkt = _json_loads(st.get("work_packet_json"), {})
+            if not isinstance(pkt, dict):
+                continue
+            cand = str(
+                pkt.get("error_signature")
+                or pkt.get("blocker")
+                or pkt.get("last_failure")
+                or pkt.get("blocked_reason")
+                or ""
+            ).strip()
+            if cand:
+                error_sig = cand
+                break
+
+    # 4. metric_value (prefer explicit campaign target_metric.key, then metric_value / score).
+    metric_keys: list[str] = []
+    tm = (camp or {}).get("target_metric") if isinstance((camp or {}).get("target_metric"), dict) else {}
+    t_key = str(tm.get("key") or tm.get("metric") or "").strip()
+    if t_key:
+        metric_keys.append(t_key)
+    for k in ("metric_value", "target_metric_value", "score", "metric"):
+        if k not in metric_keys:
+            metric_keys.append(k)
+
+    def _extract_metric(obj: Any) -> float | None:
+        if not isinstance(obj, dict):
+            return None
+        for mk in metric_keys:
+            if mk in obj:
+                fv = _finite_number(obj.get(mk))
+                if fv is not None:
+                    return fv
+        for nested_k in ("verdict_data", "structured_output"):
+            nested = obj.get(nested_k)
+            if isinstance(nested, dict):
+                fv = _extract_metric(nested)
+                if fv is not None:
+                    return fv
+        return None
+
+    metric_val: float | None = None
+    if round_step_ids and conn is not None:
+        ph = ",".join("?" * len(round_step_ids))
+        with contextlib.suppress(Exception):
+            art_rows = conn.execute(
+                f"SELECT type, meta_json FROM artifacts WHERE scope_id = ? AND step_id IN ({ph}) "
+                "AND type IN ('verdict', 'report', 'output', 'evidence') ORDER BY id DESC",
+                (scope_id, *sorted(round_step_ids)),
+            ).fetchall()
+            for ar in art_rows:
+                meta = _json_loads(ar["meta_json"], {})
+                if not isinstance(meta, dict):
+                    continue
+                if metric_val is None:
+                    mv = _extract_metric(meta)
+                    if mv is not None:
+                        metric_val = mv
+                if not error_sig and str(ar["type"] or "").lower() == "verdict":
+                    vd = meta.get("verdict_data") if isinstance(meta.get("verdict_data"), dict) else {}
+                    v_str = str(meta.get("verdict") or "").strip().upper()
+                    es_cand = str(vd.get("error_signature") or meta.get("error_signature") or "").strip()
+                    if not es_cand and v_str == "FAIL":
+                        es_cand = str(vd.get("falsifier") or meta.get("falsifier") or "").strip()
+                    if es_cand:
+                        error_sig = es_cand
+                if metric_val is not None and error_sig:
+                    break
+    if metric_val is None:
+        for st in reversed(round_steps):
+            pkt = _json_loads(st.get("work_packet_json"), {})
+            mv = _extract_metric(pkt)
+            if mv is not None:
+                metric_val = mv
+                break
+
+    # 5. end_sha (integration SHA, runtime_kv landed_sha, or latest round delta git_tree_sha).
+    end_sha = str(
+        integ.get("landed_sha")
+        or integ.get("head_sha")
+        or integ.get("commit_sha")
+        or integ.get("merge_sha")
+        or ""
+    ).strip()
+    if not end_sha:
+        kv_get = getattr(_bus, "runtime_kv_get", None)
+        if callable(kv_get):
+            with contextlib.suppress(Exception):
+                kv_sha = kv_get(conn, root_id, "landed_sha", default="")
+                if isinstance(kv_sha, str) and kv_sha.strip():
+                    end_sha = kv_sha.strip()
+    if not end_sha and round_step_ids and conn is not None:
+        ph = ",".join("?" * len(round_step_ids))
+        with contextlib.suppress(Exception):
+            d_row = conn.execute(
+                f"SELECT git_tree_sha FROM artifacts WHERE scope_id = ? AND step_id IN ({ph}) "
+                "AND type = 'delta' AND git_tree_sha != '' ORDER BY id DESC LIMIT 1",
+                (scope_id, *sorted(round_step_ids)),
+            ).fetchone()
+            if d_row is not None and d_row["git_tree_sha"]:
+                end_sha = str(d_row["git_tree_sha"]).strip()
+
+    return {
+        "cost_usd": ep_cost,
+        "files_changed": sorted(dict.fromkeys(files_changed)),
+        "error_signature": error_sig[:240],
+        "metric_value": metric_val,
+        "end_sha": end_sha[:64],
+    }
+
+
+def _campaign_complete_active_backlog(conn: Any, cid: str, cur_ep: int) -> None:
+    """Mark active backlog items assigned to epochs <= ``cur_ep`` as ``done`` after convergence."""
+    bl_list = getattr(_bus, "backlog_list", None)
+    bl_upd = getattr(_bus, "backlog_update", None)
+    if not (callable(bl_list) and callable(bl_upd) and cid):
+        return
+    with contextlib.suppress(Exception):
+        for item in bl_list(conn, cid, status="active", limit=50) or []:
+            if not isinstance(item, dict):
+                continue
+            item_ep = int(item.get("epoch_num") or 0)
+            if item_ep <= 0 or item_ep <= int(cur_ep):
+                bl_upd(
+                    conn,
+                    backlog_item_id=int(item["id"]),
+                    status="done",
+                    epoch_num=int(cur_ep),
+                )
+
+
 def _campaign_round_complete(
     ctx: Any,
     conn: Any,
@@ -3025,12 +3388,15 @@ def _campaign_round_complete(
     steps: list[dict],
     *,
     scope_digest: str = "",
+    integration: dict[str, Any] | None = None,
 ) -> dict | None:
     """SILENT-04: advance an ACTIVE campaign one round once this round converged.
 
-    Mirrors ``hive_scope(action="campaign_next_epoch")``: close the round's epoch, evaluate the
-    deterministic circuit breakers (plus the cost and epoch caps), then either stop the campaign
-    with a stored ``morning_digest`` or open the next epoch and store the digest.
+    Mirrors ``hive_scope(action="campaign_next_epoch")``: close the round's epoch with real
+    telemetry, evaluate deterministic circuit breakers (plus cost and epoch caps), then either
+    stop the campaign with a stored ``morning_digest`` (+ ``pause_reason`` when paused) or open
+    the next epoch, pop pending backlog items to ``active``, rotate ``capsule_text``, auto-retire
+    settled waiting seats to ``dormant``, and wake ``@coordinator`` / owner with the explicit slice.
 
     Returns ``None`` for a scope with no active campaign, which is every single-round scope -
     those keep the pre-SILENT-04 code path byte for byte.
@@ -3064,13 +3430,36 @@ def _campaign_round_complete(
         with contextlib.suppress(Exception):
             scope_digest = _compile_scope_digest(conn, scope, steps)
 
+    ep_row = _campaign_epoch_row(conn, cid, cur_ep)
+    telemetry = _collect_campaign_epoch_telemetry(
+        conn,
+        scope,
+        scope_id,
+        cid,
+        cur_ep,
+        steps,
+        ep_row=ep_row,
+        integration=integration,
+        camp=camp,
+    )
+
     ep_close = getattr(_bus, "epoch_close", None)
     if callable(ep_close):
         with contextlib.suppress(Exception):
             ep_close(
-                conn, cid, cur_ep,
-                state="passed", outcome="round_complete", summary=_clip(str(scope_digest or "Round completed."), 2000),
+                conn,
+                cid,
+                cur_ep,
+                state="passed",
+                outcome="round_complete",
+                metric_value=telemetry["metric_value"],
+                cost_usd=telemetry["cost_usd"],
+                files_changed=telemetry["files_changed"],
+                error_signature=telemetry["error_signature"],
+                end_sha=telemetry["end_sha"],
+                summary=_clip(str(scope_digest or "Round completed."), 2000),
             )
+    _campaign_complete_active_backlog(conn, cid, cur_ep)
 
     closed = getattr(_bus, "campaign_get", None)
     fresh = closed(conn, cid) if callable(closed) else None
@@ -3110,8 +3499,11 @@ def _campaign_round_complete(
             reason=reason, scope_digest=scope_digest,
         )
         if callable(upd):
+            upd_kw: dict[str, Any] = {"state": state, "morning_digest": digest}
+            if state == "paused":
+                upd_kw["pause_reason"] = reason
             with contextlib.suppress(Exception):
-                upd(conn, cid, state=state, morning_digest=digest)
+                upd(conn, cid, **upd_kw)
         _campaign_round_mark_accounted(conn, scope_id, steps)
         _notify_parent(ctx, scope, digest)
         signal_board_event()
@@ -3122,8 +3514,18 @@ def _campaign_round_complete(
             "epoch": cur_ep,
             "state": state,
             "breakers": breakers,
+            **({"pause_reason": reason} if state == "paused" else {}),
             "digest": digest,
         }
+
+    # Auto-retire settled waiting seats to dormant across wave/epoch transitions.
+    with contextlib.suppress(Exception):
+        _auto_retire_settled_waiting_seats(
+            conn,
+            scope_id,
+            target_state="dormant",
+            preserve_warm_judges=True,
+        )
 
     digest = _campaign_round_digest(
         conn, camp_now,
@@ -3140,18 +3542,108 @@ def _campaign_round_complete(
                 scope_id=scope_id,
                 coordinator_session=str(scope.get("owner_session") or ""),
             ) or {}
-    if callable(upd):
-        with contextlib.suppress(Exception):
-            upd(conn, cid, morning_digest=digest)
-    _campaign_round_mark_accounted(conn, scope_id, steps)
     next_ep = int((started or {}).get("epoch_num") or next_ep)
+
+    # Pop top pending backlog slice(s) and transition them to 'active' for the new epoch.
+    activated_backlog: list[dict[str, Any]] = []
+    bl_list = getattr(_bus, "backlog_list", None)
+    bl_upd = getattr(_bus, "backlog_update", None)
+    if callable(bl_list) and callable(bl_upd):
+        with contextlib.suppress(Exception):
+            batch_sz = _campaign_backlog_batch_size(camp_now)
+            for item in bl_list(conn, cid, status="pending", limit=batch_sz) or []:
+                if not isinstance(item, dict) or not item.get("id"):
+                    continue
+                ures = bl_upd(
+                    conn,
+                    backlog_item_id=int(item["id"]),
+                    status="active",
+                    epoch_num=next_ep,
+                    meta_patch={"activated_epoch": next_ep, "scope_id": scope_id},
+                )
+                act_item = ures.get("item") if isinstance(ures, dict) and isinstance(ures.get("item"), dict) else item
+                activated_backlog.append(act_item)
+
+    # Rebuild rotated epoch capsule AFTER epoch_start + backlog_update so epoch & queue match reality.
+    rotated_capsule = ""
+    cap_fn = getattr(_bus, "build_epoch_capsule", None)
+    if callable(cap_fn):
+        with contextlib.suppress(Exception):
+            rotated_capsule = str(cap_fn(conn, cid) or "")
+
+    if callable(upd):
+        upd_fields: dict[str, Any] = {"morning_digest": digest}
+        if rotated_capsule:
+            upd_fields["capsule_text"] = rotated_capsule
+        with contextlib.suppress(Exception):
+            upd(conn, cid, **upd_fields)
+    _campaign_round_mark_accounted(conn, scope_id, steps)
+
+    # Wake live @coordinator (or owner when no coordinator exists) with explicit slice + rotated capsule.
+    coord_cs = ""
+    with contextlib.suppress(Exception):
+        coord_r = conn.execute(
+            "SELECT child_session FROM roster WHERE scope_id = ? "
+            "AND LOWER(role_profile) IN ('coordinator', 'lead') AND state != 'retired' "
+            "ORDER BY (state IN ('active','standby','waiting')) DESC, started_ts DESC LIMIT 1",
+            (scope_id,),
+        ).fetchone()
+        if coord_r is not None and coord_r["child_session"]:
+            coord_cs = str(coord_r["child_session"])
+
+    wake_target = coord_cs or str(scope.get("owner_session") or "")
+    wake_aud = "coordinator" if coord_cs else "primary"
+    slice_lines: list[str] = []
+    for bi in activated_backlog:
+        fh = ", ".join(str(x) for x in (bi.get("files_hint") or [])[:6])
+        desc = _clip(str(bi.get("description") or ""), 200)
+        line = f"- #{bi.get('id')}: {str(bi.get('title') or '').strip()}"
+        if desc:
+            line += f" — {desc}"
+        if fh:
+            line += f" [files: {fh}]"
+        slice_lines.append(line)
+    msg_parts = [f"[Campaign epoch rollover: {cid} E{cur_ep} -> E{next_ep}]"]
+    if slice_lines:
+        msg_parts.append("Activated backlog slice:\n" + "\n".join(slice_lines))
+    else:
+        msg_parts.append("No pending backlog items remain; replenish backlog or close the campaign.")
+    if rotated_capsule:
+        msg_parts.append(rotated_capsule)
+    rollover_msg = "\n\n".join(msg_parts)
+
+    coordinator_woken = False
+    if wake_target and (coord_cs or activated_backlog):
+        with contextlib.suppress(Exception):
+            wres = notify_owner_or_wake(
+                conn,
+                str(scope.get("root_swarm_id") or scope_id),
+                scope_id,
+                wake_target,
+                rollover_msg,
+                ctx=ctx,
+                audience=wake_aud,
+                by_session="outer_loop",
+                bypass_dedup=True,
+            )
+            coordinator_woken = bool(
+                isinstance(wres, dict) and (wres.get("woke") or wres.get("steered") or wres.get("queued"))
+            )
+
     ev_add = getattr(_bus, "event_append", None)
     if callable(ev_add):
         with contextlib.suppress(Exception):
             ev_add(
                 conn, scope_id, CAMPAIGN_ROUND_EVENT,
                 epoch_num=cur_ep, actor="outer_loop",
-                payload={"campaign_id": cid, "closed_epoch": cur_ep, "next_epoch": next_ep},
+                payload={
+                    "campaign_id": cid,
+                    "closed_epoch": cur_ep,
+                    "next_epoch": next_ep,
+                    "activated_backlog_ids": [int(b.get("id") or 0) for b in activated_backlog if b.get("id")],
+                    "capsule_chars": len(rotated_capsule),
+                    "coordinator_woken": coordinator_woken,
+                },
             )
     _notify_parent(ctx, scope, digest)
     signal_board_event()
@@ -3162,6 +3654,9 @@ def _campaign_round_complete(
         "epoch": cur_ep,
         "next_epoch": next_ep,
         "state": "active",
+        "activated_backlog": activated_backlog,
+        "capsule": rotated_capsule,
+        "coordinator_woken": coordinator_woken,
         "digest": digest,
     }
 
@@ -3740,6 +4235,7 @@ def _on_step_completed_impl(ctx: Any, conn: Any, scope_id: str, step_id: int) ->
                         verified_step_id=target_step_id,
                         verdict_text=reason,
                         verdict_art=verdict_art,
+                        verifier_step_id=int(step_id),
                     )
                     if baton_closed is not None:
                         return baton_closed
@@ -3883,6 +4379,13 @@ def _on_step_completed_impl(ctx: Any, conn: Any, scope_id: str, step_id: int) ->
                 ps_name = str(ps.get("lane_key") or ps.get("name") or ps_id)
                 ready_names.append(f"@{ps_name} ({_sp_err[:120]})" if _sp_err else f"@{ps_name}")
             if dispatched:
+                with contextlib.suppress(Exception):
+                    _auto_retire_settled_waiting_seats(
+                        conn,
+                        scope_id,
+                        target_state="dormant",
+                        preserve_warm_judges=True,
+                    )
                 signal_board_event()
                 return _with_topology_result(
                     {
@@ -3917,6 +4420,14 @@ def _on_step_completed_impl(ctx: Any, conn: Any, scope_id: str, step_id: int) ->
                         audience="coordinator" if (coord_r is not None or scope.get("parent_scope_id")) else "primary",
                         by_session=str(step.get("child_session") or ""),
                     )
+
+        with contextlib.suppress(Exception):
+            _auto_retire_settled_waiting_seats(
+                conn,
+                scope_id,
+                target_state="dormant",
+                preserve_warm_judges=True,
+            )
 
     # 2c. Closed-loop conflict resolution: seed an @refinery with both lane diffs and their step
     # goals and chain an independent @verifier on swarm/<scope>/integrate. A verified resolution
