@@ -1112,6 +1112,91 @@ def _refresh_tip_session_id(row: Mapping[str, Any] | None, child_sid: str) -> st
     return tip
 
 
+_BATON_HANDLED_ACTIONS = frozenset({
+    "baton_dispatched_downstream",
+    "baton_spawned_verifier",
+    "baton_verified_close",
+    "baton_integration_blocked",
+    "p3_spawned_verifier",
+    "p3_verified_close",
+    "spawned_verifier",
+    "spawned_refinery",
+    "spawned_conflict_refinery",
+    "replaced_crashed_verifier",
+    "cyclic_edge_reassigned",
+    "cyclic_edge_triggered",
+    "cyclic_edge_escalated",
+    "escalated_deterministic_verifier_blocker",
+    "retried_coder",
+    "reshaped_step",
+    "frozen_escalated",
+    "promoted_to_coordinator",
+    "promotion_replan_wake",
+    "scope_digest_ready",
+    "campaign_round_advanced",
+    "campaign_round_stopped",
+})
+
+
+def _is_warm_judge_role(role_prof_hint: str) -> bool:
+    """True for judge/critic/verifier seats that should stay warm in ``waiting``."""
+    raw = str(role_prof_hint or "").strip().lower()
+    if not raw:
+        return False
+    resolve_fn = getattr(_policies, "resolve_role_profile", None)
+    if callable(resolve_fn):
+        with contextlib.suppress(Exception):
+            prof = resolve_fn(raw)
+            return bool(getattr(prof, "can_judge", False))
+    return raw in ("verifier", "auditor", "breaker", "critic", "security", "judge", "reviewer")
+
+
+def _seat_is_settled_for_dormant(conn: Any, scope_id: str, session_ids: tuple[str, ...]) -> bool:
+    """True iff the seat has no open step, no open escalation, and no unresolved decision/blocker mail."""
+    if conn is None or not scope_id or not session_ids:
+        return False
+    ph = ",".join("?" * len(session_ids))
+    try:
+        has_open = (
+            conn.execute(
+                f"SELECT 1 FROM steps WHERE scope_id=? AND status IN ('active', 'waiting') "
+                f"AND child_session IN ({ph}) LIMIT 1",
+                (scope_id, *session_ids),
+            ).fetchone()
+            is not None
+        )
+        if has_open:
+            return False
+        for erow in conn.execute(
+            f"SELECT escalation_json FROM steps WHERE scope_id=? AND child_session IN ({ph}) "
+            "AND escalation_json IS NOT NULL AND escalation_json != ''",
+            (scope_id, *session_ids),
+        ).fetchall():
+            raw_esc = erow[0] if erow is not None else ""
+            if not raw_esc:
+                continue
+            try:
+                esc = json.loads(raw_esc) if isinstance(raw_esc, str) else raw_esc
+            except Exception:
+                esc = {}
+            if isinstance(esc, Mapping) and (str(esc.get("state") or "").strip().lower() == "open" or bool(esc.get("frozen"))):
+                return False
+        has_msg = (
+            conn.execute(
+                f"SELECT 1 FROM messages WHERE scope_id=? AND resolved_ts IS NULL "
+                f"AND kind IN ('need_decision', 'blocker') "
+                f"AND (sender_session IN ({ph}) OR to_session IN ({ph})) LIMIT 1",
+                (scope_id, *session_ids, *session_ids),
+            ).fetchone()
+            is not None
+        )
+        if has_msg:
+            return False
+    except Exception:
+        return False
+    return True
+
+
 def _on_subagent_stop(
     *,
     parent_session_id: str = "",
@@ -1402,14 +1487,90 @@ def _on_subagent_stop(
             if callable(depart_fn):
                 depart_fn(conn, scope_id, canon_sid, status=status, summary=summary)
 
-        # Coordinator resumption: when a spawned seat finishes (cleanly or not), make sure the
-        # coordinator/owner gets a turn instead of the swarm being abandoned because the
-        # coordinator's own turn already ended while the seat was still running. Runs before
-        # on_step_completed may retry/rotate the lane and change roster state.
+        # Run the deterministic outer loop / baton engine BEFORE deciding whether to wake
+        # the coordinator or Primary, so baton promotions, retries, downstream dispatches,
+        # and verified closes settle cleanly without emitting stale "dispatch next" or
+        # phantom post-close wakes.
+        on_done_res: dict[str, Any] | None = None
+        if (
+            not cancel_kind
+            and not scope_stopped_or_suspended
+            and scope_open
+            and step is not None
+            and not (is_coord_or_lead_hint and clean_depart and step_st == "active")
+        ):
+            on_done = getattr(ld, "on_step_completed", None) if ld is not None else None
+            if callable(on_done):
+                with _bind_scope_owner_ctx(ld, root_swarm_id), _suppress_post_tool_call_ctx(False):
+                    raw_res = on_done(_rs.get_plugin_ctx(), conn, scope_id, int(step["step_id"]))
+                    if isinstance(raw_res, Mapping):
+                        on_done_res = dict(raw_res)
+            step = _rs._step_for_session(conn, scope_id, canon_sid)
+
+        scope_after = _rs._scope_get(conn, scope_id) or scope
+        scope_still_open = bool(
+            scope_after
+            and str(scope_after.get("state") or "") == "open"
+            and not scope_after.get("closed_ts")
+        )
+        _on_done_action = str((on_done_res or {}).get("action") or "").strip().lower()
+        _on_done_wake = (on_done_res or {}).get("wake") if isinstance(on_done_res, Mapping) else None
+        _on_done_spawn = (on_done_res or {}).get("spawn") if isinstance(on_done_res, Mapping) else None
+        _retry_actually_dispatched = bool(
+            (on_done_res or {}).get("baton_engine")
+            or (isinstance(_on_done_wake, Mapping) and (_on_done_wake.get("woke") or _on_done_wake.get("steered")))
+            or (isinstance(_on_done_spawn, Mapping) and _on_done_spawn.get("ok") is True)
+        )
+        _on_done_handled = bool(
+            on_done_res is not None
+            and (
+                on_done_res.get("closed")
+                or (
+                    _on_done_action in _BATON_HANDLED_ACTIONS
+                    and (_on_done_action != "retried_coder" or _retry_actually_dispatched)
+                )
+            )
+        )
+
+        # Auto-retire settled non-coordinator, non-warm-judge seats to ``dormant`` so 50+ task
+        # campaigns do not leak ``waiting`` seats in tree_live/UI while keeping ``roster_try_wake``
+        # revival intact.
+        open_st_ids = tuple(dict.fromkeys(x for x in (canon_sid, child_sid, tip_sid) if x))
         seat_row_now = _rs._roster_row(conn, scope_id, canon_sid) or row
         seat_state_now = str((seat_row_now or {}).get("state") or "")
         if (
-            scope_open
+            scope_still_open
+            and not crashed
+            and not cancel_kind
+            and not scope_stopped_or_suspended
+            and not is_ephemeral
+            and not is_retired
+            and seat_row_now
+            and seat_state_now in ("waiting", "idle", "sleeping")
+            and not is_coord_or_lead_hint
+            and canon_sid != str((scope or {}).get("owner_session") or "")
+            and not _is_warm_judge_role(role_prof_hint)
+            and not (park_res.get("unread_mentions") or [])
+            and _seat_is_settled_for_dormant(conn, scope_id, open_st_ids)
+        ):
+            _dorm_now = time.time()
+            _rs._run_write(
+                conn,
+                lambda: conn.execute(
+                    "UPDATE roster SET state='dormant', pending_wake=0, "
+                    "stopped_ts=COALESCE(stopped_ts, ?), last_seen_ts=? "
+                    "WHERE scope_id=? AND child_session=? AND state IN ('waiting', 'idle', 'sleeping')",
+                    (_dorm_now, _dorm_now, scope_id, canon_sid),
+                ),
+            )
+            seat_row_now = _rs._roster_row(conn, scope_id, canon_sid) or seat_row_now
+            seat_state_now = str((seat_row_now or {}).get("state") or "")
+
+        # Coordinator resumption: only wake when the scope is still open and the deterministic
+        # outer loop / baton engine has not already dispatched, retried, escalated, or closed.
+        if (
+            scope_still_open
+            and not _on_done_handled
             and not cancel_kind
             and not scope_stopped_or_suspended
             and not is_ephemeral
@@ -1439,19 +1600,6 @@ def _on_subagent_stop(
                         mark_fn(scope_id, canon_sid)
                 except Exception as exc:
                     logger.debug("coordinator resume after seat stop skipped: %s", exc)
-
-        if (
-            not cancel_kind
-            and not scope_stopped_or_suspended
-            and scope_open
-            and step is not None
-            and not (is_coord_or_lead_hint and clean_depart and step_st == "active")
-        ):
-            on_done = getattr(ld, "on_step_completed", None) if ld is not None else None
-            if callable(on_done):
-                with _bind_scope_owner_ctx(ld, root_swarm_id), _suppress_post_tool_call_ctx(False):
-                    on_done(_rs.get_plugin_ctx(), conn, scope_id, int(step["step_id"]))
-            step = _rs._step_for_session(conn, scope_id, canon_sid)
 
         row_after = _rs._roster_row(conn, scope_id, canon_sid) or row
         state_after = str((row_after or {}).get("state") or "")
