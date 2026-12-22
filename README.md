@@ -9,48 +9,18 @@ graph.
 The plugin is **100% plugin-only**: it does not edit or require changes to `hermes-agent` core, and
 it is a standalone plugin with no bridge runtime dependency.
 
-> **Status:** `0.30.0` **released** — annotated tag `v0.30.0` (tag object
-> `88b90acedf09028d7fa4aa578cbdfc98e2e37182`) on release commit R1
-> `a9cfbd28560eec240a40f3ab4dce369d8732c421`, CI run `50490364638` 8/8 green, GitHub Release
-> published non-draft (<https://github.com/MAHDI-AQ/hermes-swarm/releases/tag/v0.30.0>); R2
-> pins the catalog draft to R1. The speed-wave release ships the synchronous in-tool baton
-> (`hive_scope(launch, wait=True)` with bounded resumable wait slices), deterministic
-> pre-computed judge bundles, RAM-first lean craft and a parallel benchmark harness. The Stage 3
-> generalization matrix on `6604fb4` is complete and honest: hidden acceptance parity (`92/92`,
-> `89/90` vs `88/90`, `59/59`, `91/91`) and blind rubric B ≥ A on all four archetypes
-> (`+0.40`, `0.00`, `+0.35`, `+0.30`), but wall-clock/tool/token speed targets were missed on all
-> four (`1.53x–6.32x` wall) — see
-> [docs/v30/GENERALIZATION-BENCHMARK-RESULTS.md](docs/v30/GENERALIZATION-BENCHMARK-RESULTS.md),
-> [docs/consultation/12-v30-full-report.md](docs/consultation/12-v30-full-report.md) and
-> [docs/v30/IMPLEMENTATION-LOG.md](docs/v30/IMPLEMENTATION-LOG.md) for the authoritative status.
-> The previous release is `v0.29.0` (tag object `8cb55d67ddf2c8658a0857dfc2d1c1994d9af701`,
-> release commit `6cb41cf2f1356a521be162d6aea03ab3675157d8`, waves 29.0–29.6 recorded against
-> it). No release horizon is `in development` for the v28 line (landed) and the next work is
-> tracked in [docs/ROADMAP.md](docs/ROADMAP.md).
-> The previous released tag is `v0.27.1` on `master` (the global-memory guard patch over `v0.27.0`);
-> before that, `v0.26.0` on `v25.1-invisible-plumbing`, and the annotated tag **`v0.25.0` at
-> `d13d2d5`** on `v25-production-readiness`, whose gate passes with one signed P1 exception (OS-02,
-> macOS TCC-protected paths) recorded in [docs/v25/exceptions.yaml](docs/v25/exceptions.yaml).
-> See [docs/SUPPORT-MATRIX.md](docs/SUPPORT-MATRIX.md) for the exact tested and unverified rows.
->
-> **v28 waves 28.0–28.23 are landed on `v28-master`.** `Wave 28.0` (`v27.0.0` residual closure) is
-> `done` with CI run `49234907483`; `Waves 28.4`, `28.18`, `28.19`, `28.20` and `28.21` are `done`
-> with pushed green CI runs (`49422655154`, `49936261340`, `49960243374`); the remaining waves were
-> locally verified in progress until the release commit's pushed green CI run measured them.
-> `Wave 28.23B` ships the 46-row SwarmBench (`46/46` PASS) and live-fix1/live-fix2 (`3c918e7`,
-> `57eceb6`) fixed the reported live-lab defects; the rerun is recorded PASS in the live-lab report.
->
-> **How v27 got here.** Five waves, all recorded in
-> [docs/v27/IMPLEMENTATION-LOG.md](docs/v27/IMPLEMENTATION-LOG.md) — that file is the authoritative
-> status: every landed claim names the command that produced it, and nothing is checked off on intent.
-> Wave 1 rebuilds the test foundation (golden-repo template, ordered suite, no submodule probe when
-> `.gitmodules` is absent); Wave 2 makes verification ground truth (judges inspect and execute the real
-> candidate or integrated tree, blinded review with strict quorum/veto, executable domain oracles);
-> Wave 3 is the agent-experience wave (wake inbox, cold-chat diet, tool/harness universality,
-> topologies, project shapes, packet and model resilience); Wave 4 is lifecycle and Cockpit parity
-> (silent-bug elimination, autonomous campaign rounds, CLI/SSH parity for every Desktop action, RTL and
-> settings); Wave 5 expands SwarmBench to fifteen rows, hardens receipt privacy, and adds the CI gates
-> that this branch now runs.
+> **Status:** `0.36.0` **in development** — unified Marketplace root package on `main` (handles
+> both software engineering and knowledge work: research, drafting, analysis, reviews, and document
+> pipelines). Previous released tag: `v0.30.0` (release commit
+> `a9cfbd28560eec240a40f3ab4dce369d8732c421`, GitHub Release:
+> <https://github.com/MAHDI-AQ/hermes-swarm/releases/tag/v0.30.0>); earlier releases include
+> `v0.29.0` (`6cb41cf`), `v0.28.0` (`405e468`), `v0.27.1`, `v0.26.0`, and `v0.25.0` (`d13d2d5`).
+> See [docs/ROADMAP.md](docs/ROADMAP.md), [docs/SUPPORT-MATRIX.md](docs/SUPPORT-MATRIX.md),
+> [docs/v27/README.md](docs/v27/README.md), [docs/v28/README.md](docs/v28/README.md), and
+> [CHANGELOG.md](CHANGELOG.md) for authoritative release history and measured status.
+> The v0.36.0 catalog draft is maintained at
+> [docs/v36/plugin-catalog-entry.yaml](docs/v36/plugin-catalog-entry.yaml) (pre-release SHA; pin
+> the final `v0.36.0` tag commit at release cut).
 
 ---
 
@@ -63,7 +33,9 @@ it is a standalone plugin with no bridge runtime dependency.
 3. **Specialists** — role profiles (builders, architects, researchers, writers, independent
    judges, and the six Steward Guild roles) plus the Primary session, spawned through the `hive_spawn` tool.
 4. **Local coordination** — SQLite stores scopes, steps, messages, claims, verdicts, artifacts, and
-   an audit chain under `$HERMES_HOME/plugin-data/swarm-bus/`.
+   an audit chain under `$HERMES_HOME/plugin-data/hermes-swarm/state/` (preserving read
+   compatibility with legacy `$HERMES_HOME/plugin-data/swarm-bus/`). Topic Spaces live under
+   `$HERMES_HOME/swarm-spaces/`.
 5. **Optional cockpit** — a Hermes Desktop plugin (`desktop/plugin.js`) adds live status,
    board, members, files, and graph views. The plugin tools and hooks work without it.
 
@@ -109,67 +81,38 @@ success looks like and what to do when something goes wrong.
 | **Git** | Recommended. Worktree isolation uses Git when available; otherwise the plugin falls back to shared file claims. |
 | **Node.js** | Development only, for building or testing the desktop half. Not needed to install or run the plugin. |
 
-The installer and the runtime plugin never install packages on their own. Install `PyYAML` in the
-Python environment you use to run `scripts/install.py`.
+The runtime plugin has zero PyPI dependencies (`pyproject.toml` declares `dependencies = []`).
+PyYAML is provided by Hermes Agent (install it only in a standalone venv used to run the test
+suite).
 
 ## Cold start (Windows, macOS, Linux)
 
-These commands assume the repository is cloned at `hermes-swarm` and that Hermes Agent is already
-installed. Run them from the repository root.
+Install the unified Marketplace package directly with the Hermes CLI:
+
+```bash
+hermes plugins install MAHDI-AQ/hermes-swarm --enable
+```
+
+For contributors running from a local clone:
 
 ```bash
 git clone https://github.com/MAHDI-AQ/hermes-swarm.git
 cd hermes-swarm
-git checkout v0.29.0            # latest released tag (v29); v0.28.0 is the previous release
+python scripts/dev-link.py --link     # link repo root into $HERMES_HOME/plugins/hermes-swarm
+python scripts/dev-link.py --verify   # verify link target, required files, and version lockstep
 ```
 
-**Windows (PowerShell or cmd):**
-
-```bat
-py -3 -m venv .venv
-.venv\Scripts\python -m pip install pyyaml
-.venv\Scripts\python scripts\install.py --dry-run
-.venv\Scripts\python scripts\install.py
-.venv\Scripts\python scripts\install.py --verify
-```
-
-**macOS / Linux:**
-
-```bash
-python3 -m venv .venv
-. .venv/bin/activate
-python -m pip install pyyaml
-python scripts/install.py --dry-run
-python scripts/install.py
-python scripts/install.py --verify
-```
-
-The installer:
-
-- copies the runtime plugin to `$HERMES_HOME/plugins/hermes-swarm`;
-- copies the desktop half to `$HERMES_HOME/desktop-plugins/hermes-swarm`;
-- copies the bundled `swarm` and `swarm-cooperation` skills to `$HERMES_HOME/skills/`;
-- adds `hermes-swarm` to `plugins.enabled` in `$HERMES_HOME/config.yaml` and sets
-  `plugins.entries.hermes-swarm.allow_gateway_injection: true`;
-- writes a `.install-manifest.json` with SHA-256 hashes and exits `3` if a file is locked on
-  Windows, leaving existing sibling files intact.
-
-`$HERMES_HOME` is `%LOCALAPPDATA%\hermes` on Windows when that directory exists; if it does not,
-the installer prefers an existing `~/.hermes` and otherwise falls back to `%LOCALAPPDATA%\hermes`.
-On other platforms it is `~/.hermes`. Use `--hermes-home <dir>` or the `HERMES_HOME` environment
-variable to override it.
+`$HERMES_HOME` is `%LOCALAPPDATA%\hermes` on Windows when that directory exists; otherwise
+`~/.hermes`. Set the `HERMES_HOME` environment variable to target an alternate profile.
 
 Then:
 
 1. **Open a new chat.** Plugin tools and hooks load at session start; an already-running session
    does not see the new plugin.
 2. **Reload Hermes Desktop** if you want the cockpit. Desktop plugins are mounted at app start.
-3. Type `/swarm <goal>` — for example `/swarm add a settings page with tests`. `/swarm status`,
-   `/swarm pause`, `/swarm resume`, and `/swarm stop` cover the rest; `/swarm help` lists them.
-
-If `--verify` reports SHA-256 drift immediately after an install, the installed tree and the
-checked-out tree differ. Re-run the install, then verify again. Editing the repository after an
-install also produces drift until the next install.
+3. Type `/swarm <goal>` — for example `/swarm add a settings page with tests` or
+   `/swarm turn my meeting notes into a one-page brief`. `/swarm status`, `/swarm pause`,
+   `/swarm resume`, and `/swarm stop` cover the rest; `/swarm help` lists them.
 
 ## Install, verify, uninstall
 
@@ -194,22 +137,10 @@ python scripts/support_bundle.py      # redacted diagnostics zip (see docs/SUPPO
 - `desktop/plugin.js`'s injected `PLUGIN_VERSION_FALLBACK` matches `plugin.yaml`;
 - no stale duplicate sibling manifest directories (`*.old-*`, `*.staging-*`) exist.
 
-`uninstall.py` removes the installed plugin, desktop half, and bundled skills, and disables the
-plugin in `config.yaml`. It does **not** delete `$HERMES_HOME/plugin-data/swarm-bus/` or any files in
-your project. See [PRIVACY.md](PRIVACY.md) for what is stored and how to delete it.
-
-Uninstall refuses to run while a process owns the install, and it never disables the plugin
-while files are still present:
-
-| exit | meaning | what to do |
-|---:|---|---|
-| `0` | removed and disabled | open a new chat so the tools unload |
-| `2` | PyYAML missing | `python -m pip install pyyaml`, then re-run |
-| `3` | a file is held | close the process holding it and re-run the same command |
-| `4` | a live gateway/desktop pid owns this home | stop it and re-run |
-
-Exits `2`, `3`, and `4` change nothing: the installed tree and `config.yaml` are untouched, and
-the same command finishes an interrupted removal (`--force` overrides the refusal at your own risk).
+`hermes plugins remove hermes-swarm` (and contributor `python scripts/dev-link.py --unlink`)
+remove the plugin registration without deleting `$HERMES_HOME/plugin-data/hermes-swarm/state/`,
+legacy `$HERMES_HOME/plugin-data/swarm-bus/`, `$HERMES_HOME/swarm-spaces/`, or any files in your
+project. See [PRIVACY.md](PRIVACY.md) for what is stored and how to delete it.
 
 [`docs/ROLLBACK.md`](docs/ROLLBACK.md) covers returning to a previous release, the database
 compatibility probe, and the two-version drill.
@@ -248,25 +179,15 @@ pretend otherwise.
 
 ## Known limitations
 
-- **`0.29.0` is released (`v0.29.0`); the Wave 29.6 generalization benchmark is WAIVED (not
-  passed).** Waves `29.0`–`29.5` landed with pushed green CI runs and `v0.29.0` is tagged on
-  release commit R1 on `v28-master` with a published non-draft GitHub Release. The benchmark
-  attempted the pre-registered four-archetype paired runs with five frozen/validated
-  instruments, but produced **no valid complete Arm A / Arm B pair**: early runs hit prompt
-  contamination and parallel-lab/port failures, corrected reruns were incomplete/invalid and
-  were stopped with labs removed, and harness/validator bugs are documented
-  (`docs/v29/GENERALIZATION-BENCHMARK-RESULTS.md`). No judge was engaged, H1–H4 are not
-  confirmed, and this release makes **no benchmark-result claim**. The marketplace catalog
-  submission is not yet made (row 33 open, **35/36 PASS**); `docs/v29/plugin-catalog-entry.yaml`
-  carries version `0.29.0`, the Rule 13 disclosure and (at R2) the R1 40-hex SHA pin. The
-  previous release is `v0.28.0` (R1 `405e468`; GitHub Release published), whose SwarmBench v28 is
-  `46/46` PASS and whose real-model WSL live lab is **PASS**
-  (`docs/v28/live-lab-report.md`). The previous released tag before v0.28.0 is
-  `v0.27.1` (and `v0.27.0` before it); install from a released tag or a checkout. The v27 tag
-  message's "Additive persistence 9 → 10" line was stale for the tagged v27.0.0 tree: the schema
-  stayed at v9 with no v27 migration; Wave 28.7 later bumped the current schema to v10, Wave 28.8 to
-  v11, and Waves 28.10/28.16 to v12 (`SCHEMA_VERSION` = `12`). See the erratum in
-  [docs/v27/README.md](docs/v27/README.md).
+- **`0.36.0` is in development on `main`.** Previous release tags are `v0.30.0` (release commit
+  `a9cfbd2`, GitHub Release published), `v0.29.0` (Wave 29.6 benchmark waived), and `v0.28.0`.
+  See [CHANGELOG.md](CHANGELOG.md), [docs/v27/README.md](docs/v27/README.md),
+  [docs/v28/README.md](docs/v28/README.md), and [docs/SUPPORT-MATRIX.md](docs/SUPPORT-MATRIX.md)
+  for full release history and verified checks. The marketplace catalog submission is not yet made
+  (see [docs/MARKETPLACE-CHECKLIST.md](docs/MARKETPLACE-CHECKLIST.md));
+  [docs/v36/plugin-catalog-entry.yaml](docs/v36/plugin-catalog-entry.yaml) is the current draft.
+- **Reserved config keys.** `auto_model_routing` and `sandbox_backend` are preserved manifest keys
+  that are not yet active at runtime.
 - **Platform coverage is verified for the suite, not every scenario.** CI `windows-latest`,
   `macos-latest` and `ubuntu-latest` all pass the suite at `d13d2d5` (run `48961535052`); Windows 10, macOS Intel,
   Linux arm64 remain unverified. macOS is **supported**, but TCC-protected paths (`~/Documents`,
@@ -307,18 +228,20 @@ pretend otherwise.
 - **Desktop cockpit mounting is unverified in this tree.** The SSR contract, headless Chromium
   browser verification, and capacity/profile checks pass; a real Hermes Desktop mount was not
   exercised during the documentation pass.
-- **The installer needs PyYAML.** Python's standard library is not enough for `install.py`.
+- **Zero runtime PyPI dependencies.** `pyproject.toml` declares `dependencies = []`; PyYAML is host-provided.
 - **Uninstall is not a data wipe.** Swarm state and blobs survive under
-  `$HERMES_HOME/plugin-data/swarm-bus/` until you delete them.
+  `$HERMES_HOME/plugin-data/hermes-swarm/state/` (and legacy `swarm-bus/`) plus
+  `$HERMES_HOME/swarm-spaces/` until you delete them.
 - **Worktree isolation needs Git.** Without a Git repository, parallel writers fall back to shared
   claims rather than isolated worktrees.
 
 ## Privacy and telemetry
 
 The plugin has no analytics, crash reporting, external telemetry, or phone-home behavior. All swarm
-state is local. It reads the host's `state.db` read-only for token/cost and transcript views, and it
-sends no data anywhere itself. Model-provider traffic is generated by Hermes Agent and is outside
-this plugin's control. Full details, retention, and deletion steps are in [PRIVACY.md](PRIVACY.md).
+state is local. It reads the host's `state.db` read-only via `sdk_compat.StateReader` for token/cost
+and transcript views, and it sends no data anywhere itself. Model-provider traffic is generated by
+Hermes Agent and is outside this plugin's control. Full details, retention, and deletion steps are in
+[PRIVACY.md](PRIVACY.md).
 
 ## Support and security
 

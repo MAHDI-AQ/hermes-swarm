@@ -4,14 +4,12 @@
 
 | Version | Status |
 |---|---|
-| `27.0.0` (annotated tag `v27.0.0`, tag object `08c9372` → commit `5aad76d`) | Current release. Security fixes are considered on a best-effort basis; the tag is the only artifact (no GitHub Release, no marketplace listing). |
-| `v26.0.0` (annotated tag on the release commit) | Previous release. The tag is the artifact (no GitHub Release, no marketplace listing). |
-| `v25.1-invisible-plumbing` branch | Development only. Not a supported release; do not deploy it as one. |
-| `v25.0.0` (annotated tag at `d13d2d5`) | Previous release; tagged but not published (no GitHub Release, no marketplace listing). |
-| `< 25.0.0` | Not supported. Upgrade before reporting. |
+| `0.36.0` (`main` trunk, unified Marketplace root package) | Current development line (pre-release). Security fixes land on `main` on a best-effort basis; `plugin.yaml` is the single source of truth for version. |
+| `v0.30.0` (annotated tag, release commit `a9cfbd2`) | Previous released tag with published GitHub Release. |
+| `v0.29.0` (annotated tag, release commit `6cb41cf`) | Earlier released tag (Wave 29.6 benchmark waived). |
+| `v0.28.0` and earlier (`v0.27.x`, `v0.26.0`, `v0.25.0`) | Historical tags mapped in [docs/VERSION-MAP.md](docs/VERSION-MAP.md). Upgrade before reporting. |
 
-The source version is `27.0.0` and `v27.0.0` is the current tag (`v27-engine-perfection` is the branch it was cut from); the `v25.0.0` gate passes with one signed P1 exception (OS-02). A fix may land on the development
-branch before it is available in a tagged release; the branch name alone is not a support promise.
+The canonical source version in `plugin.yaml` is `0.36.0` (pre-1.0 semver `0.<minor>.<patch>` permanently; legacy `27.0.0`/`28.0.0` tags are mapped in [docs/VERSION-MAP.md](docs/VERSION-MAP.md)). A fix may land on `main` before it is available in a tagged release; the branch name alone is not a support promise.
 
 ## Reporting a vulnerability
 
@@ -32,12 +30,12 @@ best-effort basis by the maintainers.
 
 ## Scope
 
-In scope:
+In scope (unified repository root layout):
 
-- Python code under `packages/plugin/` (tools, hooks, policies, storage, runner, watchdog, Board API).
-- The Hermes Desktop bundle under `packages/desktop/` (`src/*.js`, `plugin.js`, build script).
-- `scripts/install.py`, `scripts/uninstall.py`, and `scripts/check_tool_namespaces.py`.
-- Bundled skills under `packages/plugin/skills/`.
+- Python plugin runtime at the repository root (`__init__.py`, `*.py`, `_board/`, `_brain/`, `_bus/`, `_guard/`, `_hooks/`, `_host/`, `_hub/`, `_hygiene/`, `_oracles/`, `_policies/`, `_protocols/`, `_runner/`, `_se/`, `_spaces/`, `_stewards/`, `_tools/`, `_watchdog/`, and `dashboard/`).
+- The Hermes Desktop bundle source under `desktop-src/` (`src/*.js`, `build.mjs`) and the built bundle `desktop/plugin.js`.
+- Repository scripts under `scripts/` (`bump_version.py`, `dev-link.py`, `check_tool_namespaces.py`, `verify_doc_truth.py`, `rollback.py`, `support_bundle.py`).
+- Bundled skills under `skills/` (`swarm`, `swarm-cooperation`) and blueprints under `packs/`.
 - Local authorization and path-confinement behavior in the dashboard API and CAS/attachment serving.
 - Approval, claim, oracle, and audit-chain logic intended to stop a worker from bypassing QA or
   escalating its own privileges.

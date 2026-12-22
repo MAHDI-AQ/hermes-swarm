@@ -11,7 +11,7 @@ They carry no personal data, secrets, external links or third-party services, an
 ## Use a pack
 
 ```bash
-/swarm pack import packages/plugin/packs/strict-tdd-engineering.swarmpack
+/swarm pack import packs/strict-tdd-engineering.swarmpack
 ```
 
 The pack is imported into the active workspace's `.swarm/` tree (a project directory, Topic Space,
@@ -67,5 +67,5 @@ data, no external URLs, and no third-party service dependencies. After editing a
 gallery tests:
 
 ```bash
-pytest packages/plugin/tests/test_v28_23a_packs_gallery.py -q
+pytest tests/test_v28_23a_packs_gallery.py -q
 ```

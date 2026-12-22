@@ -1,23 +1,16 @@
 # Architecture — `hermes-swarm`
 
-> **Current tree:** `0.29.0` **released** — annotated tag `v0.29.0` on release commit R1
-> `6cb41cf2f1356a521be162d6aea03ab3675157d8` on `v28-master` (merge of `release/0.29.0`
-> `17d2173`), CI run `50415780589` 8/8 green, with a published non-draft GitHub Release
-> (<https://github.com/MAHDI-AQ/hermes-swarm/releases/tag/v0.29.0>); R2 pins
-> `docs/v29/plugin-catalog-entry.yaml` to R1 and records the receipt.
-> **Wave 29.6's generalization benchmark is WAIVED (not passed)** — attempts produced no valid
-> paired evidence (`docs/v29/GENERALIZATION-BENCHMARK-RESULTS.md`); no benchmark claim is made.
-> The previous released tag is `v0.28.0` at release commit R1 `405e468` (GitHub Release
-> `v0.28.0` published), before that `v0.27.1` (over `v0.27.0` / legacy `v27.0.0` at `5aad76d`).
-> The public
-> surface is `9` `hive_*` tools, `29` host hooks, `6` commands, `2` skills,
-> `1` middleware (`tool_request`), `Board API "v": 3`, `SCHEMA_VERSION = 12` (Wave 28.7 Board 2.0
-> bumped it from 9 to 10; Wave 28.8 added `workstreams` at 11; Wave 28.10 added `reviews` columns
-> and Wave 28.16 added `rsi_mutations` at 12) and `LINEAGE_SCHEMA_VERSION = 2`. Exactly nine tools
-> and no schema-DDL beyond those additive waves are preserved across v28 and v29, and the desktop
-> bundle builds from `32` modules (`packages/desktop/src/*` → `plugin.js`). SwarmBench v28 is
-> `46/46` PASS; the real-model WSL live lab is **PASS** (`docs/v28/live-lab-report.md`,
-> persistent-gateway + attached-client run on `ee0167b`).
+> **Current tree:** `0.36.0` **in development** — unified Marketplace root package (`plugin.yaml`
+> canonical). Previous released tag: `v0.30.0` (release commit `a9cfbd2`, published GitHub
+> Release); earlier releases include `v0.29.0` (`6cb41cf`, Wave 29.6 benchmark waived), `v0.28.0`
+> (`405e468`), and `v0.27.1` (over `v0.27.0` / legacy `v27.0.0` at `5aad76d`).
+> The public surface is `9` `hive_*` tools, `21` host hooks (per `plugin.yaml:31-52`), `6`
+> commands, `2` skills, `1` middleware (`tool_request`), `Board API "v": 3`, `SCHEMA_VERSION = 12`
+> (Wave 28.7 Board 2.0 bumped it from 9 to 10; Wave 28.8 added `workstreams` at 11; Wave 28.10 added
+> `reviews` columns and Wave 28.16 added `rsi_mutations` at 12) and `LINEAGE_SCHEMA_VERSION = 2`.
+> The desktop bundle builds from `33` modules (`desktop-src/src/*` → `desktop/plugin.js`).
+> SwarmBench v28 is `46/46` PASS; the historical v28 real-model WSL live lab is **PASS**
+> (`docs/v28/live-lab-report.md`, persistent-gateway + attached-client run on `ee0167b`).
 >
 > **Canonical Baseline:** `hermes-swarm-native` · branch `v25-production-readiness` at `cf2d47e` (module measurements) · manifest `version: "25.0.0"` at the `v25.0.0` lockstep (`Board API v3`, `SCHEMA_VERSION = 8`) · measured `2026-12-12`. **`§2.1` is generated from the tree it is committed in** by `scripts/verify_doc_truth.py --write` and CI fails when it drifts; the `cf2d47e` measurement is kept as the v25 record in `§2.2`, so read *that* for module shape and ownership, not for current line counts.
 >
@@ -29,7 +22,7 @@
 
 ## 1. Executive Summary
 
-- **100% Plugin-Only Architecture:** All runtime orchestration runs inside `packages/plugin/` (`20` host hooks, `9` `hive_*` tools — only the cold door `hive_scope` eager, the other eight deferrable — `6` slash commands, `2` skills, `1` `DelegationProvider`, `15` FastAPI routes under `/api/plugins/hermes-swarm/`, and a background anti-stall watchdog). All Desktop UI runs inside `packages/desktop/plugin.js` (`composer.top`, `composer.actions`, palette, keybinds, status bar, kanban badges, settings). The plugin opens no standalone HTTP server or port file.
+- **100% Plugin-Only Architecture:** All runtime orchestration runs from the unified repository root (`21` host hooks per `plugin.yaml:31-52`, `9` `hive_*` tools — only the cold door `hive_scope` eager, the other eight deferrable — `6` slash commands, `2` skills, opt-in `DelegationProvider`, FastAPI routes under `/api/plugins/hermes-swarm/`, and a background anti-stall watchdog). All Desktop UI runs inside `desktop/plugin.js` (`composer.top`, `composer.actions`, sidecar/chat placements, palette, keybinds, status bar, kanban badges, settings). The plugin opens no standalone HTTP server or port file.
 - **3-Tier Execution & Delegation Model:**
   - **Tier 1 — `Vision-Only Primary`:** Once a swarm scope is open (and not `/swarm suspend`ed), the host `primary` session is hook-enforced read-only (`intent_guard.py` + `hooks.py`), keeping the user-facing agent focused on goals, pushback, and human approvals.
   - **Tier 2 — `@coordinator` + `@lead` Domain Pods:** `Tier A` (direct `Primary + 2–3` persistent teammates), `Tier B` (`Primary -> @coordinator + 3–5` specialists), and `Tier C` (fractal `Primary -> @coordinator -> @lead` child scopes -> leaf teams).
@@ -196,12 +189,12 @@ The three splits are net `+2,387` L. They did **not** hold the v24 `<=1,100` L c
 ```text
 [User / Hermes Host]
    ├─ Slash cmds (/swarm*) + Opt-in classifier ──▶ runtime_state.py + commands.py
-   ├─ 18 Host Hooks + B1-SEC / Intent / Tier-3  ──▶ hooks.py + intent_guard.py + policies.py
+   ├─ 21 Host Hooks + B1-SEC / Intent / Tier-3  ──▶ hooks.py + intent_guard.py + policies.py
    ├─ 9 hive_* Tools (hive_scope eager; 8 deferred; 2,710 tok) ──▶ tools.py + schemas.py
    │
    ▼
-[Persistence & Coordination Bus (<HERMES_HOME>/plugin-data/swarm-bus/)]
-   ├─ swarm_bus.db / sessions/<owner>/swarm.db  ──▶ store_schema.py (v8, 21 tables + facts_fts) + bus.py
+[Persistence & Coordination Bus (<HERMES_HOME>/plugin-data/hermes-swarm/state/; legacy swarm-bus/ read)]
+   ├─ swarm_bus.db / sessions/<owner>/swarm.db  ──▶ store_schema.py (v12, 26 tables) + bus.py
    ├─ session_lineage.db (3 routing tables)     ──▶ zero-payload ?mode=ro cross-session isolation
    ├─ playbooks.db + blobs/ CAS + audit.log     ──▶ opt-in Reflexion rules + 25 MiB blobs + SHA-256 audit
    │
@@ -219,7 +212,7 @@ The three splits are net `+2,387` L. They did **not** hold the v24 `<=1,100` L c
 ```
 
 1. **Entry, Opt-In & Cold-Session Short-Circuit (`runtime_state.py`, `commands.py`, `hooks.py`):**
-   - `register(ctx)` binds `9` tools, `18` hooks, `6` commands, `2` skills, system prompt section (`max_chars=1200`), and `_SwarmDelegationProvider`, then reconciles prior-process `spawning`/`active` rows (`reconcile_stale_active_on_boot`) and starts `watchdog` **only** if open explicit scopes exist.
+   - `register(ctx)` binds `9` tools, `21` hooks, `6` commands, `2` skills, system prompt section (`max_chars=1200`), and opt-in `_SwarmDelegationProvider`, then reconciles prior-process `spawning`/`active` rows (`reconcile_stale_active_on_boot`) and starts `watchdog` **only** if open explicit scopes exist.
    - `pre_llm_call` keeps cold conversations O(1) via `_KNOWN_COLD_SESSIONS` and keyword pre-checks. Reading `swarm` skill/schemas enters advisory `_SWARM_DISCOVERY_SESSIONS` (`A2` — never arms); `/swarm <goal>`, `/swarm-goal`, explicit opt-in, or `hive_scope(open)` arms `_SWARM_OPT_IN_SESSIONS`. `G2` authority precedence (`user > repo truth > hooks > schemas/skills > config > memory`) prevents stale `MEMORY.md` overrides.
 2. **Hooks & Intent Guards (`hooks.py`, `intent_guard.py`, `policies.py`):**
    - `pre_tool_call` runs envelope unwrapping, blast-radius budget checks, loop-entropy breaker (`>=3`), `B1-SEC` role-as-tool rewrite (`hive_spawn`), Layer-3 opt-in gating, unconditional storage/memory/skill isolation (`CS-1`), `delegate_task` bans, Tier-3 action checks (`pending_external_actions`), Vision-Only Primary enforcement, `EffectiveCapabilities` (`ROLE_PROFILES` + `B3` judge read-only isolation + worktree/scratch confinement + oracle anti-tamper), and `claims` conflict checks.
@@ -229,7 +222,7 @@ The three splits are net `+2,387` L. They did **not** hold the v24 `<=1,100` L c
    - On a host whose `register_tool` has no `defer` parameter, the plugin registers normally, records that fact (`_hooks._set_host_tool_defer_support`, `_hooks/pre_llm.py:862-865`), and adds a `<=400`-char prompt section telling Primary to reach `hive_*` in one hop instead of calling `tool_search` first (`__init__.py:217-219`; section at `_hooks/pre_llm.py:945`, hint text at `:855-880`). The schemas are Loose-In either way.
    - `tools.py` implements Loose-In / Strict-Out execution: argument unwrapping/aliasing, partitioned DB routing, `B5` attachment/path confinement, and non-raising JSON envelopes (`_ok` / `_fail` with scrubbed paths and typed `error_code`s).
 4. **Storage, Bus, DAG, Claims & Playbooks (`store_schema.py`, `bus.py`, `playbooks.py`, `legacy_v6_migrate.py`):**
-   - `swarm_bus.db` / `sessions/<owner_key>/swarm.db` uses SQLite WAL (`SCHEMA_VERSION = 12`, `25` tables in `ALL_TABLES` plus the `facts_fts` FTS5 virtual table when present, `0` views, `0` triggers) with `BEGIN IMMEDIATE` write serialization (`_run_immediate`, 16 jittered retries, nested `SAVEPOINT`s).
+   - `swarm_bus.db` / `sessions/<owner_key>/swarm.db` uses SQLite WAL (`SCHEMA_VERSION = 12`, `26` tables in `ALL_TABLES` plus the `facts_fts` FTS5 virtual table when present, `0` views, `0` triggers) with `BEGIN IMMEDIATE` write serialization (`_run_immediate`, 16 jittered retries, nested `SAVEPOINT`s).
    - `session_lineage.db` (`3` tables) routes `session_id`, compacted `tip_session_id`, and `scope_id` to owner-partitioned DBs via `?mode=ro` cold lookups.
    - `claims` + `claim_history` normalize paths across OSes (`claim_normalize_path`, 2D glob overlap DP) and carve subtrees atomically on `claim_transfer`. `audit_chain` links every audited decision via SHA-256 hashes and flags denial spikes (`>=5` in `60s`). `playbooks.db` isolates opt-in Reflexion rules (`<=3` rules / `120` tokens, skipped for blinded judges).
 5. **Execution Runner, Worktrees, Watchdog, `DomainPack`s & `EventHub` (`loop_driver.py`, `watchdog.py`, `domain_packs.py`, `event_hub.py`):**
@@ -241,7 +234,7 @@ The three splits are net `+2,387` L. They did **not** hold the v24 `<=1,100` L c
 6. **Board API v3 (`board_state.py`, `dashboard/plugin_api.py`):**
    - `board_state.py` (`API_VERSION = 3`) is strictly read-only (`SELECT`/`PRAGMA` only), projecting `7` `slice_revs`-hashed slices (`overview`, `board`, `members`, `graph`, `files`, `blackboard`, `activity`), `DomainPack`-aware workstreams, strict `needs_you` human escalation gating, and `runtime_liveness`/orphan synthesis (`boot_reconcile`, `dead_owner_pid`, `stale_boot_epoch`).
    - `plugin_api.py` exposes `15` routes (14 HTTP + `WS /ws`), opens DBs with `?mode=ro`, enforces viewer/lineage/root-owner authorization and WebSocket `Origin` checks, serves confined CAS attachments (`nosniff`, inert SVG), and pushes event-driven SSE `/events` and coalesced WS `/ws` `patch`/`lane_delta` frames without 1s idle polling.
-7. **Desktop 5-Tab Cockpit (`packages/desktop/`):**
+7. **Desktop 5-Tab Cockpit (`desktop-src/` → `desktop/plugin.js`, `33` modules):**
    - `useSwarmEvents` connects via `ctx.socket('/ws')`, falling back to gateway SSE (only on `http(s):` or explicit base URL) and `3.5s` HTTP polling, overlaid with `ctx.onEvent('*')` scoped to mounted panes.
    - Renders collapsed `Band` + resizable `Panel` (`MIN_H=300`, `72vh`) across `Overview`, `Board` (ascending feed), `Members` (`cards`/`tiles`/`matrix` + `LaneDetail`), `Files` (`MediaLightbox` swipe/onion-skin), and `Graph` (`Hive`/`Mentions`/`Timeline`/`Flamegraph` + `ScrubberTrack` time-travel replay/fork), with `64x64 crispEdges` WAAPI mascots and EN/AR localization.
 

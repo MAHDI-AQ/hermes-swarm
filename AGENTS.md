@@ -52,7 +52,9 @@ python scripts/dev-link.py --link | --verify | --unlink    # Contributor symlink
 
 Run live Hermes/plugin experiments in an isolated Hermes profile or a throwaway VM/container with its own
 `HERMES_HOME`. Never mutate or restart the primary Hermes install to test plugin code: install with
-`python3 scripts/install.py`, verify with `hermes plugins doctor hermes-swarm --ci`, and prove live behaviour
+`HERMES_HOME="$HERMES_HOME" hermes plugins install . --enable` (or contributor
+`python scripts/dev-link.py --link --hermes-home "$HERMES_HOME"`), verify with
+`hermes plugins doctor hermes-swarm --ci`, and prove live behaviour
 there. Prefer tests that make no LLM calls; use the host's configured model route rather than hardcoding one.
 Record the evidence, tear down the test profile/VM, and leave no credentials or state behind. A green unit
 suite is not a live-swarm proof, and a live-swarm proof is not a reason to leave the isolated environment
@@ -66,8 +68,9 @@ substitute. Follow the full runbook and report template in
 
 1. Use only the dedicated WSL2 distro `hermes-lab` with a fresh throwaway `HERMES_HOME` per run
    (`$HOME/lab/<run-id>/hermes-home`); never the primary Hermes install, `~/.hermes`, or its profile.
-2. Install from the repo checkout with `python3 scripts/install.py --hermes-home "$HERMES_HOME"`,
-   check `--verify`, and run `HERMES_HOME="$HERMES_HOME" hermes plugins doctor hermes-swarm --ci`
+2. Install from the repo checkout with `HERMES_HOME="$HERMES_HOME" hermes plugins install . --enable`
+   (or `python scripts/dev-link.py --link --hermes-home "$HERMES_HOME"` + `--verify`),
+   and run `HERMES_HOME="$HERMES_HOME" hermes plugins doctor hermes-swarm --ci`
    (exit `0`).
 3. Use the host's configured model route (the current lab route is DeepSeek 4.1 Flash) by copying
    only the route config/credentials from the primary home into the throwaway home at runtime, then
