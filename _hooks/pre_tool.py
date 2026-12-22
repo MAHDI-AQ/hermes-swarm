@@ -5176,6 +5176,22 @@ def _on_pre_tool_call_inner(
                         else:
                             mut_msg = f"[swarm] Role '{role_profile}' cannot run mutating shell commands here. Use read-only commands, or ask `@coordinator` via `hive_post(message=..., decision=True)`."
                         return _block_pre_tool_call(session_id, coords, wn, mut_msg)
+                    if (
+                        e["script_dispatch"]
+                        and not eff.can_mutating_shell
+                        and not bool(getattr(profile, "can_judge", False))
+                        and not bool(getattr(profile, "can_manage", False))
+                        and (
+                            bool(getattr(eff, "read_only", False))
+                            or not eff.can_write
+                            or bool(getattr(profile, "steward", False))
+                        )
+                    ):
+                        return _block_pre_tool_call(
+                            session_id, coords, wn,
+                            f"[swarm] Read-only role '{role_profile}' cannot run script/test dispatch via `{wn}`. "
+                            "Use read-only inspection commands, or share findings via `hive_post` / `hive_submit`.",
+                        )
                     if restricted_paths and (e["is_write"] or ((is_clamped or e["is_exec"]) and e["is_mut_shell"])) and not targets:
                         return _block_pre_tool_call(
                             session_id, coords, wn,

@@ -706,7 +706,7 @@ def _open_scope_impl(
         pkg = _t._plugin_module()
         gate_fn = getattr(pkg, "is_swarm_opt_in_allowed", None) if pkg is not None else None
         if callable(gate_fn):
-            allowed, gate_reason = gate_fn(sess, args)
+            allowed, gate_reason = gate_fn(sess, dict(args))
             if not allowed:
                 raise ValueError(
                     gate_reason
@@ -4375,22 +4375,39 @@ def _compute_scope_pause_summary(conn: Any, scope_id: str, scope_row: Any = None
     if conn is not None and scope_id:
         with contextlib.suppress(Exception):
             for sr in conn.execute(
-                "SELECT step_id, name, role_profile, status, work_packet_json FROM steps "
-                "WHERE scope_id = ? AND status IN ('failed', 'blocked', 'paused', 'stopped', 'cancelled', 'canceled') "
-                "ORDER BY step_id ASC LIMIT 20",
+                "SELECT step_id, name, role_profile, status, work_packet_json, escalation_json FROM steps "
+                "WHERE scope_id = ? AND status IN ('failed', 'blocked', 'paused', 'stopped', 'cancelled', 'canceled', 'waiting') "
+                "ORDER BY step_id ASC LIMIT 200",
                 (scope_id,),
             ).fetchall():
                 pkt_s = _t._driver._json_loads(sr["work_packet_json"], {})
+                esc_s = _t._driver._json_loads(sr["escalation_json"], {})
                 if isinstance(pkt_s, dict) and (pkt_s.get("superseded_by_step_id") or pkt_s.get("superseded_by")):
                     continue
                 if isinstance(pkt_s, dict) and pkt_s.get("auto_placeholder"):
                     continue
+                st_cur = str(sr["status"] or "").strip().lower()
+                is_frozen_wait = st_cur == "waiting" and bool(isinstance(esc_s, dict) and esc_s.get("frozen"))
+                if st_cur == "waiting" and not is_frozen_wait:
+                    continue
+                s_reason = ""
+                if isinstance(pkt_s, dict):
+                    s_reason = str(
+                        pkt_s.get("stop_reason") or pkt_s.get("exit_reason") or pkt_s.get("blocked_reason")
+                        or pkt_s.get("last_failure") or pkt_s.get("last_error") or pkt_s.get("cancel_reason")
+                        or pkt_s.get("pause_reason") or ""
+                    ).strip()
+                if not s_reason and isinstance(esc_s, dict):
+                    s_reason = str(
+                        esc_s.get("reason") or esc_s.get("summary") or esc_s.get("message")
+                        or esc_s.get("detail") or esc_s.get("question") or ""
+                    ).strip()
                 stopped_steps.append({
                     "step_id": int(sr["step_id"]),
                     "name": str(sr["name"] or ""),
                     "role": str(sr["role_profile"] or ""),
-                    "status": str(sr["status"] or ""),
-                    "reason": "",
+                    "status": "frozen" if is_frozen_wait else st_cur,
+                    "reason": " ".join(s_reason.split())[:200],
                 })
     return {
         "kind": kind,
@@ -4761,23 +4778,53 @@ def _scope_action_sovereign_control(
         budget_summary = _build_scope_budget_summary(scope, conn=conn)
         pause_summary = _compute_scope_pause_summary(conn, scope_id, scope)
         steps_diag: list[dict[str, Any]] = []
+        raw_steps_diag: list[dict[str, Any]] = []
         with contextlib.suppress(Exception):
             for sr in conn.execute(
-                "SELECT step_id, name, role_profile, status, attempt, child_session, work_packet_json FROM steps WHERE scope_id = ? ORDER BY step_id ASC LIMIT 200",
+                "SELECT step_id, name, role_profile, status, attempt, child_session, depends_on_json, work_packet_json FROM steps WHERE scope_id = ? ORDER BY step_id ASC LIMIT 200",
                 (scope_id,),
             ).fetchall():
+                d_row = dict(sr)
+                raw_steps_diag.append(d_row)
                 spkt = _t._driver._json_loads(sr["work_packet_json"], {})
-                steps_diag.append(
-                    {
-                        "step_id": int(sr["step_id"]),
-                        "name": str(sr["name"] or ""),
-                        "role": str(sr["role_profile"] or ""),
-                        "status": str(sr["status"] or ""),
-                        "attempt": int(sr["attempt"] or 0),
-                        "assigned": bool(str(sr["child_session"] or "").strip()),
-                        "auto_placeholder": bool(isinstance(spkt, dict) and spkt.get("auto_placeholder")),
-                    }
-                )
+                st_last_err = str((spkt or {}).get("last_spawn_error") or "") if isinstance(spkt, dict) else ""
+                step_entry: dict[str, Any] = {
+                    "step_id": int(sr["step_id"]),
+                    "name": str(sr["name"] or ""),
+                    "role": str(sr["role_profile"] or ""),
+                    "status": str(sr["status"] or ""),
+                    "attempt": int(sr["attempt"] or 0),
+                    "assigned": bool(str(sr["child_session"] or "").strip()),
+                    "auto_placeholder": bool(isinstance(spkt, dict) and spkt.get("auto_placeholder")),
+                }
+                if st_last_err:
+                    step_entry["last_spawn_error"] = st_last_err
+                steps_diag.append(step_entry)
+        member_budget: dict[str, Any] = {}
+        with contextlib.suppress(Exception):
+            root_id_diag = str(scope.get("root_swarm_id") or scope_id)
+            snap_fn = getattr(_t._bus, "_budget_snapshot", None)
+            if callable(snap_fn):
+                member_budget = dict(snap_fn(conn, root_id_diag, scope_id) or {})
+            elif callable(getattr(_t._bus, "budget_check", None)):
+                member_budget = dict(_t._bus.budget_check(conn, root_id_diag, scope_id) or {})
+        ready_but_blocked_by: dict[str, list[str]] = {}
+        if raw_steps_diag:
+            smap_diag = {int(r["step_id"]): str(r.get("status") or "pending").lower() for r in raw_steps_diag}
+            for r in raw_steps_diag:
+                if smap_diag[int(r["step_id"])] != "pending" or str(r.get("child_session") or "").strip():
+                    continue
+                if not _t._driver._deps_satisfied_compat(r, smap_diag):
+                    continue
+                reasons: list[str] = []
+                if member_budget and member_budget.get("ok") is False:
+                    reasons.append(f"member_budget ({member_budget.get('tree_live')}/{member_budget.get('tree_cap')})")
+                spkt_r = _t._driver._json_loads(r.get("work_packet_json"), {})
+                se = str((spkt_r or {}).get("last_spawn_error") or "") if isinstance(spkt_r, dict) else ""
+                if se:
+                    reasons.append(f"spawn_error: {se[:160]}")
+                if reasons:
+                    ready_but_blocked_by[str(int(r["step_id"]))] = reasons
         members_diag: list[dict[str, Any]] = []
         with contextlib.suppress(Exception):
             for mr in conn.execute(
@@ -4808,11 +4855,18 @@ def _scope_action_sovereign_control(
             with contextlib.suppress(Exception):
                 eff_cfg = dict((hc.get_runtime_config_snapshot() or {}).get("values") or {})
         lp_diag = _t._driver._json_loads(scope.get("loop_spec_json"), {})
+        profile_record = _scope_profile_record(conn, scope_id)
+        last_spawn_error = str(lp_diag.get("last_spawn_error") or "") if isinstance(lp_diag, dict) else ""
         return _t._ok(
             action="inspect",
             scope_id=scope_id,
             state=str(scope.get("state") or "open"),
             suspended=bool(isinstance(lp_diag, dict) and lp_diag.get("suspended")),
+            scope_profile=str(profile_record.get("profile") or ""),
+            **({"profile": profile_record} if profile_record else {}),
+            member_budget=member_budget,
+            **({"last_spawn_error": last_spawn_error} if last_spawn_error else {}),
+            **({"ready_but_blocked_by": ready_but_blocked_by} if ready_but_blocked_by else {}),
             pause_summary=pause_summary,
             budget_summary=budget_summary,
             runtime_limits=_extract_runtime_limits(eff_cfg),
@@ -4912,9 +4966,9 @@ def _scope_action_sovereign_control(
         step_id = _t._int(args.get("step_id"), 0, low=0)
         op_raw = _t._text(args.get("op"), "op", limit=32).strip().lower()
         op = {"requeue": "reset", "unfreeze": "unblock"}.get(op_raw, op_raw)
-        if step_id <= 0 or op not in ("skip", "cancel", "reset_attempts", "unblock", "reset", "retry", "pause", "resume"):
+        if step_id <= 0 or op not in ("skip", "cancel", "reset_attempts", "unblock", "reset", "retry", "pause", "resume", "dispatch"):
             return _t._fail(
-                "step_id (>0) and op (skip|cancel|reset_attempts|unblock|unfreeze|reset|requeue|retry|pause|resume) are required",
+                "step_id (>0) and op (skip|cancel|reset_attempts|unblock|unfreeze|reset|requeue|retry|pause|resume|dispatch) are required",
                 error_code="invalid_param",
             )
         st_row = _t._driver._step_fetch(conn, scope_id, step_id)
@@ -4932,15 +4986,35 @@ def _scope_action_sovereign_control(
                     scope_id=scope_id,
                     step_id=step_id,
                 )
+            dispatch_out: dict[str, Any] = {}
+            if op == "dispatch":
+                ctx_req = kwargs.get("ctx") or _t.get_ctx()
+                spawn_auto = getattr(_t._driver, "_spawn_step_with_auto_retire", None)
+                spawn_plain = getattr(_t._driver, "spawn_step", None)
+                if callable(spawn_auto):
+                    dispatch_out = spawn_auto(ctx_req, conn, scope_id, step_id)
+                elif callable(spawn_plain):
+                    try:
+                        dispatch_out = spawn_plain(ctx_req, conn, scope_id, step_id)
+                    except Exception as exc:
+                        dispatch_out = {"ok": False, "error": str(exc)}
             _t._driver.signal_board_event()
             updated = _t._driver._step_fetch(conn, scope_id, step_id) or {}
+            extra_dispatch: dict[str, Any] = {}
+            if op == "dispatch":
+                extra_dispatch["dispatch_requested"] = True
+                if isinstance(dispatch_out, dict):
+                    extra_dispatch["dispatched"] = bool(dispatch_out.get("ok"))
+                    if dispatch_out.get("error"):
+                        extra_dispatch["spawn_error"] = str(dispatch_out["error"])[:400]
             return _t._ok(
                 action="step_control",
                 scope_id=scope_id,
                 step_id=step_id,
                 op=op,
-                status=str((sc_res or {}).get("status") or updated.get("status") or ""),
+                status=str(updated.get("status") or (sc_res or {}).get("status") or ""),
                 attempt=int((sc_res or {}).get("attempt") if isinstance(sc_res, dict) and "attempt" in sc_res else (updated.get("attempt") or 0)),
+                **extra_dispatch,
             )
         if op == "skip":
             _t._driver._db_write(conn, lambda: conn.execute("UPDATE steps SET status = 'skipped' WHERE scope_id = ? AND step_id = ?", (scope_id, step_id)))
@@ -4958,7 +5032,34 @@ def _scope_action_sovereign_control(
                 ),
             )
         elif op == "reset_attempts":
-            _t._driver._db_write(conn, lambda: conn.execute("UPDATE steps SET attempt = 0 WHERE scope_id = ? AND step_id = ?", (scope_id, step_id)))
+            esc_raw = st_row.get("escalation_json")
+            esc_obj = _t._driver._json_loads(esc_raw, {})
+            new_esc = str(esc_raw or "")
+            now_ra = time.time()
+            if isinstance(esc_obj, dict) and (esc_obj.get("frozen") or esc_obj.get("freeze_reason") or esc_obj.get("state") == "open"):
+                smid = int(esc_obj.get("msg_id") or 0)
+                if smid > 0:
+                    _t._driver._db_write(
+                        conn,
+                        lambda: conn.execute(
+                            "UPDATE messages SET resolved_ts=COALESCE(resolved_ts, ?),"
+                            " resolved_by=CASE WHEN resolved_by='' THEN 'step_control:reset_attempts' ELSE resolved_by END"
+                            " WHERE scope_id=? AND id=? AND kind='need_decision' AND resolved_ts IS NULL"
+                            " AND COALESCE(lower(audience), '')!='human'",
+                            (now_ra, scope_id, smid),
+                        ),
+                    )
+                esc_obj.pop("frozen", None)
+                esc_obj.pop("freeze_reason", None)
+                esc_obj.update({"state": "resolved", "resolved_by": "step_control:reset_attempts", "resolved_ts": now_ra, "updated_ts": now_ra})
+                new_esc = json.dumps(esc_obj, ensure_ascii=False)
+            _t._driver._db_write(
+                conn,
+                lambda: conn.execute(
+                    "UPDATE steps SET attempt = 0, escalation_json = ? WHERE scope_id = ? AND step_id = ?",
+                    (new_esc, scope_id, step_id),
+                ),
+            )
         elif op in ("unblock", "reset", "retry", "resume"):
             _t._driver._db_write(
                 conn,

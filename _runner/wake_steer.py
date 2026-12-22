@@ -2378,12 +2378,16 @@ def resume_coordinator_after_seat(
     seat_lbl = seat_lbl or (seat_sid[-8:] if seat_sid else "seat")
     lead_lbl = str((coord or {}).get("role_name") or "coordinator")
     owner_sid = str(scope.get("owner_session") or (root_scope or {}).get("owner_session") or "").strip()
+    _next_action_note = (
+        " Inspect the failure/blocker evidence, decide whether to retry, unblock, reassign, or escalate, and proceed once resolved."
+        if status_txt.lower() in ("failed", "blocked", "error", "frozen")
+        else " Review the submitted output, confirm acceptance criteria, and dispatch the next ready step (or close the scope once all required work is verified)."
+    )
     body_core = (
         f"Teammate @{seat_lbl} {'finished' if reason == 'seat_stop' else 'made progress'} ({status_txt})"
         + (f" on step #{int(step_id)}" if int(step_id or 0) > 0 else "")
         + (f": {summary_txt}" if summary_txt else ".")
-        + " Review the result, verify or dispatch the next step, and keep the swarm moving "
-        "(or submit/close if the work is complete)."
+        + _next_action_note
     )
 
     if coord_cs and coord_cs != seat_sid:

@@ -215,10 +215,12 @@ def estimate_launch_envelope(
     output_tokens = max(300, min(2000, len(goal) // 8 + 300))
     model, provider, base_url, api_mode = _resolve_launch_route(p, rc, ctx)
     raw_spawn_env = max(1, seats * shards)
-    spawn_envelope = min(eff_seat_ceiling, raw_spawn_env) if eff_seat_ceiling > 0 else raw_spawn_env
+    # 0 = unlimited: never derive a synthetic spawn cap when launch_seat_ceiling == 0.
+    spawn_envelope = min(eff_seat_ceiling, raw_spawn_env) if eff_seat_ceiling > 0 else 0
     # Iteration 7 (0 = unlimited): only derive a token ceiling when launch_tokens_per_seat > 0.
     if eff_tokens_per_seat > 0:
-        token_envelope = max(eff_min_envelope, spawn_envelope * eff_tokens_per_seat)
+        token_basis = spawn_envelope if spawn_envelope > 0 else raw_spawn_env
+        token_envelope = max(eff_min_envelope, token_basis * eff_tokens_per_seat)
     else:
         token_envelope = 0
     session = str(p.get("owner_session") or p.get("session_id") or "").strip()
@@ -322,10 +324,11 @@ def launch_spend_shield(session_id: str, payload: Mapping[str, Any] | None = Non
             "envelope": env,
             "shield": dict(shield),
         }
-    # Allowed: apply the proportional spawn envelope to the launch args (mutable dict) when
-    # the caller did not request an explicit cap, and remember the token envelope for open.
-    if isinstance(payload, dict) and not payload.get("max_members") and env["spawn_envelope"] > 0:
-        payload["max_members"] = int(env["spawn_envelope"])
+    # Allowed: apply the proportional spawn envelope only when a positive seat ceiling is
+    # configured (0 = unlimited must never mutate caller max_members).
+    eff_spawn_cap = int(env.get("spawn_envelope") or 0)
+    if isinstance(payload, dict) and not payload.get("max_members") and eff_spawn_cap > 0:
+        payload["max_members"] = eff_spawn_cap
     env_out = dict(env)
     env_out.update(
         {

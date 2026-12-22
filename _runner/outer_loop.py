@@ -778,6 +778,194 @@ def _retire_member_preserving_waiting(conn: Any, scope_id: str, child_session: s
     _db_write(conn, _do_retire_fb)
 
 
+def _is_member_budget_error(spawn_res: Any) -> bool:
+    """True when a spawn failure was caused by a member cap / budget exhaustion."""
+    if not isinstance(spawn_res, dict) or spawn_res.get("ok") is not False:
+        return False
+    bud = spawn_res.get("budget")
+    if isinstance(bud, dict) and bud.get("ok") is False:
+        return True
+    err = str(spawn_res.get("error") or "").lower()
+    return ("member budget" in err) or ("max_members" in err) or ("tree_cap" in err)
+
+
+def _record_last_spawn_error(conn: Any, scope_id: str, step_id: int, error: str) -> None:
+    """Persist ``last_spawn_error`` on both step packet and scope loop_spec for diagnostics."""
+    err_txt = str(error or "").strip()[:400]
+    if not err_txt or conn is None or not scope_id:
+        return
+    now_ts = time.time()
+    if int(step_id or 0) > 0:
+        with contextlib.suppress(Exception):
+            _update_step_packet(
+                conn,
+                scope_id,
+                int(step_id),
+                {"last_spawn_error": err_txt, "last_spawn_error_ts": now_ts},
+            )
+    patch_fn = getattr(_bus, "scope_patch_loop_spec", None)
+    if callable(patch_fn):
+        with contextlib.suppress(Exception):
+            patch_fn(
+                conn,
+                scope_id,
+                {
+                    "last_spawn_error": err_txt,
+                    "last_spawn_error_step_id": int(step_id or 0),
+                    "last_spawn_error_ts": now_ts,
+                },
+            )
+
+
+def _auto_retire_settled_waiting_seats(
+    conn: Any,
+    scope_id: str,
+    *,
+    exclude_sessions: Any = (),
+    max_retire: int = 0,
+) -> list[str]:
+    """Auto-retire ``waiting`` non-coordinator seats whose work is fully settled and unescalated."""
+    if conn is None or not scope_id:
+        return []
+    excluded = {str(s).strip() for s in (exclude_sessions or ()) if str(s or "").strip()}
+    try:
+        rows = conn.execute(
+            "SELECT child_session, role_name, role_profile, state, COALESCE(pending_wake, 0) AS pw, last_seen_ts "
+            "FROM roster WHERE scope_id = ? AND state = 'waiting' ORDER BY COALESCE(last_seen_ts, 0) ASC, started_ts ASC",
+            (scope_id,),
+        ).fetchall()
+    except Exception:
+        return []
+    if not rows:
+        return []
+    retired: list[str] = []
+    ordered = sorted(
+        rows,
+        key=lambda r: (
+            1 if resolve_role_profile(str(r["role_profile"] or "")).can_judge else 0,
+            float(r["last_seen_ts"] or 0.0),
+        ),
+    )
+    _terminal_statuses = {"done", "skipped", "cancelled", "canceled", "failed"}
+    for r in ordered:
+        cs = str(r["child_session"] or "").strip()
+        rp = str(r["role_profile"] or "").strip().lower()
+        if not cs or cs in excluded or cs.startswith(("spawning:", "pending-")):
+            continue
+        if is_coordinator_role(rp) or rp in ("coordinator", "lead"):
+            continue
+        if int(r["pw"] or 0) > 0:
+            continue
+        try:
+            st_rows = conn.execute(
+                "SELECT step_id, status, escalation_json, work_packet_json FROM steps "
+                "WHERE scope_id = ? AND child_session = ?",
+                (scope_id, cs),
+            ).fetchall()
+        except Exception:
+            continue
+        if not st_rows:
+            continue
+        has_terminal = False
+        has_open_or_esc = False
+        for sr in st_rows:
+            st_s = str(sr["status"] or "").strip().lower()
+            if st_s in _terminal_statuses:
+                has_terminal = True
+            else:
+                has_open_or_esc = True
+                break
+            esc = _json_loads(sr["escalation_json"], {})
+            if isinstance(esc, dict) and (esc.get("state") == "open" or esc.get("frozen")):
+                has_open_or_esc = True
+                break
+            pkt = _json_loads(sr["work_packet_json"], {})
+            if isinstance(pkt, dict) and pkt.get("frozen"):
+                has_open_or_esc = True
+                break
+        if not has_terminal or has_open_or_esc:
+            continue
+        with contextlib.suppress(Exception):
+            unresolved_msg = conn.execute(
+                "SELECT 1 FROM messages WHERE scope_id = ? AND resolved_ts IS NULL "
+                "AND kind IN ('need_decision', 'blocker') AND (to_session = ? OR sender_session = ?) LIMIT 1",
+                (scope_id, cs, cs),
+            ).fetchone()
+            if unresolved_msg is not None:
+                continue
+        _retire_member_preserving_waiting(
+            conn,
+            scope_id,
+            cs,
+            summary="auto-retired settled waiting seat for member cap",
+        )
+        retired.append(cs)
+        if max_retire > 0 and len(retired) >= max_retire:
+            break
+    return retired
+
+
+def _spawn_step_with_auto_retire(
+    ctx: Any,
+    conn: Any,
+    scope_id: str,
+    step_id: int,
+    *,
+    exclude_sessions: Any = (),
+) -> dict[str, Any]:
+    """Spawn a step, auto-retiring settled ``waiting`` seats once on member-cap denial, and persist errors."""
+    try:
+        res = spawn_step(ctx, conn, scope_id, int(step_id))
+    except Exception as exc:
+        logger.debug("spawn_step raised (%s / #%s): %s", scope_id, step_id, exc)
+        res = {"ok": False, "error": str(exc)}
+    if isinstance(res, dict) and res.get("ok") is False and _is_member_budget_error(res):
+        retired = _auto_retire_settled_waiting_seats(conn, scope_id, exclude_sessions=exclude_sessions)
+        if retired:
+            try:
+                res = spawn_step(ctx, conn, scope_id, int(step_id))
+            except Exception as exc:
+                logger.debug("spawn_step retry raised (%s / #%s): %s", scope_id, step_id, exc)
+                res = {"ok": False, "error": str(exc)}
+            if isinstance(res, dict):
+                res.setdefault("auto_retired_sessions", retired)
+    if isinstance(res, dict) and res.get("ok") is False:
+        _record_last_spawn_error(conn, scope_id, int(step_id), str(res.get("error") or "spawn failed"))
+    return res if isinstance(res, dict) else {"ok": False, "error": "spawn returned invalid payload"}
+
+
+def _find_reusable_judge_member(
+    conn: Any,
+    scope_id: str,
+    *,
+    exclude_sessions: Any = (),
+) -> dict[str, Any] | None:
+    """Return any non-retired ``can_judge`` roster seat for warm verifier reuse."""
+    if conn is None or not scope_id:
+        return None
+    excluded = {str(s).strip() for s in (exclude_sessions or ()) if str(s or "").strip()}
+    try:
+        rows = conn.execute(
+            "SELECT role_name, role_profile, child_session, state, started_ts FROM roster "
+            "WHERE scope_id = ? AND state != 'retired' "
+            "ORDER BY (state IN ('waiting','standby','idle','sleeping','active')) DESC, "
+            "(LOWER(role_profile) = 'verifier') DESC, started_ts ASC",
+            (scope_id,),
+        ).fetchall()
+    except Exception:
+        return None
+    for r in rows:
+        cs = str(r["child_session"] or "").strip()
+        if cs in excluded:
+            continue
+        rp = str(r["role_profile"] or "").strip()
+        if not resolve_role_profile(rp).can_judge:
+            continue
+        if str(r["role_name"] or "").strip():
+            return dict(r)
+    return None
+
+
 def _scope_needs_refinery(conn: Any, scope_id: str) -> bool:
     """Only run refinery if >=2 mutators used worktrees or edited overlapping files."""
     fn = getattr(_bus, "scope_needs_refinery", None)
@@ -1894,16 +2082,10 @@ def _baton_dispatch_verifier(
         acceptance_cmds.append(str(b.get("evidence_cmd") or b_acc or "").strip())
     _acc_sep = "; " if os.name == "nt" else " && "
     acceptance = _acc_sep.join(dict.fromkeys(c for c in acceptance_cmds if c))
-    # Reuse the existing persistent verifier seat when available so its warm
-    # context/route is resumed instead of spawning a duplicate verifier.
-    existing_v = None
-    with contextlib.suppress(Exception):
-        existing_v = conn.execute(
-            "SELECT role_name, child_session FROM roster WHERE scope_id = ? AND role_profile = 'verifier' "
-            "AND state != 'retired' ORDER BY (state IN ('waiting','standby','idle','sleeping','active')) DESC, started_ts ASC LIMIT 1",
-            (scope_id,),
-        ).fetchone()
-    if existing_v is not None and existing_v["role_name"]:
+    # Reuse any non-retired judge seat (not just role='verifier') so its warm
+    # context/route is resumed instead of spawning a duplicate judge.
+    existing_v = _find_reusable_judge_member(conn, scope_id, exclude_sessions=(str(scope.get("owner_session") or ""),))
+    if existing_v is not None and existing_v.get("role_name"):
         v_lane = str(existing_v["role_name"])
     elif is_round_verifier:
         v_lane = _next_round_verifier_lane(steps)
@@ -1987,14 +2169,19 @@ def _baton_dispatch_verifier(
                     reason_code,
                     exc,
                 )
+    _covered_labels = ", ".join(
+        f"#{int(b.get('step_id') or 0)} ({b.get('lane_key') or b.get('name') or b.get('step_id')})"
+        for b in builders
+    )
     v_step_id = _create_step(
         conn,
         scope_id,
         name=v_lane,
         role_profile="verifier",
         objective=(
-            f"Independently verify the completed builder round ({', '.join(str(b.get('lane_key') or b.get('name') or b.get('step_id')) for b in builders)}) "
-            "for this scope. Falsify every source-spec obligation with adversarial probes and submit PASS or FAIL with verdict_data."
+            f"Independently verify the completed work round ({_covered_labels}) for this scope. "
+            "Check every acceptance criterion and source requirement directly against the delivered artifacts, "
+            "identify any gaps or unsupported claims, and submit PASS or FAIL with structured verdict_data."
         ),
         acceptance_cmd=acceptance,
         depends_on=builder_dep_ids if is_round_verifier else (),
@@ -2175,17 +2362,78 @@ def _baton_integrate_scope_worktrees(
         return {"ok": False, "error": f"integration failed: {exc}", "error_code": "integration_error"}
 
 
+def _collect_close_deliverables(
+    conn: Any,
+    scope_id: str,
+    steps: list[dict[str, Any]],
+    integration: dict[str, Any] | None = None,
+) -> list[str]:
+    """Collect deduplicated deliverable paths from integration output, step packets, and artifacts."""
+    seen: list[str] = []
+
+    def _add(val: Any) -> None:
+        s = str(val or "").strip()
+        if not s or s in ("completion-receipt.json",) or s.startswith("scope_digest:"):
+            return
+        if s not in seen:
+            seen.append(s)
+
+    integ = integration if isinstance(integration, dict) else {}
+    for k in ("changed_files", "files", "landed_files", "deliverables"):
+        vals = integ.get(k)
+        if isinstance(vals, (list, tuple)):
+            for item in vals:
+                _add(item)
+    for st in steps:
+        pkt = _json_loads(st.get("work_packet_json"), {})
+        if not isinstance(pkt, dict):
+            continue
+        for k in ("deliverables", "files_changed", "allowed_paths"):
+            vals = pkt.get(k)
+            if isinstance(vals, (list, tuple)):
+                for item in vals:
+                    _add(item)
+    if conn is not None and scope_id:
+        with contextlib.suppress(Exception):
+            for ar in conn.execute(
+                "SELECT name FROM artifacts WHERE scope_id = ? "
+                "AND type IN ('file', 'deliverable', 'output', 'report') ORDER BY id ASC LIMIT 50",
+                (scope_id,),
+            ).fetchall():
+                _add(ar["name"])
+    return seen
+
+
+def _unpack_msg_ref_local(ref: Any) -> tuple[int, int]:
+    if isinstance(ref, (tuple, list)):
+        mid = int(ref[0] or 0) if len(ref) > 0 else 0
+        bseq = int(ref[1] or 0) if len(ref) > 1 else mid
+        return mid, bseq
+    if isinstance(ref, dict):
+        mid = int(ref.get("id") or ref.get("msg_id") or 0)
+        bseq = int(ref.get("board_seq") or ref.get("seq") or mid)
+        return mid, bseq
+    try:
+        mid = int(ref or 0)
+        return mid, mid
+    except (TypeError, ValueError):
+        return 0, 0
+
+
 def _baton_record_completion_receipt(
     conn: Any,
     scope: dict,
     scope_id: str,
     *,
     project_root: str,
+    space_path: str = "",
+    deliverables: list[str] | None = None,
     integration: dict[str, Any],
     verdict_text: str = "",
     closed_by: str = "verifier",
 ) -> dict[str, Any]:
     steps = _steps_in_scope(conn, scope_id)
+    deliv_list = list(deliverables) if deliverables is not None else _collect_close_deliverables(conn, scope_id, steps, integration)
     receipt: dict[str, Any] = {
         "v": 1,
         "scope_id": scope_id,
@@ -2196,6 +2444,8 @@ def _baton_record_completion_receipt(
         "verified": True,
         "summary": _clip(verdict_text or str(scope.get("summary") or ""), 1200),
         "project_root": project_root,
+        "space_path": space_path,
+        "deliverables": deliv_list,
         "steps": [
             {
                 "step_id": int(s.get("step_id") or 0),
@@ -2264,6 +2514,8 @@ def _finalize_verified_close_side_effects(
     verified: bool = True,
     primary_message: str = "",
     primary_by_session: str = "baton",
+    primary_ticket: int = 0,
+    primary_board_seq: int = 0,
 ) -> dict[str, Any]:
     """Unified post-close side effects shared across all verified close paths.
 
@@ -2339,6 +2591,8 @@ def _finalize_verified_close_side_effects(
                 primary_message,
                 ctx=ctx,
                 audience="primary",
+                ticket=int(primary_ticket or 0),
+                board_seq=int(primary_board_seq or 0),
                 by_session=primary_by_session,
                 allow_closed=True,
                 bypass_dedup=True,
@@ -2450,8 +2704,23 @@ def _baton_verified_close(
             "integration": integration,
             "baton_engine": True,
         }
+    _covered_ids = sorted(
+        {int(b.get("step_id") or 0) for b in builders if int(b.get("step_id") or 0) > 0}
+        or {int(verified_step_id)}
+    )
+    _verifier_sid = int((verdict_art or {}).get("step_id") or 0)
+    if _verifier_sid <= 0:
+        for _st in steps:
+            if resolve_role_profile(str(_st.get("role_profile") or "")).can_judge and str(_st.get("status") or "").lower() == "done":
+                _verifier_sid = max(_verifier_sid, int(_st.get("step_id") or 0))
+    _range_txt = (
+        f"builder steps {', '.join(f'#{i}' for i in _covered_ids)}"
+        if len(_covered_ids) > 1
+        else f"step #{_covered_ids[0]}"
+    )
+    _ver_txt = f" (verifier step #{_verifier_sid})" if _verifier_sid > 0 else ""
     summary_txt = _clip(
-        f"Verified close: step #{int(verified_step_id)} passed independent verification"
+        f"Verified close: {_range_txt} passed independent verification{_ver_txt}"
         + (f". {verdict_text}" if verdict_text else ""),
         400,
     ) or "Verified close by Python baton engine."
@@ -2504,19 +2773,55 @@ def _baton_verified_close(
                     rw(conn, _ins)
                 else:
                     _db_write(conn, _ins)
+    _lp_after = _json_loads(scope_after.get("loop_spec_json"), {})
+    space_path = str(_lp_after.get("space_path") or "").strip() if isinstance(_lp_after, dict) else ""
+    deliverables = _collect_close_deliverables(conn, scope_id, _steps_in_scope(conn, scope_id), integration)
     receipt = _baton_record_completion_receipt(
         conn,
         scope_after,
         scope_id,
         project_root=proj,
+        space_path=space_path,
+        deliverables=deliverables,
         integration=integration,
         verdict_text=verdict_text,
         closed_by=closed_by,
     )
+    owner_sid = str(scope_after.get("owner_session") or "")
+    close_mid = 0
+    close_bseq = 0
+    post_msg_fn = getattr(_bus, "post_msg", None)
+    if owner_sid and callable(post_msg_fn):
+        mref = post_msg_fn(
+            conn,
+            scope_id,
+            sender_session="baton",
+            sender_name=closed_by or "verifier",
+            kind="info",
+            body=summary_txt,
+            to_session=owner_sid,
+            audience="primary",
+            parse_mentions=False,
+        )
+        close_mid, close_bseq = _unpack_msg_ref_local(mref)
+    _hdr_parts = [f"scope={scope_id}"]
+    if close_mid > 0:
+        _hdr_parts.append(f"msg_id={close_mid}")
+    _hdr_parts.extend(["final=1", "kind=scope_closed"])
+    _ws_lines: list[str] = []
+    if space_path:
+        _ws_lines.append(f"Space path: {space_path}")
+    if proj and proj != space_path:
+        _ws_lines.append(f"Project root: {proj}")
+    elif proj and not space_path:
+        _ws_lines.append(f"Project root: {proj}")
+    if deliverables:
+        _ws_lines.append("Deliverables: " + ", ".join(deliverables[:20]))
+    _ws_block = ("\n\n" + "\n".join(_ws_lines)) if _ws_lines else ""
     primary_message = (
-        f"[System note: swarm scope={scope_id} final=1 kind=scope_closed]\n"
+        f"[System note: swarm {' '.join(_hdr_parts)}]\n"
         f"Swarm completed, verified, and closed by the Python baton engine.\n\n"
-        f"Summary:\n{summary_txt}\n\n"
+        f"Summary:\n{summary_txt}{_ws_block}\n\n"
         f"Receipt: completion-receipt.json (artifact #{int(receipt.get('receipt_artifact_id') or 0)})"
     )
     side_fx = _finalize_verified_close_side_effects(
@@ -2529,6 +2834,8 @@ def _baton_verified_close(
         verified=verified,
         primary_message=primary_message,
         primary_by_session="baton",
+        primary_ticket=close_mid,
+        primary_board_seq=close_bseq,
     )
     primary_resumed = bool(side_fx.get("primary_resumed"))
     return {
@@ -2536,6 +2843,13 @@ def _baton_verified_close(
         "action": "baton_verified_close",
         "scope_id": scope_id,
         "verified_step_id": int(verified_step_id),
+        "covered_builder_step_ids": _covered_ids,
+        "verifier_step_id": _verifier_sid,
+        "msg_id": close_mid,
+        "board_seq": close_bseq,
+        "space_path": space_path,
+        "project_root": proj,
+        "deliverables": deliverables,
         "closed": True,
         "verified": verified,
         "closed_by": closed_by,
@@ -3191,12 +3505,11 @@ def _on_step_completed_impl(ctx: Any, conn: Any, scope_id: str, step_id: int) ->
     ):
         if not _has_verifier_for(conn, scope_id, step_id, attempt):
             coder_sid = str(step.get("child_session") or "")
-            existing_v = conn.execute(
-                "SELECT child_session, role_name FROM roster WHERE scope_id = ? AND role_profile = 'verifier' "
-                "AND state != 'retired' AND child_session != ? AND child_session != ? "
-                "ORDER BY started_ts ASC LIMIT 1",
-                (scope_id, coder_sid, str(scope.get("owner_session") or "")),
-            ).fetchone()
+            existing_v = _find_reusable_judge_member(
+                conn,
+                scope_id,
+                exclude_sessions=(coder_sid, str(scope.get("owner_session") or "")),
+            )
             rv_bundle = _precompute_verifier_bundle(ctx, conn, scope, scope_id, step, [step])
             rv_extra: dict[str, Any] = {
                 "verify_of_step": int(step_id),
@@ -3209,14 +3522,14 @@ def _on_step_completed_impl(ctx: Any, conn: Any, scope_id: str, step_id: int) ->
             v_step_id = _create_step(
                 conn,
                 scope_id,
-                name=str(existing_v["role_name"]) if existing_v and existing_v["role_name"] else f"verify-{step.get('lane_key') or step_id}",
+                name=str(existing_v["role_name"]) if existing_v and existing_v.get("role_name") else f"verify-{step.get('lane_key') or step_id}",
                 role_profile="verifier",
                 objective=(
                     f"Independently verify step {step_id} ({step.get('lane_key') or step.get('name')}) "
                     f"attempt {attempt}. Run acceptance checks and submit PASS or FAIL verdict."
                 ),
                 acceptance_cmd=str(step.get("evidence_cmd") or packet.get("acceptance_cmd") or ""),
-                lane_key=str(existing_v["role_name"]) if existing_v and existing_v["role_name"] else f"verify-{step_id}-a{attempt}",
+                lane_key=str(existing_v["role_name"]) if existing_v and existing_v.get("role_name") else f"verify-{step_id}-a{attempt}",
                 extra_packet=rv_extra,
             )
             spawn_res = spawn_step(ctx, conn, scope_id, v_step_id)
@@ -3555,16 +3868,20 @@ def _on_step_completed_impl(ctx: Any, conn: Any, scope_id: str, step_id: int) ->
                                 patch_p["verify_of_step"] = int(tgt_b.get("step_id") or step_id)
                                 patch_p["target_step_id"] = int(tgt_b.get("step_id") or step_id)
                             _update_step_packet(conn, scope_id, ps_id, patch_p)
-                    try:
-                        sp_res = spawn_step(ctx, conn, scope_id, ps_id)
-                    except Exception as exc:
-                        logger.debug("baton downstream spawn failed (%s / #%s): %s", scope_id, ps_id, exc)
-                        sp_res = {"ok": False, "error": str(exc)}
+                    sp_res = _spawn_step_with_auto_retire(
+                        ctx,
+                        conn,
+                        scope_id,
+                        ps_id,
+                    )
                     if isinstance(sp_res, dict) and sp_res.get("ok") is not False:
                         dispatched.append({"step_id": ps_id, "spawn": sp_res})
                         continue
+                    _sp_err = str((sp_res or {}).get("error") or "").strip() if isinstance(sp_res, dict) else ""
+                else:
+                    _sp_err = ""
                 ps_name = str(ps.get("lane_key") or ps.get("name") or ps_id)
-                ready_names.append(f"@{ps_name}")
+                ready_names.append(f"@{ps_name} ({_sp_err[:120]})" if _sp_err else f"@{ps_name}")
             if dispatched:
                 signal_board_event()
                 return _with_topology_result(

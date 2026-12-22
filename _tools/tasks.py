@@ -386,6 +386,15 @@ def _hive_task_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "", 
         steps = _t._driver._steps_in_scope(conn, scope_id)
         smap = {int(s["step_id"]): str(s.get("status") or "pending").lower() for s in steps}
         name_by_id = {int(s["step_id"]): str(s.get("lane_key") or s.get("name") or s["step_id"]) for s in steps}
+        member_budget: dict[str, Any] = {}
+        with contextlib.suppress(Exception):
+            sc_dag = _t._bus.scope_get(conn, scope_id) or {}
+            root_dag = str(sc_dag.get("root_swarm_id") or scope_id)
+            snap_fn = getattr(_t._bus, "_budget_snapshot", None)
+            if callable(snap_fn):
+                member_budget = dict(snap_fn(conn, root_dag, scope_id) or {})
+            elif callable(getattr(_t._bus, "budget_check", None)):
+                member_budget = dict(_t._bus.budget_check(conn, root_dag, scope_id) or {})
         nodes: list[dict[str, Any]] = []
         for s in steps:
             sid_i = int(s["step_id"])
@@ -401,6 +410,13 @@ def _hive_task_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "", 
                 continue
             pkt = _t._driver._json_loads(s.get("work_packet_json"), {})
             blocked_by = [f"@{name_by_id[d]}" if d in name_by_id else f"#{d}" for d in dep_ids if smap.get(d) not in ("done", "skipped")]
+            last_spawn_err = str((pkt or {}).get("last_spawn_error") or "") if isinstance(pkt, dict) else ""
+            ready_blocked: list[str] = []
+            if is_ready:
+                if member_budget and member_budget.get("ok") is False:
+                    ready_blocked.append(f"member_budget ({member_budget.get('tree_live')}/{member_budget.get('tree_cap')})")
+                if last_spawn_err:
+                    ready_blocked.append(f"spawn_error: {last_spawn_err[:160]}")
             nodes.append(
                 {
                     "step_id": sid_i,
@@ -409,13 +425,21 @@ def _hive_task_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = "", 
                     "status": st_val,
                     "ready": is_ready,
                     "blocked_by": blocked_by,
+                    **({"ready_but_blocked_by": ready_blocked} if ready_blocked else {}),
+                    **({"last_spawn_error": last_spawn_err} if last_spawn_err else {}),
                     "paths": list(pkt.get("allowed_paths") or []),
                     "owner": labels.get(cs) if cs else None,
                 }
             )
             if len(nodes) >= limit:
                 break
-        return _t._ok(scope_id=scope_id, filter=flt, nodes=nodes, count=len(nodes))
+        return _t._ok(
+            scope_id=scope_id,
+            filter=flt,
+            nodes=nodes,
+            count=len(nodes),
+            member_budget=member_budget,
+        )
 
     if action == "claim":
         task_ref = args.get("task") if args.get("task") is not None else args.get("step_id")
