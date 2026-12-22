@@ -1032,8 +1032,9 @@ def _drive_ready_pending(
     if str(scope.get("state") or "") != "open" or scope.get("closed_ts"):
         return []
     outer = _outer_module()
+    spawn_auto_fn = getattr(outer, "_spawn_step_with_auto_retire", None) if outer is not None else None
     spawn_fn = getattr(outer, "spawn_step", None) if outer is not None else None
-    if not callable(spawn_fn) or ctx is None:
+    if not (callable(spawn_auto_fn) or callable(spawn_fn)) or ctx is None:
         return []
     tier1 = _is_tier1_scope(scope, members)
     max_retries = effective_tier1_max_retries(scope) if tier1 else 0
@@ -1056,9 +1057,12 @@ def _drive_ready_pending(
             continue
         _prepare_planned_verifier_bundle(ctx, conn, scope, scope_id, st, steps)
         try:
-            res = spawn_fn(ctx, conn, scope_id, sid_i)
-        except Exception:
-            res = None
+            if callable(spawn_auto_fn):
+                res = spawn_auto_fn(ctx, conn, scope_id, sid_i)
+            else:
+                res = spawn_fn(ctx, conn, scope_id, sid_i)
+        except Exception as exc:
+            res = {"ok": False, "error": str(exc)}
         if isinstance(res, dict) and res.get("ok") is not False:
             dispatched.append(sid_i)
     return dispatched

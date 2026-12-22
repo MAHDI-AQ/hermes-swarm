@@ -218,6 +218,26 @@ _FIND_MUTATING_FLAGS = frozenset(
     {"-fprint", "-fprint0", "-fprintf", "-fls", "-ok", "-okdir", "-exec", "-execdir", "-delete"}
 )
 _SED_WRITE_SCRIPT_RE = re.compile(r"(?:^|[;\n])\s*(?:\d+|\$|/[^/\n]*/)?\s*[wW]\s+\S")
+_AWK_QUOTED_STR_RE = re.compile(r'"(?:\\.|[^"\\])*"|\'[^\']*\'')
+_AWK_REGEX_LIT_RE = re.compile(r"(?:^|(?<=[~!(,;={&|\s]))/(?!\s)(?:\\.|[^/\\\r\n])+/(?=$|[\s,;){&|!=~])")
+_AWK_NON_REDIRECT_OP_RE = re.compile(r">=|<=|!=|->|=>")
+_AWK_MUTATION_RE = re.compile(r"\bsystem\s*\(|\bgetline\b|\|\&|(?:>>|>(?!\s*&))", re.IGNORECASE)
+
+
+def _strip_awk_literals_and_ops(prog_blob: str) -> str:
+    """Strip quoted strings, regex literals, and comparison/arrow ops from an awk program."""
+    text = str(prog_blob or "")
+    if not text:
+        return ""
+    scrubbed = _AWK_QUOTED_STR_RE.sub(" ", text)
+    scrubbed = _AWK_REGEX_LIT_RE.sub(" ", scrubbed)
+    scrubbed = _AWK_NON_REDIRECT_OP_RE.sub(" ", scrubbed)
+    return scrubbed
+
+
+def _awk_program_has_mutation(prog_blob: str) -> bool:
+    """Shared awk mutation check: ignores quoted literals, regex literals, >=, <=, !=, ->, =>."""
+    return bool(_AWK_MUTATION_RE.search(_strip_awk_literals_and_ops(prog_blob)))
 _JS_STRING_LITERAL_RE = re.compile(r"""(['"`])((?:[^'"`\\\r\n]|\\.){1,512})\1""")
 _JS_URL_PREFIXES = ("http://", "https://", "data:", "file://", "node:", "npm:")
 _MULTI_BSLASH_RE = re.compile(r"\\+")
@@ -704,7 +724,7 @@ def _has_mutating_measurement_flag(cmd: str, *, _depth: int = 0) -> bool:
                     prog_parts.append(a)
                     break
             prog_blob = "\n".join(prog_parts)
-            if re.search(r"\bsystem\s*\(|\bgetline\b|\|\&|(?:>>|>(?!\s*&))", prog_blob, re.IGNORECASE):
+            if _awk_program_has_mutation(prog_blob):
                 return True
         elif verb == "find":
             if any(al in _FIND_MUTATING_FLAGS or any(al.startswith(fl + "=") for fl in _FIND_MUTATING_FLAGS) for al in args_low):

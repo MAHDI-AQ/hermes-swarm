@@ -1656,7 +1656,11 @@ def compute_scope_stop_summary(conn: sqlite3.Connection, scope_id: str, *, now: 
         actor = "provider"
         since_ts = float(prov_pause.get("ts") or 0.0)
         resume_hint = f"hive_scope(action='resume', scope_id='{sid}')"
-    elif ps.get("state") and str(ps.get("state")) != "running":
+    elif (
+        ps.get("state")
+        and str(ps.get("state")) != "running"
+        and not (str(ps.get("state")) == "paused_stalled" and not stopped_steps and not wd_muted and not suspended)
+    ):
         kind = str(ps.get("state"))
         reason_code = str(ps.get("reason_code") or "stalled")
         reason = str(ps.get("summary") or "")[:300]

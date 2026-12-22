@@ -26,7 +26,7 @@ from .js_scan import _JS_MUTATION_INDICATORS, _JS_WRITE_TARGET_RE, _normalize_js
 from .shell_lex import (
     _FD_DUP_HEAD_RE, _FIND_MUTATING_FLAGS, _MUTATING_SHELL_PATTERNS, _NODE_INLINE_RE, _PYTHON_INLINE_RE,
     _SCRATCH_PKG_INSTALL_RE, _SED_WRITE_SCRIPT_RE, _SHELL_TOKEN_SPLIT_RE, _SHELL_TOOLS, _analyze_shell,
-    _decode_ps_encoded_commands, _expand_shell_inline_vars, _expand_shell_target, _extract_shell_vars,
+    _awk_program_has_mutation, _decode_ps_encoded_commands, _expand_shell_inline_vars, _expand_shell_target, _extract_shell_vars,
     _is_mutating_terminal, _is_mutating_terminal_text, _shell_candidate_texts,
     _split_shell_segments_outside_quotes, _terminal_command, _terminal_target_paths,
     _tokenize_shell_segment,
@@ -580,7 +580,7 @@ def _is_measurement_shell(cmd: str) -> bool:
                     prog_parts.append(a)
                     break
             prog_blob = "\n".join(prog_parts)
-            if re.search(r"\bsystem\s*\(|\bgetline\b|\|\&|(?:>>|>(?!\s*&))", prog_blob, re.IGNORECASE):
+            if _awk_program_has_mutation(prog_blob):
                 return False
 
         elif verb == "find":

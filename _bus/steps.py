@@ -581,6 +581,84 @@ def step_claim_cas(conn: sqlite3.Connection, scope_id: str, child_session: str, 
         return step_get(conn, scope_id, int(chosen["step_id"])) if cur.rowcount == 1 else None
     return _b._run_immediate(conn, _op)
 
+
+def step_reserve_spawn_cas(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    step_id: int,
+    *,
+    placeholder_session: str = "",
+) -> dict[str, Any]:
+    """Atomically reserve a pending step (``pending -> spawning``) so retire cannot race spawn."""
+    sid = str(scope_id or "").strip()
+    st_id = int(step_id or 0)
+    if not sid or st_id <= 0:
+        return {"ok": False, "error_code": "invalid_param", "error": "scope_id and step_id (>0) are required"}
+    holder = str(placeholder_session or f"spawning:{sid}:{st_id}").strip()[:128]
+
+    def _op() -> dict[str, Any]:
+        scope = _b.scope_get(conn, sid)
+        if scope is None or str(scope.get("state") or "") != "open" or scope.get("closed_ts"):
+            return {"ok": False, "error_code": "scope_closed", "error": f"scope {sid!r} is not open"}
+        row = conn.execute(
+            "SELECT step_id, status, child_session, escalation_json, work_packet_json FROM steps WHERE scope_id=? AND step_id=?",
+            (sid, st_id),
+        ).fetchone()
+        if row is None:
+            return {"ok": False, "error_code": "not_found", "error": f"step #{st_id} not found"}
+        if step_is_cancelled(row):
+            return {"ok": False, "error_code": "cancelled", "error": f"step #{st_id} is cancelled"}
+        cur_st = str(row["status"] or "").strip().lower()
+        cur_cs = str(row["child_session"] or "").strip()
+        esc = _b._parse_meta(row["escalation_json"])
+        if isinstance(esc, dict) and (esc.get("frozen") or esc.get("state") == "open"):
+            return {"ok": False, "error_code": "frozen", "error": f"step #{st_id} has an open escalation or freeze"}
+        if cur_st != "pending" or (cur_cs and cur_cs != holder):
+            return {
+                "ok": False,
+                "error_code": "conflict",
+                "error": f"step #{st_id} is not reservable (status={cur_st}, child_session={cur_cs!r})",
+                "status": cur_st,
+                "child_session": cur_cs,
+            }
+        cur = conn.execute(
+            "UPDATE steps SET status='spawning', child_session=? "
+            "WHERE scope_id=? AND step_id=? AND status='pending' AND (COALESCE(child_session, '')='' OR child_session=?)",
+            (holder, sid, st_id, holder),
+        )
+        if cur.rowcount != 1:
+            return {"ok": False, "error_code": "conflict", "error": f"step #{st_id} reservation lost CAS race"}
+        return {"ok": True, "scope_id": sid, "step_id": st_id, "status": "spawning", "child_session": holder}
+
+    return _b._run_immediate(conn, _op)
+
+
+def step_release_spawn_cas(
+    conn: sqlite3.Connection,
+    scope_id: str,
+    step_id: int,
+    *,
+    placeholder_session: str = "",
+) -> dict[str, Any]:
+    """Roll back an unfulfilled ``spawning`` reservation back to ``pending``."""
+    sid = str(scope_id or "").strip()
+    st_id = int(step_id or 0)
+    holder = str(placeholder_session or f"spawning:{sid}:{st_id}").strip()[:128]
+    if not sid or st_id <= 0:
+        return {"ok": False, "error_code": "invalid_param", "error": "scope_id and step_id (>0) are required"}
+
+    def _op() -> dict[str, Any]:
+        cur = conn.execute(
+            "UPDATE steps SET status='pending', child_session=NULL "
+            "WHERE scope_id=? AND step_id=? AND status='spawning' AND child_session=?",
+            (sid, st_id, holder),
+        )
+        if cur.rowcount != 1:
+            return {"ok": False, "error_code": "conflict", "error": f"step #{st_id} is not held by {holder!r}"}
+        return {"ok": True, "scope_id": sid, "step_id": st_id, "status": "pending", "child_session": ""}
+
+    return _b._run_immediate(conn, _op)
+
 def step_reassign_warm(
     conn: sqlite3.Connection,
     scope_id: str,
@@ -1151,7 +1229,7 @@ def step_retry_or_freeze(conn: sqlite3.Connection, scope_id: str, step_id: int, 
     return _b._run_immediate(conn, _op)
 
 
-STEP_CONTROL_OPS = ("skip", "cancel", "reset_attempts", "unblock", "reset", "retry", "pause", "resume")
+STEP_CONTROL_OPS = ("skip", "cancel", "reset_attempts", "unblock", "reset", "retry", "pause", "resume", "dispatch")
 _STEP_CONTROL_OP_ALIASES: dict[str, str] = {
     "requeue": "reset",
     "unfreeze": "unblock",
@@ -1179,7 +1257,8 @@ def step_control(
     - ``unblock`` / ``unfreeze``: clears ``escalation_json``, resolves linked need_decision, sets ``status='pending'``, ``ended_ts=NULL``.
     - ``reset`` / ``requeue``: clears ``escalation_json``, resolves linked need_decision, releases step claims, sets ``status='pending'``, ``attempt=0``, clears owner/timestamps.
     - ``retry``: clears ``escalation_json``, increments ``attempt``, sets ``status='pending'``, ``ended_ts=NULL``.
-    - ``reset_attempts``: sets ``attempt=0``.
+    - ``reset_attempts``: sets ``attempt=0``, clears ``escalation_json.frozen`` / stale freeze markers, and resolves linked need_decision messages.
+    - ``dispatch``: prepares an eligible step for immediate dispatch (clears stale freeze/spawn error markers, sets ``status='pending'``, ``ended_ts=NULL``) and flags ``dispatch_requested=True``.
     """
     sid = str(scope_id or "").strip()
     st_id = int(step_id or 0)
@@ -1329,10 +1408,72 @@ def step_control(
                 (next_att, sid, st_id),
             )
         elif op_low == "reset_attempts":
+            _resolve_linked_esc_msg(esc_raw)
+            new_esc = str(esc_raw or "")
+            if esc_raw:
+                esc_obj = _b._parse_meta(esc_raw)
+                if isinstance(esc_obj, dict) and (
+                    esc_obj.get("frozen")
+                    or esc_obj.get("freeze_reason")
+                    or esc_obj.get("state") == "open"
+                ):
+                    esc_obj.pop("frozen", None)
+                    esc_obj.pop("freeze_reason", None)
+                    esc_obj.update({
+                        "state": "resolved",
+                        "resolved_by": "step_control:reset_attempts",
+                        "resolved_ts": now,
+                        "updated_ts": now,
+                    })
+                    new_esc = json.dumps(esc_obj, ensure_ascii=False)
+            pkt.pop("frozen", None)
+            pkt.pop("freeze_reason", None)
+            pkt.pop("last_spawn_error", None)
             conn.execute(
-                "UPDATE steps SET attempt = 0 WHERE scope_id = ? AND step_id = ?",
-                (sid, st_id),
+                "UPDATE steps SET attempt = 0, escalation_json = ?, work_packet_json = ? WHERE scope_id = ? AND step_id = ?",
+                (new_esc, json.dumps(pkt, ensure_ascii=False), sid, st_id),
             )
+        elif op_low == "dispatch":
+            if cur_status not in ("pending", "paused", "blocked", "failed", "waiting"):
+                return {
+                    "ok": False,
+                    "error_code": "invalid_state",
+                    "error": f"step #{st_id} in state {cur_status!r} cannot be dispatched",
+                    "status": cur_status,
+                }
+            _resolve_linked_esc_msg(esc_raw)
+            new_esc = ""
+            if esc_raw:
+                esc_obj = _b._parse_meta(esc_raw)
+                if isinstance(esc_obj, dict):
+                    esc_obj.pop("frozen", None)
+                    esc_obj.pop("freeze_reason", None)
+                    esc_obj.update({
+                        "state": "resolved",
+                        "resolved_by": "step_control:dispatch",
+                        "resolved_ts": now,
+                        "updated_ts": now,
+                    })
+                    new_esc = json.dumps(esc_obj, ensure_ascii=False)
+            pkt.pop("pause", None)
+            pkt.pop("frozen", None)
+            pkt.pop("freeze_reason", None)
+            pkt.pop("last_spawn_error", None)
+            pkt.pop("last_spawn_error_ts", None)
+            cur_cs = str(st.get("child_session") or "").strip()
+            clear_cs = (cur_status in ("failed", "blocked") or cur_cs.startswith(("spawning:", "pending-")))
+            if clear_cs:
+                conn.execute(
+                    "UPDATE steps SET status = 'pending', child_session = NULL, ended_ts = NULL,"
+                    " escalation_json = ?, work_packet_json = ? WHERE scope_id = ? AND step_id = ?",
+                    (new_esc, json.dumps(pkt, ensure_ascii=False), sid, st_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE steps SET status = 'pending', ended_ts = NULL,"
+                    " escalation_json = ?, work_packet_json = ? WHERE scope_id = ? AND step_id = ?",
+                    (new_esc, json.dumps(pkt, ensure_ascii=False), sid, st_id),
+                )
 
         updated_row = conn.execute(
             "SELECT * FROM steps WHERE scope_id = ? AND step_id = ?",
@@ -1346,6 +1487,7 @@ def step_control(
             "op": op_low,
             "status": str(updated.get("status") or ""),
             "attempt": int(updated.get("attempt") or 0),
+            **({"dispatch_requested": True} if op_low == "dispatch" else {}),
             "step": updated,
         }
 
