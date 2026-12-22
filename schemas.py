@@ -69,7 +69,7 @@ HIVE_SUBMIT = {
     "name": "hive_submit",
     "description": (
         "Finish step: outcome+summary (builders: done/blocked; judges: pass/fail/needs_info/blocked). "
-        "Loose-In: artifacts, facts, checklist_completed, handoff, files_changed, evidence_refs; metadata flags partial, blocker."
+        "Also accepts: artifacts, facts, checklist_completed, handoff, files_changed, evidence_refs; metadata flags partial, blocker."
     ),
     "parameters": {
         "type": "object",
@@ -119,7 +119,7 @@ HIVE_POST = {
     "parameters": {
         "type": "object",
         "properties": {
-            "to": {"type": "string", "description": "'@name', '@parent', 'all', 'human'."},
+            "to": {"type": "string", "description": "'@name', '@parent', '@all', 'human'."},
             "message": _s(),
             "kind": {
                 "type": "string",
@@ -167,7 +167,7 @@ HIVE_MEMORY = {
     "name": "hive_memory",
     "description": (
         "Shared blackboard facts: put(key,value,kind), query(query/namespace/since_id), "
-        "verify(fact_id,verdict), retract(fact_id,reason)."
+        "verify(fact_id,verdict), dispute(fact_id,reason), retract(fact_id,reason)."
     ),
     "parameters": {
         "type": "object",
@@ -263,7 +263,7 @@ HIVE_TASK = {
     "name": "hive_task",
     "description": (
         "DAG/task control: claim/split/plan_steps/reparent/skip/requeue/cancel/lease/checkpoint/adopt_winner/pause_step/resume_step. "
-        "Loose-In request_helper: helper, brief, paths, workstream, acceptance_cmd, evidence_cmd, objective, read_only."
+        "request_helper also accepts: helper, brief, paths, workstream, acceptance_cmd, evidence_cmd, objective, read_only."
     ),
     "parameters": {
         "type": "object",
@@ -323,7 +323,11 @@ HIVE_REVIEW = {
             "artifact_ref": _s(),
             "reviewers": _arr(),
             "rubric": _arr(),
-            "quorum_mode": {"type": "string", "enum": ["majority", "super", "unanimous"]},
+            "quorum_mode": {
+                "type": "string",
+                "enum": ["majority", "super", "supermajority", "unanimous"],
+                "description": "super/supermajority=2/3.",
+            },
             "min_votes": _i(),
             "blind": _b(),
             "ab_swap": _b(),
@@ -364,7 +368,7 @@ HIVE_SCOPE = {
             "summary": _s(),
             "steps": {
                 "type": "array",
-                "description": "Specialist DAG (Wave-0 -> disjoint -> synthesis -> verifier; <=2KB).",
+                "description": "Specialist DAG (contract -> parallel -> synthesis -> verifier; <=2KB).",
                 "items": {
                     "type": "object",
                     "properties": {

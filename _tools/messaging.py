@@ -1207,7 +1207,7 @@ def hive_post(args: dict, session_id: str = "", task_id: str = "", **kwargs: Any
             reply_to = _t._int(args.get("reply_to"), 0, low=0)
             urgency = _t._text(args.get("urgency"), "urgency", limit=32).strip().lower() or "normal"
             if urgency not in ("low", "normal", "high", "urgent", "blocking"):
-                return _t._fail("urgency must be 'normal', 'high', or 'blocking'")
+                return _t._fail("urgency must be one of: low, normal, high, urgent, blocking")
             if urgency == "blocking" and "blocking" not in set(getattr(_t._bus, "URGENCIES", ("low", "normal", "high", "urgent"))):
                 urgency = "urgent"
             pin = bool(_t._parse_bool(args.get("pin"), False))

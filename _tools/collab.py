@@ -568,7 +568,7 @@ def hive_artifact(args: dict, session_id: str = "", task_id: str = "", **kwargs:
                     and rk in frozenset({"report", "delta", "note", "memo", "summary", "handoff"})
                 ):
                     return _t._fail(
-                        "Blinded judge cannot read maker narrative/report artifacts directly (CTX-08).",
+                        "Blinded judge cannot read maker narrative/report artifacts directly.",
                         error_code="unauthorized",
                         next="Inspect objective files, diffs, logs, or screenshots instead.",
                     )
@@ -885,9 +885,11 @@ def hive_review(args: dict, session_id: str = "", task_id: str = "", **kwargs: A
                 reviewers = _t._str_list(args.get("reviewers"))
                 rubric = _t._str_list(args.get("rubric"))
                 q_mode = _t._text(args.get("quorum_mode"), "quorum_mode", limit=24).strip().lower() or "majority"
+                if q_mode == "supermajority":
+                    q_mode = "super"
                 if q_mode not in ("majority", "unanimous", "super"):
                     return _t._fail(
-                        f"quorum_mode must be one of: majority, unanimous, super (got {q_mode!r})",
+                        f"quorum_mode must be one of: majority, unanimous, super, supermajority (got {q_mode!r})",
                         error_code="invalid_param",
                     )
                 min_v = _t._int(args.get("min_votes"), 0, low=0)

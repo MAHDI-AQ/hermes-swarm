@@ -1327,6 +1327,11 @@ def _scope_action_close(tctx: _ToolCtx, scope_id: str, *, session_id: str = "", 
             )
         close_mid = 0
         close_bseq = 0
+        close_status_line = (
+            "Swarm completed, verified, and closed."
+            if is_verified
+            else "Swarm completed and closed (unverified)."
+        )
         try:
             post_extra: dict[str, Any] = {"parse_mentions": False}
             if stored_atts and _t._BUS_CAPS.has(_t._bus.post_msg, "attachments"):
@@ -1337,7 +1342,7 @@ def _scope_action_close(tctx: _ToolCtx, scope_id: str, *, session_id: str = "", 
                 sender_session=canon_caller,
                 sender_name=_t._caller_name(conn, scope_id, session_id) or "coordinator",
                 kind="info",
-                body=(summary or digest or "Swarm completed, verified, and closed.").strip(),
+                body=(summary or digest or close_status_line).strip(),
                 to_session=root_owner,
                 audience="primary",
                 **post_extra,
@@ -1372,10 +1377,14 @@ def _scope_action_close(tctx: _ToolCtx, scope_id: str, *, session_id: str = "", 
         hdr_parts.extend(["final=1", "kind=scope_closed"])
         completion_pkt = (
             f"[System note: swarm {' '.join(hdr_parts)}]\n"
-            f"Swarm completed, verified, and closed.\n\n"
+            f"{close_status_line}\n\n"
             + (f"Summary:\n{summary}\n\n" if summary else "")
             + f"{digest}{_loc_lines}{att_lines}\n\n"
-            "All tasks and cleanup are already finished — summarize the verified results directly for the user."
+            + (
+                "All tasks and cleanup are already finished — summarize the verified results directly for the user."
+                if is_verified
+                else "All tasks and cleanup are finished — summarize the results and note clearly that independent verification did not pass."
+            )
         )
         _t._driver.notify_owner_or_wake(
             conn,
@@ -1568,7 +1577,7 @@ def _scope_action_reopen(tctx: _ToolCtx, scope_id: str, *, session_id: str = "",
             scope = _t._bus.scope_get(conn, scope_id) or scope
         if str(scope.get("state") or "").strip().lower() == "closing":
             return _t._fail(
-                "swarm is closing: a two-phase close is in flight in this process, so it cannot be reopened yet.",
+                "swarm is closing: a close is already in progress, so it cannot be reopened yet.",
                 error_code="scope_close_in_progress",
                 scope_id=scope_id,
                 operator_action="Wait for hive_scope(action='close') to finish, or abandon with hive_scope(action='cancel').",
@@ -2168,7 +2177,7 @@ def _verdict_rows(conn: Any, root_id: str) -> list[dict[str, Any]]:
 
 def _scope_cost(conn: Any, root_id: str) -> dict[str, Any]:
     """Unified scope cost/token/call totals from canonical telemetry SSOT (never audit_chain gate blocks)."""
-    out = {"cost_usd": 0.0, "tokens": 0, "calls": 0}
+    out = {"cost_usd": 0.0, "cost_status": "unknown", "tokens": 0, "calls": 0}
     # 1. Preferred: runtime_kv['scope_metrics'].forensics.totals (includes Primary + all seats).
     with contextlib.suppress(Exception):
         kv_fn = getattr(_t._bus, "runtime_kv_get", None)
@@ -2191,11 +2200,12 @@ def _scope_cost(conn: Any, root_id: str) -> dict[str, Any]:
             t_cw = int(tot.get("cache_write") or 0)
             t_sum = int(tot.get("total_tokens") or (t_in + t_out + t_cr + t_cw))
             c_usd = float(tot.get("reported_cost_usd") or tot.get("cost_usd") or 0.0)
+            c_status = str(tot.get("cost_status") or ("priced" if c_usd > 0 else "unknown")).strip().lower()
             n_calls = int(tot.get("domain_tool_calls") or 0) + int(tot.get("protocol_tool_calls") or 0)
             if not n_calls:
                 n_calls = int(tot.get("calls") or tot.get("api_calls") or 0)
             if t_sum > 0 or c_usd > 0.0 or n_calls > 0:
-                return {"cost_usd": round(c_usd, 6), "tokens": t_sum, "calls": n_calls}
+                return {"cost_usd": round(c_usd, 6), "cost_status": c_status, "tokens": t_sum, "calls": n_calls}
     # 2. Secondary: scopes.budget_json.usage
     with contextlib.suppress(Exception):
         row = conn.execute("SELECT budget_json FROM scopes WHERE scope_id=?", (root_id,)).fetchone()
@@ -2207,9 +2217,10 @@ def _scope_cost(conn: Any, root_id: str) -> dict[str, Any]:
         if isinstance(usage, dict):
             t_sum = int(usage.get("tokens") or 0)
             c_usd = float(usage.get("cost_usd") or 0.0)
+            c_status = str(usage.get("cost_status") or ("priced" if c_usd > 0 else "unknown")).strip().lower()
             n_calls = int(usage.get("tool_calls") or usage.get("calls") or 0)
             if t_sum > 0 or c_usd > 0.0 or n_calls > 0:
-                return {"cost_usd": round(c_usd, 6), "tokens": t_sum, "calls": n_calls}
+                return {"cost_usd": round(c_usd, 6), "cost_status": c_status, "tokens": t_sum, "calls": n_calls}
     # 3. Tertiary: member_snapshots rollup (written at close)
     with contextlib.suppress(Exception):
         row = conn.execute(
@@ -2224,7 +2235,7 @@ def _scope_cost(conn: Any, root_id: str) -> dict[str, Any]:
             t_sum = int(row[1] or 0)
             n_calls = int(row[2] or 0)
             if t_sum > 0 or c_usd > 0.0 or n_calls > 0:
-                return {"cost_usd": round(c_usd, 6), "tokens": t_sum, "calls": n_calls}
+                return {"cost_usd": round(c_usd, 6), "cost_status": "priced" if c_usd > 0 else "unknown", "tokens": t_sum, "calls": n_calls}
     return out
 
 
@@ -3612,6 +3623,15 @@ def _esc(value: Any, limit: int = 4000) -> str:
     return _html.escape(_redact_secrets(value, limit), quote=True)
 
 
+def _capsule_cost_display(cost: dict[str, Any]) -> str:
+    raw = cost.get("cost_usd")
+    val = float(raw or 0.0) if raw is not None else 0.0
+    status = str(cost.get("cost_status") or ("priced" if val > 0 else "unknown")).strip().lower()
+    if val <= 0.0 and status == "unknown":
+        return "unpriced"
+    return f"${val:.4f}"
+
+
 def _capsule_html(c: dict[str, Any], data_json: str) -> str:
     git = c.get("git") or {}
     cost = c.get("cost") or {}
@@ -3704,7 +3724,7 @@ footer{{margin-top:32px;color:#8b8b93;font-size:12px}}
   <div><div class="k">Result</div><div class="v">{state}</div></div>
   <div><div class="k">Verified</div><div class="v">{verified}</div></div>
   <div><div class="k">Elapsed</div><div class="v">{elapsed}</div></div>
-  <div><div class="k">Cost</div><div class="v">${cost}</div></div>
+  <div><div class="k">Cost</div><div class="v">{cost}</div></div>
   <div><div class="k">Tokens</div><div class="v">{tokens}</div></div>
   <div><div class="k">Range</div><div class="v">{base} → {landed}</div></div>
 </div></div>
@@ -3738,7 +3758,7 @@ footer{{margin-top:32px;color:#8b8b93;font-size:12px}}
         state=_esc(c.get("state") or "unknown", 40),
         verified="yes" if c.get("verified") else "no",
         elapsed=f"{float(c.get('elapsed_s') or 0):.1f}s",
-        cost=f"{float(cost.get('cost_usd') or 0):.4f}",
+        cost=_capsule_cost_display(cost),
         tokens=_esc(cost.get("tokens") or 0, 16),
         base=_esc((git.get("base_sha") or "?")[:12], 20),
         landed=_esc((git.get("landed_sha") or "?")[:12], 20),
@@ -4999,6 +5019,10 @@ def summarize_completion(
         for d in (rec.get("deliverables") or [])
         if isinstance(d, dict) and str(d.get("path") or d.get("uri") or d.get("name") or "").strip()
     ][:20]
+    raw_cost_val = cost.get("cost_usd")
+    cost_num = float(raw_cost_val or 0.0) if raw_cost_val is not None else 0.0
+    cost_status = str(cost.get("cost_status") or ("priced" if cost_num > 0 else "unknown")).strip().lower()
+    summary_cost_usd: float | None = None if (cost_num <= 0.0 and cost_status == "unknown") else round(cost_num, 4)
     return {
         "verified": bool(verified),
         "forced": bool(forced),
@@ -5020,7 +5044,8 @@ def summarize_completion(
         "checks_failed": len(failed),
         "verdicts": len(verdicts),
         "verdicts_passed": pass_verdicts,
-        "cost_usd": round(float(cost.get("cost_usd") or 0.0), 4),
+        "cost_usd": summary_cost_usd,
+        "cost_status": cost_status,
         "tokens": int(cost.get("tokens") or 0),
         "elapsed_s": float(rec.get("elapsed_s") or 0.0),
         "base_sha": str(git.get("base_sha") or "")[:12],

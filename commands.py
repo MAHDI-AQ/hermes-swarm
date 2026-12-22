@@ -49,6 +49,7 @@ _SWARM_USAGE = (
     "  /swarm pause     give me my tools back · /swarm resume carries on\n"
     "  /swarm stop      end the swarm here (and show what changed)\n"
     "  /swarm history   past swarms here (--all, --inspect <id>) · /swarm telemetry per-seat cost forensics\n"
+    "  /swarm dry-run <goal> · /swarm why · /swarm suggest · /swarm space · /swarm init · /swarm routes\n"
     "  /swarm undo      revert only this swarm's landed commits (--keep, --all)\n"
     "  /swarm harvest   land verified lanes now · /swarm land --workstream <slug> · /swarm export writes a proof capsule\n"
     "  /swarm import    rebuild a swarm from a snapshot · /swarm chore <mode> · /swarm help is this message\n"
@@ -293,7 +294,7 @@ def _delegation_routes_text(ctx: Any) -> str:
             if _log is not None:
                 _log.debug("hermes-swarm delegation routes text failed: %s", exc)
     return (
-        "hermes-swarm delegation routes: advanced-delegation reader unavailable.\n"
+        "hermes-swarm delegation routes: route listing is unavailable in this build.\n"
         "  Configure routes in Hermes: hermes delegation config"
     )
 
@@ -1288,7 +1289,7 @@ def _space_text(ctx: Any, session: str, rest: str) -> str:
     """`/swarm space list / save <name> / attach <name> / detach`."""
     resolver = _spaces_submodule("resolver")
     if resolver is None:
-        return "hermes-swarm: Topic Spaces are unavailable in this build (spaces resolver not loaded)."
+        return "hermes-swarm: Topic Spaces are unavailable in this build."
     words = (rest or "").split()
     sub = words[0].lower() if words else "list"
     conv = _command_conversation_key(session)
@@ -1400,7 +1401,7 @@ def _init_text(ctx: Any, session: str, rest: str) -> str:
     """
     resolver = _spaces_submodule("resolver")
     if resolver is None:
-        return "hermes-swarm: /swarm init is unavailable in this build (spaces resolver not loaded)."
+        return "hermes-swarm: /swarm init is unavailable in this build."
     words = (rest or "").split()
     link = any(w.lower() in ("--link", "link") for w in words)
     non_interactive = any(w.lower() in ("--non-interactive", "--yes", "-y") for w in words)
@@ -1500,7 +1501,7 @@ def _pack_text(ctx: Any, session: str, rest: str) -> str:
     resolver = _spaces_submodule("resolver")
     packs = _spaces_submodule("packs")
     if resolver is None or packs is None:
-        return "hermes-swarm: /swarm pack is unavailable in this build (packs not loaded)."
+        return "hermes-swarm: /swarm pack is unavailable in this build."
     words = (rest or "").split()
     op = words[0].lower() if words else ""
     if op not in ("export", "import", "tools", "approve") or (op in ("export", "import", "approve") and len(words) < 2):
@@ -2076,7 +2077,7 @@ def _render_history(data: Mapping[str, Any], opts: Mapping[str, Any]) -> str:
         hint = (
             "  /swarm history --all looks across every repo in this profile."
             if str(opts.get("repo") or "current") != "all"
-            else "  Close a swarm (/swarm stop) and it lands here."
+            else "  Finish a swarm (or cancel with /swarm stop) and it lands here."
         )
         return f"Past swarms · {where}\n  none yet for this filter.\n{hint}"
     lines = [f"Past swarms · {where} — {len(rows)} shown" + (" (more available)" if data.get("truncated") else "")]
@@ -2239,7 +2240,7 @@ def _reversibility_conn(session: str, scope_ref: str = ""):
     """Open the owning database and resolve the scope (any state: undo runs after a close)."""
     bus_m = _rs._bus_mod()
     if bus_m is None:
-        return None, False, "", "swarm bus not loaded"
+        return None, False, "", "swarm store is unavailable"
     try:
         conn, must_close = _rs._open_unpooled(session, scope_id=scope_ref)
     except Exception as exc:
@@ -2333,7 +2334,7 @@ def _undo_text(ctx: Any, session: str, rest: str) -> str:
     """`/swarm undo [--all] [--keep <paths>] [--force] [--dry-run] [--external]`."""
     mod = _scope_lifecycle_mod()
     if mod is None or not (hasattr(mod, "undo_scopes") or hasattr(mod, "undo_scope_git")):
-        return "hermes-swarm: undo is unavailable in this build (scope_lifecycle not loaded)."
+        return "hermes-swarm: undo is unavailable in this build."
     positional, flags = _split_rev_args(rest)
     scope_ref = positional[0] if positional else ""
     conn, must_close, scope_id, err = _reversibility_conn(session, scope_ref)
@@ -2385,7 +2386,7 @@ def _undo_text(ctx: Any, session: str, rest: str) -> str:
         elif callable(git_fn):
             res = git_fn(conn, scope_id, **undo_kwargs)
         else:
-            return "hermes-swarm: undo is unavailable in this build (scope_lifecycle not loaded)."
+            return "hermes-swarm: undo is unavailable in this build."
     except Exception as exc:
         return f"hermes-swarm: undo failed ({exc})."
     finally:
@@ -2443,7 +2444,7 @@ def _harvest_text(ctx: Any, session: str, rest: str) -> str:
         return _land_text(ctx, session, rest)
     mod = _scope_lifecycle_mod()
     if mod is None or not hasattr(mod, "harvest_partial"):
-        return "hermes-swarm: harvest is unavailable in this build (scope_lifecycle not loaded)."
+        return "hermes-swarm: harvest is unavailable in this build."
     positional, _flags = _split_rev_args(rest)
     scope_ref = positional[0] if positional else ""
     conn, must_close, scope_id, err = _reversibility_conn(session, scope_ref)
@@ -2607,7 +2608,7 @@ def _export_text(ctx: Any, session: str, rest: str) -> str:
     """`/swarm export [--json] [path]` — standalone HTML proof capsule or JSON snapshot."""
     mod = _scope_lifecycle_mod()
     if mod is None:
-        return "hermes-swarm: export is unavailable in this build (scope_lifecycle not loaded)."
+        return "hermes-swarm: export is unavailable in this build."
     positional, flags = _split_rev_args(rest)
     scope_ref = ""
     target = ""
@@ -2659,7 +2660,7 @@ def _import_text(ctx: Any, session: str, rest: str) -> str:
     """`/swarm import <snapshot.json> [new-scope-id]` — additive restore under a new scope id."""
     mod = _scope_lifecycle_mod()
     if mod is None or not hasattr(mod, "import_snapshot"):
-        return "hermes-swarm: import is unavailable in this build (scope_lifecycle not loaded)."
+        return "hermes-swarm: import is unavailable in this build."
     positional, _flags = _split_rev_args(rest)
     if not positional:
         return "Usage: /swarm import <snapshot.json> [new-scope-id]"
@@ -3263,7 +3264,7 @@ def _pin_text(ctx: Any, session: str, rest: str) -> str:
             target = word
     bus = _rs._bus_mod()
     if bus is None:
-        return "hermes-swarm: history is unavailable in this build (swarm bus not loaded)."
+        return "hermes-swarm: history is unavailable in this build."
     swarm_id = target.strip()
     if not swarm_id:
         conn, must_close, scope_id, err, scope = _cli_conn(session)
@@ -6366,7 +6367,7 @@ def _make_swarm_replay_handler(ctx: Any):
             return f"hermes-swarm /swarm-replay: invalid seq {seq_str!r} (expected non-negative integer)."
         bus_m = _rs._bus_mod()
         if not hasattr(bus_m, "replay_state_at_seq"):
-            return "hermes-swarm /swarm-replay unavailable: bus.replay_state_at_seq not loaded."
+            return "hermes-swarm /swarm-replay is unavailable in this build."
         conn, mc = _rs._open_unpooled(session, scope_id=scope_arg)
         if conn is None:
             return "hermes-swarm /swarm-replay: no active swarm store for this session."

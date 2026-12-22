@@ -2660,7 +2660,7 @@ def _hive_submit_body(tctx: _ToolCtx, *, session_id: str = "", task_id: str = ""
                                     has_indep_ev = True
                 if not has_indep_ev:
                     return _t._fail(
-                        "Sycophancy guard: judge role cannot submit verdict='PASS' with 0 independent verification evidence or tool-run records.",
+                        "Independent evidence required: judge role cannot submit verdict='PASS' with 0 independent verification evidence or tool-run records.",
                         error_code="sycophancy_guard",
                         scope_id=scope_id,
                         step_id=step_id,

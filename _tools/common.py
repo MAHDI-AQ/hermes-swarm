@@ -703,18 +703,19 @@ def _classify_error(error: str) -> tuple[str, bool]:
 _NEXT_HINTS: dict[str, str] = {
     "no_scope": "Call hive_scope(action='launch', goal=...) or /swarm <goal> to open a scope first.",
     "coordinator_required": "Launch via hive_scope(action='launch', goal=...) or spawn @coordinator first: hive_spawn(name='coordinator', role='coordinator', brief=...).",
-    "unauthorized": "Post the request to your @coordinator via hive_post(to='coordinator', message=...).",
+    "unauthorized": "Post the request to @coordinator (or @primary if no coordinator) via hive_post(to='@coordinator', message=...).",
     "missing_param": "Resend the call with every required field filled in (see the tool schema).",
     "invalid_param": "Correct the named field and resend the same call.",
     "not_found": "List the current ids with hive_inbox() or hive_task(action='dag'), then retry with a valid id.",
     "conflict": "Pick a distinct name or release the claim via hive_task(action='lease', op='release'), then retry.",
     "scope_closed": "Reopen it with hive_scope(action='reopen', reason=...) or start a new swarm.",
-    "bus_busy": "Retry the same call in a few seconds; concurrent writers hold the SQLite write lock.",
-    "bus_unavailable": "Check HERMES_HOME and the plugin-data/swarm-bus directory, then retry.",
+    "bus_busy": "Retry the same call in a few seconds; another writer is updating the swarm store.",
+    "bus_unavailable": "Check HERMES_HOME and swarm storage permissions, then retry.",
     "timeout": "Retry the same call; if it repeats, split the work into smaller steps.",
     "internal_error": "Inspect the returned error detail and fix the invalid argument or state; inspect swarm status via hive_scope(action='inspect') if it persists.",
     "evidence_required": "Run the acceptance command and pass evidence=['<command> (exit 0)'] to hive_submit.",
     "verification_required": "Have a separate verifier record a PASS, then close the scope.",
+    "verification_gate": "Have a separate verifier record a PASS, then close the scope.",
     "budget_exceeded": (
         "Primary tools remain unlocked. Inspect via hive_scope(action='budget'), raise/clear via "
         "hive_scope(action='unfreeze', clear_limits=true) or hive_scope(action='set_limits', max_tokens=0)."
@@ -727,7 +728,7 @@ _NEXT_HINTS: dict[str, str] = {
         "Resolve every item listed in unresolved_falsifiers (or pass resolved_falsifiers=[...] with proof) "
         "before submitting PASS."
     ),
-    "submit_stale_owner": (
+    "stale_owner": (
         "Re-check step ownership with hive_task(action='dag') and submit only from the step's active owner session."
     ),
     "depth_limit": "Route the work through your parent @coordinator instead of spawning deeper.",
@@ -759,11 +760,12 @@ _FIX_EXAMPLES: dict[str, dict[str, Any]] = {
 _FIX_EXAMPLES_BY_CODE: dict[str, dict[str, Any]] = {
     "no_scope": {"action": "launch", "goal": "describe the goal"},
     "coordinator_required": {"action": "launch", "goal": "describe the goal"},
-    "unauthorized": {"to": "primary", "kind": "need_decision", "message": "requesting decision"},
+    "unauthorized": {"to": "@coordinator", "kind": "need_decision", "message": "requesting decision"},
     "conflict": {"action": "lease", "op": "release"},
     "scope_closed": {"action": "reopen", "reason": "continuing work"},
     "not_found": {"action": "dag"},
-    "verification_required": {"action": "status"},
+    "verification_required": {"outcome": "pass", "target": "@lane", "summary": "independent verification passed"},
+    "verification_gate": {"outcome": "pass", "target": "@lane", "summary": "independent verification passed"},
     "budget_exceeded": {"action": "unfreeze", "clear_limits": True, "resume": True},
     "evidence_required": {"outcome": "done", "summary": "verified result", "evidence": ["<verify_cmd> (exit 0)"]},
     "evidence_not_verification": {"outcome": "done", "summary": "verified result", "evidence": ["<test_or_build_cmd> (exit 0)"]},
