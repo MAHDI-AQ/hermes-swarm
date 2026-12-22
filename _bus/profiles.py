@@ -1616,7 +1616,20 @@ def estimate_profile(
     }
 
 
-def auto_team_plan(preset: ProfilePreset | str = DEFAULT_PROFILE) -> dict[str, Any]:
+_DOMAIN_WORKER_ROLES: dict[str, tuple[str, str]] = {
+    "research": ("researcher", "researcher"),
+    "analysis": ("analyst", "analyst"),
+    "analytics": ("analyst", "analyst"),
+    "planning": ("planner", "planner"),
+    "strategy": ("planner", "planner"),
+    "design": ("designer", "designer"),
+    "writing": ("documenter", "writer"),
+    "docs": ("documenter", "writer"),
+    "ops": ("devops", "ops"),
+}
+
+
+def auto_team_plan(preset: ProfilePreset | str = DEFAULT_PROFILE, *, domain: str = "") -> dict[str, Any]:
     """The initial lane plan a fused launch materialises from a preset composition.
 
     Workers/builders become writer lanes; verifiers become judge lanes; the first turn is
@@ -1624,6 +1637,8 @@ def auto_team_plan(preset: ProfilePreset | str = DEFAULT_PROFILE) -> dict[str, A
     ``P3`` pocket. This is a *plan*, not a cap: extra lanes stay allowed.
     """
     prof = preset if isinstance(preset, ProfilePreset) else resolve_profile(preset)
+    dom = str(domain or "").strip().lower()
+    worker_role, worker_prefix_default = _DOMAIN_WORKER_ROLES.get(dom, ("coder", "builder"))
     lanes: list[dict[str, Any]] = []
     judges: list[dict[str, Any]] = []
     w_idx = 0
@@ -1633,11 +1648,14 @@ def auto_team_plan(preset: ProfilePreset | str = DEFAULT_PROFILE) -> dict[str, A
         if kind == "worker":
             for _ in range(int(seat.count)):
                 w_idx += 1
-                prefix = "builder" if seat.role == "builder" else "coder"
+                if worker_role != "coder":
+                    prefix = worker_prefix_default
+                else:
+                    prefix = "builder" if seat.role == "builder" else "coder"
                 lanes.append(
                     {
                         "name": f"{prefix}-{w_idx}",
-                        "role": "coder",
+                        "role": worker_role,
                         "seat": seat.role,
                         "slot_class": "worker",
                     }
@@ -1654,15 +1672,15 @@ def auto_team_plan(preset: ProfilePreset | str = DEFAULT_PROFILE) -> dict[str, A
                     }
                 )
     has_coordinator = any(seat.slot_class == "control" and seat.role in ("coordinator", "chief_of_staff") for seat in prof.composition)
-    return {
+    plan: dict[str, Any] = {
         "profile": prof.name,
         "topology": prof.topology,
         "seats": prof.seats,
         "lanes": lanes,
         "judges": judges,
         "first_turn": {
-            "role": "coordinator" if has_coordinator else "coder",
-            "name": "coordinator" if has_coordinator else (lanes[0]["name"] if lanes else "builder-1"),
+            "role": "coordinator" if has_coordinator else worker_role,
+            "name": "coordinator" if has_coordinator else (lanes[0]["name"] if lanes else f"{worker_prefix_default}-1"),
             "reason": (
                 "preset has a coordinator seat; dispatch @coordinator first"
                 if has_coordinator
@@ -1671,6 +1689,9 @@ def auto_team_plan(preset: ProfilePreset | str = DEFAULT_PROFILE) -> dict[str, A
         },
         "requires_coordinator_first": has_coordinator,
     }
+    if dom:
+        plan["domain"] = dom
+    return plan
 
 
 def promotion_decision(

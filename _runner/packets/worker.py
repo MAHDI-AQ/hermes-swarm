@@ -106,6 +106,7 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
     ev_part = ", evidence=[...]" if (acceptance_cmd or requires_evidence) and not non_code_scope else ""
     files_part = "" if non_code_scope else ", files=[...]"
     lines.append(f"- Finish: hive_submit(outcome='done'|'blocked', summary=...{files_part}{ev_part}).")
+    lines.append("- Deliverable hygiene: never put internal @handles or (Step N) tokens in user-facing deliverables.")
     if push_only:
         lines.append("- Pushed context: do not poll the board; hive_post only for blockers.")
     else:

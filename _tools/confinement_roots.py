@@ -313,9 +313,13 @@ def _resolve_ws_dir_token(
 ) -> str:
     """Validate an explicit filesystem path candidate, returning a workspace dir or ''."""
     s = str(raw or "").strip().strip("\"'`").rstrip(".,;:)]}")
+    if not s:
+        return ""
+    s = _strip_verbatim_prefix_local(s)
+    s = _normalize_msys_path(s)
     if not s or "://" in s or any(ch in s for ch in ("\x00", "\r", "\n", "*", "?", "[", "]")):
         return ""
-    if s.startswith("//") or not re.match(r"^(?:[A-Za-z]:[/\\]|/|~(?:[/\\]|$))", s):
+    if s.startswith("//") or s.startswith("\\\\") or not re.match(r"^(?:[A-Za-z]:[/\\]|/|~(?:[/\\]|$))", s):
         return ""
     had_trailing_sep = s.endswith(("/", "\\"))
     try:

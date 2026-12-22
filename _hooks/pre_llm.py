@@ -8,6 +8,7 @@ import json
 import os
 import re
 import time
+from collections import OrderedDict
 from collections.abc import Mapping
 from typing import Any
 
@@ -469,6 +470,85 @@ def _mark_final_notice_delivered(session_id: str, scope_id: str, msg_id: int) ->
             _rs._FINAL_NOTICES_DELIVERED.popitem(last=False)
 
 
+_PENDING_FINAL_NOTICES: OrderedDict[str, tuple[str, int, float]] = OrderedDict()
+
+
+def _mark_final_notice_pending(session_id: str, scope_id: str, msg_id: int) -> None:
+    """Record that a final close notice was sent to ``pre_llm_call`` (NOT yet delivered)."""
+    if not session_id or not scope_id or msg_id <= 0:
+        return
+    canon_hint = _rs._tip_alias_get(session_id) or session_id
+    now = time.monotonic()
+    with _rs._SEEN_STEER_LOCK:
+        for sid in dict.fromkeys((session_id, canon_hint)):
+            if not sid:
+                continue
+            _PENDING_FINAL_NOTICES[sid] = (scope_id, int(msg_id), now)
+            _PENDING_FINAL_NOTICES.move_to_end(sid)
+        while len(_PENDING_FINAL_NOTICES) > _rs._SEEN_STEER_CAP:
+            _PENDING_FINAL_NOTICES.popitem(last=False)
+
+
+def confirm_final_notice_delivered(session_id: str, scope_id: str = "", msg_id: int = 0) -> bool:
+    """Promote a pending final notice to delivered on turn completion (``post_llm_call``)."""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return False
+    canon_hint = _rs._tip_alias_get(sid) or sid
+    promoted = False
+    pending_items: list[tuple[str, int]] = []
+    with _rs._SEEN_STEER_LOCK:
+        for k in dict.fromkeys((sid, canon_hint)):
+            item = _PENDING_FINAL_NOTICES.pop(k, None)
+            if item is not None:
+                pending_items.append((str(item[0]), int(item[1])))
+    if scope_id and msg_id > 0:
+        pending_items.append((str(scope_id), int(msg_id)))
+    for sc, mid in pending_items:
+        if sc and mid > 0:
+            _mark_final_notice_delivered(sid, sc, mid)
+            promoted = True
+    return promoted
+
+
+def clear_pending_final_notices(session_id: str = "") -> None:
+    """Clear pending final-notice markers (all when ``session_id`` is empty)."""
+    with _rs._SEEN_STEER_LOCK:
+        if not session_id:
+            _PENDING_FINAL_NOTICES.clear()
+            return
+        canon_hint = _rs._tip_alias_get(session_id) or session_id
+        for k in dict.fromkeys((session_id, canon_hint)):
+            _PENDING_FINAL_NOTICES.pop(k, None)
+
+
+def _has_any_final_notice_delivered(conn: Any, session_id: str, scope_id: str) -> bool:
+    if not session_id or not scope_id:
+        return False
+    canon_hint = _rs._tip_alias_get(session_id) or session_id
+    sids = tuple(k for k in dict.fromkeys((session_id, canon_hint)) if k)
+    with _rs._SEEN_STEER_LOCK:
+        if any(sk in sids and sc == scope_id for (sk, sc, _mid) in _rs._FINAL_NOTICES_DELIVERED):
+            return True
+    if conn is not None:
+        with contextlib.suppress(Exception):
+            row = conn.execute(
+                "SELECT 1 FROM cursors c JOIN messages m ON m.scope_id = c.scope_id AND m.id <= c.last_read "
+                "WHERE c.scope_id = ? AND c.child_session IN (?, ?) AND m.audience = 'primary' LIMIT 1",
+                (scope_id, sids[0], sids[-1]),
+            ).fetchone()
+            if row is not None:
+                return True
+    return False
+
+
+def _closed_scope_block_message(conn: Any, session_id: str, scope_id: str) -> str:
+    """Return truthful closed-scope block copy based on actual final delivery state."""
+    if _has_any_final_notice_delivered(conn, session_id, scope_id):
+        return "Swarm closed — final summary delivered above."
+    return "Swarm closed — no final summary has been delivered to this turn yet (check /swarm status)."
+
+
 def _stale_notice_block_reason(conn: Any, session_id: str, user_message: Any) -> str | None:
     details = _parse_swarm_notice_details(user_message)
     if details is None:
@@ -494,9 +574,7 @@ def _stale_notice_block_reason(conn: Any, session_id: str, user_message: Any) ->
             # Hermes pre_llm_call contract: {"action": "block", "message": ...} ends the turn
             # with zero LLM inference (no silent-drop action exists); upstream wake gating in
             # L2 prevents stale post-close wakes from being enqueued in the first place.
-            return "Swarm closed — final summary delivered above."
-        if is_closed and is_final and msg_id <= 0:
-            return "Swarm closed — final summary delivered above."
+            return _closed_scope_block_message(conn, session_id, eff_scope)
 
         canon_hint = _rs._tip_alias_get(session_id) or session_id
         owner_last_read = 0
@@ -818,7 +896,7 @@ def _on_pre_llm_call(
                 if notice_details and notice_details[4] and notice_details[1] > 0:
                     eff_sc = notice_details[0] or (_rs._resolve_scope_for_session(conn, session_id, prefer_owned=True) or "")
                     if eff_sc:
-                        _mark_final_notice_delivered(session_id, eff_sc, notice_details[1])
+                        _mark_final_notice_pending(session_id, eff_sc, notice_details[1])
 
             u_msg_low = _extract_message_text(user_msg, 256).strip().lower() if "user_message" in kwargs else ""
             explicit_resume_swarm = bool(
@@ -1556,11 +1634,21 @@ def _on_post_compaction(
         _rs._log_hook_warning("hermes-swarm post_compaction failed: %s", exc)
 
 
-def _on_post_llm_call(*, session_id: str = "", **_: Any) -> None:
+def _on_post_llm_call(*, session_id: str = "", **kwargs: Any) -> None:
     try:
         sid = str(session_id or "").strip()
         if not sid:
             return
+        failed = bool(
+            kwargs.get("error")
+            or kwargs.get("cancelled")
+            or kwargs.get("aborted")
+            or kwargs.get("failed")
+        )
+        if failed:
+            clear_pending_final_notices(sid)
+        else:
+            confirm_final_notice_delivered(sid)
         canon = _rs._tip_alias_get(sid) or sid
         coords = _rs._session_coords_get(canon) or _rs._session_coords_get(sid)
         if coords is not None or canon in _rs.LIVE_ACTIVITY or sid in _rs.LIVE_ACTIVITY:
