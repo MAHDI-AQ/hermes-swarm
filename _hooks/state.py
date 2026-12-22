@@ -125,8 +125,9 @@ _AUTHORITY_ORDER = (
 _DYNAMIC_SWARM_REMINDER = (
     "[swarm] Primary (orchestrator): own the vision and outcomes — NEVER write code, patch files, run builds/"
     "servers/tests/browsers, or call `delegate_task` solo. Launch work via "
-    "`hive_scope(action='launch', goal=<1-3 sentence goal, <=1 KB>)` (async on interactive sessions; pass `needs_coordinator=True` "
-    f"only when coordinated multi-workstream delivery is needed). {_AUTHORITY_ORDER} "
+    "`hive_scope(action='launch', goal=<1-3 sentence goal, <=1 KB>, pin_sources=[...], steps=[...])` "
+    "(async on interactive sessions; pass `needs_coordinator=True` only when coordinated multi-workstream delivery is needed). "
+    f"{_AUTHORITY_ORDER} "
     "End your turn cleanly after launching — you will wake automatically when the team finishes or needs you."
 )
 _DYNAMIC_POST_CLOSE_REMINDER = (

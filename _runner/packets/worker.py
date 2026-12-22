@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import re
+from pathlib import Path
 from typing import Any
 
 SEAT = "worker"
@@ -40,16 +42,44 @@ def has_code_jargon(text: Any) -> bool:
     return bool(CODE_JARGON_RE.search(str(text or "")))
 
 
+_USER_SPEC_HEADER_RE = re.compile(
+    r"^\s*(?:goal|assignment|constraints|acceptance|specification|task)\s*:",
+    re.IGNORECASE,
+)
+_SECTION_HEADER_RE = re.compile(
+    r"^(?:#{1,6}\s|\[Stratum\s|<untrusted_repo_content|</untrusted_repo_content|"
+    r"(?:workstream|editable paths|outputs|review scope|write permissions|"
+    r"scratch directory|workspace root|working directory|out of scope|checks|"
+    r"attached images|oracle|upstream|pushed steers|prior feedback|shared notes|"
+    r"active hive_memory facts|workspace files|hygiene|proof|compass|brain\b|"
+    r"how to finish|how your\b|verification|coordinator scaling|rubric|"
+    r"requirement checks|cohesion & operability|contract required fields|"
+    r"contract schema fields|submit requirements|cache-affinity|"
+    r"read-only helper|helper kind|you are @)\b)",
+    re.IGNORECASE,
+)
+
+
 def strip_code_jargon(text: Any) -> str:
-    """Drop lines that carry software checkout jargon from a non-code worker packet."""
+    """Drop software-checkout jargon from plugin boilerplate while preserving user spec sections."""
     out: list[str] = []
+    in_user_spec = False
     for raw in str(text or "").splitlines():
         line = raw
-        if not line.strip():
+        stripped = line.strip()
+        if not stripped:
+            out.append(line)
+            continue
+        if _USER_SPEC_HEADER_RE.match(stripped):
+            in_user_spec = True
+            out.append(line)
+            continue
+        if _SECTION_HEADER_RE.match(stripped):
+            in_user_spec = False
+        if in_user_spec:
             out.append(line)
             continue
         if has_code_jargon(line):
-            stripped = line.strip()
             # Keep the informational frame for an acceptance/checks line without the jargon.
             if stripped.lower().startswith(("checks:", "acceptance check", "- checks:")):
                 out.append("Checks: follow the acceptance criteria above.")
@@ -58,6 +88,63 @@ def strip_code_jargon(text: Any) -> str:
     cleaned = "\n".join(out)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
     return cleaned
+
+
+def _format_submit_requirements(ctx: dict[str, Any]) -> str:
+    """Build a compact 1-line submit requirements hint only when enforced for this step."""
+    req_fields: list[str] = []
+    for src in (ctx.get("required_fields"),):
+        if isinstance(src, (list, tuple)):
+            for item in src:
+                s = _flat(item, 48)
+                if s and s not in req_fields:
+                    req_fields.append(s)
+    schema = ctx.get("contract_schema")
+    schema_fields: list[str] = []
+    if isinstance(schema, dict):
+        for item in schema.get("required") or ():
+            s = _flat(item, 48)
+            if s and s not in req_fields:
+                req_fields.append(s)
+        props = schema.get("properties")
+        if isinstance(props, dict):
+            for k in props.keys():
+                s = _flat(k, 48)
+                if s and s not in req_fields and s not in schema_fields:
+                    schema_fields.append(s)
+    parts: list[str] = []
+    if req_fields:
+        parts.append("required_fields=" + ",".join(req_fields[:10]))
+    if schema_fields:
+        parts.append("contract_schema=" + ",".join(schema_fields[:10]))
+    if str(ctx.get("oracle_type") or "").strip().lower() == "citations":
+        parts.append("claims=[{text, source}]")
+    lease_dir = _s(ctx.get("lease_dir"))
+    if lease_dir:
+        cl_path = Path(lease_dir) / "CHECKLIST.json"
+        try:
+            if cl_path.is_file():
+                raw_cl = json.loads(cl_path.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(raw_cl, dict):
+                    raw_cl = raw_cl.get("items") or raw_cl.get("checklist") or []
+                pending: list[str] = []
+                if isinstance(raw_cl, list):
+                    for it in raw_cl:
+                        if isinstance(it, dict):
+                            if it.get("done") or it.get("completed"):
+                                continue
+                            lbl = _flat(it.get("item") or it.get("label") or it.get("text") or "", 48)
+                        else:
+                            lbl = _flat(it, 48)
+                        if lbl:
+                            pending.append(lbl)
+                if pending:
+                    parts.append("checklist=" + "; ".join(pending[:5]))
+        except Exception:
+            pass
+    if not parts:
+        return ""
+    return "Submit requirements: " + " | ".join(parts) + "."
 
 
 def _temp_noun(ctx: dict[str, Any]) -> str:
@@ -105,14 +192,20 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
         )
     ev_part = ", evidence=[...]" if (acceptance_cmd or requires_evidence) and not non_code_scope else ""
     files_part = "" if non_code_scope else ", files=[...]"
-    lines.append(f"- Finish: hive_submit(outcome='done'|'blocked', summary=...{files_part}{ev_part}).")
+    lines.append(
+        f"- Finish: hive_submit(outcome='done'|'blocked', summary=...{files_part}{ev_part}, "
+        "facts=[{key, value, kind?}]) (key slug: letters/digits/_.:/-)."
+    )
+    submit_req = _format_submit_requirements(c)
+    if submit_req:
+        lines.append(submit_req)
     lines.append("- Deliverable hygiene: never put internal @handles or (Step N) tokens in user-facing deliverables.")
     if push_only:
         lines.append("- Pushed context: do not poll the board; hive_post only for blockers.")
     else:
         lines.append(
-            "- Query facts via hive_memory(action='query'), emit canonical numbers/contracts via facts=[...] (or subscribe_facts / depends_on producer), message via hive_post(to='@name', ...), "
-            "and set decision=True if blocked."
+            "- Facts: hive_memory(action='query'); consume via subscribe_facts/depends_on. "
+            "Message via hive_post(to='@name', ...); set decision=True if blocked."
         )
     lines.append("- End turn to pause.")
     return "\n".join(lines)

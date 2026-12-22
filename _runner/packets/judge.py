@@ -219,21 +219,21 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
     lines = ["How to finish:"]
     if allow_scratch:
         lines.append(
-            f"- Read-only project: deliverables strictly read-only; probes/reports/logs/shots ONLY in {scratch_dir}; publish via hive_artifact or attachments."
+            f"- Read-only project: deliverables strictly read-only; probes/reports/logs/shots ONLY in {scratch_dir} or hive_artifact."
         )
     else:
-        lines.append("- Read-only: do NOT edit files, redirect shell output, or launch background jobs.")
+        lines.append("- Read-only: do NOT edit files, redirect shell output, or launch background jobs (reports via hive_artifact).")
     lines.append(
-        "- Bundle: audit in <=3 probe calls (skip green re-runs/fuzzers); "
-        "else collect one targeted, representative, non-redundant evidence set."
+        "- Bundle: <=3 probe calls (skip green re-runs/fuzzers), else one targeted evidence set."
     )
     lines.append(
-        "- Severity gate: FAIL only for a concrete violation (blocking spec bug, crash, precedence bug, "
+        "- Severity gate: FAIL only for a concrete violation (spec bug, crash, precedence bug, "
         "broken flow, failing test, factual/math error). Never FAIL for style, nitpicks, or unrequested features — "
-        "record minor nits in verdict_data.advisories=[...] with outcome='pass'; re-verify only fixed defect + smoke."
+        "put minor nits in verdict_data.advisories=[...] on pass; re-verify only fixed defect + smoke."
     )
     lines.append(
-        f"- Submit once: hive_submit(outcome='pass'|'fail'|'needs_info'|'blocked'{target_part}, summary=..., evidence=[...], resolved_falsifiers=[...]). "
+        f"- PASS evidence: real cmd/path/exit=0 or tool output (filler \"ok\"/\"verified\" fails). "
+        f"Submit once: hive_submit(outcome='pass'|'fail'|'needs_info'|'blocked'{target_part}, summary=..., evidence=[...], resolved_falsifiers=[...]). "
         "Omit verdict_data.falsifier on PASS — never put 'none' or summary prose inside falsifier."
     )
     return "\n".join(lines)
@@ -356,15 +356,38 @@ def review_sections(ctx: dict[str, Any] | None = None, **overrides: Any) -> list
             else:
                 obligation_lines.append(f"- {str(gap)[:240]}")
     findings = c.get("obligation_findings") or c.get("falsifiers") or c.get("obligation_falsifiers")
+    unresolved_raw = c.get("unresolved_falsifiers")
+    cleared_ids: list[str] = []
+    if isinstance(unresolved_raw, (list, tuple)):
+        for item in unresolved_raw[:12]:
+            fid = (
+                str(item.get("id") or item.get("falsifier_id") or "").strip()
+                if isinstance(item, dict)
+                else str(item or "").strip()
+            )
+            if fid and fid not in cleared_ids:
+                cleared_ids.append(fid[:80])
     if isinstance(findings, (list, tuple)) and findings:
         obligation_lines.append("Previously reported failing cases / repros (do not ignore):")
         for item in findings[:8]:
             if isinstance(item, dict):
+                fid = str(item.get("id") or item.get("falsifier_id") or "").strip()
+                if fid and fid not in cleared_ids:
+                    cleared_ids.append(fid[:80])
+                prefix = f"[{fid}] " if fid else ""
                 obligation_lines.append(
-                    f"- {item.get('file') or '?'}:{item.get('line') or '?'} — {item.get('detail') or item.get('falsifier') or item}"
+                    f"- {prefix}{item.get('file') or '?'}:{item.get('line') or '?'} — {item.get('detail') or item.get('falsifier') or item}"
                 )
             else:
-                obligation_lines.append(f"- {str(item)[:400]}")
+                txt = str(item)[:400]
+                m_id = re.match(r"^\s*\[?([A-Za-z][A-Za-z0-9_.:-]{0,31})\]?\s*[:\-]\s", txt)
+                if m_id and m_id.group(1) not in cleared_ids:
+                    cleared_ids.append(m_id.group(1))
+                obligation_lines.append(f"- {txt}")
+    if cleared_ids:
+        obligation_lines.append(
+            "Unresolved falsifiers to verify and pass in resolved_falsifiers=[...]: " + ", ".join(cleared_ids)
+        )
     sections.append("\n".join(obligation_lines))
 
     # Wave 29.4 — Cohesion & Operability Checklist.
