@@ -751,6 +751,7 @@ def ensure_v18_schema(conn: sqlite3.Connection) -> None:
             base_branch TEXT NOT NULL DEFAULT '',
             campaign_branch TEXT NOT NULL DEFAULT '',
             state TEXT NOT NULL DEFAULT 'active',
+            pause_reason TEXT NOT NULL DEFAULT '',
             invariants_json TEXT NOT NULL DEFAULT '[]',
             signature_hash TEXT NOT NULL DEFAULT '',
             current_epoch INTEGER NOT NULL DEFAULT 0,

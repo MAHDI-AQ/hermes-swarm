@@ -204,7 +204,7 @@ def test_rebuilt_child_session_is_aliased_and_routed(env):
     assert dict(env.conn.execute("SELECT child_session, status FROM steps WHERE scope_id=? AND step_id=?", (sid2, st2)).fetchone())["child_session"] == "cold_child_session_C"
 
 
-def test_coordinator_member_is_resumed_when_seat_finishes(env):
+def test_coordinator_member_is_resumed_when_seat_finishes(env, monkeypatch):
     sid = "sw-livefix1-resume"
     bus.scope_open(env.conn, root_swarm_id=sid, owner_session="primary_live", tier="B", vision_anchor="Resume", scope_id=sid)
     bus.roster_upsert(
@@ -214,6 +214,8 @@ def test_coordinator_member_is_resumed_when_seat_finishes(env):
     bus.roster_upsert(env.conn, sid, "seat_builder", subagent_id="sa_seat", role_name="builder-1", role_profile="coder", parent_session="coord_oneshot", state="active")
     step_id = bus.step_create(env.conn, sid, name="builder-1", role_profile="coder", lane_key="builder-1")
     bus.step_claim_cas(env.conn, sid, "seat_builder", role_name="builder-1", step_id=step_id)
+    # Mark baton as NOT having already dispatched/retried so coordinator wake path fires (v0.36.3).
+    monkeypatch.setattr(loop_driver, "on_step_completed", lambda *a, **kw: {"ok": True, "action": "noop"})
 
     # Simulate the seat finishing after the coordinator's oneshot turn already ended.
     init._on_subagent_stop(
@@ -230,12 +232,13 @@ def test_coordinator_member_is_resumed_when_seat_finishes(env):
     assert any(a.get("subagent_id") == "sa_coord" for a in resumes), env.ctx.dispatched
 
 
-def test_owner_is_resumed_on_seat_progress_and_stop(env):
+def test_owner_is_resumed_on_seat_progress_and_stop(env, monkeypatch):
     sid = "sw-livefix1-owner"
     bus.scope_open(env.conn, root_swarm_id=sid, owner_session="primary_owner", tier="B", vision_anchor="Owner", scope_id=sid)
     bus.roster_upsert(env.conn, sid, "seat_progress", role_name="builder-1", role_profile="coder", parent_session="primary_owner", state="active")
     step_id = bus.step_create(env.conn, sid, name="builder-1", role_profile="coder", lane_key="builder-1")
     bus.step_claim_cas(env.conn, sid, "seat_progress", role_name="builder-1", step_id=step_id)
+    monkeypatch.setattr(loop_driver, "on_step_completed", lambda *a, **kw: {"ok": True, "action": "noop"})
 
     res = loop_driver.resume_coordinator_after_seat(
         env.conn,

@@ -2510,6 +2510,7 @@ def _baton_record_completion_receipt(
     integration: dict[str, Any],
     verdict_text: str = "",
     closed_by: str = "verifier",
+    verified: bool = True,
 ) -> dict[str, Any]:
     steps = _steps_in_scope(conn, scope_id)
     deliv_list = list(deliverables) if deliverables is not None else _collect_close_deliverables(conn, scope_id, steps, integration)
@@ -2520,7 +2521,7 @@ def _baton_record_completion_receipt(
         "goal": _clip(_scope_goal_text(scope), 400),
         "state": "closed",
         "closed_by": closed_by,
-        "verified": True,
+        "verified": bool(verified),
         "summary": _clip(verdict_text or str(scope.get("summary") or ""), 1200),
         "project_root": project_root,
         "space_path": space_path,
@@ -2892,6 +2893,7 @@ def _baton_verified_close(
     _lp_after = _json_loads(scope_after.get("loop_spec_json"), {})
     space_path = str(_lp_after.get("space_path") or "").strip() if isinstance(_lp_after, dict) else ""
     deliverables = _collect_close_deliverables(conn, scope_id, _steps_in_scope(conn, scope_id), integration)
+    receipt_verified = bool(res["verified"]) if ("verified" in res and res.get("verified") is not None) else True
     receipt = _baton_record_completion_receipt(
         conn,
         scope_after,
@@ -2902,6 +2904,7 @@ def _baton_verified_close(
         integration=integration,
         verdict_text=verdict_text,
         closed_by=closed_by,
+        verified=receipt_verified,
     )
     owner_sid = str(scope_after.get("owner_session") or "")
     close_mid = 0

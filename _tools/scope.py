@@ -1224,6 +1224,8 @@ def _scope_sync_catalog_verified(conn: Any, res_raw: Any) -> None:
         res = json.loads(res_raw) if isinstance(res_raw, str) else dict(res_raw or {})
         if not isinstance(res, dict) or not res.get("closed"):
             return
+        if "verified" not in res or res.get("verified") is None:
+            return
         root_id = str(res.get("root_swarm_id") or res.get("scope_id") or "").strip()
         upsert_fn = getattr(_t._bus, "catalog_upsert", None)
         if root_id and callable(upsert_fn):

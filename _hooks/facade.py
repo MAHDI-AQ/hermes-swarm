@@ -93,6 +93,12 @@ class _FacadeModule(types.ModuleType):
             else:
                 sub_d = getattr(sub, "__dict__", None)
                 if sub_d is not None and name in sub_d:
+                    # Never let Python's submodule import binding (e.g. `from ._watchdog import ...`
+                    # setting pkg._watchdog = <module>) clobber a non-module callable helper of the
+                    # same name inside _hooks.state / _hooks.db_queries.
+                    existing = sub_d.get(name)
+                    if isinstance(value, types.ModuleType) and callable(existing) and not isinstance(existing, types.ModuleType):
+                        continue
                     targets.append(sub)
         if targets:
             stacks: dict[str, list[list[tuple[Any, Any]]]] = d.setdefault("_facade_undo", {})
