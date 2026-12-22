@@ -558,6 +558,8 @@ def build_north_star(
     *,
     vision_anchor: str = "",
     contracts: list[str] | tuple[str, ...] | None = None,
+    deliverable_root: str = "",
+    scope_id: str = "",
 ) -> str:
     session = str(primary_session or "").strip() or "(unassigned)"
     domain_txt = str(domain or "").strip() or "(project)"
@@ -572,12 +574,19 @@ def build_north_star(
         if clean_contracts
         else "- (rules that must never be violated)"
     )
+    meta_lines: list[str] = []
+    if str(deliverable_root or "").strip():
+        meta_lines.append(f"Deliverable root: {str(deliverable_root).strip()}")
+    if str(scope_id or "").strip():
+        meta_lines.append(f"Scope: {str(scope_id).strip()}")
+    meta_block = ("\n".join(meta_lines) + "\n") if meta_lines else ""
     return (
         "# North Star\n"
         "\n"
         "<!-- hermes-swarm:brain:single-writer=primary -->\n"
         f"Primary session: {session}\n"
         f"Domain: {domain_txt}\n"
+        f"{meta_block}"
         "\n"
         "## Vision\n"
         f"{vision_line}\n"
@@ -593,18 +602,34 @@ def build_north_star(
     )
 
 
+def format_handover_meta(*, scope_id: Any = "", deliverable_root: Any = "") -> str:
+    """Format a machine-readable HTML metadata comment for handover entries."""
+    meta: dict[str, str] = {}
+    sid = str(scope_id or "").strip()
+    droot = str(deliverable_root or "").strip()
+    if sid:
+        meta["scope_id"] = sid
+    if droot:
+        meta["deliverable_root"] = droot
+    if not meta:
+        return ""
+    return f"<!-- hermes-swarm:meta {json.dumps(meta, ensure_ascii=False, sort_keys=True)} -->"
+
+
 def resolve_deliverable_root(
     project_root: str | os.PathLike[str] | None,
     *,
     goal: str = "",
     paths: list[str] | tuple[str, ...] | None = None,
     steps: list[Mapping[str, Any]] | tuple[Mapping[str, Any], ...] | None = None,
+    allow_missing: bool = False,
 ) -> str:
     """Resolve greenfield deliverable subfolder inside *project_root* when unambiguous (EL-19 safe).
 
     Falls back to *project_root* unless all concrete step/claim paths share a single non-generic
-    subdirectory that exists inside *project_root* (or the goal explicitly names a subfolder that
-    exists directly inside *project_root*). Never escapes *project_root* via ``..`` or symlinks.
+    subdirectory inside *project_root* (or the goal explicitly names a subfolder directly inside
+    *project_root*). When *allow_missing* is True, accepts a safe non-generic child directory path
+    that does not exist on disk yet (rejecting files, hidden dirs, traversal, and symlink escapes).
     """
     raw_root = str(project_root or "").strip()
     if not raw_root:
@@ -618,11 +643,22 @@ def resolve_deliverable_root(
 
     def _safe_child(name: str) -> Path | None:
         seg = str(name or "").strip().strip("/\\")
-        if not seg or seg.lower() in _GENERIC_TOP_DIRS or "/" in seg or "\\" in seg or ".." in seg:
+        if (
+            not seg
+            or seg.startswith(".")
+            or seg.lower() in _GENERIC_TOP_DIRS
+            or "/" in seg
+            or "\\" in seg
+            or ".." in seg
+        ):
             return None
         try:
             cand = (base / seg).resolve()
-            if cand != base and cand.is_dir() and cand.is_relative_to(base):
+            if cand == base or not cand.is_relative_to(base):
+                return None
+            if cand.is_dir():
+                return cand
+            if allow_missing and not cand.exists():
                 return cand
         except (OSError, ValueError):
             return None
@@ -682,6 +718,8 @@ def seed_north_star_if_placeholder(
     domain: str = "",
     vision_anchor: str = "",
     contracts: list[str] | tuple[str, ...] | None = None,
+    deliverable_root: str = "",
+    scope_id: str = "",
 ) -> bool:
     """Deterministically seed ``NORTH_STAR.md`` if missing or still holding placeholder text."""
     clean_vision = " ".join(str(vision_anchor or "").split()).strip()
@@ -705,6 +743,8 @@ def seed_north_star_if_placeholder(
                     domain=domain,
                     vision_anchor=clean_vision,
                     contracts=contracts,
+                    deliverable_root=deliverable_root,
+                    scope_id=scope_id,
                 ),
             )
         )
@@ -1042,13 +1082,18 @@ def ensure_project_brain(
     swarm_dir: str | os.PathLike[str] | None = None,
     scope_id: Any = None,
     in_repo_state: bool | None = None,
+    deliverable_root: str | os.PathLike[str] | None = None,
+    goal: str = "",
+    paths: list[str] | tuple[str, ...] | None = None,
+    steps: list[Mapping[str, Any]] | tuple[Mapping[str, Any], ...] | None = None,
 ) -> dict[str, Any]:
     """Idempotently provision Tier 1; never clobbers an existing writer's file.
 
     A missing or unwritable project root is a hard no-op: the brain never creates
     the project directory (or a ``.swarm`` tree) for a workspace that does not exist.
     Clean repos without a pre-existing ``.swarm/`` route to the external state dir
-    under ``$HERMES_HOME/plugin-data/hermes-swarm/state/...``.
+    under ``$HERMES_HOME/plugin-data/hermes-swarm/state/...``, anchored to the
+    resolved ``deliverable_root`` so sibling projects never share one parent brain.
     """
     raw_root = str(project_root_or_space or "").strip()
     if not raw_root:
@@ -1060,13 +1105,52 @@ def ensure_project_brain(
             "error": f"project root is missing: {root_path}",
             "brain_dir": str(brain_dir(root_path, scope_id=scope_id, in_repo_state=in_repo_state, swarm_dir=swarm_dir)),
         }
-    paths = tier1_paths(
-        project_root_or_space,
-        swarm_dir=swarm_dir,
-        domain=domain,
-        scope_id=scope_id,
-        in_repo_state=in_repo_state,
+    anchor_str = str(deliverable_root or "").strip()
+    if anchor_str:
+        try:
+            anchor_cand = Path(anchor_str).expanduser().resolve()
+            base_res = root_path.resolve()
+            if anchor_cand != base_res and anchor_cand.is_relative_to(base_res):
+                anchor_root = str(anchor_cand)
+            elif anchor_cand.is_dir():
+                anchor_root = str(anchor_cand)
+            else:
+                anchor_root = str(base_res)
+        except OSError:
+            anchor_root = str(root_path)
+    elif goal or paths or steps:
+        anchor_root = resolve_deliverable_root(
+            root_path, goal=goal, paths=paths, steps=steps, allow_missing=True
+        )
+    else:
+        anchor_root = str(root_path)
+    anchor_path = Path(anchor_root)
+    use_external_for_missing = (
+        not anchor_path.is_dir()
+        and in_repo_state is not True
+        and not (root_path / SWARM_DIRNAME).exists()
+        and swarm_dir is None
     )
+    if use_external_for_missing:
+        bd = external_scope_state_dir(scope_id=scope_id, project_root=anchor_path) / BRAIN_DIRNAME
+        dom_s = str(domain or "").strip()
+        paths = {
+            "brain_dir": bd,
+            "north_star": bd / NORTH_STAR_FILENAME,
+            "ledger": bd / LEDGER_FILENAME,
+            "handover": bd / HANDOVER_FILENAME,
+            "domains_dir": bd / DOMAINS_DIRNAME,
+            "domain_brief": (bd / DOMAINS_DIRNAME / domain_slug(dom_s) / BRIEF_FILENAME) if dom_s else None,
+        }
+    else:
+        effective_root = anchor_path if anchor_path.is_dir() else root_path
+        paths = tier1_paths(
+            effective_root,
+            swarm_dir=swarm_dir,
+            domain=domain,
+            scope_id=scope_id,
+            in_repo_state=in_repo_state,
+        )
     bd = paths["brain_dir"]
     assert bd is not None
     created: list[str] = []
@@ -1086,7 +1170,15 @@ def ensure_project_brain(
         if atomic_write_text(path, text):
             created.append(str(path))
 
-    _ensure(paths["north_star"], build_north_star(primary_session=primary_session, domain=domain))
+    _ensure(
+        paths["north_star"],
+        build_north_star(
+            primary_session=primary_session,
+            domain=domain,
+            deliverable_root=anchor_root if anchor_root != str(root_path) else "",
+            scope_id=str(scope_id or ""),
+        ),
+    )
     _ensure(paths["ledger"], "[]\n")
     _ensure(paths["handover"], build_handover_header(primary_session=primary_session))
     if str(domain or "").strip():
@@ -1095,6 +1187,7 @@ def ensure_project_brain(
     return {
         "ok": True,
         "brain_dir": str(bd),
+        "deliverable_root": anchor_root,
         "north_star": str(paths["north_star"]),
         "ledger": str(paths["ledger"]),
         "handover": str(paths["handover"]),
@@ -2028,6 +2121,7 @@ def flush_ram_brain_to_disk(
     *,
     bus_root: Any = None,
     project_root: str = "",
+    deliverable_root: str = "",
     scope: Any = None,
     reason: str = "",
 ) -> dict[str, Any]:
@@ -2040,20 +2134,28 @@ def flush_ram_brain_to_disk(
     if not st:
         return {"ok": True, "scope_id": sid, "flushed": False, "reason": "empty"}
     root = str(project_root or st.get("project_root") or "").strip()
-    if not root and isinstance(scope, dict):
+    droot = str(deliverable_root or st.get("deliverable_root") or "").strip()
+    lp: dict[str, Any] = {}
+    if isinstance(scope, dict):
         lp = _parse_json_obj(scope.get("loop_spec_json")) or _parse_json_obj(scope.get("loop_spec"))
-        root = str(lp.get("project_root") or lp.get("cwd") or "").strip()
+        if not root:
+            root = str(lp.get("project_root") or lp.get("cwd") or "").strip()
+        if not droot:
+            droot = str(lp.get("deliverable_root") or "").strip()
     written: list[str] = []
     if root and Path(root).is_dir():
+        raw_goal = str(st.get("goal") or st.get("objective") or lp.get("goal") or "").strip()
+        goal_txt = "" if is_boilerplate_handover_text(raw_goal) else raw_goal
+        if not droot and goal_txt:
+            droot = resolve_deliverable_root(root, goal=goal_txt, allow_missing=True)
         # Project-durable Tier-1 brain (HANDOVER.md / ledger.json / NORTH_STAR.md) resolves
-        # without scope_id so shift_start_packet and subsequent scopes read the same brain dir,
+        # without scope_id anchored to deliverable_root so sibling projects never collide,
         # while scope-ephemeral leases below stay isolated under leases_root(bus_root, sid).
-        info = ensure_project_brain(root)
+        info = ensure_project_brain(root, deliverable_root=droot or None, goal=goal_txt)
         if info.get("ok"):
             written.extend(info.get("created") or [])
+        effective_droot = str(info.get("deliverable_root") or droot or root)
         bd = Path(info.get("brain_dir") or brain_dir(root))
-        raw_goal = str(st.get("goal") or st.get("objective") or "").strip()
-        goal_txt = "" if is_boilerplate_handover_text(raw_goal) else raw_goal
         dead = [d for d in _dedupe_strs(st.get("dead_ends")) if not is_placeholder_text(d)]
         findings = [f for f in _dedupe_strs(st.get("findings")) if not is_placeholder_text(f)]
         # On scope_close/cancel/stop, require real substantive output (findings or dead ends)
@@ -2063,6 +2165,9 @@ def flush_ram_brain_to_disk(
         if has_handover_body:
             iso = now_iso()
             lines = [f"## Handover — {iso} — scope {sid} (RAM flush: {reason or 'promotion'})"]
+            meta_line = format_handover_meta(scope_id=sid, deliverable_root=effective_droot)
+            if meta_line:
+                lines.extend(["", meta_line])
             if goal_txt:
                 lines.extend(["", "### Summary", goal_txt])
             if findings:

@@ -164,7 +164,20 @@ def _feature_catalog_module() -> Any:
     return None
 
 
-def _focus_project_root_hint(kwargs: Mapping[str, Any]) -> str:
+_SHIFT_CONTINUITY_RE = re.compile(
+    r"\b(?:continue|resume|pick\s+up|where\s+we\s+left\s+off|from\s+last\s+(?:session|shift|handover)|"
+    r"handover|follow\s+up\s+on|next\s+priority)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_shift_continuity_message(user_message: Any) -> bool:
+    """True when the user explicitly asks to continue/resume prior project work."""
+    text = _extract_message_text(user_message, 1024).strip()
+    return bool(text and _SHIFT_CONTINUITY_RE.search(text))
+
+
+def _focus_project_root_hint(kwargs: Mapping[str, Any], *, allow_cwd_fallback: bool = True) -> str:
     """Best-effort project root for Turn-1 shift-start orientation (read-only)."""
     for key in ("project_root", "cwd", "workdir", "workspace_root", "session_cwd"):
         val = kwargs.get(key)
@@ -182,10 +195,11 @@ def _focus_project_root_hint(kwargs: Mapping[str, Any]) -> str:
                 return val.strip()
         elif isinstance(getter, str) and getter.strip():
             return getter.strip()
-    with contextlib.suppress(Exception):
-        import os as _os
+    if allow_cwd_fallback:
+        with contextlib.suppress(Exception):
+            import os as _os
 
-        return _os.getcwd()
+            return _os.getcwd()
     return ""
 
 
@@ -608,23 +622,15 @@ def _on_pre_llm_call(
             if "swarm" not in u_txt and "subagent" not in u_txt and "solo" not in u_txt and "team" not in u_txt:
                 return None
 
-        project_root_hint = _focus_project_root_hint(kwargs)
+        project_root_hint = _focus_project_root_hint(kwargs, allow_cwd_fallback=False)
         shift_packet = ""
-        is_slash_swarm_cmd = False
-        try:
-            shift_mod = _brain_focus_module("shift_ritual")
-            # `/swarm ...` turns are answered by the command layer: returning a
-            # context block here would duplicate it (v13 slash-command semantics).
-            is_slash_swarm_cmd = "user_message" in kwargs and _is_slash_swarm_command_message(user_msg)
-            if shift_mod is not None and project_root_hint and not is_slash_swarm_cmd:
-                shift_packet = str(
-                    shift_mod.shift_start_packet_for_session(
-                        session_id, project_root=project_root_hint, is_subagent=is_subagent
-                    )
-                    or ""
-                )
-        except Exception as exc:
-            logger.debug("shift-start packet skipped: %s", exc)
+        is_slash_swarm_cmd = "user_message" in kwargs and _is_slash_swarm_command_message(user_msg)
+        explicit_shift_continuity = (
+            not is_subagent
+            and "user_message" in kwargs
+            and not is_slash_swarm_cmd
+            and _is_shift_continuity_message(user_msg)
+        )
 
         explicit_opt_in = False
         current_opt_in = False
@@ -740,13 +746,45 @@ def _on_pre_llm_call(
         # Covers natural-language opt-in and the /swarm + /swarm-goal commands (which queue it).
         role_hint = _with_host_defer_hint(session_id, role_hint)
 
+        shift_eligible = bool(
+            not is_subagent
+            and not is_slash_swarm_cmd
+            and project_root_hint
+            and not _rs._is_opted_out_ram(session_id)
+            and (
+                explicit_shift_continuity
+                or explicit_opt_in
+                or _rs._is_opted_in_ram(session_id)
+                or rearmed
+                or has_notice
+                or role_hint
+                or _rs._resolve_swarm_coords(session_id) is not None
+            )
+        )
+        if shift_eligible:
+            try:
+                shift_mod = _brain_focus_module("shift_ritual")
+                if shift_mod is not None:
+                    shift_packet = str(
+                        shift_mod.shift_start_packet_for_session(
+                            session_id,
+                            project_root=project_root_hint,
+                            is_subagent=is_subagent,
+                            user_message=_extract_message_text(user_msg, 1024),
+                        )
+                        or ""
+                    )
+            except Exception as exc:
+                logger.debug("shift-start packet skipped: %s", exc)
 
+        # Never let a parent-folder shift_packet alone bypass cold-session dormancy on
+        # fresh unrelated chats (EL-26 / v0.36.1 Tightening #3).
         if not (
             rearmed
             or role_hint
             or has_notice
             or explicit_opt_in
-            or shift_packet
+            or explicit_shift_continuity
             or cold_hint
             or _rs._is_opted_in_ram(session_id)
             or _rs._is_discovery_locked(session_id)

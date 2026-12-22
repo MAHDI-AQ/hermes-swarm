@@ -416,6 +416,7 @@ def _render_handover_entry(
     next_priority: Any,
     findings: Any,
     pending_ledger: list[str],
+    deliverable_root: str = "",
 ) -> str:
     summary_clean = str(summary or "").strip()
     if _is_placeholder_line(summary_clean):
@@ -432,6 +433,9 @@ def _render_handover_entry(
     event_label = str(event or "shift_end").strip() or "shift_end"
     scope_txt = f" — scope {scope_id}" if str(scope_id or "").strip() else ""
     sections = [f"## Handover — {iso} — {event_label}{scope_txt}"]
+    meta_line = layout.format_handover_meta(scope_id=scope_id, deliverable_root=deliverable_root)
+    if meta_line:
+        sections.append(meta_line)
     if summary_clean:
         sections.append(f"### Summary\n{summary_clean}")
     if completed_lines:
@@ -668,28 +672,84 @@ def write_handover_entry(
     return out
 
 
+_HANDOVER_META_RE = re.compile(r"<!--\s*hermes-swarm:meta\s+(\{.*?\})\s*-->", re.DOTALL)
+
+
+def _parse_handover_meta(entry: str) -> dict[str, str]:
+    m = _HANDOVER_META_RE.search(str(entry or ""))
+    if not m:
+        return {}
+    try:
+        raw = json.loads(m.group(1))
+    except Exception:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k): str(v) for k, v in raw.items() if v is not None and str(v).strip()}
+
+
 def shift_start_packet(
     target: Any = None,
     *,
     project_root: Any = None,
     brain_dir: Any = None,
+    deliverable_root: Any = None,
+    scope_id: str = "",
+    user_message: str = "",
     max_chars: int = 2200,
 ) -> str:
-    """Build the Shift-Start Orientation Packet (empty when no brain ledger exists)."""
+    """Build the Shift-Start Orientation Packet (empty when no matching brain ledger exists)."""
+    raw_root = str(project_root or target or "").strip()
+    target_droot = str(deliverable_root or "").strip()
+    if not target_droot and raw_root and user_message:
+        resolved_sub = layout.resolve_deliverable_root(raw_root, goal=user_message, allow_missing=True)
+        if resolved_sub and _path_key(Path(resolved_sub)) != _path_key(Path(raw_root)):
+            target_droot = resolved_sub
+    if not target_droot:
+        target_droot = raw_root
+    is_cross_subfolder_lookup = bool(
+        raw_root
+        and target_droot
+        and _path_key(Path(target_droot)) != _path_key(Path(raw_root))
+    )
     bd: Path | None = None
     if brain_dir is not None and str(brain_dir).strip():
         bd = Path(str(brain_dir)).expanduser()
     else:
-        raw = str(project_root or target or "").strip()
-        if raw:
-            p = Path(raw).expanduser()
+        if target_droot:
+            p = Path(target_droot).expanduser()
             if p.name.lower() == layout.BRAIN_DIRNAME:
                 bd = p
             elif layout._is_external_state_dir(p):
                 bd = p / layout.BRAIN_DIRNAME
             else:
                 bd = layout.resolve_brain_dir(p)
+        # If the caller explicitly targets a child deliverable subfolder that has no own brain yet,
+        # NEVER fall back to a parent folder's unrelated handover.
+        if is_cross_subfolder_lookup and (bd is None or not (bd / layout.LEDGER_FILENAME).is_file()):
+            return ""
     if bd is None or not (bd / layout.LEDGER_FILENAME).is_file():
+        return ""
+    ho = fold_up.read_handover(bd)
+    raw_entries = [str(e) for e in (ho.get("entries") or [])]
+    norm_target = _path_key(Path(target_droot)) if target_droot else ""
+    req_scope = str(scope_id or "").strip()
+    entries: list[str] = []
+    rejected_for_mismatch = 0
+    for ent in raw_entries:
+        meta = _parse_handover_meta(ent)
+        ent_droot = str(meta.get("deliverable_root") or "").strip()
+        ent_scope = str(meta.get("scope_id") or "").strip()
+        if ent_droot and norm_target and _path_key(Path(ent_droot)) != norm_target:
+            rejected_for_mismatch += 1
+            continue
+        if req_scope and ent_scope and ent_scope != req_scope:
+            rejected_for_mismatch += 1
+            continue
+        entries.append(ent)
+    # If all handover entries belong to a different deliverable_root / scope, refuse to leak
+    # sibling North Star or pending ledger items from that unrelated project.
+    if raw_entries and not entries and rejected_for_mismatch == len(raw_entries):
         return ""
     north_txt = layout.read_text(bd / layout.NORTH_STAR_FILENAME, "")
     milestone = ""
@@ -703,13 +763,11 @@ def shift_start_packet(
             s = line.strip()
             if (
                 s
-                and not s.startswith(("#", "<!--", "Primary session:", "Domain:"))
+                and not s.startswith(("#", "<!--", "Primary session:", "Domain:", "Deliverable root:", "Scope:"))
                 and not _is_placeholder_line(s)
             ):
                 milestone = _flat(s, 180)
                 break
-    ho = fold_up.read_handover(bd)
-    entries = [str(e) for e in (ho.get("entries") or [])]
     latest_summary = ""
     next_txt = ""
     for candidate in reversed(entries):
@@ -785,6 +843,9 @@ def shift_start_packet_for_session(
     *,
     project_root: Any = "",
     brain_dir: Any = "",
+    deliverable_root: Any = "",
+    scope_id: str = "",
+    user_message: str = "",
     is_subagent: bool = False,
 ) -> str:
     """Return the shift-start packet once per (session, brain-dir)."""
@@ -793,12 +854,18 @@ def shift_start_packet_for_session(
     sid = str(session_id or "").strip()
     if not sid:
         return ""
-    text = shift_start_packet(project_root=project_root, brain_dir=brain_dir)
+    text = shift_start_packet(
+        project_root=project_root,
+        brain_dir=brain_dir,
+        deliverable_root=deliverable_root,
+        scope_id=scope_id,
+        user_message=user_message,
+    )
     if not text:
         return ""
     with _SHIFT_LOCK:
         now = time.time()
-        key = f"{sid}|{_path_key(Path(str(project_root or brain_dir or '.')))}"
+        key = f"{sid}|{_path_key(Path(str(deliverable_root or project_root or brain_dir or '.')))}"
         if key in _SHIFT_SEEN:
             return ""
         _SHIFT_SEEN[key] = now

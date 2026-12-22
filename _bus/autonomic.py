@@ -285,9 +285,17 @@ def reshape_failed_step(
 
 def scope_needs_refinery(conn: sqlite3.Connection, scope_id: str) -> bool:
     """Only run refinery if >=2 mutators used worktrees or edited overlapping files."""
-    if conn.execute(
-        "SELECT 1 FROM roster WHERE scope_id=? AND trim(worktree_path)!='' LIMIT 1", (scope_id,)
-    ).fetchone() is not None:
+    wt_rows = conn.execute(
+        "SELECT DISTINCT role_profile, trim(worktree_path) AS wt FROM roster"
+        " WHERE scope_id=? AND trim(worktree_path)!=''",
+        (scope_id,),
+    ).fetchall()
+    wt_mutators = {
+        os.path.normcase(os.path.normpath(str(r["wt"])))
+        for r in wt_rows
+        if _b._policies.resolve_role_profile(str(r["role_profile"] or "")).needs_refinery
+    }
+    if len(wt_mutators) >= 2:
         return True
     rows = conn.execute(
         "SELECT a.step_id, a.meta_json, s.role_profile FROM artifacts a JOIN steps s"

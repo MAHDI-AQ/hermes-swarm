@@ -1560,14 +1560,9 @@ def run_plan(
         or _manifest_value(manifest, ("anti_slop", "enforce_anti_slop"), False)
         or (posture_info.get("id") == "dynamic_rubric" and posture_info.get("source") != "auto")
     )
-    _ANALYTICAL_PACK_PREFIXES = ("science.", "quant.", "finance.", "legal.", "strategy.", "research.")
-    _effective_pack_hint = str(
-        domain_pack or plan.get("domain_pack") or manifest_domain_pack(manifest) or ""
-    ).strip().lower()
     prose_math_hard_fail = bool(
         plan.get("prose_math")
         or _manifest_value(manifest, ("prose_math", "enforce_prose_math"), False)
-        or any(_effective_pack_hint.startswith(pfx) for pfx in _ANALYTICAL_PACK_PREFIXES)
         or (
             posture_info.get("id") in ("dynamic_rubric", "fact_source_check")
             and posture_info.get("source") != "auto"
@@ -1641,7 +1636,13 @@ def run_plan(
                             pm_ok = bool(pm_res.get("ok"))
                             pm_summary = str(pm_res.get("summary") or "")
                             if not pm_ok and not prose_math_hard_fail:
-                                _add(kind, rel, "prose_math", True, f"advisory: {pm_summary}")
+                                _add(
+                                    kind,
+                                    rel,
+                                    "prose_math",
+                                    True,
+                                    f"advisory: {pm_summary} (do not rewrite '%' to 'percent' to silence this check)",
+                                )
                             else:
                                 _add(kind, rel, "prose_math", pm_ok, pm_summary)
                         except Exception as exc:

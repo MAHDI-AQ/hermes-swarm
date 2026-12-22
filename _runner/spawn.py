@@ -301,6 +301,16 @@ def _brain_prepare_launch(
         vision_anchor = scope_row.get("vision_anchor")
     project_dir = ""
     if root:
+        scope_lp = _json_loads(scope_row.get("loop_spec_json"), {})
+        if not isinstance(scope_lp, dict):
+            scope_lp = {}
+        goal_txt = vision_anchor.get("goal") if isinstance(vision_anchor, dict) else vision_anchor
+        droot = str(scope_lp.get("deliverable_root") or "").strip()
+        if not droot:
+            rdel_fn = _brain_fn("resolve_deliverable_root")
+            if callable(rdel_fn):
+                with contextlib.suppress(Exception):
+                    droot = str(rdel_fn(root, goal=str(goal_txt or ""), allow_missing=True) or "")
         ensure_fn = _brain_fn("ensure_project_brain", "ensure_brain", "ensure_project")
         ensure_res = _brain_invoke(
             ensure_fn,
@@ -309,12 +319,13 @@ def _brain_prepare_launch(
                 "project_root_or_space": root,
                 "root": root,
                 "project": root,
+                "deliverable_root": droot if droot and droot != root else None,
                 "scope_id": scope_id,
                 "scope": scope_row,
                 "conn": conn,
                 "primary_session": str(scope_row.get("owner_session") or ""),
                 "vision_anchor": vision_anchor,
-                "goal": vision_anchor.get("goal") if isinstance(vision_anchor, dict) else vision_anchor,
+                "goal": goal_txt,
             },
             ((root,), (root, scope_id)),
         )
@@ -323,7 +334,7 @@ def _brain_prepare_launch(
             _bdir_fn = _brain_fn("brain_dir")
             if callable(_bdir_fn):
                 with contextlib.suppress(Exception):
-                    project_dir = str(_bdir_fn(root, scope_id=scope_id))
+                    project_dir = str(_bdir_fn(droot if droot and os.path.isdir(droot) else root, scope_id=scope_id))
         if not project_dir:
             _rsw_fn = _brain_fn("resolve_swarm_dir")
             if callable(_rsw_fn):
@@ -1142,7 +1153,14 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
         packet.get("scratch_dir")
         or _lane_scratch_dir(scope_id, lane_key, root_owner_session=part_owner_sp, db_path=cur_db_sp)
     ).strip()
-    eff = resolve_effective_write_policy(profile, allowed_paths=raw_allowed, read_only=read_only)
+    can_write_raw = overrides["can_write"] if ("can_write" in overrides and overrides["can_write"] is not None) else packet.get("can_write")
+    can_write_opt: bool | None = bool(can_write_raw) if isinstance(can_write_raw, bool) else None
+    eff = resolve_effective_write_policy(
+        profile,
+        allowed_paths=raw_allowed,
+        read_only=read_only,
+        can_write=can_write_opt,
+    )
     pkt_updates: dict[str, Any] = {}
     if scratch_dir and packet.get("scratch_dir") != scratch_dir:
         pkt_updates["scratch_dir"] = scratch_dir
@@ -1176,14 +1194,23 @@ def spawn_step(ctx: Any, conn: Any, scope_id: str, step_id: int, **overrides: An
             pkt_updates["allowed_paths"] = []
             packet["review_paths"] = raw_allowed
             packet["allowed_paths"] = []
-            # Surface explicit downgrade notice so callers know judge paths= are read-only review_paths.
-            _judge_warn = (
-                f"role '{profile.name}' is read-only on project_root; paths moved to review_paths "
-                "(write temporary probes/reports strictly in scratch_dir)."
-            )
-            pkt_updates["judge_paths_warning"] = _judge_warn
-            packet["judge_paths_warning"] = _judge_warn
-            logger.info("spawn_step(%s): %s", lane_key, _judge_warn)
+            if bool(getattr(profile, "can_judge", False)):
+                # Surface explicit downgrade notice so callers know judge paths= are read-only review_paths.
+                _judge_warn = (
+                    f"role '{profile.name}' is read-only on project_root; paths moved to review_paths "
+                    "(write temporary probes/reports strictly in scratch_dir)."
+                )
+                pkt_updates["judge_paths_warning"] = _judge_warn
+                packet["judge_paths_warning"] = _judge_warn
+                logger.info("spawn_step(%s): %s", lane_key, _judge_warn)
+            else:
+                _ro_notice = (
+                    f"role '{profile.name}' is read-only for this step (read_only={read_only!r}); "
+                    "paths moved to review_paths (pass read_only=False to unlock writes or use scratch_dir)."
+                )
+                pkt_updates["review_paths_notice"] = _ro_notice
+                packet["review_paths_notice"] = _ro_notice
+                logger.info("spawn_step(%s): %s", lane_key, _ro_notice)
         allowed_paths: list[str] = []
     else:
         effective_allowed = list(raw_allowed)

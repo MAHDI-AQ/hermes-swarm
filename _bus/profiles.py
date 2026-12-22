@@ -1298,7 +1298,7 @@ _SURFACE_ALIASES: dict[str, str] = {
     "test": "tests",
 }
 
-#: Surface buckets: (surface label, keyword list). Keywords are matched as lowercase substrings.
+#: Surface buckets: (surface label, keyword list). Matched via word-boundary regexes.
 _SURFACE_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
         "plugin",
@@ -1310,17 +1310,38 @@ _SURFACE_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
         "desktop",
         (
-            "desktop", "cockpit", "composer", "panel", "band", "plugin.js", "five-tab",
+            "desktop", "cockpit", "composer", "panel", "plugin.js", "five-tab",
             "tabs", "ssr", "react", "mascot", "status pill",
         ),
     ),
     (
         "gateway",
-        ("gateway", "dashboard", "fastapi", "endpoint", "route", "sse", "websocket", "api route"),
+        ("gateway", "dashboard", "fastapi", "endpoint", "api route", "http route", "backend route", "sse", "websocket"),
     ),
     ("docs", ("docs/", "readme", "changelog", "documentation", "adr", "guide")),
     ("cli", ("cli", "/swarm", "installer", "scripts/install", "uninstall")),
     ("skills", ("skill", "playbook")),
+)
+
+
+def _compile_surface_pattern(token: str) -> re.Pattern[str]:
+    """Compile a collision-safe word-boundary regex for one surface keyword."""
+    if token.endswith("_"):
+        return re.compile(rf"\b{re.escape(token)}\w*", re.IGNORECASE)
+    if token.startswith("/"):
+        return re.compile(rf"(?:^|[\s`'\"(\[,]){re.escape(token)}\b", re.IGNORECASE)
+    if "/" in token:
+        if token.endswith("/"):
+            return re.compile(rf"(?:^|[\s`'\"(\[,]){re.escape(token)}", re.IGNORECASE)
+        return re.compile(rf"(?:^|[\s`'\"(\[,]){re.escape(token)}\b", re.IGNORECASE)
+    if token.startswith("_"):
+        return re.compile(rf"(?<![A-Za-z0-9]){re.escape(token)}\b", re.IGNORECASE)
+    return re.compile(rf"\b{re.escape(token)}\b", re.IGNORECASE)
+
+
+_SURFACE_KEYWORD_RES: tuple[tuple[str, tuple[re.Pattern[str], ...]], ...] = tuple(
+    (label, tuple(_compile_surface_pattern(word) for word in words))
+    for label, words in _SURFACE_KEYWORDS
 )
 
 #: Words that mean "one small, contained change".
@@ -1493,8 +1514,8 @@ def estimate_profile(
     path_surfaces = sorted({s for s in (_surface_of_path(p) for p in explicit) if s})
     ref_surfaces = sorted({s for s in (_surface_of_path(p) for p in referenced) if s})
     keyword_surfaces: list[str] = []
-    for label, words in _SURFACE_KEYWORDS:
-        if any(word in lowered for word in words):
+    for label, patterns in _SURFACE_KEYWORD_RES:
+        if any(pat.search(text) for pat in patterns):
             keyword_surfaces.append(label)
     surfaces = sorted(set(path_surfaces) | set(ref_surfaces) | set(keyword_surfaces))
 
