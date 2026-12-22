@@ -1,4 +1,4 @@
-"""Wave 28.18 — ``@coordinator`` seat packet composer (root team and child lead sub-swarms)."""
+"""Wave 28.18 — ``@coordinator`` packet composer (root team and child lead sub-swarms)."""
 
 from __future__ import annotations
 
@@ -44,17 +44,17 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
     )
     contract_line = (
         "- Wave-0 contract-first parallelism: pin one tiny shared interface contract (types/exports/paths) "
-        "before launching builders so disjoint lanes run concurrently, never serially.\n"
+        "before launching builders so disjoint agents run concurrently, never serially.\n"
         "- Fact SSOT: consumers of canonical prices/numbers/contracts MUST `depends_on` the producer (or `subscribe_facts`); producers emit them via `facts=[...]`.\n"
         + (
             ""
             if is_non_code
-            else "- Decompose modules projected >600-900 LOC into cohesive files across parallel seats.\n"
+            else "- Decompose modules projected >600-900 LOC into cohesive files across parallel agents.\n"
         )
     )
     lean_line = (
         "- Lean protocol: in structured scopes skip hive_inbox/status polling and hive_post(kind='info') narration; "
-        "launch in ONE hive_spawn(workers=[...]) and let hive_submit/verdicts wake you. Reuse warm teammates on "
+        "let hive_submit/verdicts wake you. Reuse warm teammates on "
         "follow-up rounds via hive_post or hive_spawn(name='existing', role=..., brief=...) instead of spawning duplicate clones."
     )
     if c.get("is_child_lead"):
@@ -62,11 +62,10 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
             "How your sub-swarm works:\n"
             "- Split domain work across focused specialists via hive_spawn(name, role, brief, paths, workstream) "
             "with disjoint paths (or hive_task for structured sub-tasks) so two writers never edit the same file.\n"
-            "- Launch several specialists at once with ONE hive_spawn(workers=[{name, role, brief, paths}, ...]) call: "
-            "launch a wave in one hive_spawn(workers=[...]) call; do not wrap multiple separate hive_spawn calls "
-            "inside a single tool_call envelope.\n"
+            "- Launch a wave in one hive_spawn(workers=[{name, role, brief, paths}, ...]) call; do not wrap "
+            "multiple separate hive_spawn calls inside a single tool_call envelope.\n"
             f"- Keep your focus on domain integration, contracts, and unblocking specialists — leave {impl_noun} to specialists.\n"
-            f"- Mentioning @name in hive_post wakes parked teammates or steers active ones; attach {attach_noun} via attachments=[...].\n"
+            f"- Mentioning @name in hive_post wakes parked agents or steers active ones; attach {attach_noun} via attachments=[...].\n"
             "- Ending your turn cleanly parks your session automatically; you will wake whenever a specialist posts or submits.\n"
             "- Have a separate verifier, breaker, or hive_review inspect completed work (PASS) before wrapping up; "
             "record shared contracts in hive_memory and deliverables in hive_artifact.\n"
@@ -74,7 +73,7 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
             + convergence_line
             + f"- {cleanup_phrase}, retire finished specialists via hive_scope(action='retire', target='@name'), "
             "and call hive_scope(action='close', summary=..., attachments=[...]) to roll verified proof up to parent @coordinator.\n"
-            "- Read recent messages with hive_inbox(). If blocked on cross-domain scope or trade-offs, escalate to parent via hive_post(to='coordinator', decision=True, message=...).\n"
+            "- Read recent messages with hive_inbox(). If blocked on cross-domain scope or trade-offs, escalate to parent via hive_post(to='@coordinator', decision=True, message=...).\n"
             + lean_line
         )
     return (
@@ -83,23 +82,23 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
         "with disjoint paths (or hive_task for dependencies) so two writers never edit the same file. Pass complete, self-contained briefs.\n"
         "- Launch fast: keep any shared contract concise (publish once as a contract artifact / CONTRACT.md) and "
         "keep worker briefs <= 2.5 KB referencing that contract instead of pasting specs into every brief. "
-        "Start Wave 1 builders in ONE hive_spawn(workers=[{name, role, brief, paths}, ...]) call; do not wrap "
+        "Start Wave 1 builders in one hive_spawn(workers=[{name, role, brief, paths}, ...]) call; do not wrap "
         "multiple separate hive_spawn calls inside a single tool_call envelope; do not batch a verifier without "
         "depends_on alongside writers (spawn verifier in Wave 2 or with depends_on=['@writer', ...]).\n"
         "- On large or multi-domain builds, delegate with Coordinator Helpers to keep context crisp: launch `planner` for specs/DAGs, "
         "`secretary` for board/artifact digests, or nested domain `lead` sub-swarms via hive_scope(action='open', parent_scope_id=..., parent_step_id=...) -> hive_spawn(scope_id=child_id, role='lead', ...).\n"
-        f"- Keep your focus on shared specs, contracts, unblocking teammates, and integration — leave {impl_noun} to specialists.\n"
-        f"- Mentioning @name in hive_post wakes parked teammates or steers active ones; attach {attach_noun} via attachments=[...].\n"
-        "- Ending your turn cleanly parks your session automatically; you will wake whenever a teammate posts to you "
+        f"- Keep your focus on shared specs, contracts, unblocking agents, and integration — leave {impl_noun} to specialists.\n"
+        f"- Mentioning @name in hive_post wakes parked agents or steers active ones; attach {attach_noun} via attachments=[...].\n"
+        "- Ending your turn cleanly parks your session automatically; you will wake whenever an agent posts to you "
         "or submits finished work.\n"
         "- Independent QA is required before closing writer deliverables: follow the QA taxonomy below "
         "(Tier 1 author check → Tier 2 independent judge PASS → Tier 3 human escalation), "
         "store verified contracts in hive_memory and deliverables in hive_artifact.\n"
         + contract_line
         + convergence_line
-        + f"- {cleanup_phrase} started for checks, retire finished teammates via hive_scope(action='retire', target='@name'), "
+        + f"- {cleanup_phrase} started for checks, retire finished agents via hive_scope(action='retire', target='@name'), "
         "and close via hive_scope(action='close', summary=..., attachments=[...]) with complete proof. If Primary pushes back gaps via hive_post, the scope reopens and wakes you cleanly.\n"
-        "- Read recent messages with hive_inbox(). If blocked on a product trade-off, escalate via hive_post(to='primary', decision=True, message=...).\n"
+        "- Read recent messages with hive_inbox(). If blocked on a product trade-off, escalate via hive_post(to='@primary', decision=True, message=...).\n"
         + lean_line
     )
 

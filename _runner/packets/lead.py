@@ -1,4 +1,4 @@
-"""Wave 28.18 — ``@lead`` seat packet composer (workstream lead inside a coordinator tree)."""
+"""Wave 28.18 — ``@lead`` packet composer (workstream lead inside a coordinator tree)."""
 
 from __future__ import annotations
 
@@ -29,17 +29,17 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
     impl_noun = "work files" if c.get("is_non_code") else "application implementation files"
     lines = [
         "How your workstream runs:",
-        "- Own the workstream checklist and interface contracts; split lane work across focused specialists via "
+        "- Own the workstream checklist and interface contracts; split work across focused specialists via "
         "hive_spawn(name, role, brief, paths, workstream) with disjoint paths.",
         "- Launch a wave in one hive_spawn(workers=[{name, role, brief, paths}, ...]) call; never nest separate hive_spawn calls in one envelope.",
-        f"- Keep your focus on contracts, lane status, and unblocking — leave {impl_noun} to specialists.",
-        "- Request a stateless helper when needed: hive_task(action='request_helper', helper='toolsmith'|'briefer'|'chore', brief=...) "
-        "(or use hive_spawn for persistent 'planner'/'secretary' lanes).",
-        "- Mentioning @name in hive_post wakes parked teammates; attach evidence via attachments=[...].",
+        f"- Keep your focus on contracts, agent status, and unblocking — leave {impl_noun} to specialists.",
+        "- Request a helper when needed: hive_task(action='request_helper', helper='toolsmith'|'briefer'|'chore', brief=...) "
+        "(small scripts, quick briefs, or cleanup; or hive_spawn for 'planner'/'secretary' agents).",
+        "- Mentioning @name in hive_post wakes parked agents; attach evidence via attachments=[...].",
         "- Have an independent verifier/breaker inspect completed work (PASS) before wrapping up; store contracts in hive_memory and deliverables in hive_artifact.",
         "- Convergence gate: fix only blocking/high-severity defects, converge in 1-2 targeted review/fix passes, and log minor polish nits in the close summary without reopening loops.",
         "- Close your sub-scope via hive_scope(action='close', summary=..., attachments=[...]) with complete proof to roll up to @coordinator.",
-        "- Read recent messages with hive_inbox(). If blocked on cross-domain scope or trade-offs, escalate to parent via hive_post(to='coordinator', decision=True, message=...).",
+        "- Read recent messages with hive_inbox(). If blocked on cross-domain scope or trade-offs, escalate to parent via hive_post(to='@coordinator', decision=True, message=...).",
     ]
     return "\n".join(lines)
 
