@@ -33,12 +33,24 @@ export function resolveInteractionMode(data) {
   return 'pyramid'
 }
 
-function boardRoomText(dir) {
-  return dir === 'rtl' ? AR.boardRoom : EN.boardRoom
+function boardRoomText(t) {
+  const tr = typeof t === 'function' ? t : key => lookupSwarmCopy('en', key) ?? key
+  return {
+    mode: tr('boardRoom.mode'),
+    hint: tr('boardRoom.hint'),
+    targetAll: tr('boardRoom.targetAll'),
+    placeholder: tr('boardRoom.placeholder'),
+    placeholderTo: name => tr('boardRoom.placeholderTo', name),
+    send: tr('boardRoom.send'),
+    sending: tr('boardRoom.sending'),
+    sent: tr('boardRoom.sent'),
+    failed: tr('boardRoom.failed'),
+    needViewer: tr('boardRoom.needViewer')
+  }
 }
 
 const RoomComposer = memo(function RoomComposer({ t, ctx, viewer = '', scopeId, members = [], dir = 'ltr', onMutate = null }) {
-  const copy = boardRoomText(dir)
+  const copy = useMemo(() => boardRoomText(t), [t])
   const draftKey = `${viewer || 'local'}|${scopeId || 'all'}|room`
   const [text, setTextState] = useState(() => getComposerDraft(draftKey))
   const setText = useCallback(val => {
@@ -181,25 +193,77 @@ function resolveToLabel(m, memberBySession) {
 // discovery_alert highlighting, handoff/contract cards, a concise/technical log toggle and
 // a /swarm wrap control. Labels and styles live in the shared 13-i18n.js and 12-styles.js catalogs.
 
-function boardV2Text(dir) {
-  return dir === 'rtl' ? AR.boardV2 : EN.boardV2
+function boardV2Text(t) {
+  const tr = typeof t === 'function' ? t : key => lookupSwarmCopy('en', key) ?? key
+  return {
+    logView: tr('boardV2.logView'),
+    concise: tr('boardV2.concise'),
+    technical: tr('boardV2.technical'),
+    channels: tr('boardV2.channels'),
+    allChannels: tr('boardV2.allChannels'),
+    channelGeneral: tr('boardV2.channelGeneral'),
+    reactions: tr('boardV2.reactions'),
+    reactAck: tr('boardV2.reactAck'),
+    reactEyes: tr('boardV2.reactEyes'),
+    reactApproved: tr('boardV2.reactApproved'),
+    reactVeto: tr('boardV2.reactVeto'),
+    reactHold: tr('boardV2.reactHold'),
+    delivery: tr('boardV2.delivery'),
+    deliveryPosted: tr('boardV2.deliveryPosted'),
+    deliveryDelivered: tr('boardV2.deliveryDelivered'),
+    deliveryActed: tr('boardV2.deliveryActed'),
+    mentions: tr('boardV2.mentions'),
+    cc: tr('boardV2.cc'),
+    thread: tr('boardV2.thread'),
+    huddle: tr('boardV2.huddle'),
+    threadToggle: tr('boardV2.threadToggle'),
+    threadSummary: (n, seq) => tr('boardV2.threadSummary', n, seq),
+    huddleSummary: n => tr('boardV2.huddleSummary', n),
+    huddleSummaryMax: (n, max) => tr('boardV2.huddleSummaryMax', n, max),
+    huddleFull: tr('boardV2.huddleFull'),
+    huddleParties: names => tr('boardV2.huddleParties', names),
+    discoveryAlert: tr('boardV2.discoveryAlert'),
+    discoveryHold: tr('boardV2.discoveryHold'),
+    discoveryHint: tr('boardV2.discoveryHint'),
+    handoff: tr('boardV2.handoff'),
+    handoffTo: to => tr('boardV2.handoffTo', to),
+    handoffFiles: tr('boardV2.handoffFiles'),
+    handoffArtifacts: tr('boardV2.handoffArtifacts'),
+    contract: tr('boardV2.contract'),
+    contractApproved: tr('boardV2.contractApproved'),
+    contractPending: tr('boardV2.contractPending'),
+    contractVetoed: tr('boardV2.contractVetoed'),
+    contractCount: (a, r) => tr('boardV2.contractCount', a, r),
+    wrap: tr('boardV2.wrap'),
+    wrapTitle: tr('boardV2.wrapTitle'),
+    wrapReady: tr('boardV2.wrapReady'),
+    wrapHint: tr('boardV2.wrapHint'),
+    kindPing: tr('boardV2.kindPing'),
+    kindHandoff: tr('boardV2.kindHandoff'),
+    kindContract: tr('boardV2.kindContract'),
+    kindDiscoveryAlert: tr('boardV2.kindDiscoveryAlert'),
+    kindProposal: tr('boardV2.kindProposal'),
+    kindBlocker: tr('boardV2.kindBlocker'),
+    kindStatus: tr('boardV2.kindStatus'),
+    techLabel: tr('boardV2.techLabel')
+  }
 }
 
 const BOARD_REACTION_ORDER = ['ack', 'eyes', 'approved', 'veto', 'hold']
 const BOARD_REACTION_ICONS = { ack: '✓', eyes: '👁', approved: '✔', veto: '✖', hold: '✋' }
 const BOARD_CHANNEL_ORDER = { main: 0, general: 0, announcements: 1, contracts: 2, chore: 3 }
 
-function boardKindLabel(t, kind, dir) {
+function boardKindLabel(t, kind, copy = null) {
   const k = String(kind || 'info')
-  const copy = boardV2Text(dir)
+  const c = copy || boardV2Text(t)
   const map = {
-    ping: copy.kindPing,
-    handoff: copy.kindHandoff,
-    contract: copy.kindContract,
-    discovery_alert: copy.kindDiscoveryAlert,
-    proposal: copy.kindProposal,
-    blocker: copy.kindBlocker,
-    status: copy.kindStatus
+    ping: c.kindPing,
+    handoff: c.kindHandoff,
+    contract: c.kindContract,
+    discovery_alert: c.kindDiscoveryAlert,
+    proposal: c.kindProposal,
+    blocker: c.kindBlocker,
+    status: c.kindStatus
   }
   if (map[k]) return map[k]
   if (k === 'info') return t('feed.kindInfo')
@@ -409,7 +473,7 @@ const BoardCard = memo(function BoardCard({
   onAsk,
   onClearHighlight
 }) {
-  const boardCopy = copy || boardV2Text(dir)
+  const boardCopy = copy || boardV2Text(t)
   const boardSeq = m.board_seq ?? m.seq
   const kind = String(m.kind || 'info')
   const isTechnical = logView === 'technical'
@@ -467,7 +531,7 @@ const BoardCard = memo(function BoardCard({
                   toLabel ? jsx('bdi', { dir: 'ltr', className: 'hsw-feed-to', children: `→ @${toLabel}` }, 'to') : null,
                   m.reply_to_seq ? jsx('span', { className: 'hsw-chip hsw-mono', children: `↩ #${m.reply_to_seq}` }, 'rep') : null,
                   kind && kind !== 'info'
-                    ? jsx('span', { className: cn('hsw-chip', `is-kind-${kind}`), children: boardKindLabel(t, kind, dir) }, 'kind')
+                    ? jsx('span', { className: cn('hsw-chip', `is-kind-${kind}`), children: boardKindLabel(t, kind, boardCopy) }, 'kind')
                     : null,
                   m.woke_recipient ? jsx('span', { className: 'hsw-chip is-kind-woke', children: t('feed.woke') }, 'woke') : null,
                   m.channel && m.channel !== 'main' ? jsx('span', { className: 'hsw-chip', children: `#${m.channel}` }, 'ch') : null,
@@ -787,7 +851,7 @@ const Board = memo(function Board({
   // Wave 28.6B: Room only. Pyramid (the default) renders no composer at all — direct bars stay tucked.
   const resolvedMode = String(interactionMode || '').trim().toLowerCase() || resolveInteractionMode(data)
   const roomMode = resolvedMode === 'room'
-  const copy = boardV2Text(dir)
+  const copy = useMemo(() => boardV2Text(t), [t])
   const safeDir = dir === 'rtl' ? 'rtl' : 'ltr'
 
   const memberBySession = useMemo(() => {
