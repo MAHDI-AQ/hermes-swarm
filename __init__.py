@@ -336,11 +336,11 @@ def _register_native_surfaces(ctx: Any) -> dict[str, Any]:
                 out["errors"][f"rpc:{name}"] = f"{type(exc).__name__}: {exc}"
         # Register plugin.hermes-swarm.delegation_routes at plugin load time (idempotent with
         # commands._ensure_v28_services via commands._V28_RPC_REGISTERED WeakSet).
-        v28_reg = getattr(_commands, "_V28_RPC_REGISTERED", None)
+        deleg_reg = getattr(_commands, "_V28_RPC_REGISTERED", None)
         already_deleg = False
-        if v28_reg is not None:
+        if deleg_reg is not None:
             try:
-                already_deleg = ctx in v28_reg
+                already_deleg = ctx in deleg_reg
             except TypeError:
                 already_deleg = bool(getattr(ctx, "_hsw_v28_rpc_registered", False))
         if already_deleg:
@@ -372,9 +372,9 @@ def _register_native_surfaces(ctx: Any) -> dict[str, Any]:
 
                 try:
                     reg_rpc("delegation_routes", _delegation_routes_rpc)
-                    if v28_reg is not None:
+                    if deleg_reg is not None:
                         try:
-                            v28_reg.add(ctx)
+                            deleg_reg.add(ctx)
                         except TypeError:
                             try:
                                 setattr(ctx, "_hsw_v28_rpc_registered", True)

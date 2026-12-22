@@ -42,7 +42,7 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
         "- Convergence gate: fix only blocking/high-severity defects, converge in 1-2 targeted review/fix passes, "
         "and log minor polish nits in the close summary without reopening loops.\n"
     )
-    wave0_line = (
+    contract_line = (
         "- Wave-0 contract-first parallelism: pin one tiny shared interface contract (types/exports/paths) "
         "before launching builders so disjoint lanes run concurrently, never serially.\n"
         + (
@@ -69,7 +69,7 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
             "- Ending your turn cleanly parks your session automatically; you will wake whenever a specialist posts or submits.\n"
             "- Have a separate verifier, breaker, or hive_review inspect completed work (PASS) before wrapping up; "
             "record shared contracts in hive_memory and deliverables in hive_artifact.\n"
-            + wave0_line
+            + contract_line
             + convergence_line
             + f"- {cleanup_phrase}, retire finished specialists via hive_scope(action='retire', target='@name'), "
             "and call hive_scope(action='close', summary=..., attachments=[...]) to roll verified proof up to parent @coordinator.\n"
@@ -94,7 +94,7 @@ def guidance(ctx: dict[str, Any] | None = None, **overrides: Any) -> str:
         "- Independent QA is required before closing writer deliverables: follow the QA taxonomy below "
         "(Tier 1 author check → Tier 2 independent judge PASS → Tier 3 human escalation), "
         "store verified contracts in hive_memory and deliverables in hive_artifact.\n"
-        + wave0_line
+        + contract_line
         + convergence_line
         + f"- {cleanup_phrase} started for checks, retire finished teammates via hive_scope(action='retire', target='@name'), "
         "and close via hive_scope(action='close', summary=..., attachments=[...]) with complete proof. If Primary pushes back gaps via hive_post, the scope reopens and wakes you cleanly.\n"

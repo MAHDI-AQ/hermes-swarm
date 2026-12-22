@@ -330,7 +330,7 @@ def test_e2e_full_lifecycle_slop_radar(tmp_path: Path, monkeypatch: pytest.Monke
         # ── S13: Config / Schema / Prompt Cross-Parity (zero semver literals!) ──
         manifest = yaml.safe_load((PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8"))
         assert re.fullmatch(r"0\.\d+\.\d+", str(manifest["version"]))
-        assert "provides_middleware" not in manifest
+        assert manifest.get("provides_middleware") == ["tool_request"]
         assert set(manifest["config_schema"]) == set(policies.CONFIG_DEFAULTS) == set(hooks_state._RUNTIME_CONFIG_DEFAULTS)
         for s in schemas.ALL_SCHEMAS:
             for pname, pspec in s["parameters"]["properties"].items():

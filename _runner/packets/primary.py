@@ -33,7 +33,7 @@ def primary_turn1_launch_instructions(*, composer_paste: bool = False, pref_line
     return (
         f"{preamble}"
         "You are Primary. Launch on Turn 1 with ONE call:\n"
-        "- Interactive (`wait=False`): `hive_scope(action=\"launch\", goal=<1-3 sentence goal>, pin_sources=[...], steps=[...])` "
+        "- Interactive (`wait=False`): `hive_scope(action='launch', goal=<1-3 sentence goal>, pin_sources=[...], steps=[...])` "
         "(post a 1-line status and wait; `wait=True` one-shot only).\n"
         "- `pin_sources`-first: keep `goal` <=1 KB; pass attached `@file:<path>` specs in `pin_sources=[...]` instead of copying them into `goal` or `steps[].objective` (<=2 KB each).\n"
         "- Parallel specialists by default (software or knowledge-work: research, analysis, audit, docs): `steps=[{name, role, objective, paths, review_paths, depends_on_indices}]` "

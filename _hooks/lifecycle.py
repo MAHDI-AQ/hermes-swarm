@@ -2838,7 +2838,7 @@ def _install_live_v295_scope_hooks() -> bool:
     if not callable(reg):
         return False
 
-    def _on_post_open_v295(conn: Any, *, scope: Any = None, result: Any = None, **_kw: Any) -> None:
+    def _on_post_open_hook(conn: Any, *, scope: Any = None, result: Any = None, **_kw: Any) -> None:
         try:
             lw = _live_wiring_module()
             if lw is not None:
@@ -2847,7 +2847,7 @@ def _install_live_v295_scope_hooks() -> bool:
         except Exception as exc:
             logger.warning("live v29.5 post_open hook failed: %s", exc)
 
-    def _on_post_close_v295(conn: Any, *, scope_id: str = "", result: Any = None, **_kw: Any) -> Any:
+    def _on_post_close_hook(conn: Any, *, scope_id: str = "", result: Any = None, **_kw: Any) -> Any:
         try:
             sid = str(scope_id or "").strip()
             if sid and not (isinstance(result, Mapping) and result.get("ok") is False):
@@ -2861,7 +2861,7 @@ def _install_live_v295_scope_hooks() -> bool:
             logger.warning("live v29.5 post_close hook failed (%s): %s", scope_id, exc)
         return None
 
-    def _on_post_cancel_v295(conn: Any, *, scope_id: str = "", result: Any = None, **_kw: Any) -> Any:
+    def _on_post_cancel_hook(conn: Any, *, scope_id: str = "", result: Any = None, **_kw: Any) -> Any:
         try:
             sid = str(scope_id or "").strip()
             if sid:
@@ -2876,9 +2876,9 @@ def _install_live_v295_scope_hooks() -> bool:
         return None
 
     try:
-        reg("post_open", _on_post_open_v295, name="live_v295_launch_envelope")
-        reg("post_close", _on_post_close_v295, name="live_v295_close_hooks")
-        reg("post_cancel", _on_post_cancel_v295, name="live_v295_cancel_hooks")
+        reg("post_open", _on_post_open_hook, name="live_v295_launch_envelope")
+        reg("post_close", _on_post_close_hook, name="live_v295_close_hooks")
+        reg("post_cancel", _on_post_cancel_hook, name="live_v295_cancel_hooks")
         return True
     except Exception as exc:
         logger.warning("live v29.5 scope hook install failed: %s", exc)
