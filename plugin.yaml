@@ -1,5 +1,5 @@
 name: hermes-swarm
-version: "0.35.5"
+version: "0.36.0"
 # Manifest v2. ``manifest_version`` versions this file's format; ``api_version`` is
 # the runtime plugin-API generation the code targets. Both are additive: a v1 host ignores them.
 manifest_version: 2

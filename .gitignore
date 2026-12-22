@@ -1,4 +1,6 @@
 node_modules/
+.venv-check/
+.venv311/
 __pycache__/
 *.pyc
 *.egg-info/
