@@ -317,13 +317,28 @@ def topic_slug(text: str, *, fallback: str = "topic", max_len: int = 32) -> str:
 
 
 def provision_space_dir(space_path: str | os.PathLike[str]) -> Path:
-    """Create ONLY the space root, ``deliverables/`` and ``sources/`` (no eager ``.swarm/`` subdirs)."""
+    """Create ONLY the space root and ``sources/`` (``deliverables/`` is created lazily on real output)."""
     path = Path(space_path)
     with contextlib.suppress(OSError):
         path.mkdir(parents=True, exist_ok=True)
-        (path / "deliverables").mkdir(parents=True, exist_ok=True)
         (path / "sources").mkdir(parents=True, exist_ok=True)
     return path
+
+
+def space_deliverables(space_path: str | os.PathLike[str], *, limit: int = 50) -> list[str]:
+    """Return sorted POSIX-relative paths of real files under ``deliverables/`` (empty if none)."""
+    root = Path(space_path)
+    deliv = root / "deliverables"
+    if not deliv.is_dir():
+        return []
+    out: list[str] = []
+    with contextlib.suppress(OSError):
+        for p in sorted(deliv.rglob("*")):
+            if p.is_file():
+                out.append(p.relative_to(root).as_posix())
+                if len(out) >= limit:
+                    break
+    return out
 
 
 def _validate_space_name(name: str) -> str:
@@ -668,8 +683,13 @@ def save_space(
                 shutil.rmtree(src_path, ignore_errors=True)
         else:
             target.mkdir(parents=True, exist_ok=True)
-            (target / "deliverables").mkdir(parents=True, exist_ok=True)
             (target / "sources").mkdir(parents=True, exist_ok=True)
+            src_deliv = src_path / "deliverables"
+            if src_deliv.is_dir() and any(p.is_file() for p in src_deliv.rglob("*")):
+                dst_deliv = target / "deliverables"
+                if dst_deliv.exists():
+                    shutil.rmtree(dst_deliv)
+                shutil.copytree(src_deliv, dst_deliv)
             src_swarm = Path(str(current.get("swarm_dir") or (src_path / ".swarm")))
             dst_swarm = target / ".swarm"
             if src_swarm.is_dir():
@@ -1009,6 +1029,8 @@ def init_space(
         "space": record,
         "kind": kind,
         "space_path": str(space_path),
+        "project_root": str(record.get("project_root") or space_path),
+        "deliverables": space_deliverables(space_path),
         "swarm_dir": str(swarm_dir),
         "hidden": bool(record.get("hidden")),
         "detected_instructions": detected,
@@ -1038,6 +1060,7 @@ __all__ = [
     "resolve_space",
     "resolve_workspace",
     "save_space",
+    "space_deliverables",
     "spaces_root",
     "topic_slug",
 ]

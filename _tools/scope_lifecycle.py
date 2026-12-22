@@ -91,6 +91,53 @@ _VALID_DOMAINS = frozenset({"software", "research", "planning", "design", "writi
 
 _DOMAIN_ALIASES = {"data": "research", "analytics": "research", "experiments": "research", "l10n": "writing", "localization": "writing"}
 
+_DOMAIN_KEYWORD_WEIGHTS: dict[str, tuple[tuple[str, int], ...]] = {
+    "software": (
+        ("pytest", 3), ("typescript", 3), ("python", 3), ("react", 3),
+        ("unit test", 3), ("npm", 2), ("api", 2), ("endpoint", 2),
+        ("server", 2), ("repo", 2), ("repository", 2), ("bug", 2),
+        ("refactor", 2), ("simulator", 2), ("frontend", 2), ("backend", 2),
+        ("e2e", 2), ("git", 2), ("codebase", 2), ("dockerfile", 2),
+    ),
+    "research": (
+        ("research", 2), ("literature", 3), ("survey", 2), ("citations", 2),
+        ("compare sources", 3), ("fact-check", 3), ("competitive intel", 3),
+        ("benchmark", 2), ("dataset", 2), ("analytics", 2), ("dossier", 2),
+        ("synthesis", 2), ("tco", 2),
+    ),
+    "planning": (
+        ("roadmap", 3), ("milestone", 2), ("strategy", 2), ("project plan", 3),
+        ("timeline", 2), ("risk matrix", 3), ("prd", 2), ("gtm", 2),
+        ("pricing", 2), ("budget", 2), ("capital", 2), ("allocation", 1),
+        ("forecast", 2), ("report", 1),
+    ),
+    "design": (
+        ("wireframe", 3), ("brand", 2), ("typography", 2), ("illustration", 2),
+        ("figma", 3), ("visual layout", 3), ("mockup", 2),
+    ),
+    "writing": (
+        ("article", 2), ("essay", 2), ("blog post", 3), ("press release", 3),
+        ("whitepaper", 3), ("copywriting", 3), ("localization", 3),
+        ("translate", 2), ("editorial", 2), ("glossary", 2),
+    ),
+    "ops": (
+        ("runbook", 3), ("incident", 2), ("compliance", 2), ("audit", 1),
+        ("procurement", 3), ("checklist", 2), ("sop", 2),
+    ),
+}
+
+
+def _compile_domain_pattern(kw: str) -> re.Pattern[str]:
+    parts = [re.escape(p) for p in kw.split()]
+    return re.compile(r"\b" + r"\s+".join(parts) + r"\b", re.IGNORECASE)
+
+
+_DOMAIN_KEYWORD_PATTERNS: dict[str, tuple[tuple[re.Pattern[str], int], ...]] = {
+    dom: tuple((_compile_domain_pattern(kw), wt) for kw, wt in items)
+    for dom, items in _DOMAIN_KEYWORD_WEIGHTS.items()
+}
+
+
 def _infer_domain_profile(
     goal: str,
     constraints: str,
@@ -103,24 +150,16 @@ def _infer_domain_profile(
     dom = _DOMAIN_ALIASES.get(dom, dom)
     if dom in _VALID_DOMAINS:
         return dom
-    blob = f"{goal} {constraints} {acceptance}".lower()
-    if any(
-        k in blob
-        for k in (
-            "pytest", "npm ", "server", "api", "endpoint", "repo", "typescript", "python",
-            "react", "bug", "refactor", "simulator", "frontend", "backend", "e2e", "unit test",
-        )
-    ):
-        return "software"
-    for cand, kws in (
-        ("research", ("research", "literature", "survey", "citations", "compare sources", "fact-check", "competitive intel", "benchmark", "dataset", "analytics")),
-        ("planning", ("roadmap", "milestone", "strategy", "project plan", "timeline", "risk matrix", "prd", "gtm", "pricing")),
-        ("design", ("wireframe", "brand", "typography", "illustration", "figma", "visual layout")),
-        ("writing", ("article", "essay", "blog post", "press release", "whitepaper", "copywriting", "localization", "translate")),
-        ("ops", ("runbook", "incident", "compliance", "audit", "procurement", "checklist")),
-    ):
-        if any(k in blob for k in kws):
-            return cand
+    blob = f"{goal} {constraints} {acceptance}"
+    scores: dict[str, int] = {}
+    for cand, pats in _DOMAIN_KEYWORD_PATTERNS.items():
+        score = sum(wt for pat, wt in pats if pat.search(blob))
+        if score > 0:
+            scores[cand] = score
+    if scores:
+        # Tie-break prefers non-software knowledge domains only after exact highest score comparison.
+        order = ("research", "planning", "design", "writing", "ops", "software")
+        return max(order, key=lambda c: scores.get(c, 0))
     if ctx is not None and hasattr(ctx, "session_cwd"):
         with contextlib.suppress(Exception):
             cwd = str(ctx.session_cwd() or "").strip()
@@ -1288,7 +1327,7 @@ def _scope_action_close(tctx: _ToolCtx, scope_id: str, *, session_id: str = "", 
             )
         close_mid = 0
         close_bseq = 0
-        with contextlib.suppress(Exception):
+        try:
             post_extra: dict[str, Any] = {"parse_mentions": False}
             if stored_atts and _t._BUS_CAPS.has(_t._bus.post_msg, "attachments"):
                 post_extra["attachments"] = stored_atts
@@ -1306,6 +1345,23 @@ def _scope_action_close(tctx: _ToolCtx, scope_id: str, *, session_id: str = "", 
             close_mid, close_bseq = _t._driver._unpack_msg_ref(mref)
             if stored_atts and close_mid:
                 _t._record_attachments_message_link(conn, stored_atts, close_mid)
+        except Exception as _post_exc:
+            _t.logger.warning("close completion post_msg failed for scope=%s: %s", scope_id, _post_exc)
+        _close_lp = _t._driver._json_loads(scope.get("loop_spec_json") or "", {})
+        _close_proj = str(_t._scope_project_root(conn, scope_id) or "").strip()
+        _close_space = str((_close_lp.get("space_path") if isinstance(_close_lp, dict) else "") or _close_proj).strip()
+        _deliv_paths = [
+            str(d.get("path") or d.get("uri") or d.get("name") or "").strip()
+            for d in _deliverable_rows(conn, root_id)[:12]
+            if str(d.get("path") or d.get("uri") or d.get("name") or "").strip()
+        ]
+        _loc_lines = ""
+        if _close_space:
+            _loc_lines += f"\nSpace path: {_close_space}"
+        if _close_proj and _close_proj != _close_space:
+            _loc_lines += f"\nProject root: {_close_proj}"
+        if _deliv_paths:
+            _loc_lines += "\nDeliverables: " + ", ".join(_deliv_paths)
         hdr_parts = [f"scope={scope_id}"]
         if close_mid > 0:
             hdr_parts.append(f"msg_id={close_mid}")
@@ -1314,7 +1370,7 @@ def _scope_action_close(tctx: _ToolCtx, scope_id: str, *, session_id: str = "", 
             f"[System note: swarm {' '.join(hdr_parts)}]\n"
             f"Swarm completed, verified, and closed.\n\n"
             + (f"Summary:\n{summary}\n\n" if summary else "")
-            + f"{digest}{att_lines}\n\n"
+            + f"{digest}{_loc_lines}{att_lines}\n\n"
             "All tasks and cleanup are already finished — summarize the verified results directly for the user."
         )
         _t._driver.notify_owner_or_wake(
@@ -1390,6 +1446,12 @@ def _scope_action_close(tctx: _ToolCtx, scope_id: str, *, session_id: str = "", 
             out_res["completion_receipt"] = compact_rec
             out_res["deliverables_count"] = int(compact_rec.get("deliverables_count") or 0)
             out_res["proof_artifacts"] = list(compact_rec.get("proof_artifacts") or [])
+            if compact_rec.get("space_path"):
+                out_res["space_path"] = str(compact_rec["space_path"])
+            if compact_rec.get("project_root"):
+                out_res["project_root"] = str(compact_rec["project_root"])
+            if compact_rec.get("deliverables"):
+                out_res["deliverables"] = list(compact_rec["deliverables"])
             if compact_rec.get("run_cmd"):
                 out_res["run_cmd"] = compact_rec["run_cmd"]
             # UX-09: one human close summary the CLI can render (paths, checks, cost, undo/export).
@@ -2229,7 +2291,18 @@ def _compact_close_receipt(receipt: dict[str, Any], *, receipt_artifact_id: int 
         "verified": bool(receipt.get("verified")),
         "receipt_artifact_id": int(receipt_artifact_id or 0),
         "summary": _redact_secrets(receipt.get("summary") or "", 400),
+        "space_path": str(receipt.get("space_path") or receipt.get("project_root") or ""),
+        "project_root": str(receipt.get("project_root") or ""),
         "deliverables_count": len(deliverables),
+        "deliverables": [
+            {
+                "artifact_id": int(d.get("artifact_id") or 0),
+                "name": str(d.get("name") or "")[:120],
+                "path": str(d.get("path") or d.get("uri") or d.get("name") or "")[:300],
+                "type": str(d.get("type") or ""),
+            }
+            for d in deliverables[:20]
+        ],
         "proof_artifacts": [
             {
                 "artifact_id": int(p.get("artifact_id") or 0),
@@ -2311,6 +2384,7 @@ def _deliverable_rows(conn: Any, root_id: str) -> list[dict[str, Any]]:
                     "artifact_id": int(r["id"]),
                     "scope_id": str(r["scope_id"]),
                     "name": _redact_secrets(r["name"] or "", 200),
+                    "path": _redact_secrets(meta.get("path") or meta.get("rel_path") or meta.get("uri") or "", 300),
                     "type": str(r["type"] or ""),
                     "bytes": int(r["byte_size"] or 0),
                     "uri": _redact_secrets(meta.get("uri") or "", 300),
@@ -2345,6 +2419,8 @@ def build_completion_receipt(conn: Any, scope_id: str, *, project_root: str = ""
     _va_raw = scope.get("vision_anchor_json") or ""
     _va_obj = _t._driver._json_loads(_va_raw, {}) if _va_raw else {}
     _va_goal = str(_va_obj.get("goal") or "") if isinstance(_va_obj, dict) else str(_va_raw)
+    _lp_obj = _t._driver._json_loads(scope.get("loop_spec_json") or "", {})
+    _space_path = str((_lp_obj.get("space_path") if isinstance(_lp_obj, dict) else "") or proj).strip()
     receipt: dict[str, Any] = {
         "v": 1,
         "scope_id": scope_id,
@@ -2352,6 +2428,7 @@ def build_completion_receipt(conn: Any, scope_id: str, *, project_root: str = ""
         "goal": _redact_secrets(_va_goal, 400),
         "state": str(scope.get("state") or ""),
         "summary": _redact_secrets(scope.get("summary") or "", 1200),
+        "space_path": _space_path,
         "project_root": proj,
         "git": {
             "base_sha": base,
@@ -4869,10 +4946,18 @@ def summarize_completion(
     cost: dict[str, Any] = raw_cost if isinstance(raw_cost, dict) else {}
     verdicts = [v for v in (rec.get("verdicts") or []) if isinstance(v, dict)]
     pass_verdicts = sum(1 for v in verdicts if str(v.get("verdict") or "").upper() in ("PASS", "APPROVED", "OK"))
+    deliv_paths = [
+        str(d.get("path") or d.get("uri") or d.get("name") or "").strip()
+        for d in (rec.get("deliverables") or [])
+        if isinstance(d, dict) and str(d.get("path") or d.get("uri") or d.get("name") or "").strip()
+    ][:20]
     return {
         "verified": bool(verified),
         "forced": bool(forced),
         "goal": str(rec.get("goal") or ""),
+        "space_path": str(rec.get("space_path") or rec.get("project_root") or ""),
+        "project_root": str(rec.get("project_root") or ""),
+        "deliverables": deliv_paths,
         "changed_total": len(files),
         "changed_paths": [
             {

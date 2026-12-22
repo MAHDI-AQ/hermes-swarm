@@ -66,6 +66,8 @@ class EffectiveCapabilities:
     toolsets: tuple[str, ...] = ()
     inherited_mcp: tuple[str, ...] = ()
     dropped_toolsets: tuple[str, ...] = ()
+    dropped_mcp: tuple[str, ...] = ()
+    not_in_role_profile: tuple[str, ...] = ()
     clamped: bool = False
 
     def can_publish_path(self, candidate: str, *, project_roots: Any = None) -> bool:
@@ -376,15 +378,15 @@ def intersect_toolsets(
     requested: tuple[str, ...] | list[str],
     parent_enabled: tuple[str, ...] | list[str] | set[str] | frozenset[str] | None,
 ) -> tuple[str, ...]:
-    """Intersect requested toolsets with parent_enabled (composite-aware when available)."""
+    """Intersect requested toolsets with parent_enabled (composite-aware and case-insensitive)."""
     req = tuple(str(t).strip() for t in requested if str(t).strip())
     if parent_enabled is None:
         return req
     parent_set = {str(t).strip() for t in parent_enabled if str(t).strip()}
     if not parent_set:
         return ()
-    expanded = _expand_parent_toolsets(parent_set)
-    return tuple(t for t in req if t in expanded)
+    expanded_low = {t.lower() for t in _expand_parent_toolsets(parent_set)}
+    return tuple(t for t in req if t.lower() in expanded_low)
 
 
 # ── TOOL-01: parent MCP toolset inheritance ───────────────────────────────────
@@ -439,15 +441,76 @@ def dropped_parent_toolsets(
     *,
     explicit_toolsets: Any = None,
 ) -> tuple[str, ...]:
-    """Parent toolsets the child does **not** receive, so a spawn report can explain why."""
+    """Parent toolsets the child does **not** receive (expanded, case-insensitive)."""
     parent = _config._coerce_str_tuple(parent_toolsets)
     if not parent:
         return ()
     prof = profile if isinstance(profile, _profiles.RoleProfile) else _profiles.resolve_role_profile(str(profile or ""))
-    effective = set(resolve_child_toolsets(prof, parent_toolsets=parent, explicit_toolsets=explicit_toolsets))
-    banned = {"delegate_task"} if prof.can_manage else {"delegate_task", "swarm-manage"}
-    out = [t for t in parent if t not in effective and t.lower() not in {b.lower() for b in banned}]
+    effective_raw = resolve_child_toolsets(prof, parent_toolsets=parent, explicit_toolsets=explicit_toolsets)
+    effective_low = {t.lower() for t in _expand_parent_toolsets(set(effective_raw))}
+    banned_low = {"delegate_task"} if prof.can_manage else {"delegate_task", "swarm-manage"}
+    out = [t for t in parent if t.lower() not in effective_low and t.lower() not in banned_low]
     return tuple(dict.fromkeys(out))
+
+
+def dropped_parent_toolsets_breakdown(
+    profile: RoleProfile | str,
+    parent_toolsets: Any,
+    *,
+    explicit_toolsets: Any = None,
+) -> dict[str, list[str]]:
+    """Split dropped parent toolsets into ``dropped_mcp`` vs ``not_in_role_profile``."""
+    dropped = dropped_parent_toolsets(profile, parent_toolsets, explicit_toolsets=explicit_toolsets)
+    return {
+        "dropped_toolsets": list(dropped),
+        "dropped_mcp": [t for t in dropped if is_mcp_toolset(t)],
+        "not_in_role_profile": [t for t in dropped if not is_mcp_toolset(t)],
+    }
+
+
+def is_browser_tool_name(tool_name: Any) -> bool:
+    """True for ``browser_exec`` and any ``browser_*`` tool name."""
+    low = str(tool_name or "").strip().lower()
+    return bool(low == "browser_exec" or low.startswith("browser_"))
+
+
+def is_browser_tool_allowed(
+    tool_name: Any,
+    profile: RoleProfile | str | None = None,
+    *,
+    allowed_toolsets: Any = None,
+    is_owner: bool = False,
+) -> bool:
+    """Enforce ``browser_*`` tools against ``allowed_toolsets`` for non-owners."""
+    if not is_browser_tool_name(tool_name) or is_owner:
+        return True
+    if allowed_toolsets is not None:
+        ts = {str(t).strip().lower() for t in _config._coerce_str_tuple(allowed_toolsets) if str(t).strip()}
+        return "browser" in ts
+    if profile is None:
+        return False
+    prof = profile if isinstance(profile, _profiles.RoleProfile) else _profiles.resolve_role_profile(str(profile or ""))
+    return "browser" in {str(t).strip().lower() for t in (prof.allowed_toolsets or ())}
+
+
+def check_toolset_access(
+    tool_name: Any,
+    profile: RoleProfile | str | None = None,
+    *,
+    allowed_toolsets: Any = None,
+    is_owner: bool = False,
+) -> tuple[bool, str]:
+    """Return ``(allowed, reason)`` enforcing toolset gates (currently ``browser_*`` for non-owners)."""
+    if not is_browser_tool_allowed(
+        tool_name, profile, allowed_toolsets=allowed_toolsets, is_owner=is_owner
+    ):
+        role_lbl = (
+            profile.name
+            if isinstance(profile, _profiles.RoleProfile)
+            else str(profile or "seat")
+        )
+        return False, f"'{tool_name}' requires the 'browser' toolset (not allowed for {role_lbl})."
+    return True, ""
 
 
 def toolset_inheritance_report(
@@ -459,17 +522,18 @@ def toolset_inheritance_report(
     """Resolve one spawn's toolset inheritance for the ``hive_spawn`` output.
 
     ``inherited_mcp`` is the parent MCP reach the child actually got; ``dropped_toolsets``
-    is everything the parent had that the child did not — both are reported so a lane that
-    is missing a server can be diagnosed from the spawn result instead of by guessing.
+    is everything the parent had that the child did not, split into ``dropped_mcp`` and
+    ``not_in_role_profile``.
     """
     prof = profile if isinstance(profile, _profiles.RoleProfile) else _profiles.resolve_role_profile(str(profile or ""))
     toolsets = resolve_child_toolsets(prof, parent_toolsets=parent_toolsets, explicit_toolsets=explicit_toolsets)
+    breakdown = dropped_parent_toolsets_breakdown(prof, parent_toolsets, explicit_toolsets=explicit_toolsets)
     return {
         "toolsets": list(toolsets),
         "inherited_mcp": [t for t in toolsets if is_mcp_toolset(t)],
-        "dropped_toolsets": list(
-            dropped_parent_toolsets(prof, parent_toolsets, explicit_toolsets=explicit_toolsets)
-        ),
+        "dropped_toolsets": breakdown["dropped_toolsets"],
+        "dropped_mcp": breakdown["dropped_mcp"],
+        "not_in_role_profile": breakdown["not_in_role_profile"],
     }
 
 
@@ -686,6 +750,7 @@ def resolve_effective_capabilities(
     if iso not in _config.CONFIG_CHOICES["isolation_mode"]:
         iso = "auto"
 
+    breakdown = dropped_parent_toolsets_breakdown(prof, parent_toolsets, explicit_toolsets=explicit_toolsets)
     return EffectiveCapabilities(
         profile_name=prof.name,
         can_manage=bool(prof.can_manage),
@@ -703,7 +768,9 @@ def resolve_effective_capabilities(
         isolation_mode=iso,
         toolsets=toolsets,
         inherited_mcp=tuple(t for t in toolsets if is_mcp_toolset(t)),
-        dropped_toolsets=dropped_parent_toolsets(prof, parent_toolsets, explicit_toolsets=explicit_toolsets),
+        dropped_toolsets=tuple(breakdown["dropped_toolsets"]),
+        dropped_mcp=tuple(breakdown["dropped_mcp"]),
+        not_in_role_profile=tuple(breakdown["not_in_role_profile"]),
         clamped=bool(eff_write.clamped),
     )
 
