@@ -391,8 +391,17 @@ def _merge_live_entry_into(target: dict[str, Any], live_entry: dict[str, Any]) -
                 int(live_entry.get("tool_calls") or 0),
                 int(live_entry.get("calls") or live_entry.get("api_calls") or live_entry.get("api_call_count") or 0),
             )
-        if val is None and k_dst == "cost":
-            val = live_entry.get("estimated_cost_usd", 0.0)
+        if k_dst == "cost" and not val:
+            for alt_ck in ("reported_cost_usd", "estimated_api_equiv_usd", "estimated_cost_usd"):
+                alt_v = live_entry.get(alt_ck)
+                if alt_v is None:
+                    continue
+                try:
+                    if float(alt_v) > 0.0:
+                        val = alt_v
+                        break
+                except (TypeError, ValueError):
+                    continue
         val = val or 0
         if k_dst == "cost":
             target[k_dst] = max(float(target.get(k_dst) or 0.0), float(val))
