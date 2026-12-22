@@ -497,7 +497,7 @@ const STATE_API_VERSION = 3
 const MD_CACHE_MAX = 600
 const STREAM_MAX_CHARS = 64000
 const STREAM_BASE_CAP = 256
-const PLUGIN_VERSION_FALLBACK = '0.35.4'
+const PLUGIN_VERSION_FALLBACK = '0.35.5'
 const UI_KEY = 'ui.v3'
 const UI_CAP = 40
 const MIN_H = 300
@@ -12478,7 +12478,8 @@ function resolveWorkstreamDisplay(ws, done = 0, total = 0, cancelled = 0) {
   const isCancelled =
     !isWorking &&
     (isCancelledState(rawState) ||
-      (effCancelled > 0 && done < total && rawState !== 'blocked' && rawState !== 'failed' && rawState !== 'error' && rawState !== 'review'))
+      Boolean(ws && ws.scope_cancelled) ||
+      (effCancelled > 0 && done === 0 && rawState !== 'blocked' && rawState !== 'failed' && rawState !== 'error' && rawState !== 'review'))
   const state = isWorking ? 'active' : isCancelled ? 'cancelled' : rawState || 'queued'
   const rawIssues = Number(ws && ws.issue_count) || 0
   const memberErr = rawMembers.some(mm => {

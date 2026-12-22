@@ -213,3 +213,50 @@ def test_verdict_advisories_non_blocking_on_pass_and_convergence_signal_on_pass2
         assert int(out.get("review_pass") or 0) >= 2
     finally:
         conn.close()
+
+
+def test_completed_scope_with_cancel_word_in_summary_and_skipped_step_is_not_cancelled(tmp_path: pathlib.Path) -> None:
+    board_state = load("board_state")
+    steps_overview = load("_board.steps_overview")
+
+    # Deliverable summary containing words like "cancel", "killed", "aborted" must NEVER flip a closed scope to cancelled.
+    assert steps_overview._is_scope_cancelled({
+        "state": "closed",
+        "closed_by": "coord-session-1",
+        "closed_ts": 1700000000.0,
+        "summary": "Delivered order API with build queues + cancel button and aborted-request retry handling.",
+    }) is False
+    # Canonical cancelled state / closed_by still returns True.
+    assert steps_overview._is_scope_cancelled({"state": "cancelled", "closed_by": "user_stop", "summary": "ok"}) is True
+    assert steps_overview._is_scope_cancelled({"state": "closed", "closed_by": "user_stop", "summary": "ok"}) is True
+
+    conn = bus.connect(tmp_path / "swarm.db")
+    try:
+        sid = "sw-sl-notcanc"
+        bus.scope_open(conn, root_swarm_id=sid, owner_session="owner-1", tier="B", vision_anchor={"goal": "Build order manager"})
+        bus.roster_upsert(conn, sid, "coord-1", role_name="coordinator", role_profile="coordinator")
+        bus.roster_upsert(conn, sid, "dev-1", role_name="dev", role_profile="coder")
+        bus.roster_upsert(conn, sid, "ver-1", role_name="verifier", role_profile="verifier")
+        s1 = bus.step_create(conn, sid, "order-api", role_profile="coder", requires_verdict=True)
+        s2 = bus.step_create(conn, sid, "old-critic", role_profile="critic", requires_verdict=False)
+        s3 = bus.step_create(conn, sid, "final-verify", role_profile="verifier", requires_verdict=False)
+        conn.execute("UPDATE steps SET child_session='dev-1', status='waiting' WHERE scope_id=? AND step_id=?", (sid, s1))
+        conn.execute("UPDATE steps SET child_session='ver-1', status='skipped' WHERE scope_id=? AND step_id=?", (sid, s2))
+        conn.execute("UPDATE steps SET child_session='ver-1', status='done' WHERE scope_id=? AND step_id=?", (sid, s3))
+        conn.commit()
+        bus.artifact_add(conn, sid, "dev-1", "delta", type_value="delta", body="done", step_id=s1, attempt=1)
+        bus.verdict_record(conn, sid, s1, 1, "ver-1", "PASS", body="all checks pass")
+        bus.scope_close(
+            conn,
+            sid,
+            closed_by="coord-1",
+            summary="Shipped order manager with create/update/cancel endpoints.",
+        )
+        st = board_state.state_payload(conn, sid)
+        assert st["status"]["run_status"] == "closed"
+        assert st["status"]["scope_cancelled"] is False
+        assert st["overview"]["scope_cancelled"] is False
+        assert st["overview"]["mission_phase"]["current"] == "shipped"
+        assert all(w["state"] == "done" and w["scope_cancelled"] is False for w in st["overview"]["workstreams"])
+    finally:
+        conn.close()

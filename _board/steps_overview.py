@@ -719,15 +719,22 @@ _SHELL_CD_PREFIX_RE = re.compile(
 )
 
 
+_CANCELLED_CLOSED_BY = frozenset({"cancelled", "canceled", "user_stop", "user_cancel", "aborted"})
+
+
 def _is_scope_cancelled(scope_row: dict[str, Any] | None) -> bool:
-    """Return True when a scope was explicitly cancelled/halted rather than completed."""
+    """Return True strictly when a scope's canonical state/closed_by marks it cancelled.
+
+    Never regex-scan deliverable `summary` prose: summaries routinely mention domain words
+    like "cancel" (e.g. "cancel orders", "build queue + cancel") on completed, verified swarms.
+    """
     if not isinstance(scope_row, dict):
         return False
-    cb = str(scope_row.get("closed_by") or "").strip().lower()
-    if cb in ("cancelled", "canceled", "user_cancel", "aborted"):
+    st = str(scope_row.get("state") or "").strip().lower()
+    if st in ("cancelled", "canceled"):
         return True
-    is_closed = str(scope_row.get("state") or "").strip().lower() == "closed" or scope_row.get("closed_ts") is not None
-    if is_closed and _SCOPE_CANCEL_SUMMARY_RE.search(str(scope_row.get("summary") or "")):
+    cb = str(scope_row.get("closed_by") or "").strip().lower()
+    if cb in _CANCELLED_CLOSED_BY:
         return True
     return False
 

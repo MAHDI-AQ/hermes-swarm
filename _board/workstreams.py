@@ -14,6 +14,7 @@ from .labels import (
     _normalize_thread_state,
 )
 from .steps_overview import (
+    _is_ignored_stopped_step,
     _is_scope_cancelled,
     _step_counts_honest,
     _step_is_frozen,
@@ -247,6 +248,8 @@ def _ws_stop_reason(steps_list: list[dict[str, Any]]) -> str:
 def _summarize_ws_state(
     ws_steps: list[dict[str, Any]],
     ws_members: list[dict[str, Any]] | None = None,
+    *,
+    scope_cancelled: bool = False,
 ) -> tuple[str, bool, int]:
     """Compute honest live-first ``(state, has_issues, issue_count)`` for one workstream."""
     live_mems = [
@@ -256,7 +259,7 @@ def _summarize_ws_state(
     has_active_member = any(str(m.get("state") or "").lower() in ("active", "spawning") for m in live_mems)
     has_waiting_member = any(str(m.get("state") or "").lower() in ("waiting", "idle", "sleeping") for m in live_mems)
 
-    live_steps = [s for s in (ws_steps or ()) if not _step_is_superseded(s)]
+    live_steps = [s for s in (ws_steps or ()) if not _is_ignored_stopped_step(s, scope_cancelled)]
     issue_step_assignees: set[str] = set()
     issue_step_cnt = 0
     truly_blocked = False
@@ -298,7 +301,11 @@ def _summarize_ws_state(
     if "waiting" in mapped or has_waiting_member:
         return "waiting", has_issues, issue_count
     if live_steps and any(st == "cancelled" for st in mapped) and all(st in ("done", "cancelled") for st in mapped):
-        return "cancelled", has_issues, issue_count
+        has_done = any(st == "done" for st in mapped)
+        has_explicit_cancel = any(str(s.get("status") or "").lower() in ("cancelled", "canceled") for s in live_steps)
+        if scope_cancelled or not has_done or has_explicit_cancel:
+            return "cancelled", has_issues, issue_count
+        return "done", has_issues, issue_count
     if not live_steps or all(st == "done" for st in mapped):
         return "done", has_issues, issue_count
     return "queued", has_issues, issue_count
@@ -705,17 +712,20 @@ def _build_workstreams_slice(
         for bid in ordered_ids:
             b = buckets[bid]
             b_steps = b["steps"]
-            done_n, cancelled_n, tot_n = _step_counts_honest(b_steps)
+            ws_scope_id = b_steps[0]["scope_id"] if b_steps else active_scope_id
+            ws_sc_row = scope_map.get(ws_scope_id) or active_row
+            ws_sc_cancelled = _is_scope_cancelled(ws_sc_row) or scope_cancelled
+            done_n, cancelled_n, tot_n = _step_counts_honest(b_steps, scope_cancelled=ws_sc_cancelled)
             s_ids = [int(x["id"]) for x in b_steps]
             m_sids, ws_members, ws_tele, ws_act = _enrich_workstream(
                 b_steps,
                 list(dict.fromkeys(str(x.get("assignee") or "") for x in b_steps if x.get("assignee"))),
             )
             ws_raw_members = [member_by_session[s] for s in m_sids if s in member_by_session]
-            ws_state, ws_has_issues, ws_issue_cnt = _summarize_ws_state(b_steps, ws_raw_members)
+            ws_state, ws_has_issues, ws_issue_cnt = _summarize_ws_state(
+                b_steps, ws_raw_members, scope_cancelled=ws_sc_cancelled
+            )
             names_preview = ", ".join(x["name"] for x in b_steps[:4] if x.get("name"))
-            ws_scope_id = b_steps[0]["scope_id"] if b_steps else active_scope_id
-            ws_sc_row = scope_map.get(ws_scope_id) or active_row
             workstreams.append(
                 {
                     "id": bid,
@@ -729,7 +739,7 @@ def _build_workstreams_slice(
                     "done": done_n,
                     "cancelled": cancelled_n,
                     "total": tot_n,
-                    "scope_cancelled": _is_scope_cancelled(ws_sc_row) or scope_cancelled,
+                    "scope_cancelled": ws_sc_cancelled,
                     "progress": round(done_n / tot_n, 3) if tot_n else 0.0,
                     "scope_id": ws_scope_id,
                     "is_child_scope": False,

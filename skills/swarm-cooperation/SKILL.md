@@ -1,7 +1,7 @@
 ---
 name: swarm-cooperation
 description: "@coordinator, helper roles, disjoint claims & verified QA"
-version: "0.35.4"
+version: "0.35.5"
 ---
 # Swarm Cooperation Protocol
 ## Cooperation Rules (Input: task brief · Output: verified lane proof · Anti-Patterns: role-as-tool, bloat)

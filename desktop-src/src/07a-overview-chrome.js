@@ -1440,7 +1440,8 @@ function resolveWorkstreamDisplay(ws, done = 0, total = 0, cancelled = 0) {
   const isCancelled =
     !isWorking &&
     (isCancelledState(rawState) ||
-      (effCancelled > 0 && done < total && rawState !== 'blocked' && rawState !== 'failed' && rawState !== 'error' && rawState !== 'review'))
+      Boolean(ws && ws.scope_cancelled) ||
+      (effCancelled > 0 && done === 0 && rawState !== 'blocked' && rawState !== 'failed' && rawState !== 'error' && rawState !== 'review'))
   const state = isWorking ? 'active' : isCancelled ? 'cancelled' : rawState || 'queued'
   const rawIssues = Number(ws && ws.issue_count) || 0
   const memberErr = rawMembers.some(mm => {
