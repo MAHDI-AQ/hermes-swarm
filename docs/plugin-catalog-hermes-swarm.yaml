@@ -1,0 +1,44 @@
+name: hermes-swarm
+title: Hermes Swarm
+repo: https://github.com/MAHDI-AQ/hermes-swarm
+sha: "<40-CHAR-RELEASE-COMMIT-SHA>"
+version: "1.0.0"
+requires_hermes: ">=1.1.0,<2.0.0"
+category: tools
+maintainer: MAHDI-AQ
+description: >-
+  Zero-config multi-agent swarm orchestration, SQLite coordination store, dual
+  Git worktree / Non-Git workspace isolation, advanced-delegation routing
+  interop, and SDK-pure Hermes Desktop cockpit. Risk disclosure (Rule 13):
+  orchestrates parallel delegated subagents through Hermes Agent, executes local
+  Git worktree or scoped workspace file operations within the active project
+  directory, writes SQLite coordination state and spill artifacts under
+  $HERMES_HOME/plugin-data/hermes-swarm/ and .swarm/, and exposes local-only
+  JSON REST endpoints under /api/plugins/hermes-swarm/.
+docs_url: https://github.com/MAHDI-AQ/hermes-swarm#readme
+readme: true
+platforms:
+  - linux
+  - macos
+  - windows
+capabilities:
+  provides_tools:
+    - swarm_plan
+    - swarm_dispatch
+    - swarm_submit
+    - swarm_status
+    - swarm_integrate
+    - swarm_control
+  provides_hooks:
+    - agent_loop_stopped
+    - api_request_error
+    - on_session_delete
+    - on_session_reset
+    - post_api_request
+    - post_tool_call
+    - pre_llm_call
+    - pre_tool_call
+    - subagent_start
+    - subagent_stop
+  provides_middleware: []
+  requires_env: []

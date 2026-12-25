@@ -1,0 +1,71 @@
+name: hermes-swarm
+version: "1.0.0"
+manifest_version: 2
+api_version: 1
+description: "Native multi-agent swarm orchestration, scaling topologies, dual Git and non-Git workspace isolation, and Desktop cockpit for Hermes Agent."
+author: Hermes Swarm Contributors
+license: MIT
+homepage: https://github.com/MAHDI-AQ/hermes-swarm
+kind: standalone
+requires_hermes: ">=1.1.0,<2.0.0"
+requires_env: []
+tags: [orchestration, multi-agent, swarm, delegation, workflows]
+provides_tools:
+  - swarm_control
+  - swarm_dispatch
+  - swarm_integrate
+  - swarm_plan
+  - swarm_status
+  - swarm_submit
+provides_hooks:
+  - agent_loop_stopped
+  - api_request_error
+  - on_session_delete
+  - on_session_reset
+  - post_api_request
+  - post_tool_call
+  - pre_llm_call
+  - pre_tool_call
+  - subagent_start
+  - subagent_stop
+config_schema:
+  workspace_mode:
+    type: string
+    label: "Workspace Isolation Mode"
+    description: "How parallel workers isolate file writes: auto selects Git worktrees inside Git repositories and scoped workspaces otherwise."
+    choices: [auto, git_worktree, shared_scoped, isolated_copy]
+    default: auto
+  role_routes:
+    type: object
+    label: "Role Route Mapping"
+    description: "Optional mapping from swarm worker role names to advanced-delegation option or profile names."
+    default: {}
+  fallback_to_default_route:
+    type: boolean
+    label: "Fallback to Default Route"
+    description: "Automatically retry refused routed tasks on the host default delegation route instead of failing the batch."
+    default: true
+  max_swarm_depth:
+    type: integer
+    label: "Max Swarm Depth"
+    description: "Maximum nested coordinator/lead recursion depth before workers must execute directly."
+    default: 2
+    min: 1
+  max_total_packets_per_run:
+    type: integer
+    label: "Max Total Packets per Run"
+    description: "Circuit-breaker ceiling on total work packets created inside a single swarm run."
+    default: 64
+    min: 1
+  packet_timeout_s:
+    type: integer
+    label: "Packet Timeout (Seconds)"
+    description: "Maximum per-packet execution budget in seconds."
+    default: 600
+    min: 10
+  max_stored_runs:
+    type: integer
+    label: "Max Stored Runs"
+    description: "Maximum completed runs and spilled artifact directories retained on disk before garbage collection."
+    default: 25
+    min: 1

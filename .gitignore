@@ -1,0 +1,47 @@
+# Runtime swarm workspaces, worktrees, artifacts & databases
+.swarm/
+.worktrees/
+swarm.db*
+swarm_bus.db*
+
+# Python virtual environments, caches & bytecode
+.venv/
+.venv*/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+pytest-of-*/
+.pytest-of-*/
+
+# Secrets & local environment files
+.env
+.env*
+
+# Node dependencies & Desktop test scratch files
+node_modules/
+**/node_modules/
+.plugin-under-test.mjs
+.sdk-stub.mjs
+desktop/.hermes-package.json
+desktop-src/.hermes-package.json
+
+# OS & IDE metadata
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Keep the built Marketplace Desktop bundle tracked
+!desktop/plugin.js

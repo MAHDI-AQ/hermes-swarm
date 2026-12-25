@@ -1,0 +1,72 @@
+name: Feature request
+description: Propose a capability, behavior improvement, or documentation enhancement.
+title: "[feature] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This repository is **100% plugin-only**: proposals must stay strictly within the public
+        `hermes_sdk` Python API and `@hermes/plugin-sdk` Desktop surface without editing `hermes-agent`
+        core or adding third-party Python runtime dependencies.
+        Review [docs/architecture/overview.md](https://github.com/MAHDI-AQ/hermes-swarm/blob/main/docs/architecture/overview.md)
+        and [docs/reference/configuration-and-tools.md](https://github.com/MAHDI-AQ/hermes-swarm/blob/main/docs/reference/configuration-and-tools.md)
+        before proposing something that already exists.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What are you unable to do today? Describe the workflow or limitation first.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you propose
+      description: The smallest change that solves the problem. Name the affected surface (tool, hook, slash command, REST endpoint, Desktop cockpit, bundled skill, or docs).
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you considered
+      description: Including doing nothing, using existing settings, or a documentation-only change.
+    validations:
+      required: false
+
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Motivation and impact
+      description: |
+        What workflow did you try, and what friction did you hit? If this is a defect in existing
+        behavior, open a bug report instead.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: scope
+    attributes:
+      label: Scope
+      options:
+        - Plugin runtime (repo root)
+        - Dashboard REST API (dashboard/plugin_api.py)
+        - Desktop cockpit (desktop-src / desktop/plugin.js)
+        - Bundled skill or docs (skills/swarm / docs/)
+        - CI or verification scripts
+        - Not sure
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: confirmations
+    attributes:
+      label: Before submitting
+      options:
+        - label: This stays 100% plugin-only and requires no changes to `hermes-agent` core.
+          required: true
+        - label: I checked existing issues and `docs/architecture/overview.md` for this request.
+          required: true

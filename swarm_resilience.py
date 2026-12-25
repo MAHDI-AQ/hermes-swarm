@@ -1,0 +1,503 @@
+"""Provider circuit breaker, rate-limit backoff, adaptive concurrency, and OS-safe cleanup."""
+
+from __future__ import annotations
+
+import os
+import random
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import timezone
+from email.utils import parsedate_to_datetime
+from pathlib import Path
+from typing import Any, Literal
+
+TERMINAL_HTTP_CODES: frozenset[int] = frozenset({401, 402, 403})
+TRANSIENT_HTTP_CODES: frozenset[int] = frozenset({429, 502, 503, 504, 529})
+
+TERMINAL_FAILOVER_REASONS: frozenset[str] = frozenset(
+    {"billing", "auth", "auth_permanent"}
+)
+TRANSIENT_FAILOVER_REASONS: frozenset[str] = frozenset(
+    {"server_error", "timeout", "rate_limit", "overloaded"}
+)
+
+TERMINAL_PATTERNS: tuple[str, ...] = (
+    "insufficient_quota",
+    "billing_hard_limit_reached",
+    "enforced_spend_limit_reached",
+    "credit balance is too low",
+    "payment_required",
+    "invalid_api_key",
+    "authentication_error",
+    "account_deactivated",
+    "quota exceeded",
+)
+
+TRANSIENT_PATTERNS: tuple[str, ...] = (
+    "rate_limit",
+    "rate limit",
+    "too_many_requests",
+    "too many requests",
+    "overloaded",
+    "service_unavailable",
+    "service unavailable",
+    "bad_gateway",
+    "gateway_timeout",
+    "temporarily unavailable",
+    "capacity",
+)
+
+_DURATION_PART_RE = re.compile(
+    r"(?P<value>\d+(?:\.\d+)?)\s*(?P<unit>ms|s|m|h)(?![A-Za-z])", re.IGNORECASE
+)
+_MAX_RETRY_AFTER_CAP_S = 300.0
+_MIN_POSITIVE_JITTER_S = 0.05
+
+FailureCategory = Literal["none", "billing_or_auth", "transient_capacity", "unknown"]
+
+
+@dataclass(frozen=True, slots=True)
+class FailureClassification:
+    """Structured classification of an upstream provider or model failure."""
+
+    category: FailureCategory
+    terminal: bool
+    retryable: bool
+    status_code: int | None
+    reason: str
+    retry_after_s: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "category": self.category,
+            "terminal": self.terminal,
+            "retryable": self.retryable,
+            "status_code": self.status_code,
+            "reason": self.reason,
+            "retry_after_s": self.retry_after_s,
+        }
+
+
+def _parse_duration_token(raw: str) -> float | None:
+    text = raw.strip()
+    if not text:
+        return None
+    matches = list(_DURATION_PART_RE.finditer(text))
+    if not matches:
+        return None
+    total = 0.0
+    for match in matches:
+        val = float(match.group("value"))
+        unit = match.group("unit").lower()
+        if unit == "ms":
+            total += val / 1000.0
+        elif unit == "s":
+            total += val
+        elif unit == "m":
+            total += val * 60.0
+        elif unit == "h":
+            total += val * 3600.0
+    return total if total > 0 else None
+
+
+def parse_retry_after_headers(
+    headers: Mapping[str, Any] | None,
+    *,
+    now_ts: float | None = None,
+) -> float | None:
+    """Parse Retry-After or x-ratelimit-reset-* headers into bounded seconds."""
+    if not isinstance(headers, Mapping):
+        return None
+    lowered = {str(k).strip().lower(): str(v).strip() for k, v in headers.items() if v is not None}
+    now = time.time() if now_ts is None else float(now_ts)
+
+    # 1. Standard Retry-After (seconds or HTTP-date)
+    retry_after = lowered.get("retry-after")
+    if retry_after:
+        try:
+            seconds = float(retry_after)
+            if seconds >= 0:
+                return min(_MAX_RETRY_AFTER_CAP_S, seconds)
+        except ValueError:
+            try:
+                dt = parsedate_to_datetime(retry_after)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                delta = dt.timestamp() - now
+                return min(_MAX_RETRY_AFTER_CAP_S, max(0.0, delta))
+            except (TypeError, ValueError, OverflowError):
+                pass
+
+    # 2. Provider x-ratelimit-reset-* headers (duration strings, relative seconds, or epoch ts)
+    candidates: list[float] = []
+    for key in (
+        "x-ratelimit-reset-requests",
+        "x-ratelimit-reset-tokens",
+        "x-ratelimit-reset",
+        "ratelimit-reset",
+    ):
+        raw = lowered.get(key)
+        if not raw:
+            continue
+        dur = _parse_duration_token(raw)
+        if dur is not None:
+            candidates.append(dur)
+            continue
+        try:
+            numeric = float(raw)
+        except ValueError:
+            continue
+        if numeric > 1_000_000_000:  # Unix epoch seconds
+            candidates.append(max(0.0, numeric - now))
+        elif numeric >= 0:
+            candidates.append(numeric)
+
+    if candidates:
+        return min(_MAX_RETRY_AFTER_CAP_S, max(candidates))
+    return None
+
+
+def compute_backoff_s(
+    attempt: int,
+    *,
+    retry_after_s: float | None = None,
+    base_s: float = 1.0,
+    cap_s: float = 60.0,
+    rng: Callable[[], float] | None = None,
+) -> float:
+    """Compute bounded exponential backoff with strictly positive random jitter."""
+    step = max(0, int(attempt))
+    base = max(0.1, float(base_s))
+    cap = max(base, float(cap_s))
+    exp_delay = min(cap, base * (2 ** min(step, 10)))
+    rand_fn = rng if rng is not None else random.random
+    rand_u = max(0.0, min(1.0, float(rand_fn())))
+    jitter = _MIN_POSITIVE_JITTER_S + rand_u * min(exp_delay * 0.5, 5.0)
+    computed = min(cap + 5.0, exp_delay + jitter)
+    if retry_after_s is not None and retry_after_s > 0:
+        floor = min(_MAX_RETRY_AFTER_CAP_S, float(retry_after_s))
+        return max(computed, floor + _MIN_POSITIVE_JITTER_S)
+    return computed
+
+
+def _normalize_reason_token(raw: str) -> str:
+    token = (raw or "").strip().lower()
+    if token.startswith("failoverreason."):
+        token = token.split(".", 1)[1]
+    return token
+
+
+def classify_provider_error(
+    *,
+    status_code: int | None = None,
+    error_code: str = "",
+    message: str = "",
+    reason: str = "",
+    headers: Mapping[str, Any] | None = None,
+    now_ts: float | None = None,
+) -> FailureClassification:
+    """Classify an API/provider failure into terminal billing/auth vs transient capacity."""
+    combined = " ".join(
+        part.strip() for part in (error_code, reason, message) if isinstance(part, str) and part.strip()
+    )
+    lowered = combined.lower()
+    reason_token = _normalize_reason_token(reason)
+    code_token = _normalize_reason_token(error_code)
+    code_int: int | None = None
+    if status_code is not None:
+        try:
+            code_int = int(status_code)
+        except (TypeError, ValueError):
+            code_int = None
+
+    if (
+        code_int in TERMINAL_HTTP_CODES
+        or reason_token in TERMINAL_FAILOVER_REASONS
+        or code_token in TERMINAL_FAILOVER_REASONS
+        or any(pat in lowered for pat in TERMINAL_PATTERNS)
+    ):
+        detail = combined or f"HTTP {code_int} terminal billing/authentication error"
+        return FailureClassification(
+            category="billing_or_auth",
+            terminal=True,
+            retryable=False,
+            status_code=code_int,
+            reason=detail[:320],
+            retry_after_s=None,
+        )
+
+    retry_after = parse_retry_after_headers(headers, now_ts=now_ts)
+    if (
+        code_int in TRANSIENT_HTTP_CODES
+        or reason_token in TRANSIENT_FAILOVER_REASONS
+        or code_token in TRANSIENT_FAILOVER_REASONS
+        or any(pat in lowered for pat in TRANSIENT_PATTERNS)
+    ):
+        detail = combined or f"HTTP {code_int} transient capacity or rate-limit error"
+        return FailureClassification(
+            category="transient_capacity",
+            terminal=False,
+            retryable=True,
+            status_code=code_int,
+            reason=detail[:320],
+            retry_after_s=retry_after,
+        )
+
+    return FailureClassification(
+        category="unknown",
+        terminal=False,
+        retryable=False,
+        status_code=code_int,
+        reason=(combined or "unclassified provider error")[:320],
+        retry_after_s=retry_after,
+    )
+
+
+@dataclass(slots=True)
+class CircuitBreakerState:
+    """Per-run circuit breaker with sticky terminal halt, cooldown expiry, and recovery."""
+
+    max_concurrency: int
+    adaptive_concurrency: int
+    tripped: bool = False
+    category: FailureCategory = "none"
+    reason: str = ""
+    retry_after_s: float = 0.0
+    retry_after_until: float = 0.0
+    consecutive_failures: int = 0
+    consecutive_successes: int = 0
+    preserved_completed_packets: int = 0
+
+    def record_failure(
+        self,
+        classification: FailureClassification,
+        *,
+        completed_packets: int = 0,
+        rng: Callable[[], float] | None = None,
+        now_ts: float | None = None,
+    ) -> dict[str, Any]:
+        """Apply a failure classification while always preserving completed packet counts."""
+        self.preserved_completed_packets = max(self.preserved_completed_packets, int(completed_packets))
+        self.consecutive_successes = 0
+        self.consecutive_failures += 1
+
+        # Sticky terminal billing/auth breaker: subsequent transient/unknown failures from
+        # in-flight siblings must NEVER downgrade category, tripped, or adaptive_concurrency.
+        if self.tripped and self.category == "billing_or_auth":
+            self.adaptive_concurrency = 0
+            self.retry_after_s = 0.0
+            self.retry_after_until = 0.0
+            return self.to_dict()
+
+        if classification.terminal:
+            self.tripped = True
+            self.category = "billing_or_auth"
+            self.reason = classification.reason
+            self.retry_after_s = 0.0
+            self.retry_after_until = 0.0
+            self.adaptive_concurrency = 0
+            return self.to_dict()
+
+        if classification.category == "transient_capacity":
+            delay = compute_backoff_s(
+                self.consecutive_failures - 1,
+                retry_after_s=classification.retry_after_s,
+                rng=rng,
+            )
+            now = time.time() if now_ts is None else float(now_ts)
+            self.category = "transient_capacity"
+            self.reason = classification.reason
+            self.retry_after_s = round(delay, 3)
+            self.adaptive_concurrency = max(1, self.adaptive_concurrency // 2)
+            # Trip soft pause after repeated consecutive transient errors (3+) or explicit Retry-After
+            if self.consecutive_failures >= 3 or (classification.retry_after_s or 0.0) > 0:
+                self.tripped = True
+                self.retry_after_until = round(now + delay, 3)
+            else:
+                self.retry_after_until = 0.0
+            return self.to_dict()
+
+        return self.to_dict()
+
+    def is_blocking(self, *, now_ts: float | None = None) -> tuple[bool, float]:
+        """Return (is_blocked, remaining_cooldown_s) respecting transient cooldown expiry."""
+        if not self.tripped:
+            return False, 0.0
+        if self.category == "billing_or_auth":
+            return True, 0.0
+        now = time.time() if now_ts is None else float(now_ts)
+        if self.retry_after_until > 0:
+            remaining = self.retry_after_until - now
+            if remaining <= 0:
+                return False, 0.0
+            return True, round(remaining, 3)
+        return True, round(max(0.0, self.retry_after_s), 3)
+
+    def record_success(self) -> dict[str, Any]:
+        """Record a healthy model call and gradually step concurrency back up toward M."""
+        if self.category == "billing_or_auth" and self.tripped:
+            return self.to_dict()
+        self.consecutive_failures = 0
+        self.consecutive_successes += 1
+        if self.category == "transient_capacity":
+            self.tripped = False
+            self.retry_after_s = 0.0
+            self.retry_after_until = 0.0
+            if self.consecutive_successes >= 3:
+                self.adaptive_concurrency = min(self.max_concurrency, self.adaptive_concurrency + 1)
+                self.consecutive_successes = 0
+                if self.adaptive_concurrency >= self.max_concurrency:
+                    self.category = "none"
+                    self.reason = ""
+        return self.to_dict()
+
+    def reset(self) -> dict[str, Any]:
+        """Explicit operator reset after resolving billing, quota, or capacity issues."""
+        self.tripped = False
+        self.category = "none"
+        self.reason = ""
+        self.retry_after_s = 0.0
+        self.retry_after_until = 0.0
+        self.consecutive_failures = 0
+        self.consecutive_successes = 0
+        self.adaptive_concurrency = max(1, self.max_concurrency)
+        return self.to_dict()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "tripped": self.tripped,
+            "category": "" if self.category == "none" else self.category,
+            "reason": self.reason,
+            "retry_after_s": round(self.retry_after_s, 3),
+            "retry_after_until": round(self.retry_after_until, 3),
+            "adaptive_concurrency": self.adaptive_concurrency,
+            "consecutive_failures": self.consecutive_failures,
+            "consecutive_successes": self.consecutive_successes,
+            "preserved_completed_packets": self.preserved_completed_packets,
+        }
+
+
+def win32_subprocess_kwargs() -> dict[str, Any]:
+    """Return safe cross-platform subprocess kwargs (CREATE_NO_WINDOW on Windows)."""
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+    return {}
+
+
+def _is_unsafe_delete_target(target: Path) -> bool:
+    try:
+        resolved = target.resolve()
+    except OSError:
+        resolved = target
+    if resolved == resolved.parent:  # filesystem root (/ or C:\)
+        return True
+    try:
+        if resolved == Path.home().resolve():
+            return True
+    except (RuntimeError, OSError):
+        pass
+    return False
+
+
+def _clear_readonly_and_retry(func: Callable[[str], Any], path: str, _exc: Any) -> None:
+    try:
+        os.chmod(path, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
+    except OSError:
+        try:
+            os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+        except OSError:
+            pass
+    func(path)
+
+
+def _is_junction(path: Path) -> bool:
+    if os.name != "nt":
+        return False
+    isjunction_fn = getattr(os.path, "isjunction", None)
+    if callable(isjunction_fn):
+        return bool(isjunction_fn(path))
+    try:
+        st = os.lstat(path)
+        attrs = getattr(st, "st_file_attributes", 0)
+        reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+        return bool(attrs & reparse) and not path.is_symlink()
+    except OSError:
+        return False
+
+
+def safe_remove_tree(path: Path, *, boundary: Path | None = None) -> bool:
+    """Cross-platform directory cleanup handling symlinks/junctions and Windows readonly bits."""
+    if not path.exists() and not path.is_symlink():
+        return False
+    if _is_unsafe_delete_target(path):
+        raise ValueError(f"Refusing to remove protected root or home directory: {path}")
+    if boundary is not None:
+        resolved_boundary = boundary.resolve()
+        parent_resolved = path.parent.resolve()
+        if parent_resolved != resolved_boundary and not parent_resolved.is_relative_to(resolved_boundary):
+            raise ValueError(f"Refusing to remove path outside boundary {resolved_boundary}: {path}")
+    if path.is_symlink() or _is_junction(path):
+        try:
+            path.unlink()
+        except OSError:
+            os.rmdir(path)
+        return True
+    if path.is_file():
+        try:
+            os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+        except OSError:
+            pass
+        path.unlink(missing_ok=True)
+        return True
+    attempts = 4 if os.name == "nt" else 1
+    for attempt in range(attempts):
+        try:
+            if sys.version_info >= (3, 12):
+                shutil.rmtree(path, onexc=_clear_readonly_and_retry)
+            else:
+                shutil.rmtree(path, onerror=_clear_readonly_and_retry)
+            return True
+        except OSError:
+            if attempt + 1 >= attempts or not path.exists():
+                if not path.exists():
+                    return True
+                raise
+            time.sleep(0.05 * (attempt + 1))
+    return not path.exists()
+
+
+def cleanup_stale_run_directories(
+    workspace_root: Path,
+    *,
+    max_stored_runs: int = 25,
+    active_run_ids: Sequence[str] = (),
+) -> dict[str, list[str]]:
+    """Run bounded garbage collection across .swarm/artifacts and .swarm/workspaces."""
+    cap = max(1, int(max_stored_runs))
+    keep = {rid.strip() for rid in active_run_ids if isinstance(rid, str) and rid.strip()}
+    removed: dict[str, list[str]] = {"artifacts": [], "workspaces": []}
+
+    for bucket in ("artifacts", "workspaces"):
+        bucket_dir = workspace_root / ".swarm" / bucket
+        if not bucket_dir.is_dir():
+            continue
+        entries = [entry for entry in bucket_dir.iterdir() if entry.is_dir()]
+        if len(entries) <= cap:
+            continue
+        entries.sort(key=lambda entry: entry.stat().st_mtime)
+        remaining = len(entries)
+        for entry in entries:
+            if remaining <= cap:
+                break
+            if entry.name in keep:
+                continue
+            if safe_remove_tree(entry, boundary=bucket_dir):
+                removed[bucket].append(entry.name)
+                remaining -= 1
+    return removed

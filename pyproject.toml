@@ -1,0 +1,29 @@
+# Packaging declaration for the hermes-swarm plugin.
+# Declaring dependencies = [] confirms zero third-party Python dependencies beyond
+# the standard library and the Hermes Agent runtime (hermes_sdk).
+
+[project]
+name = "hermes-swarm"
+version = "1.0.0"
+description = "Native multi-agent swarm orchestration, scaling topologies, dual workspace isolation, and Desktop cockpit for Hermes Agent."
+requires-python = ">=3.11,<4.0"
+license = { text = "MIT" }
+authors = [{ name = "Hermes Swarm Contributors" }]
+keywords = ["hermes", "plugin", "multi-agent", "swarm", "orchestration"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "License :: OSI Approved :: MIT License",
+]
+dependencies = []
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["--import-mode=importlib"]
+

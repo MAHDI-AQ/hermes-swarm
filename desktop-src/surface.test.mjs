@@ -1,0 +1,701 @@
+#!/usr/bin/env node
+/**
+ * SDK-purity, Mascot/WAAPI/Gamification & SSR contract harness for hermes-swarm desktop/plugin.js.
+ *
+ * Verifies:
+ *   1. Bundle size < 500 KB raw (reports exact raw + gzip + brotli bytes) and imports ONLY
+ *      `@hermes/plugin-sdk` and `react`.
+ *   2. Zero forbidden constructs (`eval`, `new Function`, `localStorage`, `EventSource`,
+ *      `SdkNs.revealPath`, `SdkNs.$portalShell`, `window.hermesDesktop`, `<script>`, `#hex`, etc.).
+ *   3. Clean registration with stubbed `ctx` (uses `ctx.storage`, never auto-opens Sidecar).
+ *   4. SSR render of idle state (renders empty in composer band).
+ *   5. SSR render of all 4 Track M6 badges + Circuit-Breaker alert banners (402, 429, merge conflict).
+ *   6. Mascot 64x64 crispEdges SVG render across states (`thinking`, `writing`, `celebrating`,
+ *      `error`/`402`/`429`/`conflict`), GPU-only WAAPI choreography, and `prefers-reduced-motion` guard.
+ *   7. Gamification mechanics: `+N steps` & `+N tok` delta pop-ups, XP/level/rank progression,
+ *      streaks, achievement badges, wave completion celebration, and `"Full" | "Compact" | "Minimal"`
+ *      persistence via `ctx.storage`.
+ *   8. Bounded initial pagination (40 workers -> 12 initial rows) AND 36-worker Pyramid stress test
+ *      (4 Leads + 32 Leaf Workers) with <= 12 live animated mascots for 60 FPS ergonomics.
+ *   9. Writes temporary rewritten modules strictly under `os.tmpdir()` and cleans up in `finally`.
+ *
+ * Run: node desktop-src/surface.test.mjs
+ */
+import assert from 'node:assert/strict'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { brotliCompressSync, gzipSync } from 'node:zlib'
+
+const HERE = dirname(fileURLToPath(import.meta.url))
+const BUNDLE_PATH = process.argv[2] || join(HERE, '..', 'desktop', 'plugin.js')
+const HERMES_HOME =
+  process.env.HERMES_HOME ||
+  (process.platform === 'win32' && process.env.LOCALAPPDATA
+    ? join(process.env.LOCALAPPDATA, 'hermes')
+    : join(homedir(), '.hermes'))
+const APP_NODE_MODULES =
+  process.env.HERMES_DESKTOP_NODE_MODULES ||
+  join(HERMES_HOME, 'hermes-agent', 'apps', 'desktop', 'node_modules')
+
+if (!existsSync(BUNDLE_PATH)) {
+  console.error(`[surface.test.mjs] Bundle not found: ${BUNDLE_PATH}`)
+  process.exit(2)
+}
+if (!existsSync(APP_NODE_MODULES)) {
+  console.error(`[surface.test.mjs] React node_modules not found: ${APP_NODE_MODULES}`)
+  console.error('Set HERMES_DESKTOP_NODE_MODULES to a directory containing react and react-dom.')
+  process.exit(2)
+}
+
+const bundleRaw = readFileSync(BUNDLE_PATH, 'utf8')
+const bundleBuf = Buffer.from(bundleRaw, 'utf8')
+const bundleBytes = bundleBuf.length
+const gzipBytes = gzipSync(bundleBuf).length
+const brotliBytes = brotliCompressSync(bundleBuf).length
+
+// ── 1. Static bundle size (< 500 KB), import allowlist & forbidden-pattern audit ──
+assert.ok(bundleBytes < 500 * 1024, `Expected bundle < 500 KB, got ${bundleBytes} bytes`)
+
+const importSpecs = [...bundleRaw.matchAll(/^import\s+.+\s+from\s+['"]([^'"]+)['"]/gm)].map(m => m[1])
+assert.ok(importSpecs.length >= 2, `Expected @hermes/plugin-sdk and react imports, found: ${importSpecs.join(', ')}`)
+for (const spec of importSpecs) {
+  assert.ok(
+    spec === '@hermes/plugin-sdk' || spec === 'react',
+    `Forbidden bundle import specifier: ${spec}`
+  )
+}
+
+const stripComments = src =>
+  src.replace(
+    /("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`(?:[^`\\]|\\.)*`)|\/\*[\s\S]*?\*\/|(?<![:\w])\/\/[^\n]*/g,
+    (m, str) => str || '\n'.repeat((m.match(/\n/g) || []).length)
+  )
+const stripped = stripComments(bundleRaw)
+
+const FORBIDDEN_PATTERNS = [
+  ['eval(', /(?<![\w$.])eval\(/],
+  ['new Function(', /\bnew\s+Function\(/],
+  ['dynamic import()', /\bimport\s*\(/],
+  ['localStorage', /\blocalStorage\b/],
+  ['EventSource', /\bEventSource\b/],
+  ['SdkNs.revealPath', /\bSdkNs\.revealPath\b/],
+  ['SdkNs.openPath', /\bSdkNs\.openPath\b/],
+  ['SdkNs.$portalShell', /\bSdkNs\.\$portalShell\b/],
+  ['hermesDesktop', /\bhermesDesktop\b/],
+  ['<script>', /createElement\(\s*['"]script['"]\s*\)|<script\b/i],
+  ['--ui-bg-input', /--ui-bg-input/],
+  ['native <select>', /\bcreateElement\(\s*['"]select['"]|<select[\s>]/i],
+  ['app DOM selector', /\[data-(?:slot|tour|sidebar|testid|tree-|pane-host|titlebar-cluster)/],
+  ['#hex literal', /#[0-9a-fA-F]{3,8}\b/]
+]
+for (const [label, re] of FORBIDDEN_PATTERNS) {
+  assert.ok(!re.test(stripped), `Bundle contains forbidden pattern: ${label}`)
+}
+
+// Verify Dark/Light themes, reduced-motion guard, and zero-overflow high-scale CSS tokens
+assert.ok(bundleRaw.includes('color-scheme:dark'), 'Missing dark theme CSS tokens')
+assert.ok(bundleRaw.includes('color-scheme:light'), 'Missing light theme CSS tokens')
+assert.ok(bundleRaw.includes('prefers-reduced-motion: reduce'), 'Missing CSS prefers-reduced-motion media query')
+assert.ok(bundleRaw.includes('overflow-x:hidden'), 'Missing horizontal overflow protection for large rosters')
+assert.ok(bundleRaw.includes('content-visibility:auto'), 'Missing content-visibility optimization for 36-worker grid')
+
+// ── 2. Load React & rewritten bundle inside os.tmpdir() ─────────────────────
+const react = await import(pathToFileURL(join(APP_NODE_MODULES, 'react', 'index.js')).href)
+const { renderToStaticMarkup } = await import(
+  pathToFileURL(join(APP_NODE_MODULES, 'react-dom', 'server.node.js')).href
+)
+const h = react.createElement
+
+let activeQueryData = { no_room: true }
+const workspaceOpens = []
+
+const sdkStub = {
+  atom: initial => {
+    let cur = initial
+    const listeners = new Set()
+    return {
+      get: () => cur,
+      set: next => {
+        cur = next
+        for (const fn of listeners) fn(cur)
+      },
+      listen: fn => {
+        listeners.add(fn)
+        return () => listeners.delete(fn)
+      }
+    }
+  },
+  useValue: store => store.get(),
+  usePluginI18n: () => key => key,
+  useComposerSession: () => ({ sessionId: 'sess-1', storedSessionId: 'stored-1' }),
+  useQuery: opts => {
+    if (!opts.enabled) return { data: undefined, isError: false, isLoading: false }
+    return { data: activeQueryData, isError: false, isLoading: false, refetch: () => {} }
+  },
+  cn: (...parts) => parts.filter(Boolean).join(' '),
+  compactNumber: n => (n >= 1000 ? `${(n / 1000).toFixed(1).replace(/\.0$/, '')}k` : String(n)),
+  queryClient: { invalidateQueries: () => {} },
+  host: {
+    state: {
+      focusedStoredSessionId: { get: () => 'stored-1' },
+      focusedSessionId: { get: () => 'sess-1' }
+    },
+    openWorkspace: (id, opts) => {
+      workspaceOpens.push({ id, opts })
+      return () => {}
+    }
+  },
+  PALETTE_AREA: 'palette',
+  KEYBINDS_AREA: 'keybinds',
+  STATUSBAR_AREAS: { left: 'statusBar.left', right: 'statusBar.right' },
+  COMPOSER_AREAS: { top: 'composer.top' },
+  KANBAN_CARD_AREAS: { badges: 'kanban.card.badges' },
+  PANES_AREA: 'panes',
+  StatusDot: ({ tone, className }) => h('span', { className: `dot-${tone} ${className || ''}`.trim() }),
+  PanelEmpty: ({ title, description }) => h('div', { className: 'sdk-empty' }, title, description)
+}
+
+globalThis.__HSW_V1_TEST__ = { sdk: sdkStub, react }
+
+const tempDir = mkdtempSync(join(tmpdir(), 'hermes-swarm-surface-'))
+try {
+  const stubFile = join(tempDir, 'sdk-stub.mjs')
+  const reactShimFile = join(tempDir, 'react-shim.mjs')
+  const pluginUnderTestFile = join(tempDir, 'plugin-under-test.mjs')
+
+  writeFileSync(
+    stubFile,
+    Object.keys(sdkStub)
+      .map(k => `export const ${k} = globalThis.__HSW_V1_TEST__.sdk.${k}`)
+      .join('\n') + '\n',
+    'utf8'
+  )
+
+  const reactNamed = [
+    'createContext',
+    'createElement',
+    'memo',
+    'useCallback',
+    'useContext',
+    'useEffect',
+    'useMemo',
+    'useRef',
+    'useState',
+    'useSyncExternalStore'
+  ]
+  writeFileSync(
+    reactShimFile,
+    reactNamed.map(k => `export const ${k} = globalThis.__HSW_V1_TEST__.react.${k}`).join('\n') +
+      '\nexport default globalThis.__HSW_V1_TEST__.react\n',
+    'utf8'
+  )
+
+  const rewritten = bundleRaw
+    .replaceAll("'@hermes/plugin-sdk'", JSON.stringify(pathToFileURL(stubFile).href))
+    .replaceAll('"@hermes/plugin-sdk"', JSON.stringify(pathToFileURL(stubFile).href))
+    .replaceAll("'react'", JSON.stringify(pathToFileURL(reactShimFile).href))
+    .replaceAll('"react"', JSON.stringify(pathToFileURL(reactShimFile).href))
+  writeFileSync(pluginUnderTestFile, rewritten, 'utf8')
+
+  const mod = await import(pathToFileURL(pluginUnderTestFile).href)
+  const plugin = mod.default
+  assert.equal(plugin.id, 'hermes-swarm')
+  assert.equal(typeof plugin.register, 'function')
+
+  // ── 3. Registration contract check ────────────────────────────────────────
+  const registered = []
+  const settingsPages = []
+  const storageMap = new Map()
+  const disposers = []
+  const makeCtx = () => ({
+    register: item => {
+      registered.push(item)
+      return () => {}
+    },
+    registerMany: items => {
+      registered.push(...items)
+      return () => {}
+    },
+    registerSettingsPage: page => {
+      settingsPages.push(page)
+      return () => {}
+    },
+    onDispose: fn => disposers.push(fn),
+    onEvent: () => () => {},
+    rest: async () => activeQueryData,
+    i18n: { register: () => {} },
+    storage: {
+      get: (k, fb) => (storageMap.has(k) ? storageMap.get(k) : fb),
+      set: (k, v) => storageMap.set(k, v),
+      remove: k => storageMap.delete(k)
+    }
+  })
+
+  const ctx = makeCtx()
+  plugin.register(ctx)
+  const areas = new Set(registered.map(r => r.area))
+  assert.ok(areas.has('composer.top'), 'Missing composer.top registration')
+  assert.ok(areas.has('statusBar.right'), 'Missing statusBar.right registration')
+  assert.ok(areas.has('palette'), 'Missing palette registration')
+  assert.ok(areas.has('keybinds'), 'Missing keybinds registration')
+  assert.ok(areas.has('kanban.card.badges'), 'Missing kanban.card.badges registration')
+  assert.equal(settingsPages.length, 1, 'Expected 1 settings page registration')
+  assert.equal(workspaceOpens.length, 0, 'Must NOT auto-open sidecar on cold registration')
+
+  const composerSurface = registered.find(r => r.area === 'composer.top')
+  const statusBarSurface = registered.find(r => r.area === 'statusBar.right')
+
+  // ── 4. Idle / no-room state & /state?session_id=<id> transport contract ───
+  const requestedPaths = []
+  const transportCtx = {
+    rest: async path => {
+      requestedPaths.push(path)
+      return {
+        ok: true,
+        api_version: 1,
+        plugin_version: '1.0.0',
+        run: null,
+        scaling: { active_workers: 0, max_concurrent_children: 10, mode: 'flat', tier_count: 1, leads: 0, workers_per_lead: 0, source: 'hermes_default' },
+        workspace: { mode: 'non_git_workspace', configured_mode: 'auto', root: '', is_git_repo: false, conflicts: [], scope_healthy: true },
+        workers: [],
+        telemetry: { cache_hit_pct: 0.0, yield_tokens_saved: 0, prompt_tokens: 0, cached_tokens: 0, completion_tokens: 0, total_cost_usd: 0.0, prefix_sha256: '', prefix_invariant: true },
+        circuit_breaker: { tripped: false, category: '', reason: '', retry_after_s: 0.0, adaptive_concurrency: 10 }
+      }
+    }
+  }
+  const emptyApiState = await mod.fetchSwarmState(transportCtx, 'idle-chat 42')
+  assert.equal(requestedPaths[0], '/state?session_id=idle-chat%2042')
+  assert.equal(mod.normalizeSwarmState(emptyApiState).hasRun, false)
+
+  activeQueryData = emptyApiState
+  assert.equal(renderToStaticMarkup(composerSurface.render()), '', 'Composer band must render nothing on idle state')
+  activeQueryData = { no_room: true }
+  assert.equal(renderToStaticMarkup(composerSurface.render()), '', 'Composer band must render nothing on no_room')
+
+  // ── 5. SSR render: Flat + Git Worktree + advanced-delegation & standalone ─
+  const flatState = {
+    run: { id: 'run-flat-01', goal: 'Build parser module', status: 'running', completed_packets: 2, total_packets: 4 },
+    scaling: { active_workers: 4, max_concurrent_children: 10, mode: 'flat' },
+    workspace: { mode: 'git_worktree', conflicts: 0, scope_healthy: true },
+    workers: [
+      { id: 'worker-1', role: 'builder', status: 'running', route: 'fast', model: 'claude-sonnet-4-5', provider: 'anthropic', tokens_saved: 14200, steps: 5 },
+      { id: 'worker-2', role: 'reviewer', status: 'completed', route: null, model: 'gpt-5', provider: 'openai', tokens_saved: 8400, steps: 3 }
+    ],
+    telemetry: { cache_hit_pct: 94.5, yield_tokens_saved: 48600, cached_tokens: 18000 },
+    circuit_breaker: { tripped: false, category: null, reason: null, retry_after_s: null }
+  }
+  activeQueryData = flatState
+
+  const bandHtml = renderToStaticMarkup(composerSurface.render())
+  assert.ok(bandHtml.includes('4 / 10 workers'), 'Missing Concurrency badge')
+  assert.ok(bandHtml.includes('Flat'), 'Missing Flat topology badge')
+  assert.ok(bandHtml.includes('Git Worktree'), 'Missing Git Worktree badge')
+  assert.ok(bandHtml.includes('Healthy'), 'Missing Healthy workspace indicator')
+  assert.ok(bandHtml.includes('Cache 94.5%'), 'Missing Cache hit indicator')
+  assert.ok(bandHtml.includes('Yield saved 48.6k tok'), 'Missing Yield tokens saved indicator')
+  assert.ok(bandHtml.includes('viewBox="0 0 64 64"'), 'Composer band missing 64x64 pixel-art mascot in Full mode')
+
+  const cockpitHtml = renderToStaticMarkup(
+    h(mod.SwarmCockpitPanel, { ctx, sessionKey: 'stored-1', state: mod.normalizeSwarmState(flatState) })
+  )
+  assert.ok(cockpitHtml.includes('data-hsw-badge="scaling-topology"'))
+  assert.ok(cockpitHtml.includes('data-hsw-badge="workspace-mode"'))
+  assert.ok(cockpitHtml.includes('data-hsw-badge="worker-route"'))
+  assert.ok(cockpitHtml.includes('data-hsw-badge="cache-efficiency"'))
+  assert.ok(cockpitHtml.includes('fast'))
+  assert.ok(cockpitHtml.includes('claude-sonnet-4-5'))
+  assert.ok(cockpitHtml.includes('anthropic'))
+  assert.ok(cockpitHtml.includes('Default'))
+  assert.ok(cockpitHtml.includes('gpt-5'))
+  assert.ok(!cockpitHtml.includes('data-hsw-badge="circuit-breaker"'))
+
+  const sbHtml = renderToStaticMarkup(statusBarSurface.render())
+  assert.ok(sbHtml.includes('Hermes Swarm 4/10'))
+
+  // ── 6. Real dashboard/plugin_api.py JSON shape & 402/429/conflict breakers ─
+  const livePluginApiState = {
+    ok: true,
+    api_version: 1,
+    plugin_version: '1.0.0',
+    run: {
+      run_id: 'run-live-402',
+      session_id: 'stored-1',
+      goal: 'Synthesize corpus',
+      status: 'paused',
+      packet_count: 24,
+      completed_packets: 12,
+      failed_packets: 1
+    },
+    scaling: { active_workers: 16, max_concurrent_children: 24, mode: 'pyramid', tier_count: 3, leads: 4, workers_per_lead: 4 },
+    workspace: {
+      mode: 'non_git_workspace',
+      conflicts: [{ worker_id: 'w1', files: ['notes/summary.md'] }, { worker_id: 'w2', files: ['notes/summary.md'] }],
+      scope_healthy: false
+    },
+    workers: [
+      { id: 'lead-1', packet_id: 'pkt-1', role: 'lead', status: 'paused', route: 'deep', backend: 'model_map', model: 'deepseek-reasoner', provider: 'deepseek', fallback_activated: true, refused: false, tokens_saved: 31000 },
+      { id: 'worker-2', packet_id: 'pkt-2', role: 'researcher', status: 'refused', route: 'restricted', backend: 'profile_routes', model: 'gpt-5', provider: 'openai', fallback_activated: false, refused: true, tokens_saved: 1500 },
+      { id: 'worker-3', packet_id: 'pkt-3', role: 'reviewer', status: 'dispatched', route: { label: 'nested-route', backend: 'model_map', fallback_activated: true, refused: false }, model: 'claude-sonnet-4-5', provider: 'anthropic', tokens_saved: 4000 }
+    ],
+    telemetry: { cache_hit_pct: 88, yield_tokens_saved: 120000, prompt_tokens: 100000, cached_tokens: 88000 },
+    circuit_breaker: { tripped: true, category: 'billing_or_auth', reason: 'HTTP 402: Insufficient quota on provider account.', retry_after_s: 0.0 }
+  }
+  const normalizedLive = mod.normalizeSwarmState(livePluginApiState)
+  assert.equal(normalizedLive.hasRun, true)
+  assert.equal(normalizedLive.run.id, 'run-live-402')
+  assert.equal(normalizedLive.run.totalPackets, 24)
+  assert.equal(normalizedLive.workspace.conflicts, 2)
+
+  const pyrHtml = renderToStaticMarkup(
+    h(mod.SwarmCockpitPanel, { ctx, sessionKey: 'stored-1', state: normalizedLive })
+  )
+  assert.ok(pyrHtml.includes('12/24'))
+  assert.ok(pyrHtml.includes('16 / 24 workers'))
+  assert.ok(pyrHtml.includes('Pyramid'))
+  assert.ok(pyrHtml.includes('Non-Git Workspace'))
+  assert.ok(pyrHtml.includes('2 conflicts'))
+  assert.ok(pyrHtml.includes('Fallback'))
+  assert.ok(pyrHtml.includes('Refused'))
+  assert.ok(pyrHtml.includes('role="alert"'))
+  assert.ok(pyrHtml.includes('Billing / Quota Halt (402)'))
+  assert.ok(pyrHtml.includes('data-hsw-action="reset_breaker"'))
+  assert.ok(pyrHtml.includes('data-hsw-action="stop"'))
+  assert.ok(!pyrHtml.includes('data-hsw-action="resume"'))
+  assert.ok(pyrHtml.includes('data-ms-reaction="402"'), 'Mascot must react with 402 state on billing_or_auth halt')
+
+  const okControlRes = await mod.sendSwarmControl(
+    { rest: async () => ({ ok: true, run: { run_id: 'run-live-402', status: 'paused' } }) },
+    'reset_breaker',
+    'run-live-402',
+    'stored-1'
+  )
+  assert.equal(okControlRes.ok, true)
+
+  const conflictThrownRes = await mod.sendSwarmControl(
+    {
+      rest: async () => {
+        const err = new Error('Conflict')
+        err.status = 409
+        err.detail = 'Cannot resume while billing/auth circuit breaker is OPEN; reset_breaker first.'
+        throw err
+      }
+    },
+    'resume',
+    'run-live-402',
+    'stored-1'
+  )
+  assert.equal(conflictThrownRes.ok, false)
+  assert.equal(conflictThrownRes.status, 409)
+
+  const rateLimitHtml = renderToStaticMarkup(
+    h(mod.CircuitBreakerBanner, {
+      circuitBreaker: { tripped: true, category: 'transient_capacity', reason: 'Upstream rate limit hit.', retryAfterS: 30 },
+      onControl: () => {},
+      t: (k, ...a) =>
+        k === 'breaker.rateLimit'
+          ? 'Rate Limit Backoff (429)'
+          : k === 'breaker.retryIn'
+            ? `Retry in ${a[0]}s`
+            : k === 'panel.resume'
+              ? 'Resume'
+              : k === 'panel.stop'
+                ? 'Stop'
+                : k
+    })
+  )
+  assert.ok(rateLimitHtml.includes('Rate Limit Backoff (429)'), 'Missing 429 rate-limit title')
+  assert.ok(rateLimitHtml.includes('Retry in 30s'), 'Missing retry_after_s countdown')
+  assert.ok(rateLimitHtml.includes('data-hsw-action="resume"'), 'Transient 429 breaker should offer Resume')
+
+  const mergeConflictHtml = renderToStaticMarkup(
+    h(mod.CircuitBreakerBanner, {
+      circuitBreaker: { tripped: true, category: 'merge_conflict', reason: 'Conflicting edits in src/engine.py.', retryAfterS: null },
+      t: k => (k === 'breaker.conflict' ? 'Merge Conflict Halt' : k)
+    })
+  )
+  assert.ok(mergeConflictHtml.includes('Merge Conflict Halt'), 'Missing merge conflict alert title')
+
+  // ── 7. Mascot 64x64 crispEdges SVG render across all key states & reactions ─
+  const mascotChecks = [
+    { label: 'thinking', props: { role: 'architect', memberName: 'arch-1', activityKind: 'thinking' }, expectState: 'thinking', expectLayer: 'fx-sparkle' },
+    { label: 'writing', props: { role: 'builder', memberName: 'worker-1', activityKind: 'writing' }, expectState: 'writing', expectLayer: 'key-sparks' },
+    { label: 'celebrating', props: { role: 'coordinator', memberName: 'coord', activityKind: 'celebrating' }, expectState: 'celebrating', expectLayer: 'fx-check' },
+    { label: 'error', props: { role: 'debugger', memberName: 'dbg-1', state: 'error' }, expectState: 'blocked', expectReaction: 'error', expectLayer: 'fx-alert' },
+    { label: '402', props: { role: 'lead', memberName: 'lead-1', activityKind: '402' }, expectState: 'blocked', expectReaction: '402', expectLayer: 'fx-alert' },
+    { label: '429', props: { role: 'researcher', memberName: 'res-1', activityKind: '429' }, expectState: 'blocked', expectReaction: '429', expectLayer: 'fx-alert' },
+    { label: 'conflict', props: { role: 'reviewer', memberName: 'rev-1', reaction: 'conflict' }, expectState: 'blocked', expectReaction: 'conflict', expectLayer: 'fx-alert' }
+  ]
+  for (const mc of mascotChecks) {
+    const html = renderToStaticMarkup(h(mod.RoleAvatar, { ...mc.props, size: 48, animated: true }))
+    assert.ok(html.includes('viewBox="0 0 64 64"'), `${mc.label}: missing 64x64 viewBox`)
+    assert.ok(html.includes('shape-rendering="crispEdges"'), `${mc.label}: missing crispEdges`)
+    assert.ok(html.includes(`data-ms-state="${mc.expectState}"`), `${mc.label}: expected data-ms-state=${mc.expectState}`)
+    assert.ok(html.includes(`data-ms-layer="${mc.expectLayer}"`), `${mc.label}: missing layer ${mc.expectLayer}`)
+    if (mc.expectReaction) {
+      assert.ok(html.includes(`data-ms-reaction="${mc.expectReaction}"`), `${mc.label}: missing data-ms-reaction=${mc.expectReaction}`)
+    }
+  }
+
+  // Verify persona diversity across worker IDs
+  const personas = new Set(['worker-01', 'worker-02', 'worker-03', 'worker-04', 'worker-05', 'worker-06', 'worker-07', 'worker-08'].map(id => mod.getMemberPersona('builder', id, id).variantId))
+  assert.ok(personas.size >= 4, `Expected diverse coder personas across workers, got ${personas.size}`)
+
+  // ── 8. GPU-Only WAAPI Choreography & prefers-reduced-motion guard ─────────
+  const recordedFrames = []
+  const makeStubSvg = () => {
+    const layers = new Map()
+    const mkNode = name => ({
+      name,
+      animate: (frames, opts) => {
+        recordedFrames.push({ name, frames, opts })
+        return { playState: 'running', pause() {}, play() {}, cancel() {} }
+      }
+    })
+    return {
+      querySelector: sel => {
+        const m = sel.match(/data-ms-layer="([^"]+)"/)
+        if (!m) return null
+        if (!layers.has(m[1])) layers.set(m[1], mkNode(m[1]))
+        return layers.get(m[1])
+      }
+    }
+  }
+
+  const prevWindow = globalThis.window
+  try {
+    // 8a. Reduced motion OFF -> WAAPI animates strictly GPU-composited transform & opacity only
+    globalThis.window = { matchMedia: () => ({ matches: false }) }
+    assert.equal(mod.prefersReducedMotion(), false)
+    for (const st of ['thinking', 'writing', 'celebrating', 'blocked']) {
+      recordedFrames.length = 0
+      const anims = mod.attachPixelMascotWaapi(makeStubSvg(), { animState: st, seed: 'test-seed', size: 48 })
+      assert.ok(anims.length > 0, `Expected WAAPI anims for state ${st}`)
+      for (const rec of recordedFrames) {
+        for (const frame of rec.frames) {
+          for (const prop of Object.keys(frame)) {
+            assert.ok(
+              prop === 'transform' || prop === 'opacity' || prop === 'offset' || prop === 'easing',
+              `Non-GPU property "${prop}" animated in WAAPI state ${st}`
+            )
+          }
+        }
+      }
+    }
+
+    // 8b. Reduced motion ON -> prefersReducedMotion() === true, 0 WAAPI anims, data-av-live="0"
+    globalThis.window = { matchMedia: () => ({ matches: true }) }
+    assert.equal(mod.prefersReducedMotion(), true)
+    const rmAnims = mod.attachPixelMascotWaapi(makeStubSvg(), { animState: 'writing', seed: 'rm-seed', size: 48 })
+    assert.equal(rmAnims.length, 0, 'prefers-reduced-motion must block all WAAPI animations')
+    const rmHtml = renderToStaticMarkup(h(mod.RoleAvatar, { role: 'builder', memberName: 'w1', activityKind: 'writing', animated: true }))
+    assert.ok(rmHtml.includes('data-av-live="0"'), 'Reduced-motion RoleAvatar must set data-av-live="0"')
+    assert.ok(rmHtml.includes('data-av-reduced-motion="1"'), 'Reduced-motion RoleAvatar must flag data-av-reduced-motion="1"')
+  } finally {
+    if (prevWindow === undefined) delete globalThis.window
+    else globalThis.window = prevWindow
+  }
+
+  // ── 9. Gamification: step/token pop-ups, XP/levels, streaks, achievements, wave celebration ─
+  const waveSnap1 = mod.normalizeSwarmState({
+    run: { id: 'run-gamify-1', goal: 'Ship feature', status: 'running', completed_packets: 2, total_packets: 6 },
+    scaling: { active_workers: 4, max_concurrent_children: 10, mode: 'flat' },
+    workspace: { mode: 'git_worktree', conflicts: 0, scope_healthy: true },
+    workers: [
+      { id: 'w1', role: 'builder', status: 'completed', steps: 4, tokens_saved: 12000 },
+      { id: 'w2', role: 'reviewer', status: 'completed', steps: 3, tokens_saved: 8000 }
+    ],
+    telemetry: { cache_hit_pct: 85, yield_tokens_saved: 20000, cached_tokens: 10000 },
+    circuit_breaker: { tripped: false }
+  })
+  const waveSnap2 = mod.normalizeSwarmState({
+    run: { id: 'run-gamify-1', goal: 'Ship feature', status: 'completed', completed_packets: 6, total_packets: 6 },
+    scaling: { active_workers: 0, max_concurrent_children: 10, mode: 'flat' },
+    workspace: { mode: 'git_worktree', conflicts: 0, scope_healthy: true },
+    workers: [
+      { id: 'w1', role: 'builder', status: 'completed', steps: 7, tokens_saved: 18000 },
+      { id: 'w2', role: 'reviewer', status: 'completed', steps: 5, tokens_saved: 14000 }
+    ],
+    telemetry: { cache_hit_pct: 91, yield_tokens_saved: 32000, cached_tokens: 18000 },
+    circuit_breaker: { tripped: false }
+  })
+
+  const rawDeltas = mod.computeTelemetryDeltas(waveSnap1, waveSnap2)
+  assert.equal(rawDeltas.stepsDelta, 5, 'Expected +5 steps delta')
+  assert.equal(rawDeltas.tokensDelta, 12000, 'Expected +12k tok delta')
+  assert.ok(rawDeltas.popups.some(p => p.text === '+5 steps'), 'Missing +5 steps popup text')
+  assert.ok(rawDeltas.popups.some(p => p.text === '+12k tok'), 'Missing +12k tok popup text')
+
+  const g1 = mod.applySwarmSnapshotToGamification(mod.createEmptyGamificationProfile(), waveSnap1)
+  assert.equal(g1.changed, true)
+  assert.ok(g1.deltas.xpDelta > 0, 'Expected XP awarded on packet progress')
+  assert.ok(g1.nextProfile.unlockedBadges.includes('first_wave'), 'Expected first_wave badge')
+  assert.ok(g1.nextProfile.unlockedBadges.includes('cache_master'), 'Expected cache_master badge')
+  assert.ok(g1.nextProfile.unlockedBadges.includes('yield_saver'), 'Expected yield_saver badge')
+
+  // Idempotency check: polling same snapshot again awards 0 XP and marks changed=false
+  const g1Repeat = mod.applySwarmSnapshotToGamification(g1.nextProfile, waveSnap1)
+  assert.equal(g1Repeat.changed, false, 'Repeated identical poll must be idempotent')
+  assert.equal(g1Repeat.deltas.xpDelta, 0)
+
+  // Wave completion awards bonus XP, levels up, builds streak >= 5, unlocks clean_sweep + conflict_resolver + streak_flame
+  const g2 = mod.applySwarmSnapshotToGamification(g1.nextProfile, waveSnap2)
+  assert.equal(g2.deltas.waveCompleted, true)
+  assert.ok(g2.deltas.xpDelta >= 200, `Expected wave completion + packet XP >= 200, got ${g2.deltas.xpDelta}`)
+  assert.equal(g2.nextProfile.currentStreak, 6)
+  assert.ok(mod.getRankForXp(g2.nextProfile.totalXp).level >= 2, 'Expected level up to Lv.2+')
+  assert.ok(g2.nextProfile.unlockedBadges.includes('clean_sweep'))
+  assert.ok(g2.nextProfile.unlockedBadges.includes('conflict_resolver'))
+  assert.ok(g2.nextProfile.unlockedBadges.includes('streak_flame'))
+
+  // Persist gamification state via ctx.storage and render Wave Celebration + Delta Pop-ups
+  mod.$gamification.set(g1.nextProfile)
+  assert.equal(storageMap.get(mod.GAMIFICATION_STORAGE_KEY).totalXp, g1.nextProfile.totalXp, 'Gamification must persist via ctx.storage')
+  const celebrateHtml = renderToStaticMarkup(
+    h(mod.SwarmCockpitPanel, { ctx, sessionKey: 'stored-1', state: waveSnap2 })
+  )
+  assert.ok(celebrateHtml.includes('data-hsw-wave-celebration="1"'), 'Missing wave completion celebration banner')
+  assert.ok(celebrateHtml.includes('Wave Complete!'), 'Missing Wave Complete! copy')
+  assert.ok(celebrateHtml.includes('data-hsw-delta="steps"'), 'Missing steps delta pop-up in HUD')
+  assert.ok(celebrateHtml.includes('+5 steps'), 'Missing +5 steps pop-up label')
+  assert.ok(celebrateHtml.includes('data-hsw-delta="tokens"'), 'Missing tokens delta pop-up in HUD')
+  assert.ok(celebrateHtml.includes('data-hsw-delta="xp"'), 'Missing XP delta pop-up in HUD')
+  assert.ok(celebrateHtml.includes('role="progressbar"'), 'Missing XP progress bar')
+  assert.ok(celebrateHtml.includes('data-ms-state="celebrating"'), 'Completed wave mascots must celebrate')
+
+  // ── 10. Display Mode ("Full" | "Compact" | "Minimal") persistence via ctx.storage ─
+  mod.setDisplayMode('Compact')
+  assert.equal(storageMap.get(mod.UI_STORAGE_KEY).displayMode, 'Compact', 'Compact mode must persist via ctx.storage')
+  const compactHtml = renderToStaticMarkup(
+    h(mod.SwarmCockpitPanel, { ctx, sessionKey: 'stored-1', state: mod.normalizeSwarmState(flatState) })
+  )
+  assert.ok(compactHtml.includes('data-hsw-gamification="Compact"'), 'Compact HUD marker missing')
+  assert.ok(compactHtml.includes('hsw-gamify-compact'), 'Compact HUD class missing')
+
+  mod.setDisplayMode('Minimal')
+  assert.equal(storageMap.get(mod.UI_STORAGE_KEY).displayMode, 'Minimal', 'Minimal mode must persist via ctx.storage')
+  const minimalHtml = renderToStaticMarkup(
+    h(mod.SwarmCockpitPanel, { ctx, sessionKey: 'stored-1', state: mod.normalizeSwarmState(flatState) })
+  )
+  assert.ok(!minimalHtml.includes('data-hsw-gamification='), 'Minimal mode must hide Gamification HUD')
+  assert.ok(!minimalHtml.includes('viewBox="0 0 64 64"'), 'Minimal mode must hide mascot SVGs')
+  assert.ok(minimalHtml.includes('data-hsw-badge="scaling-topology"'), 'Minimal mode must keep canonical badges')
+
+  // Cold re-hydration check from ctx.storage (dispose active listeners first to simulate reload)
+  mod.setDisplayMode('Compact')
+  mod.$gamification.set(g2.nextProfile)
+  for (const fn of disposers.splice(0, disposers.length)) fn()
+  mod.$ui.set({ expanded: {}, showAllWorkers: {}, sidecarOpen: false, displayMode: 'Full' })
+  mod.$gamification.set(mod.createEmptyGamificationProfile())
+  const freshCtx = makeCtx()
+  plugin.register(freshCtx)
+  assert.equal(mod.$ui.get().displayMode, 'Compact', 'Cold register must restore displayMode from ctx.storage')
+  assert.equal(mod.$gamification.get().totalXp, g2.nextProfile.totalXp, 'Cold register must restore XP from ctx.storage')
+  mod.setDisplayMode('Full')
+
+  // ── 11. Bounded pagination for large flat rosters (40 workers -> 12 initial rows) ─
+  const largeState = {
+    ...flatState,
+    workers: Array.from({ length: 40 }, (_, i) => ({
+      id: `worker-${String(i + 1).padStart(2, '0')}`,
+      role: 'builder',
+      status: i < 4 ? 'running' : 'completed',
+      route: 'fast',
+      model: 'claude-sonnet-4-5',
+      provider: 'anthropic',
+      tokens_saved: 1000
+    }))
+  }
+  const largeHtml = renderToStaticMarkup(
+    h(mod.SwarmCockpitPanel, { ctx, sessionKey: 'stored-1', state: mod.normalizeSwarmState(largeState) })
+  )
+  const renderedRows = (largeHtml.match(/data-hsw-worker-id=/g) || []).length
+  assert.equal(renderedRows, 12, `Expected bounded initial roster of 12 rows, got ${renderedRows}`)
+  assert.ok(largeHtml.includes('Show all (40)'), 'Expected pagination expansion button for 40 workers')
+
+  // ── 12. 36-Worker Pyramid Stress Test (4 Leads + 32 Leaf Workers, <= 12 live animations) ─
+  const pyramid36Raw = {
+    run: { id: 'run-pyr-36', goal: 'Full-stack 36-worker pyramid build', status: 'running', completed_packets: 14, total_packets: 36 },
+    scaling: { active_workers: 36, max_concurrent_children: 36, mode: 'pyramid', leads: 4, workers_per_lead: 8, tier_count: 2 },
+    workspace: { mode: 'git_worktree', conflicts: 0, scope_healthy: true },
+    workers: [
+      ...Array.from({ length: 4 }, (_, i) => ({
+        id: `lead-${i + 1}`,
+        role: 'lead',
+        tier: 'lead',
+        status: 'running',
+        route: 'deep',
+        model: 'claude-opus-4-6',
+        provider: 'anthropic',
+        tokens_saved: 9500,
+        steps: 6
+      })),
+      ...Array.from({ length: 32 }, (_, i) => ({
+        id: `worker-${String(i + 1).padStart(2, '0')}`,
+        role: i % 4 === 0 ? 'reviewer' : i % 4 === 1 ? 'researcher' : i % 4 === 2 ? 'debugger' : 'builder',
+        tier: 'worker',
+        pod: `lead-${(i % 4) + 1}`,
+        status: i < 18 ? 'running' : 'completed',
+        route: 'fast',
+        model: 'claude-sonnet-4-5',
+        provider: 'anthropic',
+        tokens_saved: 2400,
+        steps: 3
+      }))
+    ],
+    telemetry: { cache_hit_pct: 92.4, yield_tokens_saved: 114800, cached_tokens: 96000 },
+    circuit_breaker: { tripped: false }
+  }
+  const pyr36State = mod.normalizeSwarmState(pyramid36Raw)
+  assert.equal(pyr36State.workers.length, 36)
+  const animSet36 = mod.selectAnimatedWorkerIds(pyr36State.workers, 12)
+  assert.equal(animSet36.size, 12, 'Animated worker spotlight must cap strictly at 12 for 36 workers')
+  for (let i = 1; i <= 4; i++) {
+    assert.ok(animSet36.has(`lead-${i}`), `Lead lead-${i} must be prioritized in animated spotlight`)
+  }
+
+  const pyr36Html = renderToStaticMarkup(
+    h(mod.SwarmCockpitPanel, { ctx, sessionKey: 'pyr-36', state: pyr36State, forceShowAll: true })
+  )
+  assert.ok(pyr36Html.includes('data-hsw-pyramid-leads="4"'), 'Missing 4 Pyramid Leads section')
+  assert.ok(pyr36Html.includes('data-hsw-pyramid-leaves="32"'), 'Missing 32 Pyramid Leaf Workers section')
+  const rendered36 = (pyr36Html.match(/data-hsw-worker-id=/g) || []).length
+  assert.equal(rendered36, 36, `Expected all 36 workers rendered when expanded, got ${rendered36}`)
+  const throttledCount = (pyr36Html.match(/data-av-throttled="1"/g) || []).length
+  assert.equal(throttledCount, 24, `Expected exactly 24 throttled static worker cards (36 - 12), got ${throttledCount}`)
+  // Total live avatars: 1 Hero coordinator + 12 spotlight worker cards = 13 max (12 worker cards)
+  const liveAvatarsTotal = (pyr36Html.match(/data-av-live="1"/g) || []).length
+  assert.ok(liveAvatarsTotal <= 13, `Expected <= 13 live mascots (1 hero + 12 worker spotlight), got ${liveAvatarsTotal}`)
+  assert.ok(pyr36Html.includes('12 animated · 24 static 60 FPS'), 'Missing 60 FPS spotlight throttle indicator')
+  assert.ok(pyr36Html.includes('data-hsw-ach-id="pyramid_commander"'), '36-worker pyramid must unlock Pyramid Commander achievement')
+
+  // ── 13. Settings page renders all 7 canonical settings + display mode control ─
+  const settingsHtml = renderToStaticMarkup(settingsPages[0].render())
+  for (const key of [
+    'workspace_mode',
+    'role_routes',
+    'fallback_to_default_route',
+    'max_swarm_depth',
+    'max_total_packets_per_run',
+    'packet_timeout_s',
+    'max_stored_runs',
+    'delegation.max_concurrent_children',
+    'Mascot &amp; Gamification Display',
+    'data-hsw-mode-opt="Full"',
+    'data-hsw-mode-opt="Compact"',
+    'data-hsw-mode-opt="Minimal"'
+  ]) {
+    assert.ok(settingsHtml.includes(key), `Settings page missing key/control: ${key}`)
+  }
+
+  for (const fn of disposers) fn()
+  console.log(
+    `surface.test.mjs: OK (bundle ${bundleBytes} B / ${(bundleBytes / 1024).toFixed(1)} KB < 500 KB, ` +
+      `gzip ${gzipBytes} B, brotli ${brotliBytes} B, imports=[${importSpecs.join(', ')}], ` +
+      `0 forbidden patterns, Mascot 64x64 + WAAPI reduced-motion + Gamification + ctx.storage modes + 36-worker Pyramid stress verified)`
+  )
+} finally {
+  rmSync(tempDir, { recursive: true, force: true })
+  delete globalThis.__HSW_V1_TEST__
+}
