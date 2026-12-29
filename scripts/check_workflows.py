@@ -63,8 +63,14 @@ PUSH_PR_TRIGGERS = frozenset({"push", "pull_request", "pull_request_target"})
 VALID_PERMISSION_LEVELS = frozenset({"read", "write", "none"})
 MAX_TIMEOUT_MINUTES = 360
 
+_DEPRECATED_CMDS: tuple[str, ...] = (
+    "set-output",
+    "save-state",
+    "set-env",
+    "add-path",
+)
 DEPRECATED_CMD_RE = re.compile(
-    r"::(set-output|save-state|set-env|add-path)(?:\s|::|$)",
+    "::(" + "|".join(re.escape(cmd) for cmd in _DEPRECATED_CMDS) + r")(?:\s|::|$)",
     re.IGNORECASE,
 )
 
