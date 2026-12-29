@@ -257,7 +257,13 @@ def test_safe_remove_tree_windows_exponential_backoff(tmp_path: Path, monkeypatc
             raise PermissionError("simulated AV lock")
         real_rmtree(path, *args, **kwargs)
 
-    monkeypatch.setattr(os, "name", "nt")
+    class _FakeNtOs:
+        name = "nt"
+
+        def __getattr__(self, attr: str) -> Any:
+            return getattr(os, attr)
+
+    monkeypatch.setattr(swarm_resilience, "os", _FakeNtOs())
     monkeypatch.setattr(shutil, "rmtree", _flaky_rmtree)
     monkeypatch.setattr(time, "sleep", lambda s: sleeps.append(float(s)))
 

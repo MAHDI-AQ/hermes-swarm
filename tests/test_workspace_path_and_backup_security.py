@@ -133,7 +133,13 @@ def test_nt_trailing_dots_and_spaces_normalized_before_scope_match(
     proj = tmp_path / "proj"
     proj.mkdir()
     (proj / "src").mkdir()
-    monkeypatch.setattr(os, "name", "nt")
+    class _FakeNtOs:
+        name = "nt"
+
+        def __getattr__(self, attr: str) -> Any:
+            return getattr(os, attr)
+
+    monkeypatch.setattr(swarm_workspace, "os", _FakeNtOs())
 
     assert swarm_workspace._normalize_rel_rule("src/locked.py.") == "src/locked.py"
     assert swarm_workspace._normalize_rel_rule("src/locked.py ") == "src/locked.py"
@@ -477,7 +483,13 @@ def test_backup_non_git_files_writes_manifest_atomically(
 def test_remote_scoped_posix_normalization_on_nt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(os, "name", "nt")
+    class _FakeNtOs:
+        name = "nt"
+
+        def __getattr__(self, attr: str) -> Any:
+            return getattr(os, attr)
+
+    monkeypatch.setattr(swarm_workspace, "os", _FakeNtOs())
 
     def _forbid_resolve(self: Path, strict: bool = False) -> Path:
         raise AssertionError("Path.resolve() must not be called in remote_scoped mode")
