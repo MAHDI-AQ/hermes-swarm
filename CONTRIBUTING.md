@@ -61,6 +61,37 @@ Run all gates locally before opening a pull request:
 | Official Marketplace SDK admission gate | `hermes plugins validate . --require-sdk --install-deps` |
 | Official host plugin health check | `hermes plugins doctor . --ci` |
 
+## Local-First CI Before Pushing or Opening a PR
+
+To catch cross-OS and clean-checkout failures before spending public GitHub Actions runs, run the local-first CI runner on a clean `git archive HEAD` export. See [docs/engineering/github-git-and-local-ci-ops.md](docs/engineering/github-git-and-local-ci-ops.md) for the full design and troubleshooting guide.
+
+| Task | Command |
+|---|---|
+| Fast clean-export check (Windows + Linux 3.11) | `python scripts/local_ci.py --matrix fast` |
+| Full clean-export matrix (Windows + Linux 3.11/3.12/3.13) | `python scripts/local_ci.py --matrix full` |
+| Diagnostic Windows-only check (`push_eligible: false`) | `python scripts/local_ci.py --no-docker` |
+| Tree, EOL, exec-bit, AST & cross-OS test hygiene | `python scripts/check_tree_hygiene.py` |
+| GitHub Actions workflow security & gate parity check | `python scripts/check_workflows.py` |
+| Pre-push receipt, tag-ancestry & noreply identity gate | `python scripts/pre_push_gate.py --ref HEAD --remote origin` |
+
+Passing `--matrix full` on a clean tree writes a SHA-bound receipt under `<git-common-dir>/local-ci-receipts/<SHA>.json` with `push_eligible: true`, verified by `pre_push_gate.py`. Use `--no-docker` only for quick local debugging — it always marks `push_eligible: false`.
+
+### Remote SSH Docker Offload (Optional)
+
+If your workstation is RAM-contentioned, configure a remote Linux Docker host outside the repository via the `HERMES_CI_SSH_HOST` environment variable or `$HOME/.config/local-ci/config.json`:
+
+```json
+{
+  "ssh_host": "<ssh-host>",
+  "remote_cache_dir": "~/.cache/local-ci",
+  "remote_docker_cpus": 6,
+  "remote_docker_memory": "4g",
+  "forbid_local_docker": true
+}
+```
+
+Private SSH host aliases, usernames, and hostnames are never written into git or receipt JSON files.
+
 ## Repository Layout
 
 | Path | Ownership |
@@ -71,7 +102,7 @@ Run all gates locally before opening a pull request:
 | `desktop-src/`, `desktop/plugin.js` | Modular ES Desktop source (`@hermes/plugin-sdk` + `react` only), zero-dependency bundler, SSR contract test, and committed `< 500 KB` bundle |
 | `skills/swarm/SKILL.md` | Bundled read-only orchestration skill |
 | `docs/` | Diataxis documentation and official Marketplace catalog template |
-| `scripts/` | Version management (`bump_version.py`) and documentation/catalog verification (`verify_doc_truth.py`) |
+| `scripts/` | Version management (`bump_version.py`), doc/catalog verification (`verify_doc_truth.py`), local-first CI (`local_ci.py`), tree/workflow/GitHub hygiene (`check_tree_hygiene.py`, `check_workflows.py`, `github_ops_audit.py`), and pre-push gate (`pre_push_gate.py`) |
 | `tests/` | Hermetic behavioral test suites covering SDK compliance, scaling, caching, delegation interop, workspace isolation, resilience, and public purity |
 
 ## Coding & Review Standards

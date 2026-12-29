@@ -115,7 +115,7 @@ Non-negotiable red-lines (full checklists in `docs/engineering/`):
 ### 9. Always-On `@chief-architect-advisor` & Zero-Public-Red-CI Protocol
 
 - **Multi-File `/swarm` Campaigns:** Spawn a persistent read-only highest-tier `@chief-architect-advisor` on Turn 1 using the verbatim 4-block anti-sycophancy format (`<= 250` words) at 4 gates (**Pre-Run**, **Post-Run/Regression**, **8-min Anti-Stall**, **Pre-Closeout**). Never write literal wildcard broadcast mentions on boards.
-- **Zero-Public-Red-CI ("100 local failures > 1 red public CI run"):** Export a clean tree (`git archive HEAD`) into a fresh sandbox and run full CI gates, Python 3.11 AST check, and blob/link/case hygiene locally before any push/tag.
+- **Zero-Public-Red-CI ("100 local failures > 1 red public CI run"):** Run `scripts/local_ci.py --matrix full` (clean export; SSH Docker offload via `HERMES_CI_SSH_HOST`/`$HOME/.config/local-ci/config.json`) + `scripts/pre_push_gate.py` before push/tag.
 
 ### 10. Privacy & Cloud-Egress Guard
 
@@ -128,13 +128,14 @@ Non-negotiable red-lines (full checklists in `docs/engineering/`):
 
 ### 11. Master Engineering Playbook Routing Table
 
-**Mandatory:** Read the matching playbook FIRST before editing any file in its subsystem:
+**Mandatory:** Read the matching playbook FIRST before editing its subsystem:
 
 | Playbook | Read FIRST Before Touching |
 |---|---|
 | [`docs/engineering/host-contract-and-verification.md`](docs/engineering/host-contract-and-verification.md) | `swarm_delegation.py`, `swarm_config.py`, `swarm_hooks.py`, `dashboard/plugin_api.py`, `desktop-src/`, `surface.test.mjs`, or any test/oracle harness |
 | [`docs/engineering/security-and-concurrency-invariants.md`](docs/engineering/security-and-concurrency-invariants.md) | `swarm_workspace.py`, `swarm_verify.py`, `swarm_oracles.py`, `swarm_coupling.py`, `swarm_retro.py`, `swarm_prefix.py`, `swarm_store.py`, `swarm_tools.py`, `swarm_resilience.py`, `swarm_outbox.py`, or `dashboard/plugin_api.py` I/O & SQLite |
 | [`docs/engineering/swarm-operations-and-kaizen.md`](docs/engineering/swarm-operations-and-kaizen.md) | Multi-agent `/swarm` campaigns, worker briefs, verification chains, debugging stalls/races, releases, or CI/PR workflows |
+| [`docs/engineering/github-git-and-local-ci-ops.md`](docs/engineering/github-git-and-local-ci-ops.md) | `.github/`, `scripts/local_ci.py`, `scripts/check_*`, `scripts/pre_push_gate.py`, `.gitattributes`, releases, pushes, CI |
 
 ## Required Verification Gates
 

@@ -2,7 +2,7 @@
 
 Read this playbook BEFORE running multi-agent `/swarm` campaigns, drafting worker briefs, orchestrating verification chains, diagnosing stalls/races, or preparing public releases and CI pushes.
 
-Related playbooks: [AGENTS.md](../../AGENTS.md) | [host-contract-and-verification.md](./host-contract-and-verification.md) | [security-and-concurrency-invariants.md](./security-and-concurrency-invariants.md)
+Related playbooks: [AGENTS.md](../../AGENTS.md) | [host-contract-and-verification.md](./host-contract-and-verification.md) | [security-and-concurrency-invariants.md](./security-and-concurrency-invariants.md) | [github-git-and-local-ci-ops.md](./github-git-and-local-ci-ops.md)
 
 ## 1. Dual-Plane Coordination & Worker Brief Contract
 
@@ -108,10 +108,12 @@ For multi-file `/swarm` campaigns:
 
 ## 7. Zero-Public-Red-CI & Clean-Export Pre-Push Discipline
 
-- **"100 local failures > 1 red public CI run":** Export a clean `git archive HEAD` into a fresh case-sensitive sandbox before ANY push, PR, or tag, and run:
-  1. All active CI workflows and the 8 required verification gates
-  2. Minimum-supported Python AST syntax check (`3.11`)
-  3. Blob hygiene (no unexpected CRLF, case collisions, or stray `100755` exec bits)
-  4. Relative link, Markdown HR, and generic-only boundary/secret scans (`0` hits)
-- **Public repo & worktree hygiene:** Maintain `1` permanent branch (`main`), `<= 5` active branches, auto-delete on merge, curated SemVer tags strictly on merged `main`, prefix-checked PR titles (`[Area] ...`), minimal `< 5 min` green CI workflows, and zero internal agent/tooling directories committed. Keep `.worktrees/` in global gitignore, prune retired trees (`<= 8` local), and never prune trees tied to `IN_PROGRESS`/`REVIEW`.
+For the full reusable Git, GitHub, remote SSH Docker offload, and receipt contract, see [github-git-and-local-ci-ops.md](./github-git-and-local-ci-ops.md).
+
+- **"100 local failures > 1 red public CI run":** Run `python scripts/local_ci.py --matrix full` before ANY push, PR, or tag. It exports a clean `git archive HEAD` (no `.git` inside the sandbox) and executes:
+  1. Windows native checks (`bump_version.py --check`, `verify_doc_truth.py`, `check_tree_hygiene.py`, `check_workflows.py`, Python `3.11` AST check, `build.mjs` + SHA-256 `desktop/plugin.js` parity, `surface.test.mjs`, `pytest`, `hermes plugins validate --require-sdk`, `hermes plugins doctor --ci`)
+  2. Remote SSH Docker Linux `3.11`/`3.12`/`3.13` checks using generic `HERMES_CI_SSH_HOST` or `$HOME/.config/local-ci/config.json` (protects RAM-contentioned workstations; never store private host aliases in git or receipts, and never run global Docker prune commands)
+  3. SHA-bound receipt emission at `<git-common-dir>/local-ci-receipts/<SHA>.json` (`push_eligible: true` ONLY on a clean tree with Windows and Docker Linux passing; `--no-docker` and `--allow-dirty` always emit `push_eligible: false`)
+- **Automated hygiene & pre-push gates:** Keep `.gitattributes` enforcing LF across text files, run `python scripts/check_tree_hygiene.py` (works both with `.git` and in `.git`-free archives for CRLF/mixed EOL, case collisions, stray `100755` exec bits, forbidden artifacts, Py3.11 AST, and cross-OS test hazards), run `python scripts/check_workflows.py` (permissions, timeouts, concurrency, deprecated commands, context-injection checks, Node-24-compatible action majors, gate parity), gate every push with `python scripts/pre_push_gate.py --ref HEAD --remote origin` (verifies receipt, freshness, Tag-After-Green-CI ancestry on `origin/main`, and noreply author/committer identity without modifying external privacy-guard hooks), and run read-only `python scripts/github_ops_audit.py --repo MAHDI-AQ/hermes-swarm` to inspect branch protection, branch count, tag-to-Release parity, and recent CI health.
+- **Public repo & worktree hygiene:** Maintain `1` permanent branch (`main`), `<= 5` active branches, auto-delete on merge, curated SemVer tags strictly on merged `main` (pushed only after green CI), prefix-checked PR titles (`[Area] ...`), minimal `< 5 min` green CI workflows, and zero internal agent/tooling directories committed. Keep `.worktrees/` in global gitignore, prune retired trees (`<= 8` local), and never prune trees tied to `IN_PROGRESS`/`REVIEW`.
 - **Publication & PR discipline:** Same-commit/same-sample provenance, zero metric substitution, zero hidden regressions, visually inspect any rendered PNGs, strip internal wave/sprint codes and jargon. Split PRs exceeding `15` files or `600` lines unless pre-approved; one area per PR; fill PR templates verbatim (`n/a — <reason>`, never bare `n/a`); separate compile vs runtime proof (mark Draft if unverified); never force-push after review starts; commit with noreply identity + `TZ=UTC`; never pass `--no-verify`.
