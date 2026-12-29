@@ -18,6 +18,7 @@ Checks:
    (``---`` in Markdown), zero destructive-home ``rm -rf`` commands, and zero private/lab
    or retired pre-1.0 leakage.
 6. Tag-existence claims agree with ``git tag -l`` using standard SemVer ordering.
+7. ``AGENTS.md`` exists and stays within the hard always-loaded size cap (``<= 20,000`` bytes).
 
 Usage::
 
@@ -41,6 +42,7 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 ROOT_DOCS = ("README.md", "CONTRIBUTING.md", "CHANGELOG.md", "SECURITY.md", "PRIVACY.md", "AGENTS.md")
+AGENTS_MD_MAX_BYTES = 20_000
 REFERENCE_DOC = "docs/reference/configuration-and-tools.md"
 CATALOG_DOC = "docs/plugin-catalog-hermes-swarm.yaml"
 
@@ -485,6 +487,16 @@ def check_github_hygiene(root: Path) -> tuple[list[str], list[str]]:
     return problems, notes
 
 
+def check_agents_md_size(root: Path) -> tuple[list[str], list[str]]:
+    path = root / "AGENTS.md"
+    if not path.is_file():
+        return ["AGENTS.md: missing root constitution file"], []
+    size = len(path.read_bytes())
+    if size > AGENTS_MD_MAX_BYTES:
+        return [f"AGENTS.md: size {size} bytes exceeds hard cap of {AGENTS_MD_MAX_BYTES} bytes"], []
+    return [], [f"ok       AGENTS.md size = {size} / {AGENTS_MD_MAX_BYTES} bytes"]
+
+
 def check_tag_claims(root: Path) -> tuple[list[str], list[str]]:
     problems: list[str] = []
     notes: list[str] = []
@@ -520,6 +532,7 @@ def run(root: Path) -> int:
         lambda: check_markdown_hygiene(root),
         lambda: check_github_hygiene(root),
         lambda: check_tag_claims(root),
+        lambda: check_agents_md_size(root),
     ):
         found, notes = check()
         problems.extend(found)
