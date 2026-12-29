@@ -12,6 +12,7 @@ import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from fastapi import FastAPI
@@ -470,3 +471,115 @@ def test_control_stop_clears_armed_session(tmp_path: Path) -> None:
     assert resp.status_code == 200
     assert resp.json()["run"]["status"] == "stopped"
     assert store.get_armed_goal("sess-armed") is None
+
+
+def test_control_outbox_note_redacted_and_undo_branch_parity_and_state_child_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proj = tmp_path / "gitproj"
+    proj.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=str(proj), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=str(proj), check=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=str(proj), check=True)
+    (proj / "a.txt").write_text("base\n", encoding="utf-8")
+    subprocess.run(["git", "add", "a.txt"], cwd=str(proj), check=True)
+    subprocess.run(["git", "commit", "-m", "base"], cwd=str(proj), check=True, capture_output=True)
+    base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(proj), text=True).strip()
+    (proj / "a.txt").write_text("merged\n", encoding="utf-8")
+    subprocess.run(["git", "add", "a.txt"], cwd=str(proj), check=True)
+    subprocess.run(["git", "commit", "-m", "merge"], cwd=str(proj), check=True, capture_output=True)
+    post_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(proj), text=True).strip()
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    store = swarm_store.SwarmStore(data_dir / "swarm.db")
+    rid, pid = _seed_run(store, proj, effective_mode="git_worktree", is_git_repo=True)
+    store.update_run_integration(rid, pre_integrate_ref=base_sha, post_integrate_ref=post_sha, undo_status="available")
+    store.update_packet(pid, status="integrated", branch_name="swarm/deleted-branch")
+    store.add_outbox_items(
+        [{"item_id": "ob-ver-1", "run_id": rid, "worker_id": "w1", "action_type": "notify", "summary": "Send ping"}]
+    )
+
+    dash = _load_dashboard_module()
+    client = _make_client(dash, store.db_path)
+
+    # Defect 6: outbox decision_note is redacted (including _-prefixed token & npm_ token).
+    sk_canary = "prefix_" + "sk-" + "ant-" + ("Z" * 24)
+    npm_canary = "npm" + "_" + ("Q" * 24)
+    resp_ob = client.post(
+        "/control",
+        json={"action": "approve_outbox", "run_id": rid, "note": f"ok {sk_canary} {npm_canary}"},
+    )
+    assert resp_ob.status_code == 200
+    items = store.list_outbox_items(rid)
+    assert items[0]["decision_note"]
+    assert ("Z" * 24) not in items[0]["decision_note"]
+    assert ("Q" * 24) not in items[0]["decision_note"]
+    assert "<redacted>" in items[0]["decision_note"]
+
+    # Defect 5b: sqlite3.Error before undo applies resets undo_status back to 'available'.
+    def _boom_undo(*args: Any, **kwargs: Any) -> tuple[bool, str]:
+        raise sqlite3.DatabaseError("synthetic db failure")
+
+    orig_undo = dash._standalone_undo
+    monkeypatch.setattr(dash, "_standalone_undo", _boom_undo)
+    resp_fail = client.post("/control", json={"action": "undo", "run_id": rid})
+    assert resp_fail.status_code == 409
+    assert store.get_run(rid)["undo_status"] == "available"
+
+    # Defect 5a: Git undo marks integrated packet with deleted branch as 'reverted'.
+    monkeypatch.setattr(dash, "_standalone_undo", orig_undo)
+    resp_undo = client.post("/control", json={"action": "undo", "run_id": rid})
+    assert resp_undo.status_code == 200
+    assert store.get_run(rid)["undo_status"] == "undone"
+    assert store.get_packet(rid, "w1")["status"] == "reverted"
+
+    # Defect 8b: /state child_rows fallback includes parity telemetry/timing keys.
+    rid2 = store.create_run(
+        session_id="sess-child-fallback",
+        goal="Child fallback parity",
+        workspace_mode="non_git",
+        effective_workspace_mode="shared_scoped",
+        configured_workspace_mode="auto",
+        project_root=str(proj),
+        is_git_repo=False,
+        max_concurrent_children=4,
+        concurrency_source="hermes_default",
+        scaling_mode="flat",
+        tier_count=1,
+        lead_count=0,
+        workers_per_lead=0,
+        depth=0,
+        max_swarm_depth=2,
+        max_total_packets=16,
+        packet_timeout_s=300,
+        prefix_sha256="abc",
+        budget_directive="flat",
+    )
+    store.record_child_started(
+        child_session_id="c-fb-1",
+        parent_session_id="sess-child-fallback",
+        child_subagent_id="sub-fb-1",
+        role="worker",
+        run_id=rid2,
+        worker_id="cw1",
+        packet_id="cp1",
+    )
+    st = client.get(f"/state?run_id={rid2}").json()
+    assert len(st["workers"]) == 1
+    w = st["workers"][0]
+    for k in (
+        "packet_id",
+        "steps",
+        "prompt_tokens",
+        "cached_tokens",
+        "completion_tokens",
+        "cache_hit_pct",
+        "wave",
+        "depends_on",
+        "packet_kind",
+        "started_at",
+        "finished_at",
+    ):
+        assert k in w, f"Missing parity key {k!r} in child_rows fallback worker"
+    assert w["packet_id"] == "cp1"

@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -21,6 +22,7 @@ from hermes_swarm import (
     swarm_hooks,
     swarm_resilience,
     swarm_store,
+    swarm_tools,
     swarm_workspace,
 )
 
@@ -927,3 +929,136 @@ def test_control_undo_claims_atomically_marks_branch_deleted_reverted_and_cleans
         cl = host.call_tool("swarm_control", {"action": "cleanup", "run_id": rid_rem})
         assert isinstance(cl, dict) and cl["ok"] is True
         assert not rem_art.exists()
+
+
+def test_verifier_regressions_breaker_spin_cquoted_diff_and_services_forwarding(tmp_path: Path) -> None:
+    import time
+
+    # Defect 1: _breaker_from_row preserves updated_at for legacy cooldown expiry.
+    legacy_cb = {
+        "tripped": True,
+        "category": "transient_capacity",
+        "retry_after_s": 30.0,
+        "retry_after_until": 0.0,
+        "updated_at": time.time() - 120.0,
+    }
+    assert swarm_hooks._breaker_from_row(10, legacy_cb).is_blocking() == (False, 0.0)
+    assert swarm_tools._breaker_from_row(10, legacy_cb).is_blocking() == (False, 0.0)
+
+    # Defect 4: _parse_diff_git_paths preserves quotes so C-escaped octal paths decode properly.
+    assert swarm_hooks._extract_target_paths(
+        {"patch": 'diff --git "a/secrets\\056env" "b/secrets\\056env"\n'}
+    ) == ["secrets.env"]
+
+    # Defect 8a: _git_branch_exists passes _clean_git_env().
+    captured_env: dict[str, Any] = {}
+
+    def _fake_run(*args: Any, **kwargs: Any) -> Any:
+        captured_env["env"] = kwargs.get("env")
+        return SimpleNamespace(returncode=0)
+
+    with patch.object(swarm_tools.subprocess, "run", side_effect=_fake_run):
+        assert swarm_tools._git_branch_exists(tmp_path, "feature-x") is True
+    assert captured_env["env"] == swarm_workspace._clean_git_env()
+
+    # Defect 2 & 3: atomic expired-breaker clear via mutate_circuit_breaker & spin RMW via mutate_child_spin.
+    class _SecretRedactor:
+        def redact_secrets(self, text: str) -> str:
+            return text.replace("CANARY_RAW_SECRET", "<sdk-redacted>")
+
+    svc = FakeServices(session_id="sess-ver-reg", cwd=tmp_path)
+    setattr(svc, "redactor", _SecretRedactor())
+    with TestHost(plugin, services=svc) as host:
+        plan = host.call_tool(
+            "swarm_plan",
+            {
+                "goal": "Verifier regression checks",
+                "workspace_root": str(tmp_path),
+                "packets": [{"worker_id": "w1", "goal": "Check"}],
+            },
+        )
+        rid = plan["run_id"]
+        store = swarm_store.get_store(svc)
+
+        # Interleaved billing_or_auth trip inside mutate_circuit_breaker is NOT overwritten.
+        store.save_circuit_breaker(
+            rid,
+            {
+                "tripped": True,
+                "category": "transient_capacity",
+                "retry_after_s": 5.0,
+                "retry_after_until": time.time() - 10.0,
+                "adaptive_concurrency": 4,
+            },
+        )
+        orig_mutate = store.mutate_circuit_breaker
+        mutate_calls: list[str] = []
+
+        def _spy_mutate(run_id: str, mutator: Any, *, services: Any = None) -> dict[str, Any]:
+            mutate_calls.append(run_id)
+            assert services is not None
+            return orig_mutate(run_id, mutator, services=services)
+
+        with patch.object(store, "mutate_circuit_breaker", side_effect=_spy_mutate):
+            disp = host.call_tool("swarm_dispatch", {"run_id": rid, "provision_workspaces": False})
+        assert isinstance(disp, dict) and disp["ok"] is True
+        assert mutate_calls == [rid]
+
+        # on_tool_finished routes child spin RMW through store.mutate_child_spin.
+        store.record_child_started(
+            child_session_id="child-spin-1",
+            parent_session_id="sess-ver-reg",
+            child_subagent_id="sub-1",
+            role="worker",
+            run_id=rid,
+            worker_id="w1",
+            packet_id="w1",
+        )
+        spin_calls: list[str] = []
+        orig_spin = store.mutate_child_spin
+
+        def _spy_spin(csid: str, mutator: Any) -> bool:
+            spin_calls.append(csid)
+            return orig_spin(csid, mutator)
+
+        with patch.object(store, "mutate_child_spin", side_effect=_spy_spin):
+            host.fire_hook(
+                tool.finished,
+                {
+                    "session_id": "child-spin-1",
+                    "tool_name": "read_file",
+                    "args": {"path": "a.py"},
+                    "result": "ok",
+                },
+            )
+        assert spin_calls == ["child-spin-1"]
+
+        # Defect 7: save_refusal_resolution & decide_outbox_items forward services=ctx.services.
+        seen_svc: list[tuple[str, bool]] = []
+        orig_rr = store.save_refusal_resolution
+        orig_ob = store.decide_outbox_items
+
+        def _spy_rr(run_id: str, resolution: Any, *, services: Any = None) -> bool:
+            seen_svc.append(("rr", services is not None))
+            return orig_rr(run_id, resolution, services=services)
+
+        def _spy_ob(run_id: str, decision: str, *, item_ids: Any = None, note: str = "", services: Any = None) -> int:
+            seen_svc.append(("ob", services is not None))
+            return orig_ob(run_id, decision, item_ids=item_ids, note=note, services=services)
+
+        with (
+            patch.object(store, "save_refusal_resolution", side_effect=_spy_rr),
+            patch.object(store, "decide_outbox_items", side_effect=_spy_ob),
+        ):
+            host.fire_hook(
+                tool.finished,
+                {
+                    "session_id": "sess-ver-reg",
+                    "tool_name": "delegate_task",
+                    "args": {"tasks": [{"goal": f"[pkt:{store.get_packet(rid, 'w1')['packet_id']}] Check"}]},
+                    "result": json.dumps({"status": "error", "error": "refused route", "refused": True}),
+                },
+            )
+            host.call_tool("swarm_control", {"action": "approve_outbox", "run_id": rid, "reason": "ok"})
+        assert ("rr", True) in seen_svc
+        assert ("ob", True) in seen_svc

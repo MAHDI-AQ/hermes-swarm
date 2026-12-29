@@ -46,8 +46,13 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         ),
         "<redacted>",
     ),
-    (re.compile(r"\bsk-(?:ant|proj|live|test|svcacct)?-?[A-Za-z0-9_-]{16,}\b"), "<redacted>"),
+    (re.compile(r"(?<![A-Za-z0-9-])sk-(?:ant|proj|live|test|svcacct)?-?[A-Za-z0-9_-]{16,}\b"), "<redacted>"),
     (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{16,}\b"), "<redacted>"),
+    (re.compile(r"\b(?:npm|pypi|hf)_[A-Za-z0-9_-]{16,}\b"), "<redacted>"),
+    (re.compile(r"\bpypi-[A-Za-z0-9_-]{16,}\b"), "<redacted>"),
+    (re.compile(r"\bglpat-[A-Za-z0-9_-]{16,}\b"), "<redacted>"),
+    (re.compile(r"\bdop_v1_[A-Za-z0-9]{16,}\b"), "<redacted>"),
+    (re.compile(r"\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b"), "<redacted>"),
     (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), "<redacted>"),
     (re.compile(r"\bAIza[0-9A-Za-z\-_]{24,}\b"), "<redacted>"),
     (re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{16,}\b"), "<redacted>"),
@@ -483,13 +488,18 @@ def _read_state_from_db(
             st = str(row["status"] or "running")
             if st == "running":
                 active_workers += 1
+            row_keys = set(row.keys())
             route_label = str(row["route_label"] or "")
             model_val = str(row["model"] or "")
             provider_val = str(row["provider"] or "")
+            c_prompt = int(row["prompt_tokens"] or 0) if "prompt_tokens" in row_keys else 0
+            c_cached = int(row["cached_tokens"] or 0) if "cached_tokens" in row_keys else 0
+            c_completion = int(row["completion_tokens"] or 0) if "completion_tokens" in row_keys else 0
+            c_cache_pct = round((c_cached / c_prompt) * 100.0, 2) if c_prompt > 0 else 0.0
             workers.append(
                 {
                     "id": str(row["worker_id"] or row["child_subagent_id"] or row["child_session_id"]),
-                    "packet_id": "",
+                    "packet_id": str(row["packet_id"] or "") if "packet_id" in row_keys else "",
                     "role": str(row["role"] or "worker"),
                     "status": st,
                     "route": {
@@ -508,8 +518,18 @@ def _read_state_from_db(
                     "fallback_activated": False,
                     "refused": False,
                     "tokens_saved": 0,
+                    "steps": int(row["distinct_steps"] or 0) if "distinct_steps" in row_keys else 0,
+                    "prompt_tokens": c_prompt,
+                    "cached_tokens": c_cached,
+                    "completion_tokens": c_completion,
+                    "cache_hit_pct": c_cache_pct,
                     "duration_ms": int(row["duration_ms"] or 0),
                     "branch": "",
+                    "wave": 0,
+                    "depends_on": [],
+                    "packet_kind": "work",
+                    "started_at": float(row["started_at"] or 0.0) if "started_at" in row_keys else 0.0,
+                    "finished_at": float(row["stopped_at"] or 0.0) if "stopped_at" in row_keys else 0.0,
                 }
             )
 
@@ -913,6 +933,7 @@ def _apply_control_action(
     now = time.time()
     rid = ""
     claimed_undo = False
+    undo_applied = False
     undo_row: sqlite3.Row | None = None
     post_manifests: dict[str, str] = {}
     try:
@@ -1006,19 +1027,20 @@ def _apply_control_action(
             claimed_undo = True
         elif action in {"approve_outbox", "dismiss_outbox"}:
             decision = "approved" if action == "approve_outbox" else "dismissed"
+            safe_note = _redact_text(note, limit=_MAX_NOTE_CHARS)
             clean_ids = [str(x).strip() for x in (item_ids or []) if str(x).strip()]
             if clean_ids:
                 placeholders = ",".join("?" for _ in clean_ids)
                 conn.execute(
                     f"UPDATE outbox_items SET status=?, decision_note=?, updated_at=? "
                     f"WHERE run_id=? AND item_id IN ({placeholders})",
-                    (decision, note, now, rid, *clean_ids),
+                    (decision, safe_note, now, rid, *clean_ids),
                 )
             else:
                 conn.execute(
                     "UPDATE outbox_items SET status=?, decision_note=?, updated_at=? "
                     "WHERE run_id=? AND status='pending'",
-                    (decision, note, now, rid),
+                    (decision, safe_note, now, rid),
                 )
         conn.execute("COMMIT")
 
@@ -1036,6 +1058,37 @@ def _apply_control_action(
                 )
                 conn.execute("COMMIT")
                 raise HTTPException(status_code=409, detail=_redact_text(msg_undo))
+            undo_applied = True
+            # Match swarm_tools.py parity: mark integrated Git packets whose branch was deleted as 'reverted'.
+            reverted_deleted_ids: list[str] = []
+            undo_keys = set(undo_row.keys())
+            eff_mode = str(undo_row["effective_workspace_mode"] or "") if "effective_workspace_mode" in undo_keys else ""
+            raw_root = str(undo_row["project_root"] or "") if "project_root" in undo_keys else ""
+            if eff_mode == "git_worktree" and raw_root:
+                git_env = _clean_git_env()
+                win_kw = _win32_subprocess_kwargs()
+                pkt_rows = conn.execute(
+                    "SELECT packet_id, branch_name FROM packets WHERE run_id=? AND status='integrated'",
+                    (rid,),
+                ).fetchall()
+                for pr in pkt_rows:
+                    bname = str(pr["branch_name"] or "").strip()
+                    if not bname or bname.startswith("-") or ".." in bname:
+                        continue
+                    try:
+                        proc = subprocess.run(
+                            ["git", "show-ref", "--verify", "--quiet", f"refs/heads/{bname}"],
+                            cwd=raw_root,
+                            env=git_env,
+                            stdin=subprocess.DEVNULL,
+                            capture_output=True,
+                            timeout=10,
+                            **win_kw,
+                        )
+                        if proc.returncode == 1:
+                            reverted_deleted_ids.append(str(pr["packet_id"]))
+                    except (OSError, subprocess.SubprocessError):
+                        pass
             conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 "UPDATE runs SET status='paused', undo_status='undone', updated_at=? WHERE run_id=?",
@@ -1045,12 +1098,18 @@ def _apply_control_action(
                 "UPDATE packets SET status='completed', updated_at=? WHERE run_id=? AND status='integrated'",
                 (done_ts, rid),
             )
+            if reverted_deleted_ids:
+                placeholders = ",".join("?" for _ in reverted_deleted_ids)
+                conn.execute(
+                    f"UPDATE packets SET status='reverted', updated_at=? WHERE packet_id IN ({placeholders})",
+                    (done_ts, *reverted_deleted_ids),
+                )
             conn.execute("COMMIT")
     except HTTPException:
         raise
     except sqlite3.OperationalError as exc:
         _safe_rollback(conn)
-        if claimed_undo and rid:
+        if claimed_undo and not undo_applied and rid:
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 conn.execute(
@@ -1069,6 +1128,16 @@ def _apply_control_action(
         raise HTTPException(status_code=500, detail="Internal database error") from exc
     except sqlite3.Error as exc:
         _safe_rollback(conn)
+        if claimed_undo and not undo_applied and rid:
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    "UPDATE runs SET undo_status='available', updated_at=? WHERE run_id=? AND undo_status='undoing'",
+                    (time.time(), rid),
+                )
+                conn.execute("COMMIT")
+            except sqlite3.Error:
+                _safe_rollback(conn)
         raise HTTPException(status_code=500, detail="Internal database error") from exc
     finally:
         conn.close()

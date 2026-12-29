@@ -1433,6 +1433,50 @@ class SwarmStore:
                 tuple(params),
             )
 
+    def mutate_child_spin(
+        self,
+        child_session_id: str,
+        mutator: Callable[[dict[str, Any]], Mapping[str, Any] | None],
+    ) -> bool:
+        """Atomically read, mutate, and persist child spin counters in one BEGIN IMMEDIATE tx."""
+        if not child_session_id:
+            return False
+        with self._write_tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM child_sessions WHERE child_session_id=?",
+                (child_session_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            updates = mutator(dict(row))
+            if not updates:
+                return False
+            sets = [
+                "distinct_steps=?",
+                "last_tool_fp=?",
+                "repeat_fp_count=?",
+            ]
+            params: list[Any] = [
+                max(0, int(updates.get("distinct_steps", row["distinct_steps"] or 0))),
+                str(updates.get("last_tool_fp", row["last_tool_fp"] or "") or ""),
+                max(0, int(updates.get("repeat_fp_count", row["repeat_fp_count"] or 0))),
+            ]
+            if "recent_fps_json" in updates and updates["recent_fps_json"] is not None:
+                sets.append("recent_fps_json=?")
+                params.append(str(updates["recent_fps_json"]))
+            if "stagnation_steps" in updates and updates["stagnation_steps"] is not None:
+                sets.append("stagnation_steps=?")
+                params.append(max(0, int(updates["stagnation_steps"])))
+            if "spin_kind" in updates and updates["spin_kind"] is not None:
+                sets.append("spin_kind=?")
+                params.append(str(updates["spin_kind"]))
+            params.append(child_session_id)
+            conn.execute(
+                f"UPDATE child_sessions SET {', '.join(sets)} WHERE child_session_id=?",
+                tuple(params),
+            )
+            return True
+
     def record_child_stopped(
         self,
         *,

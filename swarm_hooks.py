@@ -148,7 +148,7 @@ def _parse_unified_header_path(rest: str) -> str:
 def _parse_diff_git_paths(rest: str) -> list[str]:
     """Extract both lhs and rhs paths from a 'diff --git ...' header line."""
     try:
-        tokens = shlex.split(rest, posix=True)
+        tokens = shlex.split(rest, posix=False)
     except ValueError:
         tokens = rest.split()
     out: list[str] = []
@@ -319,6 +319,7 @@ def _breaker_from_row(max_concurrency: int, cb_row: Mapping[str, Any]) -> swarm_
         consecutive_failures=int(cb_row.get("consecutive_failures") or 0),
         consecutive_successes=int(cb_row.get("consecutive_successes") or 0),
         preserved_completed_packets=int(cb_row.get("preserved_completed_packets") or 0),
+        updated_at=float(cb_row.get("updated_at") or 0.0),
     )
 
 
@@ -850,39 +851,38 @@ def on_tool_finished(ctx: HookContext, event: ToolFinished) -> None:
     store = swarm_store.get_store(ctx.services)
     sid = str(event.session_id or ctx.session.session_id or "")
 
-    # Update child worker spin detector on every tool completion.
-    child = store.get_child_session(sid) if sid else None
-    if child is not None and child.get("run_id") and event.tool_name != "delegate_task":
+    # Update child worker spin detector atomically in a single BEGIN IMMEDIATE tx.
+    if sid and event.tool_name != "delegate_task":
         err_text = _extract_error_snippet(event.result)
-        prev_steps = int(child.get("distinct_steps") or 0)
-        prev_rep = int(child.get("repeat_fp_count") or 0)
-        prev_stag = int(child.get("stagnation_steps") or 0)
-        recent_fps = _load_recent_fps(child.get("recent_fps_json"))
-        if err_text is None:
-            is_progress_write = event.tool_name in _FILE_WRITE_TOOLS or event.tool_name == "swarm_submit"
-            if is_progress_write:
-                store.update_child_spin(
-                    sid,
-                    distinct_steps=prev_steps + 1,
-                    last_tool_fp="",
-                    repeat_fp_count=0,
-                    recent_fps_json="[]",
-                    stagnation_steps=0,
-                    spin_kind="",
-                )
-            else:
+        is_progress_write = event.tool_name in _FILE_WRITE_TOOLS or event.tool_name == "swarm_submit"
+
+        def _mutate_spin(child_row: dict[str, Any]) -> dict[str, Any] | None:
+            if not child_row.get("run_id"):
+                return None
+            prev_steps = int(child_row.get("distinct_steps") or 0)
+            prev_rep = int(child_row.get("repeat_fp_count") or 0)
+            prev_stag = int(child_row.get("stagnation_steps") or 0)
+            recent_fps = _load_recent_fps(child_row.get("recent_fps_json"))
+            if err_text is None:
+                if is_progress_write:
+                    return {
+                        "distinct_steps": prev_steps + 1,
+                        "last_tool_fp": "",
+                        "repeat_fp_count": 0,
+                        "recent_fps_json": "[]",
+                        "stagnation_steps": 0,
+                        "spin_kind": "",
+                    }
                 next_stag = prev_stag + 1
                 next_kind = "stagnation" if next_stag >= _STAGNATION_NUDGE_THRESHOLD else ""
-                store.update_child_spin(
-                    sid,
-                    distinct_steps=prev_steps + 1,
-                    last_tool_fp="",
-                    repeat_fp_count=0,
-                    recent_fps_json=json.dumps(recent_fps),
-                    stagnation_steps=next_stag,
-                    spin_kind=next_kind,
-                )
-        else:
+                return {
+                    "distinct_steps": prev_steps + 1,
+                    "last_tool_fp": "",
+                    "repeat_fp_count": 0,
+                    "recent_fps_json": json.dumps(recent_fps),
+                    "stagnation_steps": next_stag,
+                    "spin_kind": next_kind,
+                }
             fp = _tool_failure_fingerprint(event.tool_name, event.args, err_text)
             tokens = _tokenize_error_signature(event.tool_name, event.args, err_text)
             next_stag = prev_stag + 1
@@ -895,16 +895,17 @@ def on_tool_finished(ctx: HookContext, event: ToolFinished) -> None:
             )
             updated_fps = [*recent_fps, {"fp": fp, "tokens": tokens}][-_SPIN_RING_LIMIT:]
             next_steps = prev_steps if spin_kind in {"exact_repeat", "near_repeat"} and rep > 1 else prev_steps + 1
-            store.update_child_spin(
-                sid,
-                distinct_steps=next_steps,
-                last_tool_fp=fp,
-                repeat_fp_count=rep if spin_kind != "stagnation" else 0,
-                recent_fps_json=json.dumps(updated_fps),
-                stagnation_steps=next_stag,
-                spin_kind=spin_kind,
-            )
-        return
+            return {
+                "distinct_steps": next_steps,
+                "last_tool_fp": fp,
+                "repeat_fp_count": rep if spin_kind != "stagnation" else 0,
+                "recent_fps_json": json.dumps(updated_fps),
+                "stagnation_steps": next_stag,
+                "spin_kind": spin_kind,
+            }
+
+        if store.mutate_child_spin(sid, _mutate_spin):
+            return
 
     if event.tool_name != "delegate_task":
         return
@@ -939,7 +940,7 @@ def on_tool_finished(ctx: HookContext, event: ToolFinished) -> None:
             outcome,
             fallback_to_default_route=cfg.fallback_to_default_route,
         )
-        store.save_refusal_resolution(rid, resolution.to_dict())
+        store.save_refusal_resolution(rid, resolution.to_dict(), services=ctx.services)
     else:
         store.save_refusal_resolution(rid, None)
 
@@ -1010,7 +1011,7 @@ def on_tool_finished(ctx: HookContext, event: ToolFinished) -> None:
         if entry.duration_ms > 0 and int(pkt.get("duration_ms") or 0) <= 0:
             updates["duration_ms"] = entry.duration_ms
         if updates:
-            store.update_packet(pkt["packet_id"], **updates)
+            store.update_packet(pkt["packet_id"], services=ctx.services, **updates)
 
     # Shape 4 (all_refused) has no per-entry list; mark tagged packets (or active-wave packets if untagged) refused.
     if outcome.has_refusals and not ordered_entries:
@@ -1033,6 +1034,7 @@ def on_tool_finished(ctx: HookContext, event: ToolFinished) -> None:
         for pkt in refusal_targets:
             store.update_packet(
                 pkt["packet_id"],
+                services=ctx.services,
                 refused=True,
                 status="refused",
                 fallback_activated=bool(
@@ -1141,7 +1143,7 @@ def on_subagent_stopped(ctx: HookContext, event: ChildFinished) -> None:
                     else f"Child exited with status={child_status}"
                 )
             if updates:
-                store.update_packet(pkt["packet_id"], **updates)
+                store.update_packet(pkt["packet_id"], services=ctx.services, **updates)
     _emit_safe(ctx, "worker.stopped", {"child_session_id": child_sid, "status": child_status})
 
 

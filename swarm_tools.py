@@ -97,6 +97,7 @@ def _breaker_from_row(
         consecutive_failures=int(cb_row.get("consecutive_failures") or 0),
         consecutive_successes=int(cb_row.get("consecutive_successes") or 0),
         preserved_completed_packets=int(cb_row.get("preserved_completed_packets") or 0),
+        updated_at=float(cb_row.get("updated_at") or 0.0),
     )
 
 
@@ -108,6 +109,7 @@ def _git_branch_exists(repo_root: Path, branch_name: str) -> bool | None:
         safe_branch = swarm_workspace._validate_git_ref(branch_name, label="branch_name")
         kwargs: dict[str, Any] = {
             "cwd": str(repo_root),
+            "env": swarm_workspace._clean_git_env(),
             "stdin": subprocess.DEVNULL,
             "capture_output": True,
             "timeout": 10,
@@ -353,6 +355,7 @@ def swarm_plan(
         conflicts=[c.to_dict() for c in conflicts],
         parent_run_id=str(parent_run_id or ""),
         requirements=requirements,
+        services=ctx.services,
         posture=chosen_posture,
         detected_checks=detected_checks,
     )
@@ -429,10 +432,19 @@ def swarm_dispatch(
             },
         )
     if cb["tripped"] and cb["category"] != "billing_or_auth":
-        cb["tripped"] = False
-        cb["retry_after_s"] = 0.0
-        cb["retry_after_until"] = 0.0
-        store.save_circuit_breaker(run_id, cb)
+        def _clear_expired_transient(cur_cb: dict[str, Any]) -> dict[str, Any]:
+            # Re-check under BEGIN IMMEDIATE so an interleaved 402/billing trip is never overwritten.
+            if cur_cb.get("category") == "billing_or_auth":
+                return cur_cb
+            cur_breaker = _breaker_from_row(int(run["max_concurrent_children"]), cur_cb)
+            still_blocked, _ = cur_breaker.is_blocking()
+            if cur_cb.get("tripped") and not still_blocked:
+                cur_cb["tripped"] = False
+                cur_cb["retry_after_s"] = 0.0
+                cur_cb["retry_after_until"] = 0.0
+            return cur_cb
+
+        cb = store.mutate_circuit_breaker(run_id, _clear_expired_transient, services=ctx.services)
 
     if run["status"] == "paused":
         return ToolError(
@@ -529,6 +541,7 @@ def swarm_dispatch(
                 str(run["status"]),
                 conflicts=[c.to_dict() for c in conflicts],
                 scope_healthy=False,
+                services=ctx.services,
             )
             return ToolError(
                 f"Write-scope conflicts detected across {len(conflicts)} pair(s) of concurrent workers. "
@@ -1006,7 +1019,7 @@ def swarm_submit(
             normalized_outbox = swarm_outbox.normalize_outbox_actions(
                 outbox_actions, run_id=run_id, worker_id=pkt["worker_id"], services=ctx.services
             )
-            staged_outbox_ids = store.add_outbox_items(normalized_outbox)
+            staged_outbox_ids = store.add_outbox_items(normalized_outbox, services=ctx.services)
         except ValueError as exc:
             return ToolError(str(exc), details={"code": "invalid_outbox_action"})
 
@@ -1022,6 +1035,7 @@ def swarm_submit(
     err_text = swarm_resilience.redact_secrets(raw_err_text, services=ctx.services) if raw_err_text else ""
     store.update_packet(
         pkt["packet_id"],
+        services=ctx.services,
         status=compact_result.status,
         result=compact_result.to_dict(),
         post_manifest=post_manifest,
@@ -1039,7 +1053,7 @@ def swarm_submit(
             worker_id=pkt["worker_id"],
         )
     if compact_result.status in {"blocked", "failed"}:
-        store.record_dead_end(run_id, pkt["worker_id"], pkt["goal"], err_text)
+        store.record_dead_end(run_id, pkt["worker_id"], pkt["goal"], err_text, services=ctx.services)
     store.write_handover_markdown(run_id, services=ctx.services)
     _emit_safe(
         ctx,
@@ -1560,6 +1574,7 @@ def swarm_integrate(
         next_status,
         conflicts=redacted_conflicts,
         scope_healthy=all_clean,
+        services=ctx.services,
     )
     proof_capsule_path = ""
     if apply and any_integrated and (keep_pre or non_git_backup_written or effective_ws == "remote_scoped"):
@@ -1678,7 +1693,7 @@ def swarm_control(
             adaptive_concurrency=int(run["max_concurrent_children"]),
         )
         reset_state = breaker.reset()
-        store.save_circuit_breaker(rid, reset_state)
+        store.save_circuit_breaker(rid, reset_state, services=ctx.services)
         _emit_safe(ctx, "circuit_breaker.reset", {"run_id": rid})
         return {"ok": True, "run_id": rid, "action": action, "circuit_breaker": reset_state}
 
@@ -1774,7 +1789,9 @@ def swarm_control(
 
     if action in {"approve_outbox", "dismiss_outbox"}:
         decision = "approved" if action == "approve_outbox" else "dismissed"
-        updated = store.decide_outbox_items(rid, decision, item_ids=item_ids, note=reason)
+        updated = store.decide_outbox_items(
+            rid, decision, item_ids=item_ids, note=reason, services=ctx.services
+        )
         return {
             "ok": True,
             "run_id": rid,
