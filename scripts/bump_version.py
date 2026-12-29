@@ -85,7 +85,7 @@ def _set_yaml_version(path: Path, version: str) -> bool:
     if count != 1:
         return False
     if new_text != text:
-        path.write_text(new_text, encoding="utf-8")
+        path.write_text(new_text, encoding="utf-8", newline="\n")
         return True
     return False
 
@@ -98,7 +98,7 @@ def _set_toml_version(path: Path, version: str) -> bool:
     if count != 1:
         raise SystemExit(f"bump_version: could not update version in {path}")
     if new_text != text:
-        path.write_text(new_text, encoding="utf-8")
+        path.write_text(new_text, encoding="utf-8", newline="\n")
         return True
     return False
 
@@ -110,7 +110,7 @@ def _set_readme_version(path: Path, version: str) -> bool:
     updated = README_BADGE_RE.sub(rf"\g<1>{version}\g<3>{version}\g<5>", text, count=1)
     updated = README_CANONICAL_RE.sub(rf"\g<1>{version}\g<3>", updated, count=1)
     if updated != text:
-        path.write_text(updated, encoding="utf-8")
+        path.write_text(updated, encoding="utf-8", newline="\n")
         return True
     return False
 
@@ -121,7 +121,7 @@ def _set_doc_pattern(path: Path, pattern: re.Pattern[str], version: str) -> bool
     text = path.read_text(encoding="utf-8")
     new_text, count = pattern.subn(rf"\g<1>{version}\g<3>", text, count=1)
     if count and new_text != text:
-        path.write_text(new_text, encoding="utf-8")
+        path.write_text(new_text, encoding="utf-8", newline="\n")
         return True
     return False
 

@@ -2,6 +2,27 @@
 
 All notable changes to `hermes-swarm` are documented in this file. This project follows [Semantic Versioning](https://semver.org/).
 
+## [1.0.6] - 2026-12-29
+
+CI, local-verification, repository-hygiene, and governance release with **zero** changes to the runtime plugin surface (6 tools, 5 slash commands, 7 `plugin.yaml` settings, 10 hooks, `swarm_*.py`, `dashboard/`, and Desktop UI behavior match `v1.0.5`).
+
+### Added
+
+- **Local-First Clean-Export CI Runner (`scripts/local_ci.py`, `tests/test_local_ci_runner.py`):** Exports `git archive HEAD` into a `.git`-free sandbox, executes Windows native gates and remote SSH Docker Linux `3.11`/`3.12`/`3.13` checks (`forbid_local_docker` protection for RAM-contentioned workstations, verified `nodejs.org` `v22.24.0` tarball + `SHASUMS256.txt` install), and emits SHA/tree-bound verification receipts under `<git-common-dir>/local-ci-receipts/<SHA>.json`.
+- **Fail-Closed Pre-Push Gate & Tree Hygiene (`.gitattributes`, `scripts/check_tree_hygiene.py`, `scripts/pre_push_gate.py`, `tests/test_tree_hygiene_and_pre_push_gate.py`):** Enforces LF line endings, catches CRLF/mixed EOLs, case-insensitive collisions, stray `100755` exec bits, forbidden artifacts, Python 3.11 AST syntax errors, and cross-OS test hazards; blocks pushes lacking a fresh `push_eligible: true` receipt (`docker_backend` in `("ssh", "local")`, zero failed/unknown gates), Tag-After-Green-CI ancestry on `origin/main`, or noreply commit identity.
+- **Workflow Policy Gate (`scripts/check_workflows.py`, `tests/test_workflow_hygiene.py`):** Validates least-privilege `permissions`, `timeout-minutes`, `concurrency`, deprecated command absence, untrusted context interpolation, Node-24-compatible action majors, and local-vs-CI gate parity.
+- **Read-Only GitHub Ops Auditor & CI/Git Ops Playbook (`scripts/github_ops_audit.py`, `tests/test_github_ops_audit.py`, `docs/engineering/github-git-and-local-ci-ops.md`, `CONTRIBUTING.md`, `AGENTS.md`, `docs/engineering/swarm-operations-and-kaizen.md`):** Read-only GET checks for `delete_branch_on_merge`, default branch protection/rulesets, active branch budget, SemVer tag-to-Release parity, and latest default-branch CI health.
+- **Cross-OS & CI Parity Sentinel Suite (`tests/test_cross_os_ci_parity.py`):** Guards cross-platform path, EOL, and CI gate parity invariants.
+
+### Changed
+
+- **Node-24 GitHub Actions (`.github/workflows/ci.yml`):** Upgraded `actions/checkout`, `actions/setup-python`, and `actions/setup-node` to verified Node-24 `@v7` majors (eliminating Node 20 deprecation warnings) and wired `check_tree_hygiene.py` and `check_workflows.py` into CI.
+
+### Fixed
+
+- **Security Scanner Clean Verdict (`scripts/check_workflows.py`):** Built `DEPRECATED_CMD_RE` from a `_DEPRECATED_CMDS` tuple to eliminate the false-positive `HIGH exfiltration / dump_all_env` caution that blocked `hermes plugins install "file://..." --enable` (`validate` now reports `security scan — safe`).
+- **Script Portability & Hygiene (`scripts/bump_version.py`, `scripts/check_tree_hygiene.py`, `scripts/local_ci.py`, `scripts/pre_push_gate.py`):** Preserved LF line endings on Windows in `bump_version.py` (`newline="\n"`), enforced subprocess timeouts and `CREATE_NO_WINDOW` on Windows, cleared closed `git_proc` stdout cleanly, and replaced NodeSource `curl | bash` with checksum-verified `nodejs.org` tarball installation.
+
 ## [1.0.5] - 2026-12-29
 
 Comprehensive security, concurrency, host-contract, and Desktop SDK hardening patch with **zero** new tools, **zero** new hooks, **zero** new slash commands, and **zero** new `plugin.yaml` settings.
