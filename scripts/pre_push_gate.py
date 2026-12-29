@@ -169,6 +169,12 @@ def validate_receipt(
         if data.get(bool_field) is not True:
             errors.append(f"receipt field '{bool_field}' must be true (got {data.get(bool_field)!r})")
 
+    docker_backend = data.get("docker_backend")
+    if docker_backend not in ("ssh", "local"):
+        errors.append(
+            f"receipt 'docker_backend' must be 'ssh' or 'local' (got {docker_backend!r})"
+        )
+
     linux_vers = data.get("linux_python_versions")
     if not isinstance(linux_vers, list) or "3.11" not in linux_vers:
         errors.append(
@@ -183,6 +189,11 @@ def validate_receipt(
             if gates.get(gate_key) != "pass":
                 errors.append(
                     f"receipt gate '{gate_key}' must be 'pass' (got {gates.get(gate_key)!r})"
+                )
+        for gate_key, gate_status in sorted(gates.items()):
+            if gate_status not in ("pass", "skip"):
+                errors.append(
+                    f"receipt gate '{gate_key}' must be 'pass' or 'skip' (got {gate_status!r})"
                 )
 
     created_dt = _parse_utc_timestamp(data.get("created_utc"))
