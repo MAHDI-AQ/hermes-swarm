@@ -2,7 +2,7 @@
 
 **Zero-config, SDK-pure multi-agent orchestration for Hermes Agent — elastic flat-to-pyramid scaling, byte-stable prompt-cache prefixes, dual Git/Non-Git workspace isolation, and a lightweight Desktop cockpit.**
 
-[![Version 1.0.1](https://img.shields.io/badge/version-1.0.1-blue.svg)](plugin.yaml)
+[![Version 1.0.2](https://img.shields.io/badge/version-1.0.2-blue.svg)](plugin.yaml)
 [![Hermes SDK](https://img.shields.io/badge/Hermes%20SDK-%3E%3D1.1.0-7c3aed.svg)](docs/reference/configuration-and-tools.md)
 [![Python 3.11+](https://img.shields.io/badge/python-%3E%3D3.11-3776ab.svg)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-16a34a.svg)](LICENSE)
@@ -135,4 +135,4 @@ When opened in Hermes Desktop, `desktop/plugin.js` (`< 500 KB`, importing strict
 | [Marketplace Catalog Entry](docs/plugin-catalog-hermes-swarm.yaml) | Official `NousResearch/hermes-agent` `plugin-catalog` manifest template |
 | [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Privacy](PRIVACY.md) · [Changelog](CHANGELOG.md) | Contributor setup, security boundary, local-first privacy guarantees, and release notes |
 
-Canonical version in `plugin.yaml`: `1.0.1`. Licensed under the [MIT License](LICENSE).
+Canonical version in `plugin.yaml`: `1.0.2`. Licensed under the [MIT License](LICENSE).

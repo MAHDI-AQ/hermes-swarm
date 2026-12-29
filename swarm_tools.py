@@ -1324,22 +1324,19 @@ def swarm_integrate(
         retro = swarm_retro.distill_run_retrospective(
             {**run, "status": next_status}, updated_packets, store.get_run_ledger(run_id)
         )
-        capsule_abs.write_text(
-            json.dumps(
-                {
-                    "run_id": run_id,
-                    "pre_integrate_ref": keep_pre,
-                    "post_integrate_ref": post_ref,
-                    "effective_workspace_mode": effective_ws,
-                    "integrated_files": sorted(set(integrated_files)),
-                    "clean": all_clean,
-                    "retrospective": retro,
-                    "timestamp": time.time(),
-                },
-                indent=2,
-            ),
-            encoding="utf-8",
+        capsule_payload = swarm_resilience.redact_value(
+            {
+                "run_id": run_id,
+                "pre_integrate_ref": keep_pre,
+                "post_integrate_ref": post_ref,
+                "effective_workspace_mode": effective_ws,
+                "integrated_files": sorted(set(integrated_files)),
+                "clean": all_clean,
+                "retrospective": retro,
+                "timestamp": time.time(),
+            }
         )
+        capsule_abs.write_text(json.dumps(capsule_payload, indent=2), encoding="utf-8")
         proof_capsule_path = capsule_rel
     store.write_handover_markdown(run_id)
     _emit_safe(ctx, "run.integrated", {"run_id": run_id, "clean": all_clean, "applied": apply})

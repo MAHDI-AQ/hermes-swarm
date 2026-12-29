@@ -15,10 +15,10 @@ from typing import Any
 from hermes_sdk import Services
 from hermes_sdk.services import configure_sqlite
 
-from . import swarm_config, swarm_finops
+from . import swarm_config, swarm_finops, swarm_resilience
 
 API_VERSION = 1
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -121,6 +121,9 @@ CREATE TABLE IF NOT EXISTS child_sessions (
     distinct_steps INTEGER NOT NULL DEFAULT 0,
     last_tool_fp TEXT NOT NULL DEFAULT '',
     repeat_fp_count INTEGER NOT NULL DEFAULT 0,
+    recent_fps_json TEXT NOT NULL DEFAULT '[]',
+    stagnation_steps INTEGER NOT NULL DEFAULT 0,
+    spin_kind TEXT NOT NULL DEFAULT '',
     started_at REAL NOT NULL,
     stopped_at REAL NOT NULL DEFAULT 0.0
 );
@@ -278,6 +281,9 @@ class SwarmStore:
                         ("distinct_steps", "INTEGER NOT NULL DEFAULT 0"),
                         ("last_tool_fp", "TEXT NOT NULL DEFAULT ''"),
                         ("repeat_fp_count", "INTEGER NOT NULL DEFAULT 0"),
+                        ("recent_fps_json", "TEXT NOT NULL DEFAULT '[]'"),
+                        ("stagnation_steps", "INTEGER NOT NULL DEFAULT 0"),
+                        ("spin_kind", "TEXT NOT NULL DEFAULT ''"),
                     ],
                 )
                 conn.execute(f"PRAGMA user_version = {int(SCHEMA_VERSION)}")
@@ -828,7 +834,7 @@ class SwarmStore:
         target = artifact_base / ".swarm" / "artifacts" / safe_run / "HANDOVER.md"
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_name(f".HANDOVER.{time.time_ns()}.tmp")
-        tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        tmp.write_text(swarm_resilience.redact_secrets("\n".join(lines) + "\n"), encoding="utf-8")
         tmp.replace(target)
         return target
 
@@ -1275,26 +1281,36 @@ class SwarmStore:
         distinct_steps: int,
         last_tool_fp: str,
         repeat_fp_count: int,
+        recent_fps_json: str | None = None,
+        stagnation_steps: int | None = None,
+        spin_kind: str | None = None,
     ) -> None:
         """Persist zero-progress spin detector and step-recitation counters on child_sessions."""
         if not child_session_id:
             return
+        sets = ["distinct_steps=?", "last_tool_fp=?", "repeat_fp_count=?"]
+        params: list[Any] = [
+            max(0, int(distinct_steps)),
+            str(last_tool_fp or ""),
+            max(0, int(repeat_fp_count)),
+        ]
+        if recent_fps_json is not None:
+            sets.append("recent_fps_json=?")
+            params.append(str(recent_fps_json))
+        if stagnation_steps is not None:
+            sets.append("stagnation_steps=?")
+            params.append(max(0, int(stagnation_steps)))
+        if spin_kind is not None:
+            sets.append("spin_kind=?")
+            params.append(str(spin_kind))
+        params.append(child_session_id)
         with self._lock:
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 conn.execute(
-                    """
-                    UPDATE child_sessions
-                    SET distinct_steps=?, last_tool_fp=?, repeat_fp_count=?
-                    WHERE child_session_id=?
-                    """,
-                    (
-                        max(0, int(distinct_steps)),
-                        str(last_tool_fp or ""),
-                        max(0, int(repeat_fp_count)),
-                        child_session_id,
-                    ),
+                    f"UPDATE child_sessions SET {', '.join(sets)} WHERE child_session_id=?",
+                    tuple(params),
                 )
                 conn.execute("COMMIT")
             except Exception:

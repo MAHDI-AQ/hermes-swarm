@@ -166,13 +166,21 @@ def build_child_spin_nudge(
     worker_id: str,
     owned_paths: Sequence[str],
     repeat_count: int,
+    loop_kind: str = "exact_repeat",
 ) -> str:
-    """Build a compact user-tail pivot nudge when a worker repeats the same failing call."""
+    """Build a compact user-tail pivot nudge when a worker enters a loop or stagnates."""
     scope = ", ".join(str(p) for p in owned_paths) or "(project scoped)"
+    labels = {
+        "exact_repeat": f"Identical Failure x{repeat_count}",
+        "near_repeat": f"Near-Duplicate Failure x{repeat_count}",
+        "cycle": f"Cyclic Error Loop ({repeat_count}x)",
+        "stagnation": f"No File Progress ({repeat_count} turns)",
+    }
+    header = labels.get(str(loop_kind or "exact_repeat"), f"Loop Guard ({loop_kind} x{repeat_count})")
     return (
-        f"[Swarm Spin Guard — Identical Failure x{repeat_count}]\n"
-        f"worker={worker_id} repeated the same failing call without state change. "
-        "Do NOT retry it unchanged.\n"
+        f"[Swarm Spin Guard — {header}]\n"
+        f"worker={worker_id} triggered '{loop_kind}' without forward progress. "
+        "Do NOT repeat the same strategy unchanged.\n"
         f"Owned Paths: {scope}\n"
         "Pivot approach now, or call swarm_submit(status='blocked', risks_or_blockers=[...])."
     )
@@ -343,7 +351,7 @@ def _format_spill_markdown(
     ]
     if detailed_report.strip():
         sections.extend(["", "## Detailed Output", detailed_report.strip()])
-    return "\n".join(sections) + "\n"
+    return swarm_resilience.redact_secrets("\n".join(sections) + "\n")
 
 
 def gc_stored_run_artifacts(
@@ -461,13 +469,28 @@ def compact_and_spill_yield(
     rel_report = f".swarm/artifacts/{safe_run}/{safe_worker}.md"
     abs_report = workspace_root / ".swarm" / "artifacts" / safe_run / f"{safe_worker}.md"
 
-    raw_tokens = result.serialized_tokens() + estimate_tokens(detailed_report)
-    must_spill = bool(detailed_report.strip()) or raw_tokens > max_parent_tokens
+    safe_summary = swarm_resilience.redact_secrets(result.summary)
+    safe_ver = swarm_resilience.redact_value(dict(result.verification))
+    safe_risks = [swarm_resilience.redact_secrets(item) for item in result.risks_or_blockers]
+    safe_report = swarm_resilience.redact_secrets(detailed_report)
 
-    report_path = result.artifact_report_path
+    raw_tokens = result.serialized_tokens() + estimate_tokens(safe_report)
+    must_spill = bool(safe_report.strip()) or raw_tokens > max_parent_tokens
+
+    redacted_result = WorkPacketResult(
+        status=result.status,
+        summary=safe_summary,
+        changed_files=list(result.changed_files),
+        produced_artifacts=list(result.produced_artifacts),
+        verification=safe_ver if isinstance(safe_ver, dict) else dict(result.verification),
+        risks_or_blockers=safe_risks,
+        artifact_report_path=result.artifact_report_path,
+    )
+
+    report_path = redacted_result.artifact_report_path
     if must_spill:
         markdown = _format_spill_markdown(
-            result, run_id=safe_run, worker_id=safe_worker, detailed_report=detailed_report
+            redacted_result, run_id=safe_run, worker_id=safe_worker, detailed_report=safe_report
         )
         _atomic_write_text(abs_report, markdown)
         report_path = rel_report
@@ -478,12 +501,12 @@ def compact_and_spill_yield(
         )
 
     compact = WorkPacketResult(
-        status=result.status,
-        summary=result.summary,
-        changed_files=list(result.changed_files),
-        produced_artifacts=list(result.produced_artifacts),
-        verification=dict(result.verification),
-        risks_or_blockers=list(result.risks_or_blockers),
+        status=redacted_result.status,
+        summary=redacted_result.summary,
+        changed_files=list(redacted_result.changed_files),
+        produced_artifacts=list(redacted_result.produced_artifacts),
+        verification=dict(redacted_result.verification),
+        risks_or_blockers=list(redacted_result.risks_or_blockers),
         artifact_report_path=report_path,
     )
 
@@ -497,19 +520,19 @@ def compact_and_spill_yield(
             (1, 64, 1, 64, 1, 64, 1, 48, 0),
             (0, 0, 0, 0, 0, 0, 0, 0, 0),
         )
-        ver_passed = bool(result.verification.get("passed", False))
-        ver_cmds_raw = list(result.verification.get("commands", []))
-        ver_notes_raw = str(result.verification.get("notes") or "")
+        ver_passed = bool(redacted_result.verification.get("passed", False))
+        ver_cmds_raw = list(redacted_result.verification.get("commands", []))
+        ver_notes_raw = str(redacted_result.verification.get("notes") or "")
 
         for chg_n, chg_ch, art_n, art_ch, risk_n, risk_ch, cmd_n, cmd_ch, notes_ch in stages:
-            changed = _clamp_list(result.changed_files, chg_n, chg_ch, show_more=chg_n > 0) if chg_n > 0 else []
-            artifacts = _clamp_list(result.produced_artifacts, art_n, art_ch, show_more=art_n > 0) if art_n > 0 else []
-            risks = _clamp_list(result.risks_or_blockers, risk_n, risk_ch, show_more=False) if risk_n > 0 else []
+            changed = _clamp_list(redacted_result.changed_files, chg_n, chg_ch, show_more=chg_n > 0) if chg_n > 0 else []
+            artifacts = _clamp_list(redacted_result.produced_artifacts, art_n, art_ch, show_more=art_n > 0) if art_n > 0 else []
+            risks = _clamp_list(redacted_result.risks_or_blockers, risk_n, risk_ch, show_more=False) if risk_n > 0 else []
             cmds = _clamp_list(ver_cmds_raw, cmd_n, cmd_ch, show_more=False) if cmd_n > 0 else []
             notes = _clamp_str(ver_notes_raw, notes_ch) if notes_ch > 0 else ""
             compact = _fit_summary_to_budget(
-                status=result.status,
-                summary=result.summary,
+                status=redacted_result.status,
+                summary=redacted_result.summary,
                 changed_files=changed,
                 produced_artifacts=artifacts,
                 verification={"passed": ver_passed, "commands": cmds, "notes": notes},

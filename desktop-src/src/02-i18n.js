@@ -12,6 +12,23 @@ const EN = {
     resume: 'Resume',
     resetBreaker: 'Reset Breaker',
     stop: 'Stop',
+    undo: 'Undo',
+    report: 'Report',
+    historyShow: 'History & Artifacts',
+    historyHide: 'Hide History & Artifacts',
+    handover: 'Handover',
+    proofCapsule: 'Proof Capsule',
+    proof: 'Proof',
+    outboxTitle: n => `Action Outbox (${n} pending)`,
+    approve: 'Approve',
+    dismiss: 'Dismiss',
+    approveAll: 'Approve All',
+    dismissAll: 'Dismiss All',
+    noPastRuns: 'No past runs recorded yet.',
+    decidedOutbox: list => `Decided outbox: ${list}`,
+    artifactMissing: (kind, id) => `Artifact (${kind}) not found for ${id}`,
+    errorBoundaryTitle: 'Cockpit panel crashed unexpectedly',
+    errorBoundaryRetry: 'Retry',
     controlError: 'Control request failed.',
     workersHeading: 'Workers',
     leadsHeading: 'Pyramid Leads',
@@ -124,8 +141,182 @@ const EN = {
     subtitle: 'Zero-config multi-agent orchestration built on hermes_sdk.',
     ceilingNote: 'Concurrency ceiling M is inherited directly from Hermes delegation.max_concurrent_children (single source of truth).',
     displayTitle: 'Mascot & Gamification Display',
-    displayDesc: 'Controls 64x64 crispEdges pixel-art mascots, WAAPI animations, delta pop-ups, XP progression, and achievement badges. Stored locally via plugin SDK ctx.storage.'
+    displayDesc: 'Controls 64x64 crispEdges pixel-art mascots, WAAPI animations, delta pop-ups, XP progression, and achievement badges. Stored locally via plugin SDK ctx.storage.',
+    localeTitle: 'Language & Direction',
+    localeDesc: 'Choose automatic host language detection, English (LTR), or Arabic (RTL).',
+    localeAuto: 'Auto',
+    localeEn: 'EN',
+    localeAr: 'AR'
   }
+}
+
+const AR = {
+  panel: {
+    title: 'سرب هيرميس',
+    emptyTitle: 'لا يوجد تشغيل سرب نشط',
+    emptyBody: 'ابدأ سرباً بأمر /swarm في الدردشة لعرض التوازي وعزل المساحة والمسارات وكفاءة الكاش والشخصيات المتحركة ونقاط الخبرة هنا.',
+    expand: 'توسيع لوحة السرب',
+    collapse: 'طي لوحة السرب',
+    openSidecar: 'فتح اللوحة الجانبية',
+    pause: 'إيقاف مؤقت',
+    resume: 'استئناف',
+    resetBreaker: 'إعادة ضبط القاطع',
+    stop: 'إيقاف',
+    undo: 'تراجع',
+    report: 'التقرير',
+    historyShow: 'السجل والمخرجات',
+    historyHide: 'إخفاء السجل والمخرجات',
+    handover: 'التسليم',
+    proofCapsule: 'كبسولة الإثبات',
+    proof: 'إثبات',
+    outboxTitle: n => `صندوق الإجراءات (${n} معلّق)`,
+    approve: 'اعتماد',
+    dismiss: 'رفض',
+    approveAll: 'اعتماد الكل',
+    dismissAll: 'رفض الكل',
+    noPastRuns: 'لا توجد تشغيلات سابقة مسجلة بعد.',
+    decidedOutbox: list => `إجراءات محسومة: ${list}`,
+    artifactMissing: (kind, id) => `المخرج (${kind}) غير موجود للتشغيل ${id}`,
+    errorBoundaryTitle: 'حدث خطأ غير متوقع في لوحة السرب',
+    errorBoundaryRetry: 'إعادة المحاولة',
+    controlError: 'فشل تنفيذ أمر التحكم.',
+    workersHeading: 'العاملون',
+    leadsHeading: 'قادة الهرم',
+    leavesHeading: 'العاملون المنفذون',
+    spotlightHint: (live, total) => `${live} متحرك · ${total - live} ثابت 60 FPS`,
+    showMore: n => `عرض الكل (${n})`,
+    showLess: 'عرض أقل'
+  },
+  scaling: {
+    flat: 'مسطّح',
+    pyramid: 'هرمي',
+    elastic: 'مرن',
+    workers: (active, cap) => (cap > 0 ? `${active} / ${cap} عامل` : `${active} نشط`),
+    title: 'سقف التوازي موروث مباشرة من إعداد Hermes delegation.max_concurrent_children'
+  },
+  workspace: {
+    gitWorktree: 'فرع Git معزول',
+    nonGit: 'مجلد غير Git',
+    remoteScoped: 'نطاق عن بُعد',
+    healthy: 'سليم',
+    scopeWarn: 'تحذير نطاق',
+    conflicts: n => (n === 1 ? 'تعارض واحد' : `${n} تعارضات`)
+  },
+  route: {
+    defaultLabel: 'الافتراضي',
+    fallback: 'احتياطي',
+    refused: 'مرفوض',
+    saved: tok => `تم توفير ${tok}`
+  },
+  telemetry: {
+    cacheHit: pct => `كاش ${pct}`,
+    yieldSaved: tok => `توفير المخرجات ${tok} توكن`,
+    steps: n => `${n} خطوات`,
+    tokensSaved: tok => `تم توفير ${tok} توكن`
+  },
+  breaker: {
+    billing: 'توقف بسبب الفوترة أو الرصيد (402)',
+    rateLimit: 'انتظار بسبب حد المعدّل (429)',
+    conflict: 'توقف بسبب تعارض دمج',
+    generic: 'تم تفعيل قاطع الحماية',
+    retryIn: s => `إعادة المحاولة خلال ${s}ث`
+  },
+  mascot: {
+    state: {
+      thinking: 'يفكّر',
+      writing: 'يكتب',
+      reading: 'يقرأ',
+      searching: 'يبحث',
+      running: 'ينفّذ',
+      waiting_tool: 'ينتظر',
+      coordinating: 'ينسّق',
+      reviewing: 'يراجع',
+      standby: 'استعداد',
+      done: 'مكتمل',
+      celebrating: 'يحتفل',
+      blocked: 'محجوب'
+    },
+    reaction: {
+      '402': 'توقف الرصيد 402',
+      '429': 'انتظار 429',
+      conflict: 'تعارض دمج',
+      error: 'خطأ'
+    },
+    idle: {
+      coffee: 'يشرب القهوة',
+      phone: 'يتابع التحديثات',
+      music: 'يستمع للموسيقى'
+    },
+    studioTitle: name => `استوديو الشخصية — ${name}`,
+    previewStates: 'معاينة الحالات',
+    idleVignette: 'حالة الاستعداد',
+    persona: 'الشخصية',
+    telemetry: 'القياسات',
+    liveMode: 'مباشر',
+    close: 'إغلاق',
+    inspect: name => `فحص شخصية ${name}`
+  },
+  gamification: {
+    hudLabel: 'تقدّم السرب ونظام المكافآت',
+    displayLabel: 'الشخصيات والمكافآت',
+    levelShort: lvl => `مستوى ${lvl}`,
+    xpProgress: (cur, next) => `${cur} / ${next} XP`,
+    streak: n => `سلسلة ${n}`,
+    waveCompleteTitle: 'اكتملت الموجة!',
+    waveCompleteSub: (done, total, xp) => `تم دمج ${done}/${total} حزمة · +${xp} XP`,
+    phase: {
+      launch: 'إطلاق',
+      plan: 'تخطيط',
+      build: 'بناء',
+      verify: 'تحقق',
+      shipped: 'مكتمل'
+    },
+    badges: {
+      first_wave: { label: 'الموجة الأولى', proof: 'أكمل أول حزمة عمل في السرب' },
+      cache_master: { label: 'خبير الكاش', proof: 'وصل إلى نسبة إصابة كاش 80% أو أكثر' },
+      yield_saver: { label: 'موفّر التوكنات', proof: 'وفّر 25 ألف توكن أو أكثر عبر الملخصات المضغوطة' },
+      clean_sweep: { label: 'اجتياز نظيف', proof: 'أكمل التشغيل بدون أخطاء أو تعارضات' },
+      pyramid_commander: { label: 'قائد الهرم', proof: 'أدار سرباً هرمياً بأكثر من 12 عاملاً' },
+      streak_flame: { label: 'سلسلة مشتعلة', proof: 'وصل إلى 5 إكمالات متتالية نظيفة' },
+      conflict_resolver: { label: 'دمج بلا تعارض', proof: 'دمج تشغيل Git Worktree بدون أي تعارض' },
+      resilient_recovery: { label: 'ناجي القاطع', proof: 'حافظ على العمل المكتمل رغم توقف المزوّد' }
+    }
+  },
+  cmd: {
+    toggle: 'إظهار أو إخفاء لوحة سرب هيرميس',
+    keywords: 'سرب لوحة عمال هرم مسار كاش شخصية مكافآت'
+  },
+  settings: {
+    title: 'سرب هيرميس',
+    subtitle: 'تنسيق وكلاء متعددين بدون إعداد مسبق ومبني على hermes_sdk.',
+    ceilingNote: 'سقف التوازي M موروث مباشرة من إعداد Hermes delegation.max_concurrent_children (مصدر واحد للحقيقة).',
+    displayTitle: 'عرض الشخصيات والمكافآت',
+    displayDesc: 'يتحكم في شخصيات 64x64 البكسلية، وحركات WAAPI، وإشعارات الفروقات، ونقاط الخبرة، والشارات. يُحفظ محلياً عبر ctx.storage.',
+    localeTitle: 'اللغة والاتجاه',
+    localeDesc: 'اختر كشف اللغة التلقائي أو الإنجليزية (LTR) أو العربية (RTL).',
+    localeAuto: 'تلقائي',
+    localeEn: 'EN',
+    localeAr: 'AR'
+  }
+}
+
+const isRtlLocale = locale => String(locale || '').trim().toLowerCase().startsWith('ar')
+
+const resolveActiveLocale = uiLocale => {
+  const pref = normalizeUiLocale(uiLocale)
+  if (pref === 'en' || pref === 'ar') return pref
+  if (typeof document !== 'undefined' && document.documentElement) {
+    const lang = String(document.documentElement.lang || '').toLowerCase()
+    if (lang.startsWith('ar')) return 'ar'
+  }
+  return 'en'
+}
+
+const useSwarmLocale = () => {
+  const ui = useAtomValue($ui)
+  const locale = resolveActiveLocale(ui && ui.locale)
+  const isRtl = isRtlLocale(locale)
+  return { locale, isRtl, dir: isRtl ? 'rtl' : 'ltr' }
 }
 
 const lookupKey = (bundle, key) =>
@@ -133,27 +324,38 @@ const lookupKey = (bundle, key) =>
     .split('.')
     .reduce((acc, part) => (acc && typeof acc === 'object' ? acc[part] : undefined), bundle)
 
-const fallbackTranslate = (key, ...args) => {
-  const val = lookupKey(EN, key)
+const translateFromBundle = (bundle, key, ...args) => {
+  const val = lookupKey(bundle, key)
   if (typeof val === 'function') return String(val(...args))
   if (typeof val === 'string') return val
-  return String(key || '')
+  return ''
 }
 
+const fallbackTranslate = (key, ...args) =>
+  translateFromBundle(EN, key, ...args) || String(key || '')
+
 const useSwarmText = () => {
+  const ui = useAtomValue($ui)
+  const pref = normalizeUiLocale(ui && ui.locale)
+  const activeLocale = resolveActiveLocale(pref)
+  const localBundle = activeLocale === 'ar' ? AR : EN
   const sdkT = SdkNs && typeof SdkNs.usePluginI18n === 'function' ? SdkNs.usePluginI18n(ID) : null
   return useCallback(
     (key, ...args) => {
+      if (pref === 'en' || pref === 'ar') {
+        const direct = translateFromBundle(localBundle, key, ...args)
+        if (direct) return direct
+      }
       if (typeof sdkT === 'function') {
         try {
           const out = sdkT(key, ...args)
           if (out && out !== key) return out
         } catch {
-          /* fall back to built-in EN bundle */
+          /* fall back to built-in bundle */
         }
       }
-      return fallbackTranslate(key, ...args)
+      return translateFromBundle(localBundle, key, ...args) || fallbackTranslate(key, ...args)
     },
-    [sdkT]
+    [pref, localBundle, sdkT]
   )
 }

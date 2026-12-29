@@ -38,6 +38,7 @@ from . import (
     swarm_prefix,
     swarm_resilience,
     swarm_store,
+    swarm_verify,
     swarm_workspace,
 )
 
@@ -51,6 +52,11 @@ _SHELL_TOOLS: frozenset[str] = frozenset(
 )
 _SPIN_NUDGE_THRESHOLD = 3
 _SPIN_BLOCK_THRESHOLD = 5
+_CYCLE_NUDGE_THRESHOLD = 2
+_CYCLE_BLOCK_THRESHOLD = 3
+_STAGNATION_NUDGE_THRESHOLD = 12
+_NEAR_REPEAT_JACCARD = 0.85
+_SPIN_RING_LIMIT = 12
 _RECITATION_INTERVAL_STEPS = 4
 
 _V4A_TARGET_RE = re.compile(
@@ -143,6 +149,106 @@ def _extract_error_snippet(result: Any) -> str | None:
     return None
 
 
+def _tokenize_error_signature(tool_name: str, args: Any, error_text: str) -> list[str]:
+    primary = ""
+    if isinstance(args, Mapping):
+        for key in ("command", "cmd", "path", "file_path", "target_path", "query"):
+            val = args.get(key)
+            if isinstance(val, str) and val.strip():
+                primary = " ".join(val.split())[:120]
+                break
+    norm_err = _HEX_NOISE_RE.sub("0xH", " ".join(error_text.split()))
+    norm_err = _DIGIT_NOISE_RE.sub("N", norm_err)[:180]
+    raw = f"{tool_name} {primary} {norm_err}".lower()
+    tokens = sorted({tok for tok in re.findall(r"[a-z0-9_./:-]+", raw) if len(tok) >= 2})
+    return tokens[:24]
+
+
+def _jaccard_similarity(tokens_a: list[str], tokens_b: list[str]) -> float:
+    if not tokens_a or not tokens_b:
+        return 0.0
+    set_a = set(tokens_a)
+    set_b = set(tokens_b)
+    union = len(set_a | set_b)
+    return (len(set_a & set_b) / union) if union else 0.0
+
+
+def _detect_error_cycle(fps: list[str]) -> int:
+    """Return trailing repetition count (>= 2) for period-2 or period-3 error cycles."""
+    best = 0
+    for period in (2, 3):
+        if len(fps) < period * 2:
+            continue
+        pattern = fps[-period:]
+        if len(set(pattern)) < 2:
+            continue
+        cycles = 0
+        idx = len(fps)
+        while idx >= period and fps[idx - period : idx] == pattern:
+            cycles += 1
+            idx -= period
+        if cycles >= 2 and cycles > best:
+            best = cycles
+    return best
+
+
+def _load_recent_fps(raw_json: Any) -> list[dict[str, Any]]:
+    if isinstance(raw_json, list):
+        items = raw_json
+    elif isinstance(raw_json, str) and raw_json.strip():
+        try:
+            parsed = json.loads(raw_json)
+        except (json.JSONDecodeError, TypeError):
+            return []
+        items = parsed if isinstance(parsed, list) else []
+    else:
+        return []
+    out: list[dict[str, Any]] = []
+    for entry in items[-_SPIN_RING_LIMIT:]:
+        if isinstance(entry, Mapping) and entry.get("fp"):
+            toks = entry.get("tokens")
+            out.append(
+                {
+                    "fp": str(entry["fp"]),
+                    "tokens": [str(t) for t in toks[:24]] if isinstance(toks, list) else [],
+                }
+            )
+    return out
+
+
+def _classify_spin_loop(
+    recent_fps: list[dict[str, Any]],
+    *,
+    current_fp: str,
+    current_tokens: list[str],
+    prev_repeat_count: int,
+    stagnation_steps: int,
+) -> tuple[int, str, bool]:
+    """Classify (repeat_count, spin_kind, should_block) across exact, near, cycle, and stagnation."""
+    prev_entry = recent_fps[-1] if recent_fps else None
+    updated_fps = [*recent_fps, {"fp": current_fp, "tokens": current_tokens}][-_SPIN_RING_LIMIT:]
+    fp_list = [str(item["fp"]) for item in updated_fps]
+
+    cycle_count = _detect_error_cycle(fp_list)
+    if cycle_count >= _CYCLE_NUDGE_THRESHOLD:
+        return cycle_count, "cycle", cycle_count >= _CYCLE_BLOCK_THRESHOLD
+
+    if prev_entry is not None and str(prev_entry["fp"]) == current_fp:
+        rep = max(1, int(prev_repeat_count)) + 1
+        return rep, "exact_repeat", rep >= _SPIN_BLOCK_THRESHOLD
+
+    if prev_entry is not None:
+        sim = _jaccard_similarity(current_tokens, list(prev_entry.get("tokens") or ()))
+        if sim >= _NEAR_REPEAT_JACCARD:
+            rep = max(1, int(prev_repeat_count)) + 1
+            return rep, "near_repeat", rep >= _SPIN_BLOCK_THRESHOLD
+
+    if stagnation_steps >= _STAGNATION_NUDGE_THRESHOLD:
+        return stagnation_steps, "stagnation", False
+
+    return 1, "exact_repeat", False
+
+
 def _tool_failure_fingerprint(tool_name: str, args: Any, error_text: str) -> str:
     primary = ""
     if isinstance(args, Mapping):
@@ -181,12 +287,21 @@ def on_turn_before_start(ctx: HookContext, event: TurnInput) -> AddContext | Non
         owned = list(pkt["owned_paths"]) if pkt else []
         repeats = int(child.get("repeat_fp_count") or 0)
         steps = int(child.get("distinct_steps") or 0)
-        if repeats >= _SPIN_NUDGE_THRESHOLD:
+        spin_kind = str(child.get("spin_kind") or "exact_repeat")
+        stagnation = int(child.get("stagnation_steps") or 0)
+        should_nudge = (
+            (spin_kind == "cycle" and repeats >= _CYCLE_NUDGE_THRESHOLD)
+            or (spin_kind == "stagnation" and stagnation >= _STAGNATION_NUDGE_THRESHOLD)
+            or (spin_kind in {"", "exact_repeat", "near_repeat"} and repeats >= _SPIN_NUDGE_THRESHOLD)
+        )
+        if should_nudge:
+            nudge_count = stagnation if spin_kind == "stagnation" else repeats
             return AddContext(
                 text=swarm_prefix.build_child_spin_nudge(
                     worker_id=wid,
                     owned_paths=owned,
-                    repeat_count=repeats,
+                    repeat_count=nudge_count,
+                    loop_kind=spin_kind or "exact_repeat",
                 )
             )
         if steps > 0 and steps % _RECITATION_INTERVAL_STEPS == 0 and pkt is not None:
@@ -280,18 +395,18 @@ def on_tool_before_call(ctx: HookContext, event: ToolProposed) -> ToolBlock | No
                     )
                 )
 
-    # Guard 2a: Zero-progress spin circuit breaker inside delegated child workers.
+    # Guard 2a: Multi-class spin circuit breaker inside delegated child workers.
     child = store.get_child_session(sid) if sid else None
-    if child is not None and child.get("run_id"):
-        if (
-            int(child.get("repeat_fp_count") or 0) >= _SPIN_BLOCK_THRESHOLD
-            and event.tool_name != "swarm_submit"
-        ):
+    if child is not None and child.get("run_id") and event.tool_name != "swarm_submit":
+        rep = int(child.get("repeat_fp_count") or 0)
+        spin_kind = str(child.get("spin_kind") or "exact_repeat")
+        tripped_cycle = spin_kind == "cycle" and rep >= _CYCLE_BLOCK_THRESHOLD
+        tripped_repeat = spin_kind in {"", "exact_repeat", "near_repeat"} and rep >= _SPIN_BLOCK_THRESHOLD
+        if tripped_cycle or tripped_repeat:
             return ToolBlock(
                 message=(
-                    f"Zero-progress spin circuit breaker tripped "
-                    f"({int(child.get('repeat_fp_count') or 0)}x identical failure). "
-                    "Submit partial or blocked WorkPacketResult via swarm_submit now."
+                    f"Zero-progress spin circuit breaker tripped ({spin_kind or 'exact_repeat'} "
+                    f"{rep}x). Submit partial or blocked WorkPacketResult via swarm_submit now."
                 )
             )
 
@@ -318,6 +433,18 @@ def on_tool_before_call(ctx: HookContext, event: ToolProposed) -> ToolBlock | No
                 )
                 if not allowed:
                     return ToolBlock(message=reason)
+                try:
+                    rel_target = swarm_workspace.canonicalize_rel_path(target, base_root)
+                except ValueError:
+                    rel_target = target
+                tamper_reason = swarm_verify.is_protected_test_tamper(
+                    rel_target,
+                    pkt["owned_paths"],
+                    str(run.get("posture") or "standard"),
+                    str(pkt.get("packet_kind") or "work"),
+                )
+                if tamper_reason:
+                    return ToolBlock(message=tamper_reason)
 
     # Guard 2c: Terminal workdir confinement & high-signal sandbox escape guard inside child workers.
     if event.tool_name in _SHELL_TOOLS and child is not None and child.get("run_id"):
@@ -374,31 +501,55 @@ def on_tool_finished(ctx: HookContext, event: ToolFinished) -> None:
     if child is not None and child.get("run_id") and event.tool_name != "delegate_task":
         err_text = _extract_error_snippet(event.result)
         prev_steps = int(child.get("distinct_steps") or 0)
-        prev_fp = str(child.get("last_tool_fp") or "")
         prev_rep = int(child.get("repeat_fp_count") or 0)
+        prev_stag = int(child.get("stagnation_steps") or 0)
+        recent_fps = _load_recent_fps(child.get("recent_fps_json"))
         if err_text is None:
-            store.update_child_spin(
-                sid,
-                distinct_steps=prev_steps + 1,
-                last_tool_fp="",
-                repeat_fp_count=0,
-            )
-        else:
-            fp = _tool_failure_fingerprint(event.tool_name, event.args, err_text)
-            if fp == prev_fp:
-                store.update_child_spin(
-                    sid,
-                    distinct_steps=prev_steps,
-                    last_tool_fp=fp,
-                    repeat_fp_count=prev_rep + 1,
-                )
-            else:
+            is_progress_write = event.tool_name in _FILE_WRITE_TOOLS or event.tool_name == "swarm_submit"
+            if is_progress_write:
                 store.update_child_spin(
                     sid,
                     distinct_steps=prev_steps + 1,
-                    last_tool_fp=fp,
-                    repeat_fp_count=1,
+                    last_tool_fp="",
+                    repeat_fp_count=0,
+                    recent_fps_json="[]",
+                    stagnation_steps=0,
+                    spin_kind="",
                 )
+            else:
+                next_stag = prev_stag + 1
+                next_kind = "stagnation" if next_stag >= _STAGNATION_NUDGE_THRESHOLD else ""
+                store.update_child_spin(
+                    sid,
+                    distinct_steps=prev_steps + 1,
+                    last_tool_fp="",
+                    repeat_fp_count=0,
+                    recent_fps_json=json.dumps(recent_fps),
+                    stagnation_steps=next_stag,
+                    spin_kind=next_kind,
+                )
+        else:
+            fp = _tool_failure_fingerprint(event.tool_name, event.args, err_text)
+            tokens = _tokenize_error_signature(event.tool_name, event.args, err_text)
+            next_stag = prev_stag + 1
+            rep, spin_kind, _should_block = _classify_spin_loop(
+                recent_fps,
+                current_fp=fp,
+                current_tokens=tokens,
+                prev_repeat_count=prev_rep,
+                stagnation_steps=next_stag,
+            )
+            updated_fps = [*recent_fps, {"fp": fp, "tokens": tokens}][-_SPIN_RING_LIMIT:]
+            next_steps = prev_steps if spin_kind in {"exact_repeat", "near_repeat"} and rep > 1 else prev_steps + 1
+            store.update_child_spin(
+                sid,
+                distinct_steps=next_steps,
+                last_tool_fp=fp,
+                repeat_fp_count=rep if spin_kind != "stagnation" else 0,
+                recent_fps_json=json.dumps(updated_fps),
+                stagnation_steps=next_stag,
+                spin_kind=spin_kind,
+            )
         return
 
     if event.tool_name != "delegate_task":

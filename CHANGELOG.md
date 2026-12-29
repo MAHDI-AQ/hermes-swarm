@@ -2,6 +2,17 @@
 
 All notable changes to `hermes-swarm` are documented in this file. This project follows [Semantic Versioning](https://semver.org/).
 
+## [1.0.2] - 2026-12-29
+
+Focused hardening patch closing the highest-value gaps identified in the pre-`v1.0` vs `v1.0.1` comparison with **zero** new tools, **zero** new hooks, **zero** new slash commands, and **zero** new `plugin.yaml` settings.
+
+### Added
+
+- **Universal Secret Redaction (`swarm_resilience.py`):** Pure-stdlib `redact_secrets` and `redact_value` scrub PEM keys, API tokens, GitHub/AWS/Google/Slack tokens, `Bearer` headers, and credential key/value pairs before writing `.swarm/artifacts/*.md`, `HANDOVER.md`, `proof_capsule.json`, `conflict-*.patch`, and Action Outbox items (leaving commit SHAs and numeric counters intact).
+- **Multi-Class Loop & Stagnation Detector (`swarm_hooks.py`, `swarm_store.py`, `swarm_prefix.py`):** Additive SQLite `SCHEMA_VERSION = 4` migration (`recent_fps_json`, `stagnation_steps`, `spin_kind`) extending the spin guard from exact repeats to period-2/3 `cycle`, Jaccard `>= 0.85` `near_repeat`, and 12-turn no-write `stagnation` detection.
+- **Oracle-Protected Test-File Tamper Guard (`swarm_verify.py`, `swarm_hooks.py`):** Prevents `work` packets under `strict`/`adversarial` postures from editing unowned test files unless explicitly authorized in `owned_paths`.
+- **Bilingual `EN/AR` RTL Cockpit & `SwarmErrorBoundary` (`desktop-src/src/`):** Added complete Arabic locale dictionary mirroring `EN` with `dir="rtl"` rendering, a segmented `Auto | EN | AR` toggle persisted via `ctx.storage`, and a React `componentDidCatch` recovery boundary wrapping all mounted cockpit surfaces.
+
 ## [1.0.1] - 2026-12-27
 
 Additive vertical-slice expansion built cleanly on the `v1.0.0` `hermes_sdk` kernel with **zero** new tools, **zero** new hooks, **zero** new slash commands, **zero** new `plugin.yaml` settings, and **zero** background daemons.

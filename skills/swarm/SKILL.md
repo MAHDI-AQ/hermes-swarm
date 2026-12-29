@@ -1,7 +1,7 @@
 ---
 name: swarm
 description: Native multi-agent swarm orchestration over Hermes delegation with scaling topologies and dual workspace isolation
-version: "1.0.1"
+version: "1.0.2"
 ---
 # Hermes Swarm Orchestration
 

@@ -199,3 +199,58 @@ def build_blinded_verifier_context(
     retry_count = int(pkt.get("retry_count") or 0)
     lines.append(f"Retry Budget: {retry_count}/1 (max 1 targeted fix cycle).")
     return "\n".join(lines)
+
+
+def _is_test_file_path(rel_path: str) -> bool:
+    """Return True if *rel_path* identifies an automated test or spec file."""
+    norm = str(rel_path or "").replace("\\", "/").strip().lstrip("./").lower()
+    if not norm:
+        return False
+    parts = norm.split("/")
+    if any(seg in {"test", "tests", "__tests__"} for seg in parts[:-1]):
+        return True
+    name = parts[-1]
+    if name.startswith("test_") and name.endswith(".py"):
+        return True
+    if name.endswith("_test.py") or name.endswith("_test.go") or name.endswith("_test.rs"):
+        return True
+    if ".test." in name or ".spec." in name:
+        return True
+    return False
+
+
+def _rule_explicitly_authorizes_tests(rule: str) -> bool:
+    """Return True only when an owned_paths rule intentionally targets test files."""
+    norm = str(rule or "").replace("\\", "/").strip().lstrip("./").lower().rstrip("/")
+    if not norm or norm in {"*", "**", "**/*"}:
+        return False
+    parts = norm.split("/")
+    for seg in parts:
+        if "test" in seg or "spec" in seg:
+            return True
+    return False
+
+
+def is_protected_test_tamper(
+    rel_path: str,
+    owned_paths: Sequence[str],
+    posture: str,
+    packet_kind: str,
+) -> str | None:
+    """Block work packets under strict/adversarial postures from modifying unowned test files.
+
+    Dedicated test workers (e.g. owned_paths=['tests/'] or ['tests/test_app.py']) remain allowed.
+    """
+    if str(packet_kind or "work").strip().lower() != "work":
+        return None
+    if normalize_posture(posture) not in {"strict", "adversarial"}:
+        return None
+    if not _is_test_file_path(rel_path):
+        return None
+    if any(_rule_explicitly_authorizes_tests(rule) for rule in (owned_paths or ())):
+        return None
+    return (
+        f"Protected test-file tamper guard ({normalize_posture(posture)} posture): "
+        f"work packet may not modify test file '{rel_path}' unless explicitly listed in owned_paths "
+        "(e.g. 'tests/' or the exact test path)."
+    )

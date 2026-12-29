@@ -2,6 +2,7 @@
 
 import * as SdkNs from '@hermes/plugin-sdk'
 import {
+  Component,
   createContext,
   createElement,
   memo,
@@ -21,6 +22,7 @@ const GAMIFICATION_STORAGE_KEY = 'hsw:gamification:v1'
 const WORKER_PAGE_SIZE = 12
 const MAX_ANIMATED_MASCOTS = 12
 const DISPLAY_MODES = ['Full', 'Compact', 'Minimal']
+const UI_LOCALES = ['auto', 'en', 'ar']
 
 const h = createElement
 
@@ -63,11 +65,19 @@ const normalizeDisplayMode = raw => {
   return 'Full'
 }
 
+const normalizeUiLocale = raw => {
+  const s = String(raw || '').trim().toLowerCase()
+  if (s === 'en' || s.startsWith('en-')) return 'en'
+  if (s === 'ar' || s.startsWith('ar-')) return 'ar'
+  return 'auto'
+}
+
 const $ui = safeAtom({
   expanded: {},
   showAllWorkers: {},
   sidecarOpen: false,
-  displayMode: 'Full'
+  displayMode: 'Full',
+  locale: 'auto'
 })
 
 const $studio = safeAtom(null)
@@ -132,7 +142,8 @@ const pruneUiState = raw => {
     expanded,
     showAllWorkers,
     sidecarOpen: Boolean(src.sidecarOpen),
-    displayMode: normalizeDisplayMode(src.displayMode)
+    displayMode: normalizeDisplayMode(src.displayMode),
+    locale: normalizeUiLocale(src.locale)
   }
 }
 
@@ -164,6 +175,13 @@ const setDisplayMode = mode => {
   const cur = $ui.get()
   if (cur.displayMode === next) return
   $ui.set({ ...cur, displayMode: next })
+}
+
+const setUiLocale = locale => {
+  const next = normalizeUiLocale(locale)
+  const cur = $ui.get()
+  if (cur.locale === next) return
+  $ui.set({ ...cur, locale: next })
 }
 
 const openMascotStudio = item => $studio.set(item || null)

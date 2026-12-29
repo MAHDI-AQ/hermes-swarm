@@ -21,7 +21,7 @@ const HermesSwarmPlugin = {
     })
 
     if (ctx.i18n && typeof ctx.i18n.register === 'function') {
-      ctx.i18n.register({ en: EN })
+      ctx.i18n.register({ en: EN, ar: AR })
     }
 
     if (ctx.storage && typeof ctx.storage.get === 'function') {
@@ -191,6 +191,7 @@ const HermesSwarmPlugin = {
 export {
   $gamification,
   $ui,
+  AR,
   AbsorbMetric,
   AchievementBadgeRow,
   CacheEfficiencyIndicator,
@@ -198,9 +199,11 @@ export {
   CockpitContext,
   DISPLAY_MODES,
   DisplayModeToggle,
+  EN,
   GAMIFICATION_STORAGE_KEY,
   GamificationHud,
   HistoryAndArtifactDrawer,
+  LocaleToggle,
   MASCOT_STATES,
   MAX_ANIMATED_MASCOTS,
   MascotActivityBubble,
@@ -213,8 +216,10 @@ export {
   ScalingTopologyBadge,
   SwarmCockpitPanel,
   SwarmComposerBand,
+  SwarmErrorBoundary,
   SwarmSettingsSummary,
   SwarmStatusBarPill,
+  UI_LOCALES,
   UI_STORAGE_KEY,
   WaveGanttChart,
   WorkerRouteBadge,
@@ -227,14 +232,18 @@ export {
   getAvatarPalette,
   getMemberPersona,
   getRankForXp,
+  isRtlLocale,
   normalizeSwarmState,
+  normalizeUiLocale,
   partitionPyramidWorkers,
   prefersReducedMotion,
+  resolveActiveLocale,
   resolveAvatarAnimState,
   resolveMascotReaction,
   selectAnimatedWorkerIds,
   sendSwarmControl,
   setDisplayMode,
+  setUiLocale,
   toggleShowAllWorkers
 }
 export default HermesSwarmPlugin

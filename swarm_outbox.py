@@ -6,6 +6,8 @@ import uuid
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from . import swarm_resilience
+
 VALID_OUTBOX_STATUSES: frozenset[str] = frozenset({"pending", "approved", "dismissed"})
 
 
@@ -23,7 +25,7 @@ def normalize_outbox_actions(
         if not isinstance(item, Mapping):
             raise ValueError(f"outbox_actions[{idx}] must be an object")
         action_type = str(item.get("action_type") or "external_op").strip()[:64]
-        summary = " ".join(str(item.get("summary") or "").split())[:240]
+        summary = swarm_resilience.redact_secrets(" ".join(str(item.get("summary") or "").split()))[:240]
         if not summary:
             raise ValueError(f"outbox_actions[{idx}].summary must be non-empty")
         payload = item.get("payload")
@@ -35,6 +37,7 @@ def normalize_outbox_actions(
             item_id = f"ob-{run_id[:16]}-{worker_id[:16]}-{safe_id}"
         else:
             item_id = f"ob-{uuid.uuid4().hex[:8]}"
+        redacted_payload = swarm_resilience.redact_value(dict(payload or {}))
         out.append(
             {
                 "item_id": item_id,
@@ -42,7 +45,7 @@ def normalize_outbox_actions(
                 "worker_id": worker_id,
                 "action_type": action_type,
                 "summary": summary,
-                "payload": dict(payload or {}),
+                "payload": redacted_payload if isinstance(redacted_payload, dict) else {},
                 "status": "pending",
             }
         )

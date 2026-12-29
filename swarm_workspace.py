@@ -1184,7 +1184,7 @@ def write_conflict_patch(
                 sections.append("")
         except (OSError, subprocess.SubprocessError):
             pass
-    abs_out.write_text("\n".join(sections), encoding="utf-8")
+    abs_out.write_text(swarm_resilience.redact_secrets("\n".join(sections)), encoding="utf-8")
     return rel_out
 
 

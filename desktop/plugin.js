@@ -1,13 +1,14 @@
 // Auto-generated from desktop-src/src/*.js by desktop-src/build.mjs — do not edit by hand.
 import * as SdkNs from '@hermes/plugin-sdk'
-import { createContext, createElement, memo, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { Component, createContext, createElement, memo, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 const ID = 'hermes-swarm'
-const PLUGIN_VERSION_FALLBACK = '1.0.1'
+const PLUGIN_VERSION_FALLBACK = '1.0.2'
 const UI_STORAGE_KEY = 'hsw:ui:v1'
 const GAMIFICATION_STORAGE_KEY = 'hsw:gamification:v1'
 const WORKER_PAGE_SIZE = 12
 const MAX_ANIMATED_MASCOTS = 12
 const DISPLAY_MODES = ['Full', 'Compact', 'Minimal']
+const UI_LOCALES = ['auto', 'en', 'ar']
 const h = createElement
 const jsx = (type, props, key) => {
 if (!props) return key !== undefined ? h(type, { key }) : h(type)
@@ -44,11 +45,18 @@ if (s === 'compact') return 'Compact'
 if (s === 'minimal') return 'Minimal'
 return 'Full'
 }
+const normalizeUiLocale = raw => {
+const s = String(raw || '').trim().toLowerCase()
+if (s === 'en' || s.startsWith('en-')) return 'en'
+if (s === 'ar' || s.startsWith('ar-')) return 'ar'
+return 'auto'
+}
 const $ui = safeAtom({
 expanded: {},
 showAllWorkers: {},
 sidecarOpen: false,
-displayMode: 'Full'
+displayMode: 'Full',
+locale: 'auto'
 })
 const $studio = safeAtom(null)
 const useAtomValue = store => {
@@ -107,7 +115,8 @@ return {
 expanded,
 showAllWorkers,
 sidecarOpen: Boolean(src.sidecarOpen),
-displayMode: normalizeDisplayMode(src.displayMode)
+displayMode: normalizeDisplayMode(src.displayMode),
+locale: normalizeUiLocale(src.locale)
 }
 }
 const setExpanded = (sessionKey, nextOpen) => {
@@ -135,6 +144,12 @@ const next = normalizeDisplayMode(mode)
 const cur = $ui.get()
 if (cur.displayMode === next) return
 $ui.set({ ...cur, displayMode: next })
+}
+const setUiLocale = locale => {
+const next = normalizeUiLocale(locale)
+const cur = $ui.get()
+if (cur.locale === next) return
+$ui.set({ ...cur, locale: next })
 }
 const openMascotStudio = item => $studio.set(item || null)
 const closeMascotStudio = () => $studio.set(null)
@@ -436,6 +451,23 @@ pause: 'Pause',
 resume: 'Resume',
 resetBreaker: 'Reset Breaker',
 stop: 'Stop',
+undo: 'Undo',
+report: 'Report',
+historyShow: 'History & Artifacts',
+historyHide: 'Hide History & Artifacts',
+handover: 'Handover',
+proofCapsule: 'Proof Capsule',
+proof: 'Proof',
+outboxTitle: n => `Action Outbox (${n} pending)`,
+approve: 'Approve',
+dismiss: 'Dismiss',
+approveAll: 'Approve All',
+dismissAll: 'Dismiss All',
+noPastRuns: 'No past runs recorded yet.',
+decidedOutbox: list => `Decided outbox: ${list}`,
+artifactMissing: (kind, id) => `Artifact (${kind}) not found for ${id}`,
+errorBoundaryTitle: 'Cockpit panel crashed unexpectedly',
+errorBoundaryRetry: 'Retry',
 controlError: 'Control request failed.',
 workersHeading: 'Workers',
 leadsHeading: 'Pyramid Leads',
@@ -548,23 +580,203 @@ title: 'Hermes Swarm',
 subtitle: 'Zero-config multi-agent orchestration built on hermes_sdk.',
 ceilingNote: 'Concurrency ceiling M is inherited directly from Hermes delegation.max_concurrent_children (single source of truth).',
 displayTitle: 'Mascot & Gamification Display',
-displayDesc: 'Controls 64x64 crispEdges pixel-art mascots, WAAPI animations, delta pop-ups, XP progression, and achievement badges. Stored locally via plugin SDK ctx.storage.'
+displayDesc: 'Controls 64x64 crispEdges pixel-art mascots, WAAPI animations, delta pop-ups, XP progression, and achievement badges. Stored locally via plugin SDK ctx.storage.',
+localeTitle: 'Language & Direction',
+localeDesc: 'Choose automatic host language detection, English (LTR), or Arabic (RTL).',
+localeAuto: 'Auto',
+localeEn: 'EN',
+localeAr: 'AR'
 }
+}
+const AR = {
+panel: {
+title: 'سرب هيرميس',
+emptyTitle: 'لا يوجد تشغيل سرب نشط',
+emptyBody: 'ابدأ سرباً بأمر /swarm في الدردشة لعرض التوازي وعزل المساحة والمسارات وكفاءة الكاش والشخصيات المتحركة ونقاط الخبرة هنا.',
+expand: 'توسيع لوحة السرب',
+collapse: 'طي لوحة السرب',
+openSidecar: 'فتح اللوحة الجانبية',
+pause: 'إيقاف مؤقت',
+resume: 'استئناف',
+resetBreaker: 'إعادة ضبط القاطع',
+stop: 'إيقاف',
+undo: 'تراجع',
+report: 'التقرير',
+historyShow: 'السجل والمخرجات',
+historyHide: 'إخفاء السجل والمخرجات',
+handover: 'التسليم',
+proofCapsule: 'كبسولة الإثبات',
+proof: 'إثبات',
+outboxTitle: n => `صندوق الإجراءات (${n} معلّق)`,
+approve: 'اعتماد',
+dismiss: 'رفض',
+approveAll: 'اعتماد الكل',
+dismissAll: 'رفض الكل',
+noPastRuns: 'لا توجد تشغيلات سابقة مسجلة بعد.',
+decidedOutbox: list => `إجراءات محسومة: ${list}`,
+artifactMissing: (kind, id) => `المخرج (${kind}) غير موجود للتشغيل ${id}`,
+errorBoundaryTitle: 'حدث خطأ غير متوقع في لوحة السرب',
+errorBoundaryRetry: 'إعادة المحاولة',
+controlError: 'فشل تنفيذ أمر التحكم.',
+workersHeading: 'العاملون',
+leadsHeading: 'قادة الهرم',
+leavesHeading: 'العاملون المنفذون',
+spotlightHint: (live, total) => `${live} متحرك · ${total - live} ثابت 60 FPS`,
+showMore: n => `عرض الكل (${n})`,
+showLess: 'عرض أقل'
+},
+scaling: {
+flat: 'مسطّح',
+pyramid: 'هرمي',
+elastic: 'مرن',
+workers: (active, cap) => (cap > 0 ? `${active} / ${cap} عامل` : `${active} نشط`),
+title: 'سقف التوازي موروث مباشرة من إعداد Hermes delegation.max_concurrent_children'
+},
+workspace: {
+gitWorktree: 'فرع Git معزول',
+nonGit: 'مجلد غير Git',
+remoteScoped: 'نطاق عن بُعد',
+healthy: 'سليم',
+scopeWarn: 'تحذير نطاق',
+conflicts: n => (n === 1 ? 'تعارض واحد' : `${n} تعارضات`)
+},
+route: {
+defaultLabel: 'الافتراضي',
+fallback: 'احتياطي',
+refused: 'مرفوض',
+saved: tok => `تم توفير ${tok}`
+},
+telemetry: {
+cacheHit: pct => `كاش ${pct}`,
+yieldSaved: tok => `توفير المخرجات ${tok} توكن`,
+steps: n => `${n} خطوات`,
+tokensSaved: tok => `تم توفير ${tok} توكن`
+},
+breaker: {
+billing: 'توقف بسبب الفوترة أو الرصيد (402)',
+rateLimit: 'انتظار بسبب حد المعدّل (429)',
+conflict: 'توقف بسبب تعارض دمج',
+generic: 'تم تفعيل قاطع الحماية',
+retryIn: s => `إعادة المحاولة خلال ${s}ث`
+},
+mascot: {
+state: {
+thinking: 'يفكّر',
+writing: 'يكتب',
+reading: 'يقرأ',
+searching: 'يبحث',
+running: 'ينفّذ',
+waiting_tool: 'ينتظر',
+coordinating: 'ينسّق',
+reviewing: 'يراجع',
+standby: 'استعداد',
+done: 'مكتمل',
+celebrating: 'يحتفل',
+blocked: 'محجوب'
+},
+reaction: {
+'402': 'توقف الرصيد 402',
+'429': 'انتظار 429',
+conflict: 'تعارض دمج',
+error: 'خطأ'
+},
+idle: {
+coffee: 'يشرب القهوة',
+phone: 'يتابع التحديثات',
+music: 'يستمع للموسيقى'
+},
+studioTitle: name => `استوديو الشخصية — ${name}`,
+previewStates: 'معاينة الحالات',
+idleVignette: 'حالة الاستعداد',
+persona: 'الشخصية',
+telemetry: 'القياسات',
+liveMode: 'مباشر',
+close: 'إغلاق',
+inspect: name => `فحص شخصية ${name}`
+},
+gamification: {
+hudLabel: 'تقدّم السرب ونظام المكافآت',
+displayLabel: 'الشخصيات والمكافآت',
+levelShort: lvl => `مستوى ${lvl}`,
+xpProgress: (cur, next) => `${cur} / ${next} XP`,
+streak: n => `سلسلة ${n}`,
+waveCompleteTitle: 'اكتملت الموجة!',
+waveCompleteSub: (done, total, xp) => `تم دمج ${done}/${total} حزمة · +${xp} XP`,
+phase: {
+launch: 'إطلاق',
+plan: 'تخطيط',
+build: 'بناء',
+verify: 'تحقق',
+shipped: 'مكتمل'
+},
+badges: {
+first_wave: { label: 'الموجة الأولى', proof: 'أكمل أول حزمة عمل في السرب' },
+cache_master: { label: 'خبير الكاش', proof: 'وصل إلى نسبة إصابة كاش 80% أو أكثر' },
+yield_saver: { label: 'موفّر التوكنات', proof: 'وفّر 25 ألف توكن أو أكثر عبر الملخصات المضغوطة' },
+clean_sweep: { label: 'اجتياز نظيف', proof: 'أكمل التشغيل بدون أخطاء أو تعارضات' },
+pyramid_commander: { label: 'قائد الهرم', proof: 'أدار سرباً هرمياً بأكثر من 12 عاملاً' },
+streak_flame: { label: 'سلسلة مشتعلة', proof: 'وصل إلى 5 إكمالات متتالية نظيفة' },
+conflict_resolver: { label: 'دمج بلا تعارض', proof: 'دمج تشغيل Git Worktree بدون أي تعارض' },
+resilient_recovery: { label: 'ناجي القاطع', proof: 'حافظ على العمل المكتمل رغم توقف المزوّد' }
+}
+},
+cmd: {
+toggle: 'إظهار أو إخفاء لوحة سرب هيرميس',
+keywords: 'سرب لوحة عمال هرم مسار كاش شخصية مكافآت'
+},
+settings: {
+title: 'سرب هيرميس',
+subtitle: 'تنسيق وكلاء متعددين بدون إعداد مسبق ومبني على hermes_sdk.',
+ceilingNote: 'سقف التوازي M موروث مباشرة من إعداد Hermes delegation.max_concurrent_children (مصدر واحد للحقيقة).',
+displayTitle: 'عرض الشخصيات والمكافآت',
+displayDesc: 'يتحكم في شخصيات 64x64 البكسلية، وحركات WAAPI، وإشعارات الفروقات، ونقاط الخبرة، والشارات. يُحفظ محلياً عبر ctx.storage.',
+localeTitle: 'اللغة والاتجاه',
+localeDesc: 'اختر كشف اللغة التلقائي أو الإنجليزية (LTR) أو العربية (RTL).',
+localeAuto: 'تلقائي',
+localeEn: 'EN',
+localeAr: 'AR'
+}
+}
+const isRtlLocale = locale => String(locale || '').trim().toLowerCase().startsWith('ar')
+const resolveActiveLocale = uiLocale => {
+const pref = normalizeUiLocale(uiLocale)
+if (pref === 'en' || pref === 'ar') return pref
+if (typeof document !== 'undefined' && document.documentElement) {
+const lang = String(document.documentElement.lang || '').toLowerCase()
+if (lang.startsWith('ar')) return 'ar'
+}
+return 'en'
+}
+const useSwarmLocale = () => {
+const ui = useAtomValue($ui)
+const locale = resolveActiveLocale(ui && ui.locale)
+const isRtl = isRtlLocale(locale)
+return { locale, isRtl, dir: isRtl ? 'rtl' : 'ltr' }
 }
 const lookupKey = (bundle, key) =>
 String(key || '')
 .split('.')
 .reduce((acc, part) => (acc && typeof acc === 'object' ? acc[part] : undefined), bundle)
-const fallbackTranslate = (key, ...args) => {
-const val = lookupKey(EN, key)
+const translateFromBundle = (bundle, key, ...args) => {
+const val = lookupKey(bundle, key)
 if (typeof val === 'function') return String(val(...args))
 if (typeof val === 'string') return val
-return String(key || '')
+return ''
 }
+const fallbackTranslate = (key, ...args) =>
+translateFromBundle(EN, key, ...args) || String(key || '')
 const useSwarmText = () => {
+const ui = useAtomValue($ui)
+const pref = normalizeUiLocale(ui && ui.locale)
+const activeLocale = resolveActiveLocale(pref)
+const localBundle = activeLocale === 'ar' ? AR : EN
 const sdkT = SdkNs && typeof SdkNs.usePluginI18n === 'function' ? SdkNs.usePluginI18n(ID) : null
 return useCallback(
 (key, ...args) => {
+if (pref === 'en' || pref === 'ar') {
+const direct = translateFromBundle(localBundle, key, ...args)
+if (direct) return direct
+}
 if (typeof sdkT === 'function') {
 try {
 const out = sdkT(key, ...args)
@@ -572,9 +784,9 @@ if (out && out !== key) return out
 } catch {
 }
 }
-return fallbackTranslate(key, ...args)
+return translateFromBundle(localBundle, key, ...args) || fallbackTranslate(key, ...args)
 },
-[sdkT]
+[pref, localBundle, sdkT]
 )
 }
 const SWARM_QUERY_KEY_PREFIX = 'hermes-swarm:state'
@@ -4434,7 +4646,7 @@ className: 'hsw-btn',
 'data-hsw-inspect-report': worker.id,
 onClick: () => onInspectReport(worker.id)
 },
-'Report'
+t('panel.report')
 )
 : null
 )
@@ -4561,6 +4773,7 @@ h(
 {
 ref: panelRef,
 className: joinClasses('hsw-root hsw-panel', isHighScale && 'hsw-panel-highscale'),
+dir: isRtlLocale(resolveActiveLocale($ui.get().locale)) ? 'rtl' : 'ltr',
 'data-hsw-surface': 'cockpit',
 'data-hsw-display-mode': displayMode,
 'data-hsw-worker-count': String(workers.length),
@@ -4618,7 +4831,7 @@ className: 'hsw-btn hsw-btn-danger',
 disabled: busy,
 onClick: () => handleControl('undo')
 },
-'Undo'
+t('panel.undo')
 )
 : null,
 typeof onOpenSidecar === 'function'
@@ -4727,8 +4940,77 @@ h(MascotStudioModal, { t })
 )
 )
 }
+const LocaleToggle = ({ locale, onChange, t }) => {
+const active = normalizeUiLocale(locale)
+const opts = [
+['auto', t('settings.localeAuto')],
+['en', t('settings.localeEn')],
+['ar', t('settings.localeAr')]
+]
+return h(
+'div',
+{ className: 'hsw-mode-toggle', role: 'radiogroup', 'aria-label': t('settings.localeTitle') },
+opts.map(([val, label]) =>
+h(
+'button',
+{
+key: val,
+type: 'button',
+role: 'radio',
+'aria-checked': active === val,
+'data-hsw-locale-opt': val,
+className: joinClasses('hsw-mode-btn', active === val && 'hsw-mode-btn-active'),
+onClick: () => onChange(val)
+},
+label
+)
+)
+)
+}
+class SwarmErrorBoundary extends Component {
+constructor(props) {
+super(props)
+this.state = { error: null }
+}
+static getDerivedStateFromError(error) {
+return { error: error || new Error('Render error') }
+}
+componentDidCatch() {
+}
+render() {
+if (this.state.error) {
+const msg = String((this.state.error && this.state.error.message) || this.state.error)
+const locale = resolveActiveLocale($ui.get().locale)
+const bundle = locale === 'ar' ? AR : EN
+const title = bundle.panel.errorBoundaryTitle
+const retry = bundle.panel.errorBoundaryRetry
+return h(
+'div',
+{
+className: 'hsw-root hsw-error-boundary',
+role: 'alert',
+dir: isRtlLocale(locale) ? 'rtl' : 'ltr',
+'data-hsw-error-boundary': '1'
+},
+h('strong', null, title),
+h('span', { className: 'hsw-mono' }, h('bdi', { dir: 'ltr' }, clipText(msg, 180))),
+h(
+'button',
+{
+type: 'button',
+className: 'hsw-btn',
+onClick: () => this.setState({ error: null })
+},
+retry
+)
+)
+}
+return this.props.children
+}
+}
 const SwarmComposerBand = ({ ctx, onOpenSidecar }) => {
 const t = useSwarmText()
+const { dir } = useSwarmLocale()
 const ui = useAtomValue($ui)
 const gamification = useAtomValue($gamification)
 const reducedMotion = useReducedMotion()
@@ -4750,11 +5032,14 @@ const bandMascotState = cbReaction
 ? 'writing'
 : 'standby'
 return h(
+SwarmErrorBoundary,
+null,
+h(
 CockpitContext.Provider,
 { value: { displayMode, reducedMotion } },
 h(
 'div',
-{ className: 'hsw-root hsw-composer-wrap', 'data-hsw-surface': 'composer-band' },
+{ className: 'hsw-root hsw-composer-wrap', dir, 'data-hsw-surface': 'composer-band' },
 h(
 'button',
 {
@@ -4794,14 +5079,16 @@ expanded
 : null
 )
 )
+)
 }
 const SwarmSidecarSurface = ({ ctx }) => {
 const sessionKey = useActiveSessionKey()
 const { state } = useSwarmState(ctx, sessionKey)
-return h(SwarmCockpitPanel, { ctx, sessionKey, state })
+return h(SwarmErrorBoundary, null, h(SwarmCockpitPanel, { ctx, sessionKey, state }))
 }
 const SwarmStatusBarPill = ({ ctx, onToggle }) => {
 const t = useSwarmText()
+const { dir } = useSwarmLocale()
 const sessionKey = useActiveSessionKey()
 const { state } = useSwarmState(ctx, sessionKey)
 const label = state.hasRun
@@ -4809,16 +5096,21 @@ const label = state.hasRun
 : t('panel.title')
 const tone = !state.hasRun ? 'muted' : state.circuitBreaker.tripped ? 'red' : 'blue'
 return h(
+SwarmErrorBoundary,
+null,
+h(
 'button',
 {
 type: 'button',
 className: 'hsw-statusbar-pill',
+dir,
 'data-hsw-surface': 'statusbar-pill',
 'aria-label': label,
 onClick: onToggle
 },
 renderStatusDot(tone),
-h('span', { className: 'hsw-mono' }, label)
+h('span', { className: 'hsw-mono' }, h('bdi', { dir: 'ltr' }, label))
+)
 )
 }
 const V1_SETTINGS_ROWS = [
@@ -4832,12 +5124,16 @@ const V1_SETTINGS_ROWS = [
 ]
 const SwarmSettingsSummary = () => {
 const t = useSwarmText()
+const { dir } = useSwarmLocale()
 const ui = useAtomValue($ui)
 const gamification = useAtomValue($gamification)
 const rank = getRankForXp(gamification.totalXp)
 return h(
+SwarmErrorBoundary,
+null,
+h(
 'section',
-{ className: 'hsw-root hsw-settings', 'data-hsw-surface': 'settings', 'aria-label': t('settings.title') },
+{ className: 'hsw-root hsw-settings', dir, 'data-hsw-surface': 'settings', 'aria-label': t('settings.title') },
 h('h2', { className: 'hsw-settings-title' }, `${t('settings.title')} v${PLUGIN_VERSION_FALLBACK}`),
 h('p', { className: 'hsw-settings-sub' }, t('settings.subtitle')),
 h('p', { className: 'hsw-settings-note' }, t('settings.ceilingNote')),
@@ -4851,6 +5147,13 @@ h('strong', { className: 'hsw-settings-card-title' }, t('settings.displayTitle')
 h(DisplayModeToggle, { mode: ui.displayMode, onChange: setDisplayMode, t })
 ),
 h('p', { className: 'hsw-settings-desc' }, t('settings.displayDesc')),
+h(
+'div',
+{ className: 'hsw-settings-card-head' },
+h('strong', { className: 'hsw-settings-card-title' }, t('settings.localeTitle')),
+h(LocaleToggle, { locale: ui.locale, onChange: setUiLocale, t })
+),
+h('p', { className: 'hsw-settings-desc' }, t('settings.localeDesc')),
 h(
 'div',
 { className: 'hsw-settings-prog hsw-mono' },
@@ -4875,8 +5178,11 @@ h('dd', { className: 'hsw-settings-desc' }, desc)
 )
 )
 )
+)
 }
 const HistoryAndArtifactDrawer = ({ ctx, sessionKey = '', state, onControl, busy, inspectReq = null }) => {
+const t = useSwarmText()
+const { dir } = useSwarmLocale()
 const [open, setOpen] = useState(false)
 const [runs, setRuns] = useState([])
 const [artifact, setArtifact] = useState(null)
@@ -4896,10 +5202,10 @@ if (res) {
 setArtifact(res)
 } else {
 setArtifact(null)
-setArtifactErr(`Artifact (${kind}) not found for ${targetRunId}`)
+setArtifactErr(t('panel.artifactMissing', kind, targetRunId))
 }
 },
-[ctx]
+[ctx, t]
 )
 useEffect(() => {
 if (open) loadRuns()
@@ -4912,14 +5218,14 @@ loadArtifact(runId, inspectReq.kind, inspectReq.workerId || '')
 }, [inspectReq, runId, loadArtifact])
 return h(
 'div',
-{ className: 'hsw-history-wrap', 'data-hsw-history-drawer': open ? 'open' : 'closed' },
+{ className: 'hsw-history-wrap', dir, 'data-hsw-history-drawer': open ? 'open' : 'closed' },
 h(
 'div',
 { className: 'hsw-section-head' },
 h(
 'button',
 { type: 'button', className: 'hsw-btn', onClick: () => setOpen(v => !v) },
-open ? 'Hide History & Artifacts' : 'History & Artifacts'
+open ? t('panel.historyHide') : t('panel.historyShow')
 ),
 runId
 ? h(
@@ -4932,7 +5238,7 @@ setOpen(true)
 loadArtifact(runId, 'handover')
 }
 },
-'Handover'
+t('panel.handover')
 )
 : null,
 runId
@@ -4946,7 +5252,7 @@ setOpen(true)
 loadArtifact(runId, 'proof')
 }
 },
-'Proof Capsule'
+t('panel.proofCapsule')
 )
 : null
 ),
@@ -4954,7 +5260,7 @@ outboxPending.length > 0
 ? h(
 'div',
 { className: 'hsw-settings-card', 'data-hsw-outbox-pending': String(outboxPending.length) },
-h('strong', null, `Action Outbox (${outboxPending.length} pending)`),
+h('strong', null, t('panel.outboxTitle', outboxPending.length)),
 h(
 'ul',
 { className: 'hsw-worker-list' },
@@ -4963,10 +5269,10 @@ h(
 'li',
 { key: item.item_id, className: 'hsw-worker-row' },
 h('span', { className: 'hsw-pill hsw-tone-muted hsw-mono' }, item.action_type),
-h('span', { className: 'hsw-mono' }, item.worker_id || 'worker'),
+h('span', { className: 'hsw-mono' }, h('bdi', { dir: 'ltr' }, item.worker_id || 'worker')),
 h('span', null, item.summary),
 item.payload && Object.keys(item.payload).length > 0
-? h('code', { className: 'hsw-mono' }, clipText(JSON.stringify(item.payload), 60))
+? h('code', { className: 'hsw-mono' }, h('bdi', { dir: 'ltr' }, clipText(JSON.stringify(item.payload), 60)))
 : null,
 h(
 'button',
@@ -4976,7 +5282,7 @@ className: 'hsw-btn',
 disabled: busy,
 onClick: () => onControl('approve_outbox', { itemIds: [item.item_id] })
 },
-'Approve'
+t('panel.approve')
 ),
 h(
 'button',
@@ -4986,7 +5292,7 @@ className: 'hsw-btn hsw-btn-danger',
 disabled: busy,
 onClick: () => onControl('dismiss_outbox', { itemIds: [item.item_id] })
 },
-'Dismiss'
+t('panel.dismiss')
 )
 )
 )
@@ -4997,12 +5303,12 @@ h(
 h(
 'button',
 { type: 'button', className: 'hsw-btn', disabled: busy, onClick: () => onControl('approve_outbox') },
-'Approve All'
+t('panel.approveAll')
 ),
 h(
 'button',
 { type: 'button', className: 'hsw-btn hsw-btn-danger', disabled: busy, onClick: () => onControl('dismiss_outbox') },
-'Dismiss All'
+t('panel.dismissAll')
 )
 )
 )
@@ -5019,35 +5325,35 @@ runs.map(r =>
 h(
 'li',
 { key: r.run_id, className: 'hsw-worker-row' },
-h('span', { className: 'hsw-mono' }, clipText(r.run_id, 18)),
+h('span', { className: 'hsw-mono' }, h('bdi', { dir: 'ltr' }, clipText(r.run_id, 18))),
 h('span', { className: 'hsw-pill hsw-tone-muted' }, r.status),
 h('span', null, clipText(r.goal || '', 38)),
 h(
 'button',
 { type: 'button', className: 'hsw-btn', onClick: () => loadArtifact(r.run_id, 'handover') },
-'Handover'
+t('panel.handover')
 ),
 h(
 'button',
 { type: 'button', className: 'hsw-btn', onClick: () => loadArtifact(r.run_id, 'proof') },
-'Proof'
+t('panel.proof')
 )
 )
 )
 )
-: h('p', { className: 'hsw-settings-desc' }, 'No past runs recorded yet.'),
+: h('p', { className: 'hsw-settings-desc' }, t('panel.noPastRuns')),
 outboxRecent.length > 0
 ? h(
 'p',
 { className: 'hsw-settings-desc hsw-mono' },
-`Decided outbox: ${outboxRecent.map(x => `${x.action_type}:${x.status}`).join(', ')}`
+t('panel.decidedOutbox', outboxRecent.map(x => `${x.action_type}:${x.status}`).join(', '))
 )
 : null,
 artifactErr
 ? h('p', { className: 'hsw-control-error', role: 'alert' }, artifactErr)
 : null,
 artifact
-? h('pre', { className: 'hsw-artifact-pre hsw-mono' }, String(artifact.content || '').slice(0, 6000))
+? h('pre', { className: 'hsw-artifact-pre hsw-mono', dir: 'ltr' }, String(artifact.content || '').slice(0, 6000))
 : null
 )
 : null
@@ -5278,6 +5584,9 @@ color-scheme:light;
 .hsw-gantt-scroll{max-height:180px;overflow-y:auto;width:100%}
 .hsw-history-wrap{display:flex;flex-direction:column;gap:6px;padding:8px 0;border-top:1px solid var(--hsw-border)}
 .hsw-artifact-pre{max-height:220px;overflow:auto;padding:8px;border:1px solid var(--hsw-border);border-radius:8px;background:var(--hsw-surface-sub);font-size:11px;white-space:pre-wrap;word-break:break-word;margin:0}
+.hsw-error-boundary{display:flex;flex-direction:column;gap:6px;padding:10px 12px;border:1px solid var(--hsw-bad-fg);border-radius:8px;background:var(--hsw-bad-bg);color:var(--hsw-bad-fg);font-size:.76rem}
+[dir="rtl"].hsw-root{text-align:right}
+[dir="rtl"] .hsw-band-title{text-align:right}
 @keyframes hsw-bubble-dot{0%,100%{opacity:.3;transform:scale(.85)}50%{opacity:1;transform:scale(1.15)}}
 @media (prefers-reduced-motion: reduce){
 .hsw-xp-fill,.hsw-avatar-inspectable{transition:none;transform:none}
@@ -5322,7 +5631,7 @@ disposeFxLayer()
 closeMascotStudio()
 })
 if (ctx.i18n && typeof ctx.i18n.register === 'function') {
-ctx.i18n.register({ en: EN })
+ctx.i18n.register({ en: EN, ar: AR })
 }
 if (ctx.storage && typeof ctx.storage.get === 'function') {
 const savedUi = ctx.storage.get(UI_STORAGE_KEY, null)
@@ -5472,5 +5781,5 @@ render: () => h(SwarmSettingsSummary)
 }
 }
 }
-export {$gamification,$ui,AbsorbMetric,AchievementBadgeRow,CacheEfficiencyIndicator,CircuitBreakerBanner,CockpitContext,DISPLAY_MODES,DisplayModeToggle,GAMIFICATION_STORAGE_KEY,GamificationHud,HistoryAndArtifactDrawer,MASCOT_STATES,MAX_ANIMATED_MASCOTS,MascotActivityBubble,MascotStudioModal,MissionPhaseHud,PLUGIN_VERSION_FALLBACK,PixelMascotGlyph,RANK_TIERS,RoleAvatar,ScalingTopologyBadge,SwarmCockpitPanel,SwarmComposerBand,SwarmSettingsSummary,SwarmStatusBarPill,UI_STORAGE_KEY,WaveGanttChart,WorkerRouteBadge,WorkspaceModeBadge,applySwarmSnapshotToGamification,attachPixelMascotWaapi,computeTelemetryDeltas,createEmptyGamificationProfile,fetchSwarmState,getAvatarPalette,getMemberPersona,getRankForXp,normalizeSwarmState,partitionPyramidWorkers,prefersReducedMotion,resolveAvatarAnimState,resolveMascotReaction,selectAnimatedWorkerIds,sendSwarmControl,setDisplayMode,toggleShowAllWorkers}
+export {$gamification,$ui,AR,AbsorbMetric,AchievementBadgeRow,CacheEfficiencyIndicator,CircuitBreakerBanner,CockpitContext,DISPLAY_MODES,DisplayModeToggle,EN,GAMIFICATION_STORAGE_KEY,GamificationHud,HistoryAndArtifactDrawer,LocaleToggle,MASCOT_STATES,MAX_ANIMATED_MASCOTS,MascotActivityBubble,MascotStudioModal,MissionPhaseHud,PLUGIN_VERSION_FALLBACK,PixelMascotGlyph,RANK_TIERS,RoleAvatar,ScalingTopologyBadge,SwarmCockpitPanel,SwarmComposerBand,SwarmErrorBoundary,SwarmSettingsSummary,SwarmStatusBarPill,UI_LOCALES,UI_STORAGE_KEY,WaveGanttChart,WorkerRouteBadge,WorkspaceModeBadge,applySwarmSnapshotToGamification,attachPixelMascotWaapi,computeTelemetryDeltas,createEmptyGamificationProfile,fetchSwarmState,getAvatarPalette,getMemberPersona,getRankForXp,isRtlLocale,normalizeSwarmState,normalizeUiLocale,partitionPyramidWorkers,prefersReducedMotion,resolveActiveLocale,resolveAvatarAnimState,resolveMascotReaction,selectAnimatedWorkerIds,sendSwarmControl,setDisplayMode,setUiLocale,toggleShowAllWorkers}
 export default HermesSwarmPlugin

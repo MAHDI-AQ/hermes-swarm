@@ -174,6 +174,7 @@ try {
   )
 
   const reactNamed = [
+    'Component',
     'createContext',
     'createElement',
     'memo',
@@ -735,6 +736,47 @@ try {
     h(mod.WaveGanttChart, { workers: ganttState.workers, displayMode: 'Minimal' })
   )
   assert.equal(ganttMinimalHtml, '', 'WaveGanttChart must hide in Minimal displayMode')
+
+  // ── 15. Bilingual EN/AR key parity, RTL rendering & SwarmErrorBoundary ──────
+  const assertLocaleParity = (enObj, arObj, prefix = '') => {
+    const enKeys = Object.keys(enObj).sort()
+    const arKeys = Object.keys(arObj).sort()
+    assert.deepEqual(arKeys, enKeys, `EN/AR key mismatch at '${prefix || 'root'}'`)
+    for (const k of enKeys) {
+      const ev = enObj[k]
+      const av = arObj[k]
+      const path = prefix ? `${prefix}.${k}` : k
+      if (ev && typeof ev === 'object') {
+        assert.equal(typeof av, 'object', `AR missing object at ${path}`)
+        assertLocaleParity(ev, av, path)
+      } else {
+        assert.equal(typeof av, typeof ev, `EN/AR type mismatch at ${path}`)
+        if (typeof ev === 'string') assert.ok(av.trim().length > 0, `Empty AR string at ${path}`)
+      }
+    }
+  }
+  assertLocaleParity(mod.EN, mod.AR)
+  assert.ok(/[\u0600-\u06FF]/.test(mod.AR.panel.title), 'AR bundle must contain Arabic text')
+  assert.equal(mod.isRtlLocale('ar'), true)
+  assert.equal(mod.isRtlLocale('en'), false)
+
+  mod.setUiLocale('ar')
+  const rtlPanelHtml = renderToStaticMarkup(
+    h(mod.SwarmCockpitPanel, { ctx, sessionKey: 'rtl-sess', state: ganttState, forceShowAll: true })
+  )
+  assert.ok(rtlPanelHtml.includes('dir="rtl"'), 'Cockpit panel must render dir="rtl" when locale is ar')
+  assert.ok(rtlPanelHtml.includes('تراجع'), 'Arabic Undo label must render in ar locale')
+  const rtlSettingsHtml = renderToStaticMarkup(h(mod.SwarmSettingsSummary))
+  assert.ok(rtlSettingsHtml.includes('data-hsw-locale-opt="ar"'), 'Settings must include locale toggle')
+  mod.setUiLocale('auto')
+
+  const errState = mod.SwarmErrorBoundary.getDerivedStateFromError(new Error('Boom render'))
+  assert.ok(errState && errState.error instanceof Error)
+  const boundaryInst = new mod.SwarmErrorBoundary({ children: null })
+  boundaryInst.state = errState
+  const boundaryHtml = renderToStaticMarkup(boundaryInst.render())
+  assert.ok(boundaryHtml.includes('data-hsw-error-boundary="1"'), 'ErrorBoundary must render fallback alert')
+  assert.ok(boundaryHtml.includes('Boom render'), 'ErrorBoundary fallback must include error message')
 
   for (const fn of disposers) fn()
   console.log(

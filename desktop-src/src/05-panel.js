@@ -97,7 +97,7 @@ const WorkerRow = memo(function WorkerRow({ worker, state, displayMode, animated
                 'data-hsw-inspect-report': worker.id,
                 onClick: () => onInspectReport(worker.id)
               },
-              'Report'
+              t('panel.report')
             )
           : null
       )
@@ -237,6 +237,7 @@ const SwarmCockpitPanel = ({
       {
         ref: panelRef,
         className: joinClasses('hsw-root hsw-panel', isHighScale && 'hsw-panel-highscale'),
+        dir: isRtlLocale(resolveActiveLocale($ui.get().locale)) ? 'rtl' : 'ltr',
         'data-hsw-surface': 'cockpit',
         'data-hsw-display-mode': displayMode,
         'data-hsw-worker-count': String(workers.length),
@@ -294,7 +295,7 @@ const SwarmCockpitPanel = ({
                   disabled: busy,
                   onClick: () => handleControl('undo')
                 },
-                'Undo'
+                t('panel.undo')
               )
             : null,
           typeof onOpenSidecar === 'function'
@@ -404,8 +405,83 @@ const SwarmCockpitPanel = ({
   )
 }
 
+const LocaleToggle = ({ locale, onChange, t }) => {
+  const active = normalizeUiLocale(locale)
+  const opts = [
+    ['auto', t('settings.localeAuto')],
+    ['en', t('settings.localeEn')],
+    ['ar', t('settings.localeAr')]
+  ]
+  return h(
+    'div',
+    { className: 'hsw-mode-toggle', role: 'radiogroup', 'aria-label': t('settings.localeTitle') },
+    opts.map(([val, label]) =>
+      h(
+        'button',
+        {
+          key: val,
+          type: 'button',
+          role: 'radio',
+          'aria-checked': active === val,
+          'data-hsw-locale-opt': val,
+          className: joinClasses('hsw-mode-btn', active === val && 'hsw-mode-btn-active'),
+          onClick: () => onChange(val)
+        },
+        label
+      )
+    )
+  )
+}
+
+class SwarmErrorBoundary extends Component {
+  constructor(props) {
+    super(props)
+    this.state = { error: null }
+  }
+
+  static getDerivedStateFromError(error) {
+    return { error: error || new Error('Render error') }
+  }
+
+  componentDidCatch() {
+    // Error captured cleanly by boundary fallback UI.
+  }
+
+  render() {
+    if (this.state.error) {
+      const msg = String((this.state.error && this.state.error.message) || this.state.error)
+      const locale = resolveActiveLocale($ui.get().locale)
+      const bundle = locale === 'ar' ? AR : EN
+      const title = bundle.panel.errorBoundaryTitle
+      const retry = bundle.panel.errorBoundaryRetry
+      return h(
+        'div',
+        {
+          className: 'hsw-root hsw-error-boundary',
+          role: 'alert',
+          dir: isRtlLocale(locale) ? 'rtl' : 'ltr',
+          'data-hsw-error-boundary': '1'
+        },
+        h('strong', null, title),
+        h('span', { className: 'hsw-mono' }, h('bdi', { dir: 'ltr' }, clipText(msg, 180))),
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'hsw-btn',
+            onClick: () => this.setState({ error: null })
+          },
+          retry
+        )
+      )
+    }
+    return this.props.children
+  }
+}
+
 const SwarmComposerBand = ({ ctx, onOpenSidecar }) => {
   const t = useSwarmText()
+  const { dir } = useSwarmLocale()
   const ui = useAtomValue($ui)
   const gamification = useAtomValue($gamification)
   const reducedMotion = useReducedMotion()
@@ -430,11 +506,14 @@ const SwarmComposerBand = ({ ctx, onOpenSidecar }) => {
         : 'standby'
 
   return h(
-    CockpitContext.Provider,
-    { value: { displayMode, reducedMotion } },
+    SwarmErrorBoundary,
+    null,
     h(
-      'div',
-      { className: 'hsw-root hsw-composer-wrap', 'data-hsw-surface': 'composer-band' },
+      CockpitContext.Provider,
+      { value: { displayMode, reducedMotion } },
+      h(
+        'div',
+        { className: 'hsw-root hsw-composer-wrap', dir, 'data-hsw-surface': 'composer-band' },
       h(
         'button',
         {
@@ -472,6 +551,7 @@ const SwarmComposerBand = ({ ctx, onOpenSidecar }) => {
         : state.circuitBreaker.tripped
           ? h(CircuitBreakerBanner, { circuitBreaker: state.circuitBreaker, t })
           : null
+      )
     )
   )
 }
@@ -479,11 +559,12 @@ const SwarmComposerBand = ({ ctx, onOpenSidecar }) => {
 const SwarmSidecarSurface = ({ ctx }) => {
   const sessionKey = useActiveSessionKey()
   const { state } = useSwarmState(ctx, sessionKey)
-  return h(SwarmCockpitPanel, { ctx, sessionKey, state })
+  return h(SwarmErrorBoundary, null, h(SwarmCockpitPanel, { ctx, sessionKey, state }))
 }
 
 const SwarmStatusBarPill = ({ ctx, onToggle }) => {
   const t = useSwarmText()
+  const { dir } = useSwarmLocale()
   const sessionKey = useActiveSessionKey()
   const { state } = useSwarmState(ctx, sessionKey)
   const label = state.hasRun
@@ -491,16 +572,21 @@ const SwarmStatusBarPill = ({ ctx, onToggle }) => {
     : t('panel.title')
   const tone = !state.hasRun ? 'muted' : state.circuitBreaker.tripped ? 'red' : 'blue'
   return h(
-    'button',
-    {
-      type: 'button',
-      className: 'hsw-statusbar-pill',
-      'data-hsw-surface': 'statusbar-pill',
-      'aria-label': label,
-      onClick: onToggle
-    },
-    renderStatusDot(tone),
-    h('span', { className: 'hsw-mono' }, label)
+    SwarmErrorBoundary,
+    null,
+    h(
+      'button',
+      {
+        type: 'button',
+        className: 'hsw-statusbar-pill',
+        dir,
+        'data-hsw-surface': 'statusbar-pill',
+        'aria-label': label,
+        onClick: onToggle
+      },
+      renderStatusDot(tone),
+      h('span', { className: 'hsw-mono' }, h('bdi', { dir: 'ltr' }, label))
+    )
   )
 }
 
@@ -516,45 +602,57 @@ const V1_SETTINGS_ROWS = [
 
 const SwarmSettingsSummary = () => {
   const t = useSwarmText()
+  const { dir } = useSwarmLocale()
   const ui = useAtomValue($ui)
   const gamification = useAtomValue($gamification)
   const rank = getRankForXp(gamification.totalXp)
   return h(
-    'section',
-    { className: 'hsw-root hsw-settings', 'data-hsw-surface': 'settings', 'aria-label': t('settings.title') },
-    h('h2', { className: 'hsw-settings-title' }, `${t('settings.title')} v${PLUGIN_VERSION_FALLBACK}`),
-    h('p', { className: 'hsw-settings-sub' }, t('settings.subtitle')),
-    h('p', { className: 'hsw-settings-note' }, t('settings.ceilingNote')),
+    SwarmErrorBoundary,
+    null,
     h(
-      'div',
-      { className: 'hsw-settings-card' },
+      'section',
+      { className: 'hsw-root hsw-settings', dir, 'data-hsw-surface': 'settings', 'aria-label': t('settings.title') },
+      h('h2', { className: 'hsw-settings-title' }, `${t('settings.title')} v${PLUGIN_VERSION_FALLBACK}`),
+      h('p', { className: 'hsw-settings-sub' }, t('settings.subtitle')),
+      h('p', { className: 'hsw-settings-note' }, t('settings.ceilingNote')),
       h(
         'div',
-        { className: 'hsw-settings-card-head' },
-        h('strong', { className: 'hsw-settings-card-title' }, t('settings.displayTitle')),
-        h(DisplayModeToggle, { mode: ui.displayMode, onChange: setDisplayMode, t })
-      ),
-      h('p', { className: 'hsw-settings-desc' }, t('settings.displayDesc')),
-      h(
-        'div',
-        { className: 'hsw-settings-prog hsw-mono' },
-        `${t('gamification.levelShort', rank.level)} ${rank.title} · ${rank.xp} XP · ${gamification.completedPackets} packets · ${gamification.unlockedBadges.length} badges`
-      )
-    ),
-    h(
-      'dl',
-      { className: 'hsw-settings-list' },
-      V1_SETTINGS_ROWS.map(([key, defVal, desc]) =>
+        { className: 'hsw-settings-card' },
         h(
           'div',
-          { key, className: 'hsw-settings-item' },
+          { className: 'hsw-settings-card-head' },
+          h('strong', { className: 'hsw-settings-card-title' }, t('settings.displayTitle')),
+          h(DisplayModeToggle, { mode: ui.displayMode, onChange: setDisplayMode, t })
+        ),
+        h('p', { className: 'hsw-settings-desc' }, t('settings.displayDesc')),
+        h(
+          'div',
+          { className: 'hsw-settings-card-head' },
+          h('strong', { className: 'hsw-settings-card-title' }, t('settings.localeTitle')),
+          h(LocaleToggle, { locale: ui.locale, onChange: setUiLocale, t })
+        ),
+        h('p', { className: 'hsw-settings-desc' }, t('settings.localeDesc')),
+        h(
+          'div',
+          { className: 'hsw-settings-prog hsw-mono' },
+          `${t('gamification.levelShort', rank.level)} ${rank.title} · ${rank.xp} XP · ${gamification.completedPackets} packets · ${gamification.unlockedBadges.length} badges`
+        )
+      ),
+      h(
+        'dl',
+        { className: 'hsw-settings-list' },
+        V1_SETTINGS_ROWS.map(([key, defVal, desc]) =>
           h(
-            'dt',
-            { className: 'hsw-settings-key hsw-mono' },
-            key,
-            h('span', { className: 'hsw-pill hsw-tone-muted hsw-mono' }, defVal)
-          ),
-          h('dd', { className: 'hsw-settings-desc' }, desc)
+            'div',
+            { key, className: 'hsw-settings-item' },
+            h(
+              'dt',
+              { className: 'hsw-settings-key hsw-mono' },
+              key,
+              h('span', { className: 'hsw-pill hsw-tone-muted hsw-mono' }, defVal)
+            ),
+            h('dd', { className: 'hsw-settings-desc' }, desc)
+          )
         )
       )
     )

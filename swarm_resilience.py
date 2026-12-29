@@ -501,3 +501,67 @@ def cleanup_stale_run_directories(
                 removed[bucket].append(entry.name)
                 remaining -= 1
     return removed
+
+
+_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+        ),
+        "<redacted>",
+    ),
+    (re.compile(r"\bsk-(?:ant|proj|live|test|svcacct)?-?[A-Za-z0-9_-]{16,}\b"), "<redacted>"),
+    (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{16,}\b"), "<redacted>"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "<redacted>"),
+    (re.compile(r"\bAIza[0-9A-Za-z\-_]{24,}\b"), "<redacted>"),
+    (re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{16,}\b"), "<redacted>"),
+    (re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._\-+/=]{16,}"), r"\1<redacted>"),
+    (
+        re.compile(
+            r"(?i)\b(api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|bearer[_-]?token|secret|password|passwd|client[_-]?secret)"
+            r"(\s*[:=]\s*['\"]?)([^'\"\s,&;}\]]{6,})"
+        ),
+        r"\1\2<redacted>",
+    ),
+    (
+        re.compile(r"(?i)\b(token)(\s*[:=]\s*['\"]?)(?=[A-Za-z0-9._\-+/=]*[A-Za-z])([A-Za-z0-9._\-+/=]{12,})"),
+        r"\1\2<redacted>",
+    ),
+)
+
+
+def redact_secrets(text: str, *, limit: int = 0) -> str:
+    """Replace credential and token literals in *text* with ``<redacted>``."""
+    out = str(text or "")
+    if not out:
+        return ""
+    for pattern, repl in _SECRET_PATTERNS:
+        out = pattern.sub(repl, out)
+    if limit > 0 and len(out) > limit:
+        return out[:limit]
+    return out
+
+
+_SENSITIVE_KEY_RE = re.compile(
+    r"(?i)(?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|"
+    r"bearer[_-]?token|client[_-]?secret|secret|password|passwd|private[_-]?key)"
+)
+
+
+def redact_value(value: Any) -> Any:
+    """Recursively scrub secrets inside mappings, lists, tuples, and strings."""
+    if isinstance(value, str):
+        return redact_secrets(value)
+    if isinstance(value, Mapping):
+        out: dict[Any, Any] = {}
+        for k, v in value.items():
+            if isinstance(v, str) and v and _SENSITIVE_KEY_RE.search(str(k)):
+                out[k] = "<redacted>"
+            else:
+                out[k] = redact_value(v)
+        return out
+    if isinstance(value, list):
+        return [redact_value(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(redact_value(v) for v in value)
+    return value
