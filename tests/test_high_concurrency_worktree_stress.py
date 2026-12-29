@@ -37,14 +37,18 @@ BINARY_ASSET_A_BYTES = b"\x89SLH\x00\x01\x02\x03" + bytes(range(256)) * 16
 BINARY_ASSET_B_BYTES = b"SLPK\x00\x02\xff\xfe" + (b"\xde\xad\xbe\xef" * 1024)
 
 
-class _StubHostSettings:
-    def __init__(self, values: dict[str, Any]) -> None:
-        self._values = values
+class _StubBackends:
+    def __init__(self, section_data: dict[str, Any]) -> None:
+        self._section_data = section_data
 
-    def get(self, key: str) -> Any:
-        if key in self._values:
-            return self._values[key]
-        raise ValueError(f"Unsupported key: {key}")
+    def list(self, family: str) -> tuple[Any, ...]:
+        return ()
+
+    def selected(self, family: str) -> str:
+        return "default"
+
+    def section(self, family: str) -> dict[str, Any]:
+        return dict(self._section_data) if family == "delegation" else {}
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -171,7 +175,7 @@ def test_pyramid_topology_plan_at_36_workers(tmp_path: Path) -> None:
     services = FakeServices(
         session_id="sess-pyramid-plan",
         cwd=proj,
-        host_settings=_StubHostSettings({"delegation.max_concurrent_children": 36}),
+        backends=_StubBackends({"max_concurrent_children": 36}),
         settings={"max_swarm_depth": 2, "max_total_packets_per_run": 64},
     )
     with TestHost(plugin, services=services) as host:
@@ -278,7 +282,7 @@ def test_pyramid_git_worktree_dispatch_conflict_and_pruning(tmp_path: Path) -> N
     services = FakeServices(
         session_id="sess-studio-git",
         cwd=repo,
-        host_settings=_StubHostSettings({"delegation.max_concurrent_children": 36}),
+        backends=_StubBackends({"max_concurrent_children": 36}),
         settings={"max_swarm_depth": 2, "max_total_packets_per_run": 64},
     )
     with TestHost(plugin, services=services) as host:
@@ -344,16 +348,16 @@ def test_pyramid_git_worktree_dispatch_conflict_and_pruning(tmp_path: Path) -> N
         )
         combat_wt = wt_by_worker["w_combat"]
         for blocked_call in (
-            {"tool_name": "write_file", "args": {"path": "assets/hero.bin"}},
-            {"tool_name": "write_file", "args": {"path": "assets/level.pak"}},
+            {"tool_name": "write_file", "args": {"path": str(combat_wt / "assets" / "hero.bin")}},
+            {"tool_name": "write_file", "args": {"path": str(combat_wt / "assets" / "level.pak")}},
             {"tool_name": "delete_file", "args": {"path": str(combat_wt / "assets" / "hero.bin")}},
             {
                 "tool_name": "patch",
                 "args": {
                     "patch": (
                         "*** Begin Patch\n"
-                        "*** Update File: src/combat/damage.py\n"
-                        "*** Update File: assets/level.pak\n"
+                        f"*** Update File: {combat_wt / 'src' / 'combat' / 'damage.py'}\n"
+                        f"*** Update File: {combat_wt / 'assets' / 'level.pak'}\n"
                         "*** End Patch\n"
                     )
                 },
@@ -366,10 +370,14 @@ def test_pyramid_git_worktree_dispatch_conflict_and_pruning(tmp_path: Path) -> N
             assert res_block[0]["action"] == "block", f"Expected block for {blocked_call}"
             assert "read_only_paths" in res_block[0]["message"]
 
-        # Allowed write inside owned subsystem passes pre_tool_call hook.
+        # Allowed write inside owned subsystem passes pre_tool_call hook when anchored to worktree.
         assert host.fire_hook(
             tool.before_call,
-            {"session_id": "child-combat-1", "tool_name": "write_file", "args": {"path": "src/combat/damage.py"}},
+            {
+                "session_id": "child-combat-1",
+                "tool_name": "write_file",
+                "args": {"path": str(combat_wt / "src" / "combat" / "damage.py")},
+            },
         ) == [None]
 
         # (b) Apply disjoint edits across all 8 subsystem worktrees (mix of explicit commit and auto-commit).

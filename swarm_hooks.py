@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import ntpath
 import re
+import shlex
 import time
 from collections.abc import Mapping
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from hermes_sdk import HookContext, Plugin
@@ -60,23 +62,269 @@ _SPIN_RING_LIMIT = 12
 _RECITATION_INTERVAL_STEPS = 4
 
 _V4A_TARGET_RE = re.compile(
-    r"^\*{3}\s+(?:(?:Update|Add|Delete)\s+File|Move\s+to(?:\s+File)?)\s*:\s*(.+?)\s*$",
+    r"^\*{3}\s+(?:(?:Update|Add|Delete)\s+File|Move\s+to(?:\s+File)?)\s*:\s*([^\r\n]+?)\s*$",
     re.MULTILINE,
 )
-_UNIFIED_DIFF_TARGET_RE = re.compile(
-    r"^(?:\+\+\+|---)\s+(?:[ab]/)?([^\t\r\n]+)",
-    re.MULTILINE,
-)
-_GIT_RENAME_RE = re.compile(r"^rename\s+(?:from|to)\s+(.+?)\s*$", re.MULTILINE)
+_UNIFIED_DIFF_LINE_RE = re.compile(r"^(?:\+\+\+|---)\s+([^\r\n]+)", re.MULTILINE)
+_DIFF_GIT_LINE_RE = re.compile(r"^diff --git\s+([^\r\n]+)", re.MULTILINE)
+_GIT_RENAME_COPY_RE = re.compile(r"^(?:rename|copy)\s+(?:from|to)\s+([^\r\n]+?)\s*$", re.MULTILINE)
 _PACKET_TAG_RE = re.compile(r"\[pkt:([A-Za-z0-9._-]+)\]")
 _HEX_NOISE_RE = re.compile(r"0x[0-9a-fA-F]+")
 _DIGIT_NOISE_RE = re.compile(r"\b\d+\b")
-_FORBIDDEN_CHILD_GIT_RE = re.compile(
-    r"\bgit(?:\s+(?:-[A-Za-z]|--[A-Za-z0-9-]+)(?:=[^\s]+|\s+[^\s-]+)?)*\s+(?:push|worktree)\b",
-    re.IGNORECASE,
-)
 _EXIT_CODE_TEXT_RE = re.compile(r"(?:exited with code|exit[_ ]code[:=\s])\s*([1-9]\d*)", re.IGNORECASE)
-_PARENT_ESCAPE_RE = re.compile(r"(?:^|[\s'\"=/])(?:\.\.[/\\]){2,}")
+# Block even a single parent-directory escape (../, ..\, or bare ..) in isolated worktrees.
+_PARENT_ESCAPE_RE = re.compile(r"(?:^|[\s'\"=;/\\])(?:\.\.[/\\]|\.\.(?:$|[\s'\";|&]))")
+_C_OCTAL_ESCAPE_RE = re.compile(rb"\\([0-7]{1,3}|[\\abfnrtv\"])")
+_C_SIMPLE_ESCAPES: Mapping[bytes, bytes] = {
+    b"\\": b"\\",
+    b'"': b'"',
+    b"a": b"\a",
+    b"b": b"\b",
+    b"f": b"\f",
+    b"n": b"\n",
+    b"r": b"\r",
+    b"t": b"\t",
+    b"v": b"\v",
+}
+_SHELL_SEP_RE = re.compile(r"(?:&&|\|\||[;\r\n|&])")
+_GIT_VALUE_FLAGS: frozenset[str] = frozenset(
+    {"-c", "-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env", "--exec-path"}
+)
+_FORBIDDEN_GIT_SUBCOMMANDS: frozenset[str] = frozenset(
+    {"push", "worktree", "config", "update-ref", "remote"}
+)
+_FORBIDDEN_BRANCH_FLAGS: frozenset[str] = frozenset({"-f", "--force", "-D", "-M", "-C"})
+
+
+def _unescape_git_c_path(raw: str) -> str:
+    """Strip surrounding quotes and decode Git C-quoted octal/backslash escapes."""
+    text = raw.strip()
+    if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+        inner = text[1:-1].encode("utf-8", errors="surrogateescape")
+
+        def _repl(match: re.Match[bytes]) -> bytes:
+            tok = match.group(1)
+            if tok in _C_SIMPLE_ESCAPES:
+                return _C_SIMPLE_ESCAPES[tok]
+            return bytes([int(tok, 8) & 0xFF])
+
+        decoded = _C_OCTAL_ESCAPE_RE.sub(_repl, inner)
+        return decoded.decode("utf-8", errors="replace")
+    if len(text) >= 2 and text[0] == "'" and text[-1] == "'":
+        return text[1:-1]
+    return text
+
+
+def _strip_single_ab_prefix(path: str) -> str:
+    """Strip a leading 'a/' or 'b/' diff prefix at most once."""
+    if path.startswith(("a/", "b/")):
+        return path[2:]
+    return path
+
+
+def _parse_unified_header_path(rest: str) -> str:
+    """Extract a single target path from a '+++ ' or '--- ' header line, ignoring timestamps."""
+    s = rest.strip()
+    if not s:
+        return ""
+    if s[0] == '"':
+        # Scan until matching unescaped closing quote.
+        idx = 1
+        while idx < len(s):
+            if s[idx] == "\\" and idx + 1 < len(s):
+                idx += 2
+                continue
+            if s[idx] == '"':
+                quoted = s[: idx + 1]
+                return _strip_single_ab_prefix(_unescape_git_c_path(quoted))
+            idx += 1
+        return _strip_single_ab_prefix(_unescape_git_c_path(s))
+    # Split off tab-delimited or multi-space trailing diff timestamp.
+    path_part = s.split("\t", 1)[0]
+    path_part = re.split(r"\s{2,}\d{4}-\d{2}-\d{2}", path_part, maxsplit=1)[0].strip()
+    return _strip_single_ab_prefix(_unescape_git_c_path(path_part))
+
+
+def _parse_diff_git_paths(rest: str) -> list[str]:
+    """Extract both lhs and rhs paths from a 'diff --git ...' header line."""
+    try:
+        tokens = shlex.split(rest, posix=True)
+    except ValueError:
+        tokens = rest.split()
+    out: list[str] = []
+    for tok in tokens[:2]:
+        cleaned = _strip_single_ab_prefix(_unescape_git_c_path(tok))
+        if cleaned and cleaned != "/dev/null":
+            out.append(cleaned)
+    return out
+
+
+def _is_absolute_path_any_os(raw_path: str, *, remote_scoped: bool = False) -> bool:
+    """Return True if raw_path is absolute (rejecting drive-relative Windows paths like C:foo)."""
+    if remote_scoped:
+        return raw_path.startswith("/")
+    if raw_path.startswith(("/", "\\")):
+        return True
+    # ntpath.isabs returns True for C:\foo and \\server\share, False for C:foo.
+    return ntpath.isabs(raw_path)
+
+
+def _match_glob_exact(rel_posix: str, rule: str) -> bool:
+    """Compile glob where single '*' matches [^/]* and only '**' crosses '/'."""
+    norm_rule = rule.replace("\\", "/").lstrip("./")
+    if norm_rule.startswith("/"):
+        norm_rule = norm_rule.lstrip("/")
+    norm_rule = norm_rule.rstrip("/")
+    if not norm_rule:
+        return False
+    parts: list[str] = ["^"]
+    idx = 0
+    while idx < len(norm_rule):
+        ch = norm_rule[idx]
+        if ch == "*":
+            if idx + 1 < len(norm_rule) and norm_rule[idx + 1] == "*":
+                if idx + 2 < len(norm_rule) and norm_rule[idx + 2] == "/":
+                    parts.append("(?:.*/)?")
+                    idx += 3
+                    continue
+                parts.append(".*")
+                idx += 2
+                continue
+            parts.append("[^/]*")
+        elif ch == "?":
+            parts.append("[^/]")
+        else:
+            parts.append(re.escape(ch))
+        idx += 1
+    parts.append("(?:/.*)?$")
+    return re.match("".join(parts), rel_posix) is not None
+
+
+def _check_remote_posix_scope(
+    target: str,
+    *,
+    remote_root: str,
+    owned_paths: list[str],
+    read_only_paths: list[str],
+) -> tuple[bool, str, str]:
+    """Validate remote_scoped target strictly using PurePosixPath (never local Path.resolve())."""
+    if "\x00" in target:
+        return False, target, "Remote path contains NUL byte."
+    norm_target = target.replace("\\", "/").strip()
+    if not norm_target:
+        return False, target, "Empty remote path."
+    t_posix = PurePosixPath(norm_target)
+    if ".." in t_posix.parts:
+        return False, norm_target, f"Remote path '{norm_target}' contains traversal '..'."
+    if t_posix.is_absolute():
+        r_posix = PurePosixPath(remote_root.replace("\\", "/") or "/")
+        try:
+            rel_posix = t_posix.relative_to(r_posix).as_posix()
+        except ValueError:
+            return False, norm_target, f"Remote path '{norm_target}' escapes remote root '{r_posix}'."
+    else:
+        rel_posix = str(t_posix)
+        if rel_posix.startswith("./"):
+            rel_posix = rel_posix[2:]
+    if not rel_posix or rel_posix == ".":
+        return False, rel_posix, "Remote path resolves to workspace root."
+    # Check read_only_paths FIRST and never allow raw writes to .swarm/artifacts/ or .swarm/workspaces/.
+    for ro in read_only_paths:
+        if ro and _match_glob_exact(rel_posix, ro):
+            return False, rel_posix, f"Remote write to read-only path '{rel_posix}' blocked by '{ro}'."
+    if rel_posix.startswith((".swarm/artifacts/", ".swarm/workspaces/")):
+        return False, rel_posix, f"Worker raw writes to '{rel_posix}' are forbidden; use swarm_submit."
+    if owned_paths:
+        if not any(_match_glob_exact(rel_posix, ow) for ow in owned_paths if ow):
+            return False, rel_posix, f"Remote write to '{rel_posix}' is outside owned_paths {owned_paths}."
+    return True, rel_posix, ""
+
+
+def _tokenize_shell_segment(segment: str) -> list[str]:
+    """Tokenize a shell command segment respecting quotes without failing on Windows backslashes."""
+    try:
+        return shlex.split(segment, posix=True)
+    except ValueError:
+        try:
+            return shlex.split(segment, posix=False)
+        except ValueError:
+            return segment.split()
+
+
+def _is_git_executable(token: str) -> bool:
+    unquoted = token.strip().strip('"').strip("'").lower()
+    base = unquoted.replace("\\", "/").rsplit("/", 1)[-1]
+    return base in {"git", "git.exe"}
+
+
+def _is_forbidden_child_git_command(cmd: str) -> str | None:
+    """Return block reason if cmd invokes forbidden git subcommands or shared-.git mutations."""
+    for seg in _SHELL_SEP_RE.split(cmd):
+        tokens = _tokenize_shell_segment(seg)
+        if not tokens:
+            continue
+        # Scan tokens in case command is prefixed with env vars like GIT_DIR=... git push.
+        start_idx = 0
+        while start_idx < len(tokens) and "=" in tokens[start_idx] and not tokens[start_idx].startswith("-"):
+            start_idx += 1
+        if start_idx >= len(tokens) or not _is_git_executable(tokens[start_idx]):
+            continue
+        idx = start_idx + 1
+        subcmd = ""
+        while idx < len(tokens):
+            tok = tokens[idx].strip('"').strip("'")
+            if tok == "--":
+                idx += 1
+                break
+            if tok in _GIT_VALUE_FLAGS:
+                idx += 2
+                continue
+            if any(tok.startswith(f"{flag}=") for flag in _GIT_VALUE_FLAGS):
+                idx += 1
+                continue
+            if tok.startswith("-"):
+                idx += 1
+                continue
+            subcmd = tok.lower()
+            idx += 1
+            break
+        if subcmd in _FORBIDDEN_GIT_SUBCOMMANDS:
+            return (
+                f"Child workers may not run 'git {subcmd}'; "
+                "commit locally and let swarm_integrate handle integration."
+            )
+        if subcmd == "branch":
+            rest_flags = [t.strip('"').strip("'") for t in tokens[idx:]]
+            for fl in rest_flags:
+                if fl == "--":
+                    break
+                if fl in _FORBIDDEN_BRANCH_FLAGS:
+                    return (
+                        f"Child workers may not run 'git branch {fl}' (shared .git mutation); "
+                        "let swarm_integrate manage branches."
+                    )
+    return None
+
+
+def _breaker_from_row(max_concurrency: int, cb_row: Mapping[str, Any]) -> swarm_resilience.CircuitBreakerState:
+    raw_adaptive = cb_row.get("adaptive_concurrency")
+    return swarm_resilience.CircuitBreakerState(
+        max_concurrency=max_concurrency,
+        adaptive_concurrency=int(max_concurrency if raw_adaptive is None else raw_adaptive),
+        tripped=bool(cb_row.get("tripped")),
+        category=cb_row.get("category") or "none",  # type: ignore[arg-type]
+        reason=str(cb_row.get("reason") or ""),
+        retry_after_s=float(cb_row.get("retry_after_s") or 0.0),
+        retry_after_until=float(cb_row.get("retry_after_until") or 0.0),
+        consecutive_failures=int(cb_row.get("consecutive_failures") or 0),
+        consecutive_successes=int(cb_row.get("consecutive_successes") or 0),
+        preserved_completed_packets=int(cb_row.get("preserved_completed_packets") or 0),
+    )
+
+
+def _extract_pkt_tag(text: str) -> str:
+    match = _PACKET_TAG_RE.search(text or "")
+    return match.group(1) if match else ""
 
 
 def _emit_safe(ctx: HookContext, event_name: str, payload: dict[str, Any]) -> None:
@@ -100,19 +348,22 @@ def _extract_target_paths(args: Mapping[str, Any]) -> list[str]:
         patch_val = args.get(patch_key)
         if isinstance(patch_val, str) and patch_val.strip():
             for match in _V4A_TARGET_RE.finditer(patch_val):
-                target = match.group(1).strip()
+                target = _unescape_git_c_path(match.group(1).strip())
                 if target and target not in seen:
                     seen.add(target)
                     targets.append(target)
-            for match in _UNIFIED_DIFF_TARGET_RE.finditer(patch_val):
-                target = match.group(1).strip().strip('"').strip("'")
-                if target.startswith(("a/", "b/")):
-                    target = target[2:]
+            for match in _DIFF_GIT_LINE_RE.finditer(patch_val):
+                for target in _parse_diff_git_paths(match.group(1)):
+                    if target not in seen:
+                        seen.add(target)
+                        targets.append(target)
+            for match in _UNIFIED_DIFF_LINE_RE.finditer(patch_val):
+                target = _parse_unified_header_path(match.group(1))
                 if target and target != "/dev/null" and target not in seen:
                     seen.add(target)
                     targets.append(target)
-            for match in _GIT_RENAME_RE.finditer(patch_val):
-                target = match.group(1).strip().strip('"').strip("'")
+            for match in _GIT_RENAME_COPY_RE.finditer(patch_val):
+                target = _unescape_git_c_path(match.group(1).strip())
                 if target and target not in seen:
                     seen.add(target)
                     targets.append(target)
@@ -381,17 +632,27 @@ def on_tool_before_call(ctx: HookContext, event: ToolProposed) -> ToolBlock | No
     store = swarm_store.get_store(ctx.services)
     sid = str(event.session_id or ctx.session.session_id or "")
 
-    # Guard 1: Prevent launching more children when terminal circuit breaker is open.
+    # Guard 1: Prevent launching more children during terminal trip OR active transient cooldown.
     if event.tool_name == "delegate_task":
         run = store.get_latest_run(sid) if sid else None
         if run is not None and run["status"] in {"planned", "running", "paused"}:
             cb = store.get_circuit_breaker(str(run["run_id"]))
-            if cb["tripped"] and cb["category"] == "billing_or_auth":
+            breaker = _breaker_from_row(int(run["max_concurrent_children"]), cb)
+            blocked, remaining_s = breaker.is_blocking()
+            if blocked:
+                if breaker.category == "billing_or_auth":
+                    return ToolBlock(
+                        message=(
+                            f"Swarm circuit breaker is OPEN ({breaker.category}): {breaker.reason}. "
+                            "Partial completed packets are preserved; resolve credentials/billing "
+                            "and reset via swarm_control(action='reset_breaker') before delegating again."
+                        )
+                    )
                 return ToolBlock(
                     message=(
-                        f"Swarm circuit breaker is OPEN ({cb['category']}): {cb['reason']}. "
-                        "Partial completed packets are preserved; resolve credentials/billing "
-                        "and reset via swarm_control(action='reset_breaker') before delegating again."
+                        f"Swarm circuit breaker is OPEN ({breaker.category}): {breaker.reason}. "
+                        f"Cooldown remaining: {remaining_s}s; wait for recovery or reset via "
+                        "swarm_control(action='reset_breaker')."
                     )
                 )
 
@@ -423,39 +684,99 @@ def on_tool_before_call(ctx: HookContext, event: ToolProposed) -> ToolBlock | No
             targets = _extract_target_paths(
                 event.args if isinstance(event.args, Mapping) else {}
             )
-            base_root = Path(pkt["workspace_path"] or run["project_root"])
-            for target in targets:
-                allowed, reason = swarm_workspace.check_write_scope(
-                    target,
-                    project_root=base_root,
-                    owned_paths=pkt["owned_paths"],
-                    read_only_paths=pkt["read_only_paths"],
+            if not targets:
+                return ToolBlock(
+                    message=(
+                        f"Blocked {event.tool_name}: could not extract any target file path "
+                        "from tool arguments (fail-closed scope guard)."
+                    )
                 )
-                if not allowed:
-                    return ToolBlock(message=reason)
+            effective_ws = str(run.get("effective_workspace_mode") or "")
+            is_remote = effective_ws == "remote_scoped"
+            if is_remote:
+                remote_root = str(pkt["workspace_path"] or run["project_root"] or "/")
+                for target in targets:
+                    allowed, rel_target, reason = _check_remote_posix_scope(
+                        target,
+                        remote_root=remote_root,
+                        owned_paths=list(pkt["owned_paths"]),
+                        read_only_paths=list(pkt["read_only_paths"]),
+                    )
+                    if not allowed:
+                        return ToolBlock(message=reason)
+                    tamper_reason = swarm_verify.is_protected_test_tamper(
+                        rel_target,
+                        pkt["owned_paths"],
+                        str(run.get("posture") or "standard"),
+                        str(pkt.get("packet_kind") or "work"),
+                    )
+                    if tamper_reason:
+                        return ToolBlock(message=tamper_reason)
+                # NEVER call local Path.resolve() or local policy.check_write() in remote_scoped.
+            else:
                 try:
-                    rel_target = swarm_workspace.canonicalize_rel_path(target, base_root)
-                except ValueError:
-                    rel_target = target
-                tamper_reason = swarm_verify.is_protected_test_tamper(
-                    rel_target,
-                    pkt["owned_paths"],
-                    str(run.get("posture") or "standard"),
-                    str(pkt.get("packet_kind") or "work"),
-                )
-                if tamper_reason:
-                    return ToolBlock(message=tamper_reason)
-                policy = getattr(ctx.services, "policy", None)
-                check_write = getattr(policy, "check_write", None)
-                if callable(check_write):
-                    try:
-                        refusal = check_write((base_root / rel_target).resolve())
-                    except (OSError, ValueError, AttributeError, RuntimeError):
-                        refusal = None
-                    if isinstance(refusal, str) and refusal.strip():
+                    base_root = Path(pkt["workspace_path"] or run["project_root"]).resolve()
+                    project_root = Path(run["project_root"]).resolve()
+                except (OSError, ValueError, RuntimeError) as exc:
+                    return ToolBlock(
+                        message=f"Failed to resolve workspace root (fail-closed): {exc}"
+                    )
+                isolated = base_root != project_root
+                for target in targets:
+                    if isolated and not _is_absolute_path_any_os(target, remote_scoped=False):
                         return ToolBlock(
-                            message=f"Host write policy denied '{rel_target}': {refusal}"
+                            message=(
+                                f"Relative write path '{target}' is blocked in isolated workspace mode: "
+                                f"child CWD is '{project_root}', not '{base_root}'. "
+                                f"Use an absolute path anchored at '{base_root / target}'."
+                            )
                         )
+                    allowed, reason = swarm_workspace.check_write_scope(
+                        target,
+                        project_root=base_root,
+                        owned_paths=pkt["owned_paths"],
+                        read_only_paths=pkt["read_only_paths"],
+                        allow_swarm_artifacts=False,
+                    )
+                    if not allowed:
+                        return ToolBlock(message=reason)
+                    try:
+                        rel_target = swarm_workspace.canonicalize_rel_path(target, base_root)
+                    except (swarm_workspace.WorkspaceError, ValueError, OSError) as exc:
+                        return ToolBlock(
+                            message=f"Failed to canonicalize write target '{target}' (fail-closed): {exc}"
+                        )
+                    if rel_target.startswith((".swarm/artifacts/", ".swarm/workspaces/")):
+                        return ToolBlock(
+                            message=(
+                                f"Worker raw writes to '{rel_target}' are forbidden; "
+                                "spill reports strictly via swarm_submit."
+                            )
+                        )
+                    tamper_reason = swarm_verify.is_protected_test_tamper(
+                        rel_target,
+                        pkt["owned_paths"],
+                        str(run.get("posture") or "standard"),
+                        str(pkt.get("packet_kind") or "work"),
+                    )
+                    if tamper_reason:
+                        return ToolBlock(message=tamper_reason)
+                    policy = getattr(ctx.services, "policy", None)
+                    check_write = getattr(policy, "check_write", None)
+                    if callable(check_write):
+                        try:
+                            refusal = check_write((base_root / rel_target).resolve())
+                        except Exception as exc:
+                            return ToolBlock(
+                                message=(
+                                    f"Host write policy check failed (fail-closed) "
+                                    f"for '{rel_target}': {exc}"
+                                )
+                            )
+                        if isinstance(refusal, str) and refusal.strip():
+                            return ToolBlock(
+                                message=f"Host write policy denied '{rel_target}': {refusal}"
+                            )
 
     # Guard 2c: Terminal workdir confinement & high-signal sandbox escape guard inside child workers.
     if event.tool_name in _SHELL_TOOLS and child is not None and child.get("run_id"):
@@ -467,34 +788,56 @@ def on_tool_before_call(ctx: HookContext, event: ToolProposed) -> ToolBlock | No
             else None
         )
         if run is not None and pkt is not None and isinstance(event.args, Mapping):
-            base_root = Path(pkt["workspace_path"] or run["project_root"]).resolve()
-            project_root = Path(run["project_root"]).resolve()
-            isolated = base_root != project_root
-            for wd_key in ("workdir", "cwd", "directory"):
-                raw_wd = event.args.get(wd_key)
-                if isinstance(raw_wd, str) and raw_wd.strip():
-                    resolved_wd = Path(raw_wd.strip()).expanduser()
-                    if not resolved_wd.is_absolute():
-                        resolved_wd = base_root / resolved_wd
-                    resolved_wd = resolved_wd.resolve()
-                    if not resolved_wd.is_relative_to(base_root):
-                        return ToolBlock(
-                            message=(
-                                f"Terminal {wd_key} '{raw_wd}' escapes assigned workspace '{base_root}'."
+            effective_ws = str(run.get("effective_workspace_mode") or "")
+            if effective_ws == "remote_scoped":
+                remote_root = PurePosixPath(str(pkt["workspace_path"] or run["project_root"] or "/").replace("\\", "/"))
+                isolated = False
+                for wd_key in ("workdir", "cwd", "directory"):
+                    raw_wd = event.args.get(wd_key)
+                    if isinstance(raw_wd, str) and raw_wd.strip():
+                        wd_posix = PurePosixPath(raw_wd.strip().replace("\\", "/"))
+                        if ".." in wd_posix.parts or (wd_posix.is_absolute() and not wd_posix.is_relative_to(remote_root)):
+                            return ToolBlock(
+                                message=(
+                                    f"Terminal {wd_key} '{raw_wd}' escapes remote workspace '{remote_root}'."
+                                )
                             )
-                        )
-            cmd = str(event.args.get("command") or event.args.get("cmd") or "")
-            if cmd and _FORBIDDEN_CHILD_GIT_RE.search(cmd):
-                return ToolBlock(
-                    message=(
-                        "Child workers may not run 'git push' or 'git worktree'; "
-                        "commit locally and let swarm_integrate handle integration."
+            else:
+                try:
+                    base_root = Path(pkt["workspace_path"] or run["project_root"]).resolve()
+                    project_root = Path(run["project_root"]).resolve()
+                except (OSError, ValueError, RuntimeError) as exc:
+                    return ToolBlock(
+                        message=f"Failed to resolve terminal workspace root (fail-closed): {exc}"
                     )
-                )
+                isolated = base_root != project_root
+                for wd_key in ("workdir", "cwd", "directory"):
+                    raw_wd = event.args.get(wd_key)
+                    if isinstance(raw_wd, str) and raw_wd.strip():
+                        try:
+                            resolved_wd = Path(raw_wd.strip()).expanduser()
+                            if not resolved_wd.is_absolute():
+                                resolved_wd = base_root / resolved_wd
+                            resolved_wd = resolved_wd.resolve()
+                        except (OSError, ValueError, RuntimeError) as exc:
+                            return ToolBlock(
+                                message=f"Failed to resolve terminal {wd_key} '{raw_wd}' (fail-closed): {exc}"
+                            )
+                        if not resolved_wd.is_relative_to(base_root):
+                            return ToolBlock(
+                                message=(
+                                    f"Terminal {wd_key} '{raw_wd}' escapes assigned workspace '{base_root}'."
+                                )
+                            )
+            cmd = str(event.args.get("command") or event.args.get("cmd") or "")
+            if cmd:
+                git_block = _is_forbidden_child_git_command(cmd)
+                if git_block:
+                    return ToolBlock(message=git_block)
             if cmd and isolated and _PARENT_ESCAPE_RE.search(cmd):
                 return ToolBlock(
                     message=(
-                        f"Command contains parent-directory escape ('../..') outside isolated workspace '{base_root}'."
+                        f"Command contains parent-directory escape ('../') outside isolated workspace '{base_root}'."
                     )
                 )
 
@@ -576,19 +919,19 @@ def on_tool_finished(ctx: HookContext, event: ToolFinished) -> None:
     active_wave_packets = [p for p in packets if p["status"] in {"dispatched", "running"}]
 
     # Resolve refusal policy using cfg.fallback_to_default_route whenever refusals occur.
+    raw_arg_tasks = (
+        event.args.get("tasks")
+        if isinstance(event.args, Mapping) and isinstance(event.args.get("tasks"), list)
+        else None
+    )
     resolution: swarm_delegation.RefusalResolution | None = None
     if outcome.has_refusals:
         cfg = swarm_config.load_config(ctx.services)
-        raw_arg_tasks = (
-            event.args.get("tasks")
-            if isinstance(event.args, Mapping) and isinstance(event.args.get("tasks"), list)
-            else None
-        )
         if raw_arg_tasks and all(isinstance(t, Mapping) for t in raw_arg_tasks):
             original_tasks = list(raw_arg_tasks)
         else:
             original_tasks = [
-                {"key": p["packet_id"], "goal": p["goal"], "role": p["role"]}
+                {"goal": f"[pkt:{p['packet_id']}] {p['goal']}", "role": p["role"]}
                 for p in active_wave_packets
             ]
         resolution = swarm_delegation.handle_partial_batch_refusals(
@@ -608,11 +951,24 @@ def on_tool_finished(ctx: HookContext, event: ToolFinished) -> None:
             seen_entries.add(sig)
             ordered_entries.append(entry)
 
+    # Correlate strictly via [pkt:<id>] in args["tasks"][task_index].goal or explicit entry.key.
+    # Never fall back to positional active_wave_packets[task_index].
+    packets_by_wid = {p["worker_id"]: p for p in packets}
+
+    def _resolve_packet_for_entry(entry: swarm_delegation.DelegatedEntryTelemetry) -> dict[str, Any] | None:
+        if entry.key and entry.key in packets_by_id:
+            return packets_by_id[entry.key]
+        if raw_arg_tasks and 0 <= entry.task_index < len(raw_arg_tasks):
+            arg_task = raw_arg_tasks[entry.task_index]
+            if isinstance(arg_task, Mapping):
+                tagged = _extract_pkt_tag(str(arg_task.get("goal") or ""))
+                if tagged:
+                    return packets_by_id.get(tagged) or packets_by_wid.get(tagged)
+        return None
+
     refused_packets_updated = 0
     for entry in ordered_entries:
-        pkt = packets_by_id.get(entry.key) if entry.key else None
-        if pkt is None and 0 <= entry.task_index < len(active_wave_packets):
-            pkt = active_wave_packets[entry.task_index]
+        pkt = _resolve_packet_for_entry(entry)
         if pkt is None:
             continue
         updates: dict[str, Any] = {}
@@ -631,11 +987,12 @@ def on_tool_finished(ctx: HookContext, event: ToolFinished) -> None:
             updates["status"] = "refused"
             if resolution is not None and resolution.action == "retry_default_route":
                 updates["fallback_activated"] = True
-                updates["error"] = entry.error or resolution.message
+                raw_err = entry.error or resolution.message
             elif resolution is not None:
-                updates["error"] = resolution.message
+                raw_err = resolution.message
             else:
-                updates["error"] = entry.error
+                raw_err = entry.error
+            updates["error"] = swarm_resilience.redact_secrets(raw_err, services=ctx.services)
             refused_packets_updated += 1
         elif entry.status in {"completed", "error", "failed"} and pkt["status"] not in {
             "completed",
@@ -655,9 +1012,25 @@ def on_tool_finished(ctx: HookContext, event: ToolFinished) -> None:
         if updates:
             store.update_packet(pkt["packet_id"], **updates)
 
-    # Shape 4 (all_refused) has no per-entry list; mark all active-wave packets refused cleanly.
-    if outcome.has_refusals and not ordered_entries and active_wave_packets:
-        for pkt in active_wave_packets:
+    # Shape 4 (all_refused) has no per-entry list; mark tagged packets (or active-wave packets if untagged) refused.
+    if outcome.has_refusals and not ordered_entries:
+        tagged_targets: list[dict[str, Any]] = []
+        if raw_arg_tasks:
+            for arg_task in raw_arg_tasks:
+                if isinstance(arg_task, Mapping):
+                    tagged = _extract_pkt_tag(str(arg_task.get("goal") or ""))
+                    if tagged:
+                        hit = packets_by_id.get(tagged) or packets_by_wid.get(tagged)
+                        if hit is not None:
+                            tagged_targets.append(hit)
+        refusal_targets = tagged_targets or active_wave_packets
+        raw_all_err = (
+            resolution.message
+            if resolution is not None and resolution.message
+            else outcome.error
+        )
+        redacted_all_err = swarm_resilience.redact_secrets(raw_all_err, services=ctx.services)
+        for pkt in refusal_targets:
             store.update_packet(
                 pkt["packet_id"],
                 refused=True,
@@ -665,11 +1038,7 @@ def on_tool_finished(ctx: HookContext, event: ToolFinished) -> None:
                 fallback_activated=bool(
                     resolution is not None and resolution.action == "retry_default_route"
                 ),
-                error=(
-                    resolution.message
-                    if resolution is not None and resolution.message
-                    else outcome.error
-                ),
+                error=redacted_all_err,
             )
             refused_packets_updated += 1
 
@@ -681,7 +1050,9 @@ def on_tool_finished(ctx: HookContext, event: ToolFinished) -> None:
     if resolution is not None:
         event_payload["refusal_action"] = resolution.action
         event_payload["retry_task_count"] = len(resolution.retry_tasks)
-        event_payload["refusal_message"] = resolution.message
+        event_payload["refusal_message"] = swarm_resilience.redact_secrets(
+            resolution.message, services=ctx.services
+        )
     _emit_safe(ctx, "delegation.observed", event_payload)
 
 
@@ -703,16 +1074,19 @@ def on_subagent_started(ctx: HookContext, event: ChildRequested) -> None:
         tag_match = _PACKET_TAG_RE.search(child_goal)
         chosen = None
         if tag_match:
+            # When [pkt:<id>] is present, match strictly by tag; never bind to an unrelated packet.
             tagged_id = tag_match.group(1)
             chosen = next(
                 (p for p in packets if p["packet_id"] == tagged_id or p["worker_id"] == tagged_id),
                 None,
             )
-        if chosen is None:
-            chosen = next(
-                (p for p in packets if p["status"] == "dispatched" and child_goal and p["goal"].strip() == child_goal),
-                None,
-            ) or next((p for p in packets if p["status"] == "dispatched"), None)
+        elif child_goal:
+            # Without [pkt:<id>], bind only on a unique exact-goal match among dispatched packets.
+            matches = [
+                p for p in packets if p["status"] == "dispatched" and p["goal"].strip() == child_goal
+            ]
+            if len(matches) == 1:
+                chosen = matches[0]
         if chosen is not None:
             worker_id = str(chosen["worker_id"])
             packet_id = str(chosen["packet_id"])
@@ -811,21 +1185,13 @@ def on_model_request_finished(ctx: HookContext, event: ApiReceived) -> None:
             if updates:
                 store.update_packet(pkt["packet_id"], **updates)
 
-    # Healthy API call feeds adaptive concurrency recovery.
-    cb_row = store.get_circuit_breaker(rid)
-    breaker = swarm_resilience.CircuitBreakerState(
-        max_concurrency=int(run["max_concurrent_children"]),
-        adaptive_concurrency=int(cb_row["adaptive_concurrency"]),
-        tripped=bool(cb_row["tripped"]),
-        category=cb_row["category"] or "none",  # type: ignore[arg-type]
-        reason=str(cb_row["reason"]),
-        retry_after_s=float(cb_row["retry_after_s"]),
-        retry_after_until=float(cb_row.get("retry_after_until") or 0.0),
-        consecutive_failures=int(cb_row["consecutive_failures"]),
-        consecutive_successes=int(cb_row["consecutive_successes"]),
-    )
-    updated_cb = breaker.record_success()
-    store.save_circuit_breaker(rid, updated_cb)
+    # Healthy API call feeds adaptive concurrency recovery via single BEGIN IMMEDIATE RMW.
+    max_conc = int(run["max_concurrent_children"])
+
+    def _on_success(cb_row: Mapping[str, Any]) -> dict[str, Any]:
+        return _breaker_from_row(max_conc, cb_row).record_success()
+
+    store.mutate_circuit_breaker(rid, _on_success, services=ctx.services)
 
 
 @hooks_group.on(model.request.failed)
@@ -845,11 +1211,17 @@ def on_model_request_failed(ctx: HookContext, event: ApiFailed) -> None:
     rid = str(run["run_id"])
     err_map = event.error if isinstance(event.error, Mapping) else {}
     headers = err_map.get("headers") if isinstance(err_map.get("headers"), Mapping) else None
+    redacted_msg = swarm_resilience.redact_secrets(
+        str(err_map.get("message") or ""), services=ctx.services
+    )
+    redacted_reason = swarm_resilience.redact_secrets(
+        str(event.reason or ""), services=ctx.services
+    )
     classification = swarm_resilience.classify_provider_error(
         status_code=event.status_code,
         error_code=str(err_map.get("code") or err_map.get("type") or ""),
-        message=str(err_map.get("message") or ""),
-        reason=str(event.reason or ""),
+        message=redacted_msg,
+        reason=redacted_reason,
         headers=headers,
     )
 
@@ -858,20 +1230,14 @@ def on_model_request_failed(ctx: HookContext, event: ApiFailed) -> None:
         for p in store.list_packets(rid, include_manifests=False)
         if p["status"] in {"completed", "integrated"}
     )
-    cb_row = store.get_circuit_breaker(rid)
-    breaker = swarm_resilience.CircuitBreakerState(
-        max_concurrency=int(run["max_concurrent_children"]),
-        adaptive_concurrency=int(cb_row["adaptive_concurrency"]),
-        tripped=bool(cb_row["tripped"]),
-        category=cb_row["category"] or "none",  # type: ignore[arg-type]
-        reason=str(cb_row["reason"]),
-        retry_after_s=float(cb_row["retry_after_s"]),
-        retry_after_until=float(cb_row.get("retry_after_until") or 0.0),
-        consecutive_failures=int(cb_row["consecutive_failures"]),
-        consecutive_successes=int(cb_row["consecutive_successes"]),
-    )
-    updated_cb = breaker.record_failure(classification, completed_packets=completed_count)
-    store.save_circuit_breaker(rid, updated_cb)
+    max_conc = int(run["max_concurrent_children"])
+
+    def _on_failure(cb_row: Mapping[str, Any]) -> dict[str, Any]:
+        return _breaker_from_row(max_conc, cb_row).record_failure(
+            classification, completed_packets=completed_count
+        )
+
+    updated_cb = store.mutate_circuit_breaker(rid, _on_failure, services=ctx.services)
 
     if classification.terminal:
         store.update_run_status(rid, "paused")

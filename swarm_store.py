@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -191,7 +194,8 @@ def _configure_conn(conn: sqlite3.Connection) -> None:
         except sqlite3.OperationalError:
             conn.execute("PRAGMA journal_mode=DELETE")
     conn.execute("PRAGMA foreign_keys=ON")
-    conn.execute("PRAGMA busy_timeout=5000")
+    # Enforce >= 10s busy timeout after configure_sqlite so host defaults (e.g. 5000ms) cannot downgrade it.
+    conn.execute("PRAGMA busy_timeout=10000")
 
 
 def _safe_rollback(conn: sqlite3.Connection) -> None:
@@ -200,6 +204,68 @@ def _safe_rollback(conn: sqlite3.Connection) -> None:
             conn.execute("ROLLBACK")
         except sqlite3.OperationalError:
             pass
+
+
+def _parse_ts(value: Any) -> float | None:
+    """Parse epoch numbers or naive/aware ISO-8601 timestamps into UTC epoch seconds."""
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        num = float(value)
+        return num if num > 0 else None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            num = float(text)
+            return num if num > 0 else None
+        except ValueError:
+            pass
+        try:
+            normalized = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+            dt = datetime.fromisoformat(normalized)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def _safe_run_slug(run_id: str) -> str:
+    return "".join(ch if (ch.isalnum() or ch in "._-") else "-" for ch in str(run_id or "")).strip(".-")[:64] or "run"
+
+
+def _has_symlink_in_chain(target: Path, boundary: Path) -> bool:
+    """Return True if *target* or any parent up to (not past) *boundary* is a symlink."""
+    cur = target
+    while True:
+        if cur.is_symlink():
+            return True
+        if cur == boundary or cur.parent == cur:
+            break
+        cur = cur.parent
+    return False
+
+
+def _default_circuit_breaker(max_concurrency: int | None = None) -> dict[str, Any]:
+    adaptive = (
+        swarm_config.DEFAULT_MAX_CONCURRENT_CHILDREN
+        if max_concurrency is None
+        else int(max_concurrency)
+    )
+    return {
+        "tripped": False,
+        "category": "",
+        "reason": "",
+        "retry_after_s": 0.0,
+        "retry_after_until": 0.0,
+        "adaptive_concurrency": adaptive,
+        "consecutive_failures": 0,
+        "consecutive_successes": 0,
+        "updated_at": 0.0,
+    }
 
 
 def _json_dumps(value: Any) -> str:
@@ -219,27 +285,75 @@ class SwarmStore:
     """Thread-safe SQLite store backing swarm tools, hooks, commands, and dashboard API."""
 
     def __init__(self, db_path: Path, *, services: Services | None = None) -> None:
+        del services  # Never cache mutable host Services across plugin reloads.
         self.db_path = Path(db_path)
-        self._services = services
         self._lock = threading.RLock()
+        self._local = threading.local()
+        self._conns_lock = threading.Lock()
+        self._conns: list[sqlite3.Connection] = []
+        self._generation = 0
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=10.0, isolation_level=None)
+    def _open_conn(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(
+            str(self.db_path),
+            timeout=15.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
         conn.row_factory = sqlite3.Row
         _configure_conn(conn)
         return conn
 
+    def _connect(self) -> sqlite3.Connection:
+        """Return a fresh configured connection for external callers that close it themselves."""
+        return self._open_conn()
+
+    def _get_conn(self) -> sqlite3.Connection:
+        """Return this thread's pooled SQLite connection (reopening if invalidated by close())."""
+        entry = getattr(self._local, "entry", None)
+        if entry is not None:
+            conn, gen = entry
+            if gen == self._generation:
+                return conn
+        conn = self._open_conn()
+        with self._conns_lock:
+            gen = self._generation
+            self._conns.append(conn)
+        self._local.entry = (conn, gen)
+        return conn
+
+    @contextmanager
+    def _write_tx(self) -> Iterator[sqlite3.Connection]:
+        """Single atomic BEGIN IMMEDIATE write transaction using _safe_rollback."""
+        with self._lock:
+            conn = self._get_conn()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                yield conn
+                if conn.in_transaction:
+                    conn.execute("COMMIT")
+            except BaseException:
+                _safe_rollback(conn)
+                raise
+
     def _init_schema(self) -> None:
         with self._lock:
-            conn = self._connect()
+            conn = self._get_conn()
+            ver_row = conn.execute("PRAGMA user_version").fetchone()
+            if ver_row is not None and int(ver_row[0]) >= SCHEMA_VERSION:
+                return
+            conn.execute("BEGIN IMMEDIATE")
             try:
-                conn.executescript(_SCHEMA_SQL)
-                try:
-                    conn.execute("BEGIN IMMEDIATE")
-                except sqlite3.OperationalError:
-                    pass
+                ver_row = conn.execute("PRAGMA user_version").fetchone()
+                if ver_row is not None and int(ver_row[0]) >= SCHEMA_VERSION:
+                    conn.execute("COMMIT")
+                    return
+                for statement in _SCHEMA_SQL.split(";"):
+                    sql = statement.strip()
+                    if sql:
+                        conn.execute(sql)
                 self._ensure_columns(
                     conn,
                     "circuit_breaker",
@@ -288,13 +402,10 @@ class SwarmStore:
                     ],
                 )
                 conn.execute(f"PRAGMA user_version = {int(SCHEMA_VERSION)}")
-                if conn.in_transaction:
-                    conn.execute("COMMIT")
-            except Exception:
+                conn.execute("COMMIT")
+            except BaseException:
                 _safe_rollback(conn)
                 raise
-            finally:
-                conn.close()
 
     @staticmethod
     def _ensure_columns(
@@ -315,55 +426,53 @@ class SwarmStore:
                         raise
 
     def close(self) -> None:
-        """No-op hook for orderly activation cleanup (connections are short-lived)."""
-        return None
+        """Symmetrically close all pooled thread-local SQLite connections."""
+        with self._lock:
+            with self._conns_lock:
+                self._generation += 1
+                conns = list(self._conns)
+                self._conns.clear()
+            self._local.entry = None
+            for conn in conns:
+                try:
+                    _safe_rollback(conn)
+                except sqlite3.Error:
+                    pass
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     # --- Armed session pointers (from /swarm slash command) ---
 
     def arm_session(self, session_id: str, goal: str) -> None:
         now = time.time()
-        with self._lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                conn.execute(
-                    "INSERT INTO armed_sessions(session_id, goal, armed_at) VALUES (?, ?, ?) "
-                    "ON CONFLICT(session_id) DO UPDATE SET goal=excluded.goal, armed_at=excluded.armed_at",
-                    (session_id, goal, now),
-                )
-                conn.execute("COMMIT")
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-            finally:
-                conn.close()
+        with self._write_tx() as conn:
+            conn.execute(
+                "INSERT INTO armed_sessions(session_id, goal, armed_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(session_id) DO UPDATE SET goal=excluded.goal, armed_at=excluded.armed_at",
+                (session_id, goal, now),
+            )
 
     def get_armed_goal(self, session_id: str) -> str | None:
         if not session_id:
             return None
-        conn = self._connect()
-        try:
-            row = conn.execute(
-                "SELECT goal FROM armed_sessions WHERE session_id=?", (session_id,)
-            ).fetchone()
-            return str(row["goal"]) if row is not None else None
-        finally:
-            conn.close()
+        row = self._get_conn().execute(
+            "SELECT goal FROM armed_sessions WHERE session_id=?", (session_id,)
+        ).fetchone()
+        return str(row["goal"]) if row is not None else None
 
     def clear_armed_session(self, session_id: str) -> None:
         if not session_id:
             return
-        with self._lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                conn.execute("DELETE FROM armed_sessions WHERE session_id=?", (session_id,))
-                conn.execute("COMMIT")
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-            finally:
-                conn.close()
+        with self._write_tx() as conn:
+            conn.execute("DELETE FROM armed_sessions WHERE session_id=?", (session_id,))
 
     # --- Runs ---
 
@@ -395,155 +504,142 @@ class SwarmStore:
         requirements: Sequence[str] | None = None,
         posture: str = "standard",
         detected_checks: Sequence[str] = (),
+        services: Any = None,
     ) -> str:
         rid = run_id or f"run-{uuid.uuid4().hex[:10]}"
         now = time.time()
-        scope_healthy = 0 if conflicts else 1
+        safe_conflicts = swarm_resilience.redact_value(list(conflicts), services=services)
+        scope_healthy = 0 if safe_conflicts else 1
         clean_parent = (parent_run_id or "").strip()
-        inherited_reqs: list[dict[str, Any]] = []
-        inherited_dead_ends: list[dict[str, Any]] = []
-        if clean_parent:
-            parent = self.get_run(clean_parent)
-            if parent is not None:
-                raw_parent_reqs = _json_loads(str(parent.get("requirements_json") or "[]"), [])
-                if isinstance(raw_parent_reqs, list):
-                    for item in raw_parent_reqs:
-                        if isinstance(item, Mapping) and str(item.get("status") or "") != "done":
-                            inherited_reqs.append(dict(item))
-                raw_parent_dead = _json_loads(str(parent.get("dead_ends_json") or "[]"), [])
-                if isinstance(raw_parent_dead, list):
-                    inherited_dead_ends = [dict(x) for x in raw_parent_dead if isinstance(x, Mapping)]
 
-        req_items = list(inherited_reqs)
-        existing_texts = {str(item.get("text") or "").strip().lower() for item in req_items}
-        max_req_num = 0
-        for item in req_items:
-            raw_id = str(item.get("id") or "")
-            if raw_id.upper().startswith("R") and raw_id[1:].isdigit():
-                max_req_num = max(max_req_num, int(raw_id[1:]))
-        for text in requirements or ():
-            clean_text = str(text or "").strip()
-            if not clean_text or clean_text.lower() in existing_texts:
-                continue
-            existing_texts.add(clean_text.lower())
-            max_req_num += 1
-            req_items.append(
-                {
-                    "id": f"R{max_req_num}",
-                    "text": clean_text,
-                    "status": "open",
-                    "worker_id": "",
-                    "note": "",
-                }
+        with self._write_tx() as conn:
+            inherited_reqs: list[dict[str, Any]] = []
+            inherited_dead_ends: list[dict[str, Any]] = []
+            if clean_parent:
+                parent_row = conn.execute(
+                    "SELECT requirements_json, dead_ends_json FROM runs WHERE run_id=?",
+                    (clean_parent,),
+                ).fetchone()
+                if parent_row is not None:
+                    raw_parent_reqs = _json_loads(str(parent_row["requirements_json"] or "[]"), [])
+                    if isinstance(raw_parent_reqs, list):
+                        for item in raw_parent_reqs:
+                            if isinstance(item, Mapping) and str(item.get("status") or "") != "done":
+                                inherited_reqs.append(dict(item))
+                    raw_parent_dead = _json_loads(str(parent_row["dead_ends_json"] or "[]"), [])
+                    if isinstance(raw_parent_dead, list):
+                        inherited_dead_ends = [dict(x) for x in raw_parent_dead if isinstance(x, Mapping)]
+
+            req_items = list(inherited_reqs)
+            existing_texts = {str(item.get("text") or "").strip().lower() for item in req_items}
+            max_req_num = 0
+            for item in req_items:
+                raw_id = str(item.get("id") or "")
+                if raw_id.upper().startswith("R") and raw_id[1:].isdigit():
+                    max_req_num = max(max_req_num, int(raw_id[1:]))
+            for text in requirements or ():
+                clean_text = str(text or "").strip()
+                if not clean_text or clean_text.lower() in existing_texts:
+                    continue
+                existing_texts.add(clean_text.lower())
+                max_req_num += 1
+                req_items.append(
+                    {
+                        "id": f"R{max_req_num}",
+                        "text": clean_text,
+                        "status": "open",
+                        "worker_id": "",
+                        "note": "",
+                    }
+                )
+
+            conn.execute(
+                """
+                INSERT INTO runs(
+                    run_id, session_id, goal, status, workspace_mode,
+                    effective_workspace_mode, configured_workspace_mode,
+                    project_root, is_git_repo, max_concurrent_children,
+                    concurrency_source, scaling_mode, tier_count, lead_count,
+                    workers_per_lead, depth, max_swarm_depth, max_total_packets,
+                    packet_timeout_s, prefix_sha256, prefix_invariant,
+                    budget_directive, conflicts_json, scope_healthy,
+                    parent_run_id, requirements_json, dead_ends_json,
+                    posture, detected_checks_json,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, 'planned', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    rid,
+                    session_id,
+                    goal,
+                    workspace_mode,
+                    effective_workspace_mode,
+                    configured_workspace_mode,
+                    project_root,
+                    1 if is_git_repo else 0,
+                    int(max_concurrent_children),
+                    concurrency_source,
+                    scaling_mode,
+                    int(tier_count),
+                    int(lead_count),
+                    int(workers_per_lead),
+                    int(depth),
+                    int(max_swarm_depth),
+                    int(max_total_packets),
+                    int(packet_timeout_s),
+                    prefix_sha256,
+                    budget_directive,
+                    _json_dumps(safe_conflicts),
+                    scope_healthy,
+                    clean_parent,
+                    _json_dumps(req_items),
+                    _json_dumps(inherited_dead_ends),
+                    str(posture or "standard"),
+                    _json_dumps(list(detected_checks or ())),
+                    now,
+                    now,
+                ),
             )
-
-        with self._lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                conn.execute(
-                    """
-                    INSERT INTO runs(
-                        run_id, session_id, goal, status, workspace_mode,
-                        effective_workspace_mode, configured_workspace_mode,
-                        project_root, is_git_repo, max_concurrent_children,
-                        concurrency_source, scaling_mode, tier_count, lead_count,
-                        workers_per_lead, depth, max_swarm_depth, max_total_packets,
-                        packet_timeout_s, prefix_sha256, prefix_invariant,
-                        budget_directive, conflicts_json, scope_healthy,
-                        parent_run_id, requirements_json, dead_ends_json,
-                        posture, detected_checks_json,
-                        created_at, updated_at
-                    ) VALUES (?, ?, ?, 'planned', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        rid,
-                        session_id,
-                        goal,
-                        workspace_mode,
-                        effective_workspace_mode,
-                        configured_workspace_mode,
-                        project_root,
-                        1 if is_git_repo else 0,
-                        int(max_concurrent_children),
-                        concurrency_source,
-                        scaling_mode,
-                        int(tier_count),
-                        int(lead_count),
-                        int(workers_per_lead),
-                        int(depth),
-                        int(max_swarm_depth),
-                        int(max_total_packets),
-                        int(packet_timeout_s),
-                        prefix_sha256,
-                        budget_directive,
-                        _json_dumps(list(conflicts)),
-                        scope_healthy,
-                        clean_parent,
-                        _json_dumps(req_items),
-                        _json_dumps(inherited_dead_ends),
-                        str(posture or "standard"),
-                        _json_dumps(list(detected_checks or ())),
-                        now,
-                        now,
-                    ),
-                )
-                conn.execute(
-                    """
-                    INSERT INTO circuit_breaker(
-                        run_id, tripped, category, reason, retry_after_s, retry_after_until,
-                        adaptive_concurrency, consecutive_failures, consecutive_successes, updated_at
-                    ) VALUES (?, 0, '', '', 0.0, 0.0, ?, 0, 0, ?)
-                    """,
-                    (rid, int(max_concurrent_children), now),
-                )
-                conn.execute("COMMIT")
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-            finally:
-                conn.close()
+            conn.execute(
+                """
+                INSERT INTO circuit_breaker(
+                    run_id, tripped, category, reason, retry_after_s, retry_after_until,
+                    adaptive_concurrency, consecutive_failures, consecutive_successes, updated_at
+                ) VALUES (?, 0, '', '', 0.0, 0.0, ?, 0, 0, ?)
+                """,
+                (rid, int(max_concurrent_children), now),
+            )
         return rid
 
     def get_run(self, run_id: str) -> dict[str, Any] | None:
-        conn = self._connect()
-        try:
-            row = conn.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
-            return dict(row) if row is not None else None
-        finally:
-            conn.close()
+        row = self._get_conn().execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
+        return dict(row) if row is not None else None
 
     def get_latest_run(self, session_id: str | None = None) -> dict[str, Any] | None:
-        conn = self._connect()
-        try:
-            if session_id:
-                row = conn.execute(
-                    "SELECT * FROM runs WHERE session_id=? ORDER BY updated_at DESC LIMIT 1",
-                    (session_id,),
-                ).fetchone()
-                return dict(row) if row is not None else None
-            row = conn.execute("SELECT * FROM runs ORDER BY updated_at DESC LIMIT 1").fetchone()
+        conn = self._get_conn()
+        if session_id:
+            row = conn.execute(
+                "SELECT * FROM runs WHERE session_id=? ORDER BY updated_at DESC LIMIT 1",
+                (session_id,),
+            ).fetchone()
             return dict(row) if row is not None else None
-        finally:
-            conn.close()
+        row = conn.execute("SELECT * FROM runs ORDER BY updated_at DESC LIMIT 1").fetchone()
+        return dict(row) if row is not None else None
 
     def list_runs(self, *, limit: int = 25, session_id: str | None = None) -> list[dict[str, Any]]:
-        conn = self._connect()
-        try:
-            cap = max(1, min(200, int(limit)))
-            if session_id:
-                rows = conn.execute(
-                    "SELECT * FROM runs WHERE session_id=? ORDER BY updated_at DESC LIMIT ?",
-                    (session_id, cap),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM runs ORDER BY updated_at DESC LIMIT ?",
-                    (cap,),
-                ).fetchall()
-            return [dict(r) for r in rows]
-        finally:
-            conn.close()
+        conn = self._get_conn()
+        cap = max(1, min(200, int(limit)))
+        if session_id:
+            rows = conn.execute(
+                "SELECT * FROM runs WHERE session_id=? ORDER BY updated_at DESC LIMIT ?",
+                (session_id, cap),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM runs ORDER BY updated_at DESC LIMIT ?",
+                (cap,),
+            ).fetchall()
+        return [dict(r) for r in rows]
 
     def update_run_status(
         self,
@@ -553,56 +649,48 @@ class SwarmStore:
         conflicts: Sequence[Mapping[str, Any]] | None = None,
         scope_healthy: bool | None = None,
         prefix_invariant: bool | None = None,
+        services: Any = None,
     ) -> bool:
         now = time.time()
-        with self._lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                clauses = ["status=?", "updated_at=?"]
-                params: list[Any] = [status, now]
-                if conflicts is not None:
-                    clauses.append("conflicts_json=?")
-                    params.append(_json_dumps(list(conflicts)))
-                if scope_healthy is not None:
-                    clauses.append("scope_healthy=?")
-                    params.append(1 if scope_healthy else 0)
-                if prefix_invariant is not None:
-                    clauses.append("prefix_invariant=?")
-                    params.append(1 if prefix_invariant else 0)
-                params.append(run_id)
-                cur = conn.execute(
-                    f"UPDATE runs SET {', '.join(clauses)} WHERE run_id=?",
-                    tuple(params),
-                )
-                conn.execute("COMMIT")
-                return cur.rowcount > 0
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-            finally:
-                conn.close()
+        clauses = ["status=?", "updated_at=?"]
+        params: list[Any] = [status, now]
+        if conflicts is not None:
+            safe_conflicts = swarm_resilience.redact_value(list(conflicts), services=services)
+            clauses.append("conflicts_json=?")
+            params.append(_json_dumps(safe_conflicts))
+        if scope_healthy is not None:
+            clauses.append("scope_healthy=?")
+            params.append(1 if scope_healthy else 0)
+        if prefix_invariant is not None:
+            clauses.append("prefix_invariant=?")
+            params.append(1 if prefix_invariant else 0)
+        params.append(run_id)
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                f"UPDATE runs SET {', '.join(clauses)} WHERE run_id=?",
+                tuple(params),
+            )
+            return cur.rowcount > 0
 
     def save_refusal_resolution(
-        self, run_id: str, resolution: Mapping[str, Any] | None
+        self,
+        run_id: str,
+        resolution: Mapping[str, Any] | None,
+        *,
+        services: Any = None,
     ) -> bool:
         now = time.time()
-        payload = _json_dumps(dict(resolution)) if resolution else "{}"
-        with self._lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                cur = conn.execute(
-                    "UPDATE runs SET refusal_resolution_json=?, updated_at=? WHERE run_id=?",
-                    (payload, now, run_id),
-                )
-                conn.execute("COMMIT")
-                return cur.rowcount > 0
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-            finally:
-                conn.close()
+        if resolution:
+            safe_res = swarm_resilience.redact_value(dict(resolution), services=services)
+            payload = _json_dumps(safe_res)
+        else:
+            payload = "{}"
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                "UPDATE runs SET refusal_resolution_json=?, updated_at=? WHERE run_id=?",
+                (payload, now, run_id),
+            )
+            return cur.rowcount > 0
 
     def get_refusal_resolution(self, run_id: str) -> dict[str, Any]:
         run = self.get_run(run_id)
@@ -612,61 +700,62 @@ class SwarmStore:
         return raw if isinstance(raw, dict) else {}
 
     def prune_old_runs(self, max_stored_runs: int) -> list[str]:
-        """Keep at most max_stored_runs terminal/historical runs in swarm.db."""
+        """Keep at most max_stored_runs terminal/historical runs and GC remote_artifacts safely."""
         cap = max(1, int(max_stored_runs))
-        with self._lock:
-            conn = self._connect()
-            try:
-                rows = conn.execute(
-                    "SELECT run_id, status FROM runs ORDER BY updated_at DESC"
-                ).fetchall()
-                if len(rows) <= cap:
-                    return []
-                victims: list[str] = []
-                for row in rows[cap:]:
-                    if row["status"] not in {"running", "planned"}:
-                        victims.append(str(row["run_id"]))
-                if not victims:
-                    return []
-                conn.execute("BEGIN IMMEDIATE")
-                placeholders = ",".join("?" for _ in victims)
-                conn.execute(f"DELETE FROM circuit_breaker WHERE run_id IN ({placeholders})", victims)
-                conn.execute(f"DELETE FROM outbox_items WHERE run_id IN ({placeholders})", victims)
-                conn.execute(f"DELETE FROM telemetry WHERE run_id IN ({placeholders})", victims)
-                conn.execute(f"DELETE FROM child_sessions WHERE run_id IN ({placeholders})", victims)
-                conn.execute(f"DELETE FROM packets WHERE run_id IN ({placeholders})", victims)
-                conn.execute(f"DELETE FROM runs WHERE run_id IN ({placeholders})", victims)
-                conn.execute("COMMIT")
-                return victims
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-            finally:
-                conn.close()
+        with self._write_tx() as conn:
+            rows = conn.execute(
+                "SELECT run_id, status FROM runs ORDER BY updated_at DESC"
+            ).fetchall()
+            if len(rows) <= cap:
+                return []
+            victims: list[str] = []
+            for row in rows[cap:]:
+                if row["status"] not in {"running", "planned"}:
+                    victims.append(str(row["run_id"]))
+            if not victims:
+                return []
+            placeholders = ",".join("?" for _ in victims)
+            conn.execute(f"DELETE FROM circuit_breaker WHERE run_id IN ({placeholders})", victims)
+            conn.execute(f"DELETE FROM outbox_items WHERE run_id IN ({placeholders})", victims)
+            conn.execute(f"DELETE FROM telemetry WHERE run_id IN ({placeholders})", victims)
+            conn.execute(f"DELETE FROM child_sessions WHERE run_id IN ({placeholders})", victims)
+            conn.execute(f"DELETE FROM packets WHERE run_id IN ({placeholders})", victims)
+            conn.execute(f"DELETE FROM runs WHERE run_id IN ({placeholders})", victims)
+
+        # Safe remote_artifacts GC outside the SQLite write lock.
+        remote_root = self.db_path.parent / "remote_artifacts"
+        artifacts_root = remote_root / ".swarm" / "artifacts"
+        if artifacts_root.is_dir() and not _has_symlink_in_chain(artifacts_root, self.db_path.parent):
+            resolved_boundary = artifacts_root.resolve()
+            for vid in victims:
+                safe_rid = _safe_run_slug(vid)
+                target = artifacts_root / safe_rid
+                if not target.exists() and not target.is_symlink():
+                    continue
+                if _has_symlink_in_chain(target, artifacts_root):
+                    continue
+                if not target.resolve().is_relative_to(resolved_boundary):
+                    continue
+                try:
+                    swarm_resilience.safe_remove_tree(target, boundary=resolved_boundary)
+                except (OSError, ValueError):
+                    pass
+        return victims
 
     def mark_sessions_deleted(self, session_ids: Sequence[str]) -> int:
         ids = [sid for sid in session_ids if isinstance(sid, str) and sid.strip()]
         if not ids:
             return 0
         now = time.time()
-        with self._lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                placeholders = ",".join("?" for _ in ids)
-                conn.execute(f"DELETE FROM armed_sessions WHERE session_id IN ({placeholders})", ids)
-                cur = conn.execute(
-                    f"UPDATE runs SET status='archived', updated_at=? "
-                    f"WHERE session_id IN ({placeholders}) AND status IN ('planned', 'running', 'paused')",
-                    (now, *ids),
-                )
-                conn.execute("COMMIT")
-                return cur.rowcount
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-            finally:
-                conn.close()
+        with self._write_tx() as conn:
+            placeholders = ",".join("?" for _ in ids)
+            conn.execute(f"DELETE FROM armed_sessions WHERE session_id IN ({placeholders})", ids)
+            cur = conn.execute(
+                f"UPDATE runs SET status='archived', updated_at=? "
+                f"WHERE session_id IN ({placeholders}) AND status IN ('planned', 'running', 'paused')",
+                (now, *ids),
+            )
+            return cur.rowcount
 
     def get_run_ledger(self, run_id: str) -> dict[str, Any]:
         """Return deserialized requirements and dead_ends for a run."""
@@ -689,46 +778,41 @@ class SwarmStore:
         reason: str,
         *,
         max_entries: int = 40,
+        services: Any = None,
     ) -> None:
-        """Append a failed/blocked approach to runs.dead_ends_json (bounded FIFO)."""
-        clean_reason = " ".join(str(reason or "").split())[:240]
-        clean_approach = " ".join(str(approach or "").split())[:180]
-        if not clean_reason and not clean_approach:
+        """Append a failed/blocked approach to runs.dead_ends_json (bounded FIFO, redacted)."""
+        safe_reason = swarm_resilience.redact_secrets(
+            " ".join(str(reason or "").split()), limit=240, services=services
+        )
+        safe_approach = swarm_resilience.redact_secrets(
+            " ".join(str(approach or "").split()), limit=180, services=services
+        )
+        if not safe_reason and not safe_approach:
             return
         now = time.time()
-        with self._lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                row = conn.execute(
-                    "SELECT dead_ends_json FROM runs WHERE run_id=?", (run_id,)
-                ).fetchone()
-                if row is None:
-                    conn.execute("COMMIT")
-                    return
-                items = _json_loads(str(row["dead_ends_json"] or "[]"), [])
-                if not isinstance(items, list):
-                    items = []
-                items.append(
-                    {
-                        "worker_id": str(worker_id or ""),
-                        "approach": clean_approach,
-                        "reason": clean_reason,
-                        "ts": now,
-                    }
-                )
-                if len(items) > max_entries:
-                    items = items[-max_entries:]
-                conn.execute(
-                    "UPDATE runs SET dead_ends_json=?, updated_at=? WHERE run_id=?",
-                    (_json_dumps(items), now, run_id),
-                )
-                conn.execute("COMMIT")
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-            finally:
-                conn.close()
+        with self._write_tx() as conn:
+            row = conn.execute(
+                "SELECT dead_ends_json FROM runs WHERE run_id=?", (run_id,)
+            ).fetchone()
+            if row is None:
+                return
+            items = _json_loads(str(row["dead_ends_json"] or "[]"), [])
+            if not isinstance(items, list):
+                items = []
+            items.append(
+                {
+                    "worker_id": str(worker_id or ""),
+                    "approach": safe_approach,
+                    "reason": safe_reason,
+                    "ts": now,
+                }
+            )
+            if len(items) > max_entries:
+                items = items[-max_entries:]
+            conn.execute(
+                "UPDATE runs SET dead_ends_json=?, updated_at=? WHERE run_id=?",
+                (_json_dumps(items), now, run_id),
+            )
 
     def update_requirements(
         self,
@@ -744,44 +828,34 @@ class SwarmStore:
         if not done_keys and not fail_keys:
             return
         now = time.time()
-        with self._lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                row = conn.execute(
-                    "SELECT requirements_json FROM runs WHERE run_id=?", (run_id,)
-                ).fetchone()
-                if row is None:
-                    conn.execute("COMMIT")
-                    return
-                items = _json_loads(str(row["requirements_json"] or "[]"), [])
-                if not isinstance(items, list):
-                    items = []
-                for item in items:
-                    if not isinstance(item, dict):
-                        continue
-                    rid_key = str(item.get("id") or "").strip().lower()
-                    txt_key = str(item.get("text") or "").strip().lower()
-                    if rid_key in done_keys or txt_key in done_keys:
-                        item["status"] = "done"
-                        if worker_id:
-                            item["worker_id"] = worker_id
-                    elif rid_key in fail_keys or txt_key in fail_keys:
-                        item["status"] = "failed"
-                        if worker_id:
-                            item["worker_id"] = worker_id
-                conn.execute(
-                    "UPDATE runs SET requirements_json=?, updated_at=? WHERE run_id=?",
-                    (_json_dumps(items), now, run_id),
-                )
-                conn.execute("COMMIT")
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-            finally:
-                conn.close()
+        with self._write_tx() as conn:
+            row = conn.execute(
+                "SELECT requirements_json FROM runs WHERE run_id=?", (run_id,)
+            ).fetchone()
+            if row is None:
+                return
+            items = _json_loads(str(row["requirements_json"] or "[]"), [])
+            if not isinstance(items, list):
+                items = []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                rid_key = str(item.get("id") or "").strip().lower()
+                txt_key = str(item.get("text") or "").strip().lower()
+                if rid_key in done_keys or txt_key in done_keys:
+                    item["status"] = "done"
+                    if worker_id:
+                        item["worker_id"] = worker_id
+                elif rid_key in fail_keys or txt_key in fail_keys:
+                    item["status"] = "failed"
+                    if worker_id:
+                        item["worker_id"] = worker_id
+            conn.execute(
+                "UPDATE runs SET requirements_json=?, updated_at=? WHERE run_id=?",
+                (_json_dumps(items), now, run_id),
+            )
 
-    def write_handover_markdown(self, run_id: str) -> Path | None:
+    def write_handover_markdown(self, run_id: str, *, services: Any = None) -> Path | None:
         """Render a read-only .swarm/artifacts/<run_id>/HANDOVER.md projection from swarm.db."""
         run = self.get_run(run_id)
         if run is None:
@@ -829,18 +903,59 @@ class SwarmStore:
         else:
             lines.append("- (none)")
 
-        safe_run = "".join(
-            ch if (ch.isalnum() or ch in "._-") else "-" for ch in run_id
-        ).strip(".-")[:64] or "run"
+        safe_run = _safe_run_slug(run_id)
         target = artifact_base / ".swarm" / "artifacts" / safe_run / "HANDOVER.md"
+        if _has_symlink_in_chain(target, artifact_base):
+            return None
         target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_name(f".HANDOVER.{time.time_ns()}.tmp")
-        tmp.write_text(
-            swarm_resilience.redact_secrets("\n".join(lines) + "\n", services=self._services),
-            encoding="utf-8",
+        resolved_base = artifact_base.resolve()
+        if not target.parent.resolve().is_relative_to(resolved_base):
+            return None
+        redacted = swarm_resilience.redact_secrets("\n".join(lines) + "\n", services=services)
+        tmp = target.with_name(
+            f".HANDOVER.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
         )
-        tmp.replace(target)
+        try:
+            with open(tmp, "w", encoding="utf-8", errors="replace", newline="\n") as handle:
+                handle.write(redacted)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, target)
+        except BaseException:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
         return target
+
+    def claim_undo(self, run_id: str) -> tuple[bool, dict[str, Any] | str]:
+        """Atomically check undo eligibility and claim undo_status='undoing' in BEGIN IMMEDIATE."""
+        now = time.time()
+        with self._write_tx() as conn:
+            row = conn.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
+            if row is None:
+                return False, "run_not_found"
+            undo_status = str(row["undo_status"] or "none")
+            pre_ref = str(row["pre_integrate_ref"] or "")
+            eff_mode = str(row["effective_workspace_mode"] or "")
+            if undo_status == "undoing":
+                return False, "undo_in_progress"
+            if undo_status == "undone":
+                return False, "already_undone"
+            if undo_status != "available" or (eff_mode == "git_worktree" and not pre_ref):
+                return False, "undo_unavailable"
+            cur = conn.execute(
+                "UPDATE runs SET undo_status='undoing', updated_at=? "
+                "WHERE run_id=? AND undo_status='available'",
+                (now, run_id),
+            )
+            if cur.rowcount != 1:
+                return False, "undo_conflict"
+            claimed = dict(row)
+            claimed["undo_status"] = "undoing"
+            claimed["updated_at"] = now
+            return True, claimed
 
     def update_run_integration(
         self,
@@ -863,65 +978,58 @@ class SwarmStore:
             clauses.append("undo_status=?")
             params.append(undo_status)
         params.append(run_id)
-        with self._lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                cur = conn.execute(
-                    f"UPDATE runs SET {', '.join(clauses)} WHERE run_id=?",
-                    tuple(params),
-                )
-                conn.execute("COMMIT")
-                return cur.rowcount > 0
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-            finally:
-                conn.close()
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                f"UPDATE runs SET {', '.join(clauses)} WHERE run_id=?",
+                tuple(params),
+            )
+            return cur.rowcount > 0
 
     # --- Action Outbox ---
 
-    def add_outbox_items(self, items: Sequence[Mapping[str, Any]]) -> list[str]:
+    def add_outbox_items(
+        self,
+        items: Sequence[Mapping[str, Any]],
+        *,
+        services: Any = None,
+    ) -> list[str]:
         if not items:
             return []
         now = time.time()
         created: list[str] = []
-        with self._lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                for item in items:
-                    iid = str(item["item_id"])
-                    conn.execute(
-                        """
-                        INSERT INTO outbox_items(
-                            item_id, run_id, worker_id, action_type, summary,
-                            payload_json, status, decision_note, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, 'pending', '', ?, ?)
-                        ON CONFLICT(item_id) DO UPDATE SET
-                            action_type=excluded.action_type,
-                            summary=excluded.summary,
-                            payload_json=excluded.payload_json,
-                            updated_at=excluded.updated_at
-                        """,
-                        (
-                            iid,
-                            str(item["run_id"]),
-                            str(item["worker_id"]),
-                            str(item["action_type"]),
-                            str(item["summary"]),
-                            _json_dumps(item.get("payload") or {}),
-                            now,
-                            now,
-                        ),
-                    )
-                    created.append(iid)
-                conn.execute("COMMIT")
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-            finally:
-                conn.close()
+        with self._write_tx() as conn:
+            for item in items:
+                iid = str(item["item_id"])
+                safe_summary = swarm_resilience.redact_secrets(
+                    str(item["summary"]), services=services
+                )
+                safe_payload = swarm_resilience.redact_value(
+                    item.get("payload") or {}, services=services
+                )
+                conn.execute(
+                    """
+                    INSERT INTO outbox_items(
+                        item_id, run_id, worker_id, action_type, summary,
+                        payload_json, status, decision_note, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'pending', '', ?, ?)
+                    ON CONFLICT(item_id) DO UPDATE SET
+                        action_type=excluded.action_type,
+                        summary=excluded.summary,
+                        payload_json=excluded.payload_json,
+                        updated_at=excluded.updated_at
+                    """,
+                    (
+                        iid,
+                        str(item["run_id"]),
+                        str(item["worker_id"]),
+                        str(item["action_type"]),
+                        safe_summary,
+                        _json_dumps(safe_payload),
+                        now,
+                        now,
+                    ),
+                )
+                created.append(iid)
         return created
 
     def list_outbox_items(
@@ -930,26 +1038,23 @@ class SwarmStore:
         *,
         status: str | None = None,
     ) -> list[dict[str, Any]]:
-        conn = self._connect()
-        try:
-            if status:
-                rows = conn.execute(
-                    "SELECT * FROM outbox_items WHERE run_id=? AND status=? ORDER BY created_at ASC",
-                    (run_id, status),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM outbox_items WHERE run_id=? ORDER BY created_at ASC",
-                    (run_id,),
-                ).fetchall()
-            out: list[dict[str, Any]] = []
-            for row in rows:
-                item = dict(row)
-                item["payload"] = _json_loads(item.pop("payload_json", "{}"), {})
-                out.append(item)
-            return out
-        finally:
-            conn.close()
+        conn = self._get_conn()
+        if status:
+            rows = conn.execute(
+                "SELECT * FROM outbox_items WHERE run_id=? AND status=? ORDER BY created_at ASC",
+                (run_id, status),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM outbox_items WHERE run_id=? ORDER BY created_at ASC",
+                (run_id,),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            item["payload"] = _json_loads(item.pop("payload_json", "{}"), {})
+            out.append(item)
+        return out
 
     def decide_outbox_items(
         self,
@@ -958,94 +1063,71 @@ class SwarmStore:
         *,
         item_ids: Sequence[str] | None = None,
         note: str = "",
+        services: Any = None,
     ) -> int:
         if decision not in {"approved", "dismissed"}:
             return 0
         now = time.time()
-        with self._lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                if item_ids:
-                    placeholders = ",".join("?" for _ in item_ids)
-                    cur = conn.execute(
-                        f"UPDATE outbox_items SET status=?, decision_note=?, updated_at=? "
-                        f"WHERE run_id=? AND item_id IN ({placeholders})",
-                        (decision, note, now, run_id, *item_ids),
-                    )
-                else:
-                    cur = conn.execute(
-                        "UPDATE outbox_items SET status=?, decision_note=?, updated_at=? "
-                        "WHERE run_id=? AND status='pending'",
-                        (decision, note, now, run_id),
-                    )
-                conn.execute("COMMIT")
-                return cur.rowcount
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-            finally:
-                conn.close()
+        safe_note = swarm_resilience.redact_secrets(note, services=services)
+        with self._write_tx() as conn:
+            if item_ids:
+                placeholders = ",".join("?" for _ in item_ids)
+                cur = conn.execute(
+                    f"UPDATE outbox_items SET status=?, decision_note=?, updated_at=? "
+                    f"WHERE run_id=? AND item_id IN ({placeholders})",
+                    (decision, safe_note, now, run_id, *item_ids),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE outbox_items SET status=?, decision_note=?, updated_at=? "
+                    "WHERE run_id=? AND status='pending'",
+                    (decision, safe_note, now, run_id),
+                )
+            return cur.rowcount
 
     def revert_integrated_packets(self, run_id: str) -> int:
         """Move integrated packets back to completed when an integration is undone."""
         now = time.time()
-        with self._lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                cur = conn.execute(
-                    "UPDATE packets SET status='completed', updated_at=? WHERE run_id=? AND status='integrated'",
-                    (now, run_id),
-                )
-                conn.execute("COMMIT")
-                return cur.rowcount
-            except Exception:
-                _safe_rollback(conn)
-                raise
-            finally:
-                conn.close()
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                "UPDATE packets SET status='completed', updated_at=? WHERE run_id=? AND status='integrated'",
+                (now, run_id),
+            )
+            return cur.rowcount
 
     def get_historical_cost_per_packet(self) -> float:
-        conn = self._connect()
-        try:
-            row = conn.execute(
-                """
-                SELECT
-                    (SELECT COALESCE(SUM(cost_usd), 0.0)
-                     FROM telemetry
-                     WHERE run_id IN (
-                         SELECT DISTINCT run_id FROM packets WHERE status IN ('completed', 'integrated')
-                     )) AS total_cost,
-                    (SELECT COUNT(*) FROM packets WHERE status IN ('completed', 'integrated')) AS done_packets
-                """
-            ).fetchone()
-            if row is None or int(row["done_packets"] or 0) <= 0:
-                return 0.0
-            return float(row["total_cost"] or 0.0) / float(row["done_packets"])
-        finally:
-            conn.close()
+        row = self._get_conn().execute(
+            """
+            SELECT
+                (SELECT COALESCE(SUM(cost_usd), 0.0)
+                 FROM telemetry
+                 WHERE run_id IN (
+                     SELECT DISTINCT run_id FROM packets WHERE status IN ('completed', 'integrated')
+                 )) AS total_cost,
+                (SELECT COUNT(*) FROM packets WHERE status IN ('completed', 'integrated')) AS done_packets
+            """
+        ).fetchone()
+        if row is None or int(row["done_packets"] or 0) <= 0:
+            return 0.0
+        return float(row["total_cost"] or 0.0) / float(row["done_packets"])
 
     def build_finops_payload(self, run_id: str) -> dict[str, Any]:
         packets = self.list_packets(run_id, include_manifests=False)
-        conn = self._connect()
-        try:
-            child_rows = conn.execute(
-                "SELECT * FROM child_sessions WHERE run_id=? ORDER BY started_at ASC",
-                (run_id,),
-            ).fetchall()
-            tele_rows = conn.execute(
-                """
-                SELECT t.*, COALESCE(NULLIF(cs.role, ''), 'coordinator') AS role
-                FROM telemetry t
-                LEFT JOIN child_sessions cs ON cs.child_session_id = t.session_id
-                WHERE t.run_id=?
-                ORDER BY t.created_at ASC
-                """,
-                (run_id,),
-            ).fetchall()
-        finally:
-            conn.close()
+        conn = self._get_conn()
+        child_rows = conn.execute(
+            "SELECT * FROM child_sessions WHERE run_id=? ORDER BY started_at ASC",
+            (run_id,),
+        ).fetchall()
+        tele_rows = conn.execute(
+            """
+            SELECT t.*, COALESCE(NULLIF(cs.role, ''), 'coordinator') AS role
+            FROM telemetry t
+            LEFT JOIN child_sessions cs ON cs.child_session_id = t.session_id
+            WHERE t.run_id=?
+            ORDER BY t.created_at ASC
+            """,
+            (run_id,),
+        ).fetchall()
         return swarm_finops.compute_finops_summary(
             packets,
             [dict(r) for r in child_rows],
@@ -1058,49 +1140,108 @@ class SwarmStore:
     def add_packets(self, run_id: str, packets: Sequence[Mapping[str, Any]]) -> list[str]:
         now = time.time()
         created_ids: list[str] = []
-        with self._lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                for idx, pkt in enumerate(packets):
-                    pid = str(pkt.get("packet_id") or f"{run_id}-p{idx + 1}")
-                    wid = str(pkt.get("worker_id") or f"w{idx + 1}")
-                    conn.execute(
-                        """
-                        INSERT INTO packets(
-                            packet_id, run_id, worker_id, role, goal, status,
-                            owned_paths_json, read_only_paths_json,
-                            depends_on_json, wave, packet_kind,
-                            rubric_json, retry_count,
-                            created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            pid,
-                            run_id,
-                            wid,
-                            str(pkt.get("role") or "worker"),
-                            str(pkt.get("goal") or ""),
-                            _json_dumps(list(pkt.get("owned_paths") or ())),
-                            _json_dumps(list(pkt.get("read_only_paths") or ())),
-                            _json_dumps(list(pkt.get("depends_on") or ())),
-                            int(pkt.get("wave") or 0),
-                            str(pkt.get("packet_kind") or "work"),
-                            _json_dumps(pkt.get("rubric") or {}),
-                            int(pkt.get("retry_count") or 0),
-                            now,
-                            now,
-                        ),
-                    )
-                    created_ids.append(pid)
-                conn.execute("UPDATE runs SET updated_at=? WHERE run_id=?", (now, run_id))
-                conn.execute("COMMIT")
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-            finally:
-                conn.close()
+        with self._write_tx() as conn:
+            existing_rows = conn.execute(
+                "SELECT packet_id FROM packets WHERE run_id=?",
+                (run_id,),
+            ).fetchall()
+            existing_ids = {str(r["packet_id"]) for r in existing_rows}
+            prefix = f"{run_id}-p"
+            next_seq = 1
+            for eid in existing_ids:
+                if eid.startswith(prefix):
+                    suffix = eid[len(prefix):]
+                    if suffix.isdigit():
+                        next_seq = max(next_seq, int(suffix) + 1)
+
+            for idx, pkt in enumerate(packets):
+                explicit_pid = pkt.get("packet_id")
+                if explicit_pid:
+                    pid = str(explicit_pid)
+                else:
+                    pid = f"{prefix}{next_seq}"
+                    while pid in existing_ids:
+                        next_seq += 1
+                        pid = f"{prefix}{next_seq}"
+                    next_seq += 1
+                existing_ids.add(pid)
+                wid = str(pkt.get("worker_id") or f"w{idx + 1}")
+                conn.execute(
+                    """
+                    INSERT INTO packets(
+                        packet_id, run_id, worker_id, role, goal, status,
+                        owned_paths_json, read_only_paths_json,
+                        depends_on_json, wave, packet_kind,
+                        rubric_json, retry_count,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        pid,
+                        run_id,
+                        wid,
+                        str(pkt.get("role") or "worker"),
+                        str(pkt.get("goal") or ""),
+                        _json_dumps(list(pkt.get("owned_paths") or ())),
+                        _json_dumps(list(pkt.get("read_only_paths") or ())),
+                        _json_dumps(list(pkt.get("depends_on") or ())),
+                        int(pkt.get("wave") or 0),
+                        str(pkt.get("packet_kind") or "work"),
+                        _json_dumps(pkt.get("rubric") or {}),
+                        int(pkt.get("retry_count") or 0),
+                        now,
+                        now,
+                    ),
+                )
+                created_ids.append(pid)
+            conn.execute("UPDATE runs SET updated_at=? WHERE run_id=?", (now, run_id))
         return created_ids
+
+    def reclaim_stale_running_packets(
+        self,
+        run_id: str | None = None,
+        *,
+        timeout_s: int = 600,
+        now_ts: float | None = None,
+    ) -> list[str]:
+        """Mark stale running/dispatched packets past timeout_s as failed to prevent slot deadlocks."""
+        now = time.time() if now_ts is None else float(now_ts)
+        eff_timeout = max(1, int(timeout_s))
+        reclaimed: list[str] = []
+        with self._write_tx() as conn:
+            if run_id:
+                rows = conn.execute(
+                    "SELECT packet_id, started_at, updated_at, created_at FROM packets "
+                    "WHERE run_id=? AND status IN ('running', 'dispatched')",
+                    (run_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT packet_id, started_at, updated_at, created_at FROM packets "
+                    "WHERE status IN ('running', 'dispatched')"
+                ).fetchall()
+            for row in rows:
+                ref_ts = (
+                    _parse_ts(row["started_at"])
+                    or _parse_ts(row["updated_at"])
+                    or _parse_ts(row["created_at"])
+                )
+                if ref_ts is None or (now - ref_ts) < eff_timeout:
+                    continue
+                pid = str(row["packet_id"])
+                cur = conn.execute(
+                    "UPDATE packets SET status='failed', error=?, finished_at=?, updated_at=? "
+                    "WHERE packet_id=? AND status IN ('running', 'dispatched')",
+                    (f"stale packet reclaimed after {eff_timeout}s timeout", now, now, pid),
+                )
+                if cur.rowcount == 1:
+                    conn.execute(
+                        "UPDATE child_sessions SET status='failed', stopped_at=? "
+                        "WHERE packet_id=? AND status='running'",
+                        (now, pid),
+                    )
+                    reclaimed.append(pid)
+        return reclaimed
 
     _PACKET_SUMMARY_COLS = (
         "packet_id, run_id, worker_id, role, goal, status, "
@@ -1122,8 +1263,8 @@ class SwarmStore:
         item["retry_count"] = int(item.get("retry_count") or 0)
         item["wave"] = int(item.get("wave") or 0)
         item["packet_kind"] = str(item.get("packet_kind") or "work")
-        item["started_at"] = float(item.get("started_at") or 0.0)
-        item["finished_at"] = float(item.get("finished_at") or 0.0)
+        item["started_at"] = _parse_ts(item.get("started_at")) or 0.0
+        item["finished_at"] = _parse_ts(item.get("finished_at")) or 0.0
         if include_manifests:
             item["result"] = _json_loads(item.pop("result_json", "{}"), {})
             item["pre_manifest"] = _json_loads(item.pop("pre_manifest_json", "{}"), {})
@@ -1141,15 +1282,11 @@ class SwarmStore:
 
     def list_packets(self, run_id: str, *, include_manifests: bool = True) -> list[dict[str, Any]]:
         cols = "*" if include_manifests else self._PACKET_SUMMARY_COLS
-        conn = self._connect()
-        try:
-            rows = conn.execute(
-                f"SELECT {cols} FROM packets WHERE run_id=? ORDER BY created_at ASC, packet_id ASC",
-                (run_id,),
-            ).fetchall()
-            return [self._hydrate_packet_row(row, include_manifests=include_manifests) for row in rows]
-        finally:
-            conn.close()
+        rows = self._get_conn().execute(
+            f"SELECT {cols} FROM packets WHERE run_id=? ORDER BY created_at ASC, packet_id ASC",
+            (run_id,),
+        ).fetchall()
+        return [self._hydrate_packet_row(row, include_manifests=include_manifests) for row in rows]
 
     def get_packet(
         self,
@@ -1159,20 +1296,16 @@ class SwarmStore:
         include_manifests: bool = True,
     ) -> dict[str, Any] | None:
         cols = "*" if include_manifests else self._PACKET_SUMMARY_COLS
-        conn = self._connect()
-        try:
-            row = conn.execute(
-                f"SELECT {cols} FROM packets WHERE run_id=? AND (packet_id=? OR worker_id=?) "
-                "ORDER BY created_at ASC, packet_id ASC LIMIT 1",
-                (run_id, packet_or_worker_id, packet_or_worker_id),
-            ).fetchone()
-            if row is None:
-                return None
-            return self._hydrate_packet_row(row, include_manifests=include_manifests)
-        finally:
-            conn.close()
+        row = self._get_conn().execute(
+            f"SELECT {cols} FROM packets WHERE run_id=? AND (packet_id=? OR worker_id=?) "
+            "ORDER BY created_at ASC, packet_id ASC LIMIT 1",
+            (run_id, packet_or_worker_id, packet_or_worker_id),
+        ).fetchone()
+        if row is None:
+            return None
+        return self._hydrate_packet_row(row, include_manifests=include_manifests)
 
-    def update_packet(self, packet_id: str, **fields: Any) -> bool:
+    def update_packet(self, packet_id: str, *, services: Any = None, **fields: Any) -> bool:
         now = time.time()
         column_map: dict[str, str] = {
             "status": "status",
@@ -1205,7 +1338,11 @@ class SwarmStore:
             col = column_map.get(key)
             if col is None:
                 continue
-            if col.endswith("_json"):
+            if col == "error":
+                params.append(swarm_resilience.redact_secrets(str(value or ""), services=services))
+            elif col in {"verify_verdict_json", "result_json"}:
+                params.append(_json_dumps(swarm_resilience.redact_value(value, services=services)))
+            elif col.endswith("_json"):
                 params.append(_json_dumps(value))
             elif col in {"fallback_activated", "refused"}:
                 params.append(1 if value else 0)
@@ -1213,21 +1350,12 @@ class SwarmStore:
                 params.append(value)
             clauses.append(f"{col}=?")
         params.append(packet_id)
-        with self._lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                cur = conn.execute(
-                    f"UPDATE packets SET {', '.join(clauses)} WHERE packet_id=?",
-                    tuple(params),
-                )
-                conn.execute("COMMIT")
-                return cur.rowcount > 0
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-            finally:
-                conn.close()
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                f"UPDATE packets SET {', '.join(clauses)} WHERE packet_id=?",
+                tuple(params),
+            )
+            return cur.rowcount > 0
 
     # --- Child Sessions & Telemetry ---
 
@@ -1243,40 +1371,31 @@ class SwarmStore:
         packet_id: str = "",
     ) -> None:
         now = time.time()
-        with self._lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                conn.execute(
-                    """
-                    INSERT INTO child_sessions(
-                        child_session_id, run_id, parent_session_id, worker_id, packet_id,
-                        child_subagent_id, role, status, started_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?)
-                    ON CONFLICT(child_session_id) DO UPDATE SET
-                        run_id=CASE WHEN excluded.run_id != '' THEN excluded.run_id ELSE child_sessions.run_id END,
-                        worker_id=CASE WHEN excluded.worker_id != '' THEN excluded.worker_id ELSE child_sessions.worker_id END,
-                        packet_id=CASE WHEN excluded.packet_id != '' THEN excluded.packet_id ELSE child_sessions.packet_id END,
-                        child_subagent_id=excluded.child_subagent_id,
-                        status='running'
-                    """,
-                    (
-                        child_session_id,
-                        run_id,
-                        parent_session_id,
-                        worker_id,
-                        packet_id,
-                        child_subagent_id,
-                        role,
-                        now,
-                    ),
-                )
-                conn.execute("COMMIT")
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-            finally:
-                conn.close()
+        with self._write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO child_sessions(
+                    child_session_id, run_id, parent_session_id, worker_id, packet_id,
+                    child_subagent_id, role, status, started_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?)
+                ON CONFLICT(child_session_id) DO UPDATE SET
+                    run_id=CASE WHEN excluded.run_id != '' THEN excluded.run_id ELSE child_sessions.run_id END,
+                    worker_id=CASE WHEN excluded.worker_id != '' THEN excluded.worker_id ELSE child_sessions.worker_id END,
+                    packet_id=CASE WHEN excluded.packet_id != '' THEN excluded.packet_id ELSE child_sessions.packet_id END,
+                    child_subagent_id=excluded.child_subagent_id,
+                    status='running'
+                """,
+                (
+                    child_session_id,
+                    run_id,
+                    parent_session_id,
+                    worker_id,
+                    packet_id,
+                    child_subagent_id,
+                    role,
+                    now,
+                ),
+            )
 
     def update_child_spin(
         self,
@@ -1289,7 +1408,7 @@ class SwarmStore:
         stagnation_steps: int | None = None,
         spin_kind: str | None = None,
     ) -> None:
-        """Persist zero-progress spin detector and step-recitation counters on child_sessions."""
+        """Persist zero-progress spin detector and step-recitation counters atomically."""
         if not child_session_id:
             return
         sets = ["distinct_steps=?", "last_tool_fp=?", "repeat_fp_count=?"]
@@ -1308,20 +1427,11 @@ class SwarmStore:
             sets.append("spin_kind=?")
             params.append(str(spin_kind))
         params.append(child_session_id)
-        with self._lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                conn.execute(
-                    f"UPDATE child_sessions SET {', '.join(sets)} WHERE child_session_id=?",
-                    tuple(params),
-                )
-                conn.execute("COMMIT")
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-            finally:
-                conn.close()
+        with self._write_tx() as conn:
+            conn.execute(
+                f"UPDATE child_sessions SET {', '.join(sets)} WHERE child_session_id=?",
+                tuple(params),
+            )
 
     def record_child_stopped(
         self,
@@ -1331,32 +1441,19 @@ class SwarmStore:
         duration_ms: int,
     ) -> None:
         now = time.time()
-        with self._lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                conn.execute(
-                    "UPDATE child_sessions SET status=?, duration_ms=?, stopped_at=? WHERE child_session_id=?",
-                    (status or "completed", max(0, int(duration_ms)), now, child_session_id),
-                )
-                conn.execute("COMMIT")
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-            finally:
-                conn.close()
+        with self._write_tx() as conn:
+            conn.execute(
+                "UPDATE child_sessions SET status=?, duration_ms=?, stopped_at=? WHERE child_session_id=?",
+                (status or "completed", max(0, int(duration_ms)), now, child_session_id),
+            )
 
     def get_child_session(self, child_session_id: str) -> dict[str, Any] | None:
         if not child_session_id:
             return None
-        conn = self._connect()
-        try:
-            row = conn.execute(
-                "SELECT * FROM child_sessions WHERE child_session_id=?", (child_session_id,)
-            ).fetchone()
-            return dict(row) if row is not None else None
-        finally:
-            conn.close()
+        row = self._get_conn().execute(
+            "SELECT * FROM child_sessions WHERE child_session_id=?", (child_session_id,)
+        ).fetchone()
+        return dict(row) if row is not None else None
 
     def record_api_telemetry(
         self,
@@ -1371,140 +1468,166 @@ class SwarmStore:
         cost_usd: float,
     ) -> None:
         now = time.time()
-        with self._lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                conn.execute(
-                    """
-                    INSERT INTO telemetry(
-                        run_id, session_id, model, provider,
-                        prompt_tokens, cached_tokens, completion_tokens, cost_usd, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        run_id,
-                        session_id,
-                        model,
-                        provider,
-                        max(0, int(prompt_tokens)),
-                        max(0, int(cached_tokens)),
-                        max(0, int(completion_tokens)),
-                        float(cost_usd),
-                        now,
-                    ),
-                )
-                conn.execute(
-                    """
-                    UPDATE child_sessions
-                    SET model=CASE WHEN ?!='' THEN ? ELSE model END,
-                        provider=CASE WHEN ?!='' THEN ? ELSE provider END,
-                        prompt_tokens=prompt_tokens+?,
-                        cached_tokens=cached_tokens+?,
-                        completion_tokens=completion_tokens+?,
-                        cost_usd=cost_usd+?
-                    WHERE child_session_id=?
-                    """,
-                    (
-                        model,
-                        model,
-                        provider,
-                        provider,
-                        max(0, int(prompt_tokens)),
-                        max(0, int(cached_tokens)),
-                        max(0, int(completion_tokens)),
-                        float(cost_usd),
-                        session_id,
-                    ),
-                )
-                conn.execute("COMMIT")
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-            finally:
-                conn.close()
+        with self._write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO telemetry(
+                    run_id, session_id, model, provider,
+                    prompt_tokens, cached_tokens, completion_tokens, cost_usd, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    session_id,
+                    model,
+                    provider,
+                    max(0, int(prompt_tokens)),
+                    max(0, int(cached_tokens)),
+                    max(0, int(completion_tokens)),
+                    float(cost_usd),
+                    now,
+                ),
+            )
+            conn.execute(
+                """
+                UPDATE child_sessions
+                SET model=CASE WHEN ?!='' THEN ? ELSE model END,
+                    provider=CASE WHEN ?!='' THEN ? ELSE provider END,
+                    prompt_tokens=prompt_tokens+?,
+                    cached_tokens=cached_tokens+?,
+                    completion_tokens=completion_tokens+?,
+                    cost_usd=cost_usd+?
+                WHERE child_session_id=?
+                """,
+                (
+                    model,
+                    model,
+                    provider,
+                    provider,
+                    max(0, int(prompt_tokens)),
+                    max(0, int(cached_tokens)),
+                    max(0, int(completion_tokens)),
+                    float(cost_usd),
+                    session_id,
+                ),
+            )
 
     # --- Circuit Breaker ---
 
-    def get_circuit_breaker(self, run_id: str) -> dict[str, Any]:
-        conn = self._connect()
-        try:
-            row = conn.execute(
-                "SELECT * FROM circuit_breaker WHERE run_id=?", (run_id,)
-            ).fetchone()
-            if row is None:
-                return {
-                    "tripped": False,
-                    "category": "",
-                    "reason": "",
-                    "retry_after_s": 0.0,
-                    "retry_after_until": 0.0,
-                    "adaptive_concurrency": swarm_config.DEFAULT_MAX_CONCURRENT_CHILDREN,
-                    "consecutive_failures": 0,
-                    "consecutive_successes": 0,
-                }
-            keys = set(row.keys())
-            raw_adaptive = row["adaptive_concurrency"]
-            raw_until = row["retry_after_until"] if "retry_after_until" in keys else 0.0
-            return {
-                "tripped": bool(row["tripped"]),
-                "category": str(row["category"] or ""),
-                "reason": str(row["reason"] or ""),
-                "retry_after_s": float(row["retry_after_s"] or 0.0),
-                "retry_after_until": float(raw_until) if raw_until is not None else 0.0,
-                "adaptive_concurrency": int(raw_adaptive) if raw_adaptive is not None else 1,
-                "consecutive_failures": int(row["consecutive_failures"] or 0),
-                "consecutive_successes": int(row["consecutive_successes"] or 0),
-            }
-        finally:
-            conn.close()
+    @staticmethod
+    def _cb_row_to_dict(row: sqlite3.Row | None) -> dict[str, Any]:
+        if row is None:
+            return _default_circuit_breaker()
+        keys = set(row.keys())
+        raw_adaptive = row["adaptive_concurrency"]
+        raw_until = row["retry_after_until"] if "retry_after_until" in keys else 0.0
+        raw_updated = row["updated_at"] if "updated_at" in keys else 0.0
+        return {
+            "tripped": bool(row["tripped"]),
+            "category": str(row["category"] or ""),
+            "reason": str(row["reason"] or ""),
+            "retry_after_s": float(row["retry_after_s"] or 0.0),
+            "retry_after_until": float(raw_until) if raw_until is not None else 0.0,
+            "adaptive_concurrency": int(raw_adaptive) if raw_adaptive is not None else 1,
+            "consecutive_failures": int(row["consecutive_failures"] or 0),
+            "consecutive_successes": int(row["consecutive_successes"] or 0),
+            "updated_at": float(raw_updated) if raw_updated is not None else 0.0,
+        }
 
-    def save_circuit_breaker(self, run_id: str, state: Mapping[str, Any]) -> None:
+    @staticmethod
+    def _upsert_circuit_breaker(
+        conn: sqlite3.Connection,
+        run_id: str,
+        state: Mapping[str, Any],
+        *,
+        services: Any = None,
+    ) -> dict[str, Any]:
         now = time.time()
         raw_adaptive = state.get("adaptive_concurrency")
         adaptive_val = int(raw_adaptive) if raw_adaptive is not None else 1
         raw_until = state.get("retry_after_until")
         until_val = float(raw_until) if raw_until is not None else 0.0
-        with self._lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                conn.execute(
-                    """
-                    INSERT INTO circuit_breaker(
-                        run_id, tripped, category, reason, retry_after_s, retry_after_until,
-                        adaptive_concurrency, consecutive_failures, consecutive_successes, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(run_id) DO UPDATE SET
-                        tripped=excluded.tripped,
-                        category=excluded.category,
-                        reason=excluded.reason,
-                        retry_after_s=excluded.retry_after_s,
-                        retry_after_until=excluded.retry_after_until,
-                        adaptive_concurrency=excluded.adaptive_concurrency,
-                        consecutive_failures=excluded.consecutive_failures,
-                        consecutive_successes=excluded.consecutive_successes,
-                        updated_at=excluded.updated_at
-                    """,
-                    (
-                        run_id,
-                        1 if state.get("tripped") else 0,
-                        str(state.get("category") or ""),
-                        str(state.get("reason") or ""),
-                        float(state.get("retry_after_s") or 0.0),
-                        until_val,
-                        adaptive_val,
-                        int(state.get("consecutive_failures") or 0),
-                        int(state.get("consecutive_successes") or 0),
-                        now,
-                    ),
-                )
-                conn.execute("COMMIT")
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-            finally:
-                conn.close()
+        safe_reason = swarm_resilience.redact_secrets(
+            str(state.get("reason") or ""), services=services
+        )
+        tripped_val = bool(state.get("tripped"))
+        category_val = str(state.get("category") or "")
+        retry_after_s_val = float(state.get("retry_after_s") or 0.0)
+        failures_val = int(state.get("consecutive_failures") or 0)
+        successes_val = int(state.get("consecutive_successes") or 0)
+        conn.execute(
+            """
+            INSERT INTO circuit_breaker(
+                run_id, tripped, category, reason, retry_after_s, retry_after_until,
+                adaptive_concurrency, consecutive_failures, consecutive_successes, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(run_id) DO UPDATE SET
+                tripped=excluded.tripped,
+                category=excluded.category,
+                reason=excluded.reason,
+                retry_after_s=excluded.retry_after_s,
+                retry_after_until=excluded.retry_after_until,
+                adaptive_concurrency=excluded.adaptive_concurrency,
+                consecutive_failures=excluded.consecutive_failures,
+                consecutive_successes=excluded.consecutive_successes,
+                updated_at=excluded.updated_at
+            """,
+            (
+                run_id,
+                1 if tripped_val else 0,
+                category_val,
+                safe_reason,
+                retry_after_s_val,
+                until_val,
+                adaptive_val,
+                failures_val,
+                successes_val,
+                now,
+            ),
+        )
+        return {
+            "tripped": tripped_val,
+            "category": category_val,
+            "reason": safe_reason,
+            "retry_after_s": retry_after_s_val,
+            "retry_after_until": until_val,
+            "adaptive_concurrency": adaptive_val,
+            "consecutive_failures": failures_val,
+            "consecutive_successes": successes_val,
+            "updated_at": now,
+        }
+
+    def get_circuit_breaker(self, run_id: str) -> dict[str, Any]:
+        row = self._get_conn().execute(
+            "SELECT * FROM circuit_breaker WHERE run_id=?", (run_id,)
+        ).fetchone()
+        return self._cb_row_to_dict(row)
+
+    def save_circuit_breaker(
+        self,
+        run_id: str,
+        state: Mapping[str, Any],
+        *,
+        services: Any = None,
+    ) -> None:
+        with self._write_tx() as conn:
+            self._upsert_circuit_breaker(conn, run_id, state, services=services)
+
+    def mutate_circuit_breaker(
+        self,
+        run_id: str,
+        mutator: Callable[[dict[str, Any]], dict[str, Any]],
+        *,
+        services: Any = None,
+    ) -> dict[str, Any]:
+        """Atomically read, mutate, redact, and persist circuit_breaker in one BEGIN IMMEDIATE tx."""
+        with self._write_tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM circuit_breaker WHERE run_id=?", (run_id,)
+            ).fetchone()
+            current = self._cb_row_to_dict(row)
+            updated = mutator(dict(current))
+            return self._upsert_circuit_breaker(conn, run_id, updated, services=services)
 
     # --- Dashboard REST JSON State Snapshot ---
 
@@ -1534,6 +1657,7 @@ class SwarmStore:
                 },
                 "workspace": {
                     "mode": "non_git_workspace",
+                    "effective_mode": "shared_scoped",
                     "configured_mode": "auto",
                     "root": "",
                     "is_git_repo": False,
@@ -1541,6 +1665,8 @@ class SwarmStore:
                     "conflict_count": 0,
                     "scope_healthy": True,
                 },
+                "outbox_pending": [],
+                "outbox_recent": [],
                 "workers": [],
                 "telemetry": {
                     "cache_hit_pct": 0.0,
@@ -1567,51 +1693,48 @@ class SwarmStore:
         packets = self.list_packets(rid, include_manifests=False)
         cb = self.get_circuit_breaker(rid)
 
-        conn = self._connect()
-        try:
-            tele_row = conn.execute(
-                """
-                SELECT
-                    COUNT(*) AS api_calls,
-                    COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
-                    COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
-                    COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
-                    COALESCE(SUM(cost_usd), 0.0) AS total_cost_usd
-                FROM telemetry WHERE run_id=?
-                """,
+        conn = self._get_conn()
+        tele_row = conn.execute(
+            """
+            SELECT
+                COUNT(*) AS api_calls,
+                COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
+                COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+                COALESCE(SUM(cost_usd), 0.0) AS total_cost_usd
+            FROM telemetry WHERE run_id=?
+            """,
+            (rid,),
+        ).fetchone()
+        worker_tele_rows = conn.execute(
+            """
+            SELECT
+                cs.worker_id AS worker_id,
+                COALESCE(SUM(cs.prompt_tokens), 0) AS prompt_tokens,
+                COALESCE(SUM(cs.cached_tokens), 0) AS cached_tokens,
+                COALESCE(SUM(cs.completion_tokens), 0) AS completion_tokens,
+                COALESCE(SUM(cs.cost_usd), 0.0) AS cost_usd,
+                COALESCE(SUM(t.step_count), 0) AS steps
+            FROM child_sessions cs
+            LEFT JOIN (
+                SELECT session_id, COUNT(*) AS step_count
+                FROM telemetry
+                WHERE run_id=?
+                GROUP BY session_id
+            ) t ON t.session_id = cs.child_session_id
+            WHERE cs.run_id=? AND cs.worker_id != ''
+            GROUP BY cs.worker_id
+            """,
+            (rid, rid),
+        ).fetchall()
+        child_rows = (
+            conn.execute(
+                "SELECT * FROM child_sessions WHERE run_id=? ORDER BY started_at ASC",
                 (rid,),
-            ).fetchone()
-            worker_tele_rows = conn.execute(
-                """
-                SELECT
-                    cs.worker_id AS worker_id,
-                    COALESCE(SUM(cs.prompt_tokens), 0) AS prompt_tokens,
-                    COALESCE(SUM(cs.cached_tokens), 0) AS cached_tokens,
-                    COALESCE(SUM(cs.completion_tokens), 0) AS completion_tokens,
-                    COALESCE(SUM(cs.cost_usd), 0.0) AS cost_usd,
-                    COALESCE(SUM(t.step_count), 0) AS steps
-                FROM child_sessions cs
-                LEFT JOIN (
-                    SELECT session_id, COUNT(*) AS step_count
-                    FROM telemetry
-                    WHERE run_id=?
-                    GROUP BY session_id
-                ) t ON t.session_id = cs.child_session_id
-                WHERE cs.run_id=? AND cs.worker_id != ''
-                GROUP BY cs.worker_id
-                """,
-                (rid, rid),
             ).fetchall()
-            child_rows = (
-                conn.execute(
-                    "SELECT * FROM child_sessions WHERE run_id=? ORDER BY started_at ASC",
-                    (rid,),
-                ).fetchall()
-                if not packets
-                else []
-            )
-        finally:
-            conn.close()
+            if not packets
+            else []
+        )
 
         worker_tele_by_id = {str(r["worker_id"]): dict(r) for r in worker_tele_rows}
         api_calls = int(tele_row["api_calls"]) if tele_row else 0
@@ -1678,10 +1801,14 @@ class SwarmStore:
                 st = str(row["status"] or "running")
                 if st == "running":
                     active_workers += 1
+                c_prompt = int(row["prompt_tokens"] or 0)
+                c_cached = int(row["cached_tokens"] or 0)
+                c_completion = int(row["completion_tokens"] or 0)
+                c_cache_pct = round((c_cached / c_prompt) * 100.0, 2) if c_prompt > 0 else 0.0
                 workers.append(
                     {
                         "id": str(row["worker_id"] or row["child_subagent_id"] or row["child_session_id"]),
-                        "packet_id": "",
+                        "packet_id": str(row["packet_id"] or ""),
                         "role": str(row["role"] or "worker"),
                         "status": st,
                         "route": str(row["route_label"] or ""),
@@ -1691,8 +1818,18 @@ class SwarmStore:
                         "fallback_activated": False,
                         "refused": False,
                         "tokens_saved": 0,
+                        "steps": int(row["distinct_steps"] or 0),
+                        "prompt_tokens": c_prompt,
+                        "cached_tokens": c_cached,
+                        "completion_tokens": c_completion,
+                        "cache_hit_pct": c_cache_pct,
                         "duration_ms": int(row["duration_ms"] or 0),
                         "branch": "",
+                        "wave": 0,
+                        "depends_on": [],
+                        "packet_kind": "work",
+                        "started_at": float(row["started_at"] or 0.0),
+                        "finished_at": float(row["stopped_at"] or 0.0),
                     }
                 )
 
@@ -1791,9 +1928,8 @@ def get_store(services: Services) -> SwarmStore:
         existing = _STORE_CACHE.get(key)
         if existing is not None:
             _STORE_CACHE.move_to_end(key)
-            existing._services = services
             return existing
-        store = SwarmStore(key / "swarm.db", services=services)
+        store = SwarmStore(key / "swarm.db")
         _STORE_CACHE[key] = store
         while len(_STORE_CACHE) > _MAX_CACHED_STORES:
             _evicted_key, evicted = _STORE_CACHE.popitem(last=False)

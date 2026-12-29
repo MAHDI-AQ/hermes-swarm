@@ -477,18 +477,25 @@ def compact_and_spill_yield(
         swarm_resilience.redact_secrets(item, services=services) for item in result.risks_or_blockers
     ]
     safe_report = swarm_resilience.redact_secrets(detailed_report, services=services)
+    safe_changed = list(result.changed_files)
+    safe_artifacts = list(result.produced_artifacts)
+    safe_status = result.status
+    safe_report_path = result.artifact_report_path
 
     raw_tokens = result.serialized_tokens() + estimate_tokens(safe_report)
     must_spill = bool(safe_report.strip()) or raw_tokens > max_parent_tokens
 
+    # Discard raw reference immediately so no compaction or shrink loop can ever re-read raw text.
+    del result
+
     redacted_result = WorkPacketResult(
-        status=result.status,
+        status=safe_status,
         summary=safe_summary,
-        changed_files=list(result.changed_files),
-        produced_artifacts=list(result.produced_artifacts),
-        verification=safe_ver if isinstance(safe_ver, dict) else dict(result.verification),
+        changed_files=safe_changed,
+        produced_artifacts=safe_artifacts,
+        verification=safe_ver if isinstance(safe_ver, dict) else {},
         risks_or_blockers=safe_risks,
-        artifact_report_path=result.artifact_report_path,
+        artifact_report_path=safe_report_path,
     )
 
     report_path = redacted_result.artifact_report_path
@@ -551,13 +558,13 @@ def compact_and_spill_yield(
             if compact.serialized_tokens() <= max_parent_tokens:
                 break
 
-        # Final guard if max_parent_tokens is tiny: shrink summary down to minimal non-empty string
-        # while always preserving artifact_report_path.
+        # Final guard if max_parent_tokens is tiny: shrink redacted summary down to minimal non-empty
+        # string while always preserving artifact_report_path (never re-reading raw input).
         while compact.serialized_tokens() > max_parent_tokens and len(compact.summary) > 1:
             next_len = max(1, len(compact.summary) // 2)
             compact = WorkPacketResult(
                 status=compact.status,
-                summary=_clamp_str(result.summary, next_len),
+                summary=_clamp_str(redacted_result.summary, next_len),
                 changed_files=[],
                 produced_artifacts=[],
                 verification={"passed": ver_passed, "commands": [], "notes": ""},

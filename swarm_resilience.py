@@ -273,6 +273,7 @@ class CircuitBreakerState:
     consecutive_failures: int = 0
     consecutive_successes: int = 0
     preserved_completed_packets: int = 0
+    updated_at: float = 0.0
 
     def record_failure(
         self,
@@ -283,9 +284,11 @@ class CircuitBreakerState:
         now_ts: float | None = None,
     ) -> dict[str, Any]:
         """Apply a failure classification while always preserving completed packet counts."""
+        now = time.time() if now_ts is None else float(now_ts)
         self.preserved_completed_packets = max(self.preserved_completed_packets, int(completed_packets))
         self.consecutive_successes = 0
         self.consecutive_failures += 1
+        self.updated_at = now
 
         # Sticky terminal billing/auth breaker: subsequent transient/unknown failures from
         # in-flight siblings must NEVER downgrade category, tripped, or adaptive_concurrency.
@@ -310,7 +313,6 @@ class CircuitBreakerState:
                 retry_after_s=classification.retry_after_s,
                 rng=rng,
             )
-            now = time.time() if now_ts is None else float(now_ts)
             self.category = "transient_capacity"
             self.reason = classification.reason
             self.retry_after_s = round(delay, 3)
@@ -337,14 +339,25 @@ class CircuitBreakerState:
             if remaining <= 0:
                 return False, 0.0
             return True, round(remaining, 3)
+        if self.updated_at > 0 and self.retry_after_s > 0:
+            remaining = (self.updated_at + self.retry_after_s) - now
+            if remaining <= 0:
+                return False, 0.0
+            return True, round(remaining, 3)
         return True, round(max(0.0, self.retry_after_s), 3)
 
-    def record_success(self) -> dict[str, Any]:
-        """Record a healthy model call and gradually step concurrency back up toward M."""
+    def record_success(self, *, now_ts: float | None = None) -> dict[str, Any]:
+        """Record a healthy model call without clearing active terminal or cooldown halts."""
         if self.category == "billing_or_auth" and self.tripped:
             return self.to_dict()
+        now = time.time() if now_ts is None else float(now_ts)
+        if self.tripped and self.category == "transient_capacity":
+            blocked, _remaining = self.is_blocking(now_ts=now)
+            if blocked:
+                return self.to_dict()
         self.consecutive_failures = 0
         self.consecutive_successes += 1
+        self.updated_at = now
         if self.category == "transient_capacity":
             self.tripped = False
             self.retry_after_s = 0.0
@@ -367,6 +380,7 @@ class CircuitBreakerState:
         self.consecutive_failures = 0
         self.consecutive_successes = 0
         self.adaptive_concurrency = max(1, self.max_concurrency)
+        self.updated_at = time.time()
         return self.to_dict()
 
     def to_dict(self) -> dict[str, Any]:
@@ -455,7 +469,7 @@ def safe_remove_tree(path: Path, *, boundary: Path | None = None) -> bool:
             pass
         path.unlink(missing_ok=True)
         return True
-    attempts = 4 if os.name == "nt" else 1
+    attempts = 6 if os.name == "nt" else 1
     for attempt in range(attempts):
         try:
             if sys.version_info >= (3, 12):
@@ -463,12 +477,13 @@ def safe_remove_tree(path: Path, *, boundary: Path | None = None) -> bool:
             else:
                 shutil.rmtree(path, onerror=_clear_readonly_and_retry)
             return True
-        except OSError:
+        except (PermissionError, OSError):
             if attempt + 1 >= attempts or not path.exists():
                 if not path.exists():
                     return True
                 raise
-            time.sleep(0.05 * (attempt + 1))
+            # Exponential backoff on Windows totaling 3.1s (0.1 + 0.2 + 0.4 + 0.8 + 1.6) >= 2s.
+            time.sleep(0.1 * (2 ** attempt))
     return not path.exists()
 
 
@@ -504,34 +519,79 @@ def cleanup_stale_run_directories(
 
 
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    # Bounded PEM private key blocks (linear-time, no unbounded backtracking).
     (
         re.compile(
-            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+            r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----[\s\S]{0,16384}?-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----"
         ),
         "<redacted>",
     ),
-    (re.compile(r"\bsk-(?:ant|proj|live|test|svcacct)?-?[A-Za-z0-9_-]{16,}\b"), "<redacted>"),
-    (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{16,}\b"), "<redacted>"),
-    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "<redacted>"),
-    (re.compile(r"\bAIza[0-9A-Za-z\-_]{24,}\b"), "<redacted>"),
-    (re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{16,}\b"), "<redacted>"),
-    (re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._\-+/=]{16,}"), r"\1<redacted>"),
+    # Cloud / AI / VCS / SaaS / registry / package tokens.
+    (re.compile(r"(?<![A-Za-z0-9-])sk-(?:ant|proj|live|test|svcacct)?-?[A-Za-z0-9_\-]{16,256}\b"), "<redacted>"),
+    (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{16,256}\b"), "<redacted>"),
+    (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), "<redacted>"),
+    (re.compile(r"\bAIza[0-9A-Za-z\-_]{24,128}\b"), "<redacted>"),
+    (re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{16,256}\b"), "<redacted>"),
+    (re.compile(r"\bnpm_[A-Za-z0-9]{20,256}\b"), "<redacted>"),
+    (re.compile(r"\bpypi-[A-Za-z0-9_\-]{16,256}\b"), "<redacted>"),
+    (re.compile(r"\bhf_[A-Za-z0-9]{16,256}\b"), "<redacted>"),
+    (re.compile(r"\bglpat-[A-Za-z0-9_\-]{16,256}\b"), "<redacted>"),
+    (re.compile(r"\bdop_v1_[a-f0-9]{32,128}\b"), "<redacted>"),
+    (re.compile(r"\bSG\.[A-Za-z0-9_\-]{16,128}\.[A-Za-z0-9_\-]{16,128}\b"), "<redacted>"),
+    # JWT triples (eyJ... . eyJ... . sig).
     (
         re.compile(
-            r"(?i)\b(api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|bearer[_-]?token|secret|password|passwd|client[_-]?secret)"
-            r"(\s*[:=]\s*['\"]?)([^'\"\s,&;}\]]{6,})"
+            r"\beyJ[A-Za-z0-9_\-]{4,1024}\.eyJ[A-Za-z0-9_\-]{4,4096}\.[A-Za-z0-9_\-]{4,1024}\b"
+        ),
+        "<redacted>",
+    ),
+    # URL embedded credentials: scheme://user:pass@host
+    (
+        re.compile(
+            r"([A-Za-z][A-Za-z0-9+.\-]{1,20}://)([^/\s:@?#]{1,128}:)([^/\s@?#]{1,256})(@)"
+        ),
+        r"\1\2<redacted>\4",
+    ),
+    # HTTP Authorization: Basic / Bearer (header, JSON, or YAML forms).
+    (
+        re.compile(
+            r"(?i)\b(authorization['\"]?\s*[:=]\s*['\"]?(?:basic|bearer)\s+)([A-Za-z0-9._\-+/=]{4,512})"
+        ),
+        r"\1<redacted>",
+    ),
+    # Standalone Bearer <token>.
+    (re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._\-+/=]{16,512}"), r"\1<redacted>"),
+    # Standalone Basic <base64-like token> (requires digit/+/= or internal mixed case to avoid prose).
+    (
+        re.compile(
+            r"(?i)\b(basic\s+)(?=[A-Za-z0-9._\-+/=]{8,512}(?:[\s'\",;&}\]]|$))"
+            r"(?=[A-Za-z0-9._\-+/=]*[0-9+/=]|[A-Za-z0-9._\-+/=]*[A-Z][A-Za-z0-9._\-+/=]*[a-z][A-Za-z0-9._\-+/=]*[A-Z])"
+            r"([A-Za-z0-9._\-+/=]{8,512})"
+        ),
+        r"\1<redacted>",
+    ),
+    # Env, JSON, and YAML key[:=]value pairs with optional arbitrary prefixes and quotes.
+    (
+        re.compile(
+            r"(?i)\b([A-Za-z0-9_]{0,64}(?:api[_-]?key|apikey|secret|password|passwd|private[_-]?key|access[_-]?key)|"
+            r"[A-Za-z0-9_]{1,64}_token|access[_-]?token|refresh[_-]?token|auth[_-]?token|bearer[_-]?token)"
+            r"(['\"]?\s*[:=]\s*['\"]?)([^'\"\s,&;}\]]{4,512})"
         ),
         r"\1\2<redacted>",
     ),
+    # Bare token[:=]value (require alphabetic char so token=500 is preserved).
     (
-        re.compile(r"(?i)\b(token)(\s*[:=]\s*['\"]?)(?=[A-Za-z0-9._\-+/=]*[A-Za-z])([A-Za-z0-9._\-+/=]{12,})"),
+        re.compile(
+            r"(?i)\b(token)(['\"]?\s*[:=]\s*['\"]?)"
+            r"(?=[A-Za-z0-9._\-+/=]*[A-Za-z])([A-Za-z0-9._\-+/=]{8,512})"
+        ),
         r"\1\2<redacted>",
     ),
 )
 
 
 def redact_secrets(text: str, *, limit: int = 0, services: Any = None) -> str:
-    """Replace credential and token literals in *text* with ``<redacted>``."""
+    """Replace credential and token literals in *text* with ``<redacted>`` (redact-before-clamp)."""
     out = str(text or "")
     if not out:
         return ""
@@ -542,7 +602,7 @@ def redact_secrets(text: str, *, limit: int = 0, services: Any = None) -> str:
             sdk_out = redact_fn(out)
             if isinstance(sdk_out, str) and sdk_out != out:
                 out = sdk_out.replace("[REDACTED]", "<redacted>")
-        except (TypeError, ValueError, AttributeError, RuntimeError):
+        except (ImportError, TypeError, ValueError, AttributeError, RuntimeError):
             pass
     for pattern, repl in _SECRET_PATTERNS:
         out = pattern.sub(repl, out)
@@ -552,8 +612,9 @@ def redact_secrets(text: str, *, limit: int = 0, services: Any = None) -> str:
 
 
 _SENSITIVE_KEY_RE = re.compile(
-    r"(?i)(?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|"
-    r"bearer[_-]?token|client[_-]?secret|secret|password|passwd|private[_-]?key)"
+    r"(?i)(?:api[_-]?key|apikey|(?:^|[_-])token$|access[_-]?token|refresh[_-]?token|"
+    r"auth[_-]?token|bearer[_-]?token|client[_-]?secret|secret|password|passwd|"
+    r"private[_-]?key|authorization)"
 )
 
 
@@ -614,6 +675,6 @@ def redact_value(value: Any, *, services: Any = None) -> Any:
                 sdk_out = redact_val_fn(value)
                 value = _normalize_sdk_redaction_markers(value, sdk_out)
                 leaf_services = None
-            except (TypeError, ValueError, AttributeError, RuntimeError):
+            except (ImportError, TypeError, ValueError, AttributeError, RuntimeError):
                 pass
     return _redact_value_fallback(value, services=leaf_services)

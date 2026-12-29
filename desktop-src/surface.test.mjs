@@ -97,6 +97,13 @@ for (const [label, re] of FORBIDDEN_PATTERNS) {
 // Verify Dark/Light themes, reduced-motion guard, and zero-overflow high-scale CSS tokens
 assert.ok(bundleRaw.includes('color-scheme:dark'), 'Missing dark theme CSS tokens')
 assert.ok(bundleRaw.includes('color-scheme:light'), 'Missing light theme CSS tokens')
+assert.ok(bundleRaw.includes('[data-hermes-mode="light"]'), 'Light-mode selector must include [data-hermes-mode="light"]')
+assert.ok(bundleRaw.includes(':root:not(.dark)'), 'Light-mode selector must include :root:not(.dark)')
+assert.ok(!bundleRaw.includes('[data-theme="light"]'), 'Must not rely on nonexistent [data-theme="light"] selector')
+assert.ok(!/\.theme-light\b/.test(bundleRaw), 'Must not rely on nonexistent .theme-light selector')
+assert.ok(!/\.hsw-dot\{[^}]*background\s*:/.test(bundleRaw), 'Must not declare unlayered .hsw-dot { background: ... } override')
+assert.ok(!/\.hsw-studio-dialog\{[^}]*overflow\s*:\s*hidden/.test(bundleRaw), 'DialogContent class .hsw-studio-dialog must not set unlayered overflow:hidden')
+assert.ok(!/\.hsw-studio-dialog\{[^}]*max-height\s*:\s*(?:8[6-9]|9\d|100)vh/.test(bundleRaw), 'DialogContent class .hsw-studio-dialog must not exceed 85vh max-height')
 assert.ok(bundleRaw.includes('prefers-reduced-motion: reduce'), 'Missing CSS prefers-reduced-motion media query')
 assert.ok(bundleRaw.includes('overflow-x:hidden'), 'Missing horizontal overflow protection for large rosters')
 assert.ok(bundleRaw.includes('content-visibility:auto'), 'Missing content-visibility optimization for 36-worker grid')
@@ -215,7 +222,13 @@ const sdkStub = {
   COMPOSER_AREAS: { top: 'composer.top' },
   KANBAN_CARD_AREAS: { badges: 'kanban.card.badges' },
   PANES_AREA: 'panes',
-  StatusDot: ({ tone, className }) => h('span', { className: `dot-${tone} ${className || ''}`.trim() }),
+  StatusDot: ({ tone, className }) => {
+    const allowed = new Set(['good', 'muted', 'warn', 'bad'])
+    if (!allowed.has(tone)) {
+      throw new Error(`Invalid StatusDot tone "${tone}" (allowed: good|muted|warn|bad)`)
+    }
+    return h('span', { className: `dot-${tone} ${className || ''}`.trim(), 'data-tone': tone })
+  },
   PanelEmpty: ({ title, description }) => h('div', { className: 'sdk-empty' }, title, description),
   LruCache: StubLruCache,
   errorPageText: stubErrorPageText,
@@ -254,16 +267,21 @@ const sdkStub = {
   },
   Dialog: ({ open, children }) =>
     open ? h('div', { 'data-sdk-dialog': 'open', role: 'dialog', 'aria-modal': 'true' }, children) : null,
-  DialogContent: ({ className, children, fitContent, showCloseButton, ...props }) =>
+  DialogContent: ({ className, bodyClassName, children, fitContent, showCloseButton, dir, ...props }) =>
     h(
       'div',
-      {
-        ...props,
-        className: `sdk-dialog-content ${className || ''}`.trim(),
-        'data-sdk-dialog-content': fitContent ? 'fit' : 'default',
-        'data-sdk-dialog-close-btn': showCloseButton === false ? '0' : '1'
-      },
-      children
+      { 'data-sdk-dialog-portal': '1' },
+      h(
+        'div',
+        {
+          ...props,
+          dir,
+          className: `sdk-dialog-content ${className || ''}`.trim(),
+          'data-sdk-dialog-content': fitContent ? 'fit' : 'default',
+          'data-sdk-dialog-close-btn': showCloseButton === false ? '0' : '1'
+        },
+        h('div', { className: `sdk-dialog-body ${bodyClassName || ''}`.trim(), 'data-sdk-dialog-body': '1' }, children)
+      )
     ),
   DialogHeader: ({ className, children, ...props }) =>
     h('div', { ...props, className: `sdk-dialog-header ${className || ''}`.trim(), 'data-sdk-dialog-header': '1' }, children),
@@ -350,8 +368,13 @@ try {
   ]
   writeFileSync(
     reactShimFile,
-    reactNamed.map(k => `export const ${k} = globalThis.__HSW_V1_TEST__.react.${k}`).join('\n') +
-      '\nexport default globalThis.__HSW_V1_TEST__.react\n',
+    reactNamed
+      .map(k =>
+        k === 'useState'
+          ? `export const useState = (...args) => (globalThis.__HSW_V1_TEST__.useStateOverride ? globalThis.__HSW_V1_TEST__.useStateOverride(...args) : globalThis.__HSW_V1_TEST__.react.useState(...args))`
+          : `export const ${k} = globalThis.__HSW_V1_TEST__.react.${k}`
+      )
+      .join('\n') + '\nexport default globalThis.__HSW_V1_TEST__.react\n',
     'utf8'
   )
 
@@ -409,7 +432,12 @@ try {
   assert.ok(areas.has('statusBar.right'), 'Missing statusBar.right registration')
   assert.ok(areas.has('palette'), 'Missing palette registration')
   assert.ok(areas.has('keybinds'), 'Missing keybinds registration')
-  assert.ok(areas.has('kanban.card.badges'), 'Missing kanban.card.badges registration')
+  assert.ok(!areas.has('kanban.card.badges'), 'Dead kanban.card.badges registration must be removed')
+  const frozenCard = Object.freeze({ id: 'c1', status: 'todo', tenant: 't1', assignee: 'a1' })
+  for (const reg of registered.filter(r => r.area === 'kanban.card.badges')) {
+    const res = reg.data && reg.data.decorate ? reg.data.decorate(frozenCard) : null
+    assert.ok(res === null || (typeof res === 'object' && res.label))
+  }
   assert.equal(settingsPages.length, 1, 'Expected 1 settings page registration')
   assert.equal(workspaceOpens.length, 0, 'Must NOT auto-open sidecar on cold registration')
 
@@ -1022,12 +1050,21 @@ try {
   const studioOpenHtml = renderToStaticMarkup(h(mod.MascotStudioModal, { t: (k, ...a) => resolveI18n('en', k, a) }))
   mod.closeMascotStudio()
   assert.ok(studioOpenHtml.includes('data-sdk-dialog="open"'), 'MascotStudioModal must use SdkNs.Dialog')
+  assert.ok(studioOpenHtml.includes('data-sdk-dialog-portal="1"'), 'MascotStudioModal must render inside DialogContent portal')
   assert.ok(studioOpenHtml.includes('data-sdk-dialog-content="fit"'), 'MascotStudioModal must use SdkNs.DialogContent fitContent')
+  assert.ok(studioOpenHtml.includes('dir="ltr"'), 'MascotStudioModal must pass dir into DialogContent root')
   assert.ok(studioOpenHtml.includes('data-sdk-dialog-header="1"'), 'MascotStudioModal must use SdkNs.DialogHeader')
   assert.ok(studioOpenHtml.includes('data-sdk-dialog-title="1"'), 'MascotStudioModal must use SdkNs.DialogTitle')
+  assert.ok(!/data-sdk-dialog-title="1"[^>]*hsw-mono|hsw-mono[^>]*data-sdk-dialog-title="1"/.test(studioOpenHtml), 'DialogTitle must not carry .hsw-mono (shrinks heading)')
   assert.ok(studioOpenHtml.includes('worker-studio'), 'MascotStudioModal must render worker title')
+  hostLocale = 'ar'
+  mod.openMascotStudio({ id: 'w-studio-ar', name: 'worker-studio', role: 'builder', seed: 'studio-seed', animState: 'writing', reaction: '' })
+  const studioArHtml = renderToStaticMarkup(h(mod.MascotStudioModal, { t: (k, ...a) => resolveI18n('ar', k, a) }))
+  mod.closeMascotStudio()
+  hostLocale = 'en'
+  assert.ok(studioArHtml.includes('dir="rtl"'), 'MascotStudioModal must pass dir="rtl" into DialogContent root in Arabic locale')
 
-  // 16f. ConfirmDialog wired in SwarmCockpitPanel with localized EN/AR keys & destructive=true
+  // 16f. ConfirmDialog wired in SwarmCockpitPanel with localized EN/AR keys, destructive=true & throw-on-error
   lastConfirmDialogProps = null
   renderToStaticMarkup(h(mod.SwarmCockpitPanel, { ctx, sessionKey: 'confirm-check', state: ganttState }))
   assert.ok(lastConfirmDialogProps, 'SwarmCockpitPanel must mount SdkNs.ConfirmDialog')
@@ -1037,6 +1074,79 @@ try {
   assert.ok(lastConfirmDialogProps.title && lastConfirmDialogProps.description && lastConfirmDialogProps.confirmLabel)
   assert.ok(mod.EN.panel.confirmStopTitle && mod.AR.panel.confirmStopTitle)
   assert.ok(mod.EN.panel.confirmUndoTitle && mod.AR.panel.confirmUndoTitle)
+
+  // Interactive ConfirmDialog throw-on-error (409, 500) -> retry succeeds (200) -> copy persists on close
+  let confirmMockMode = '409'
+  const confirmCtx = {
+    ...ctx,
+    rest: async (path, opts) => {
+      if (path === '/control' && opts && opts.method === 'POST') {
+        if (confirmMockMode === '409') {
+          const e = new Error('Conflict')
+          e.status = 409
+          e.detail = 'Undo blocked by drift'
+          throw e
+        }
+        if (confirmMockMode === '500') {
+          const e = new Error('Server Error')
+          e.status = 500
+          e.detail = 'Internal database error'
+          throw e
+        }
+        return { ok: true, run: { run_id: 'run-gantt-1', status: 'paused', undo_status: 'undone' } }
+      }
+      return activeQueryData
+    }
+  }
+  const hookSlots = []
+  let hookIdx = 0
+  const renderWithState = () => {
+    hookIdx = 0
+    return renderToStaticMarkup(h(mod.SwarmCockpitPanel, { ctx: confirmCtx, sessionKey: 'confirm-live', state: ganttState }))
+  }
+  globalThis.__HSW_V1_TEST__.useStateOverride = init => {
+    const i = hookIdx++
+    if (!(i in hookSlots)) hookSlots[i] = typeof init === 'function' ? init() : init
+    return [hookSlots[i], next => { hookSlots[i] = typeof next === 'function' ? next(hookSlots[i]) : next }]
+  }
+  try {
+    // Capture Undo button click -> locate confirmAction ('') and lastConfirmKind ('stop') slots cleanly
+    renderWithState()
+    const stopIdx = hookSlots.lastIndexOf('stop')
+    assert.ok(stopIdx >= 1, `Expected lastConfirmKind='stop' hook slot, found slots: ${JSON.stringify(hookSlots)}`)
+    const confirmIdx = stopIdx - 1
+    hookSlots[confirmIdx] = 'undo'
+    hookSlots[stopIdx] = 'undo'
+    renderWithState()
+    assert.equal(lastConfirmDialogProps.open, true, 'ConfirmDialog must open for undo')
+    assert.equal(lastConfirmDialogProps.title, mod.EN.panel.confirmUndoTitle)
+
+    // 409 error: onConfirm MUST reject, dialog stays open, and panel must NOT show duplicate .hsw-control-error
+    confirmMockMode = '409'
+    await assert.rejects(() => lastConfirmDialogProps.onConfirm(), /409: Undo blocked by drift/)
+    const htmlAfter409 = renderWithState()
+    assert.equal(lastConfirmDialogProps.open, true, 'ConfirmDialog must stay open on 409 error')
+    assert.ok(!htmlAfter409.includes('class="hsw-control-error"'), 'Panel must not duplicate inline error while ConfirmDialog displays error')
+
+    // 500 error: onConfirm MUST reject and dialog stays open
+    confirmMockMode = '500'
+    await assert.rejects(() => lastConfirmDialogProps.onConfirm(), /500: Internal database error/)
+    const htmlAfter500 = renderWithState()
+    assert.equal(lastConfirmDialogProps.open, true, 'ConfirmDialog must stay open on 500 error')
+    assert.ok(!htmlAfter500.includes('class="hsw-control-error"'), 'Panel must not duplicate inline error on 500')
+
+    // Retry after recovery (200 OK): onConfirm MUST resolve cleanly
+    confirmMockMode = '200'
+    await lastConfirmDialogProps.onConfirm()
+    // Close dialog: Undo confirmation copy must persist cleanly during close transition
+    lastConfirmDialogProps.onClose()
+    renderWithState()
+    assert.equal(lastConfirmDialogProps.open, false, 'ConfirmDialog must close on onClose()')
+    assert.equal(lastConfirmDialogProps.title, mod.EN.panel.confirmUndoTitle, 'Undo confirmation title must persist on close')
+    assert.equal(lastConfirmDialogProps.confirmLabel, mod.EN.panel.undo, 'Undo confirmation label must persist on close')
+  } finally {
+    delete globalThis.__HSW_V1_TEST__.useStateOverride
+  }
 
   // 16g. LogView + CopyButton inside HistoryAndArtifactDrawer
   lastCopyButtonProps = null

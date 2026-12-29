@@ -9,8 +9,29 @@ from typing import Any, Literal
 
 from hermes_sdk import BackendInfo, Services
 
+# Verified from Hermes agent/delegation_provider.py.
+RESERVED_TASK_PARAMETERS: frozenset[str] = frozenset(
+    {
+        "goal",
+        "context",
+        "index",
+        "output_schema",
+        "images",
+        "group",
+        "role",
+        "toolsets",
+        "acp_command",
+        "acp_args",
+        "provider",
+        "model",
+        "base_url",
+        "api_key",
+        "api_mode",
+    }
+)
+
 # Official advanced-delegation v1.3.0 per-task parameter names by selected backend.
-# Passing an undeclared key such as "route" is refused fail-closed by Hermes core.
+# Passing an undeclared key such as "route" or "key" is refused fail-closed by Hermes core.
 BACKEND_PARAM_MAP: Mapping[str, str] = {
     "model_map": "option",
     "profile_routes": "profile",
@@ -115,6 +136,10 @@ def build_delegate_task_payload(
     strip_routing: bool = False,
 ) -> dict[str, Any]:
     """Build native Hermes delegate_task payload cleanly respecting active backend schema."""
+    allowed_keys = set(RESERVED_TASK_PARAMETERS)
+    if not strip_routing and backend_state.param_key is not None:
+        allowed_keys.add(backend_state.param_key)
+
     built_tasks: list[dict[str, Any]] = []
     for raw in tasks:
         goal = str(raw.get("goal") or "").strip()
@@ -123,8 +148,6 @@ def build_delegate_task_payload(
         entry: dict[str, Any] = {"goal": goal}
         if raw.get("context"):
             entry["context"] = str(raw["context"])
-        if raw.get("key"):
-            entry["key"] = str(raw["key"])
         if raw.get("output_schema") is not None:
             entry["output_schema"] = dict(raw["output_schema"])
         if raw.get("images"):
@@ -141,6 +164,11 @@ def build_delegate_task_payload(
             if target:
                 entry[backend_state.param_key] = target
 
+        unexpected = sorted(k for k in entry if k not in allowed_keys)
+        if unexpected:
+            raise ValueError(
+                f"delegate_task payload contains undeclared key(s): {', '.join(unexpected)}"
+            )
         built_tasks.append(entry)
 
     return {
@@ -371,7 +399,7 @@ def handle_partial_batch_refusals(
                 clean = {
                     k: v
                     for k, v in original_tasks[idx].items()
-                    if k not in {"option", "profile", "route", "route_target"}
+                    if k in RESERVED_TASK_PARAMETERS
                 }
                 retry_tasks.append(clean)
         return RefusalResolution(

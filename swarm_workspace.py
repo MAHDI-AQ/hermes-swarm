@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-import fnmatch
+import functools
 import hashlib
+import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import threading
 import time
@@ -15,7 +17,7 @@ import uuid
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
 from . import swarm_resilience
@@ -25,7 +27,28 @@ UiWorkspaceMode = Literal["git_worktree", "non_git_workspace", "remote_scoped"]
 
 _SAFE_SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _IGNORED_DIRS: frozenset[str] = frozenset(
-    {".swarm", ".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "node_modules"}
+    {
+        ".swarm",
+        ".git",
+        ".worktrees",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        "node_modules",
+        ".venv",
+        "venv",
+    }
+)
+_MAX_MANIFEST_BYTES = 8 * 1024 * 1024
+_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:$")
+_SWARM_PROTECTED_PREFIXES: tuple[str, ...] = (
+    ".swarm/artifacts/",
+    ".swarm/workspaces/",
+    ".swarm/backups/",
+)
+_SWARM_PROTECTED_DIRS: frozenset[str] = frozenset(
+    {".swarm/artifacts", ".swarm/workspaces", ".swarm/backups"}
 )
 _REPO_LOCKS_GUARD = threading.Lock()
 _REPO_LOCKS: OrderedDict[Path, threading.RLock] = OrderedDict()
@@ -245,6 +268,125 @@ def resolve_workspace_mode(
     )
 
 
+def _has_device_or_extended_prefix(text: str) -> bool:
+    """Detect Windows extended-length, device, NT namespace, and UNC escape prefixes."""
+    norm = text.replace("\\", "/")
+    if norm in ("//?", "//.", "/??"):
+        return True
+    if norm.startswith(("//?/", "//./", "/??/")):
+        return True
+    if norm.lower().startswith("//unc/"):
+        return True
+    return False
+
+
+def _is_symlink_or_junction(path: Path) -> bool:
+    """Return True if *path* is a symlink or a Windows NTFS junction/reparse point."""
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        return True
+    if os.name == "nt":
+        isjunction_fn = getattr(os.path, "isjunction", None)
+        if callable(isjunction_fn):
+            try:
+                if isjunction_fn(path):
+                    return True
+            except OSError:
+                return True
+        try:
+            st = os.lstat(path)
+            attrs = getattr(st, "st_file_attributes", 0)
+            reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+            if bool(attrs & reparse):
+                return True
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+    return False
+
+
+def _normalize_nt_segment(seg: str, raw_path: str) -> str:
+    """Strip NTFS-aliased trailing dots and spaces on Windows, rejecting empty/traversal collapse."""
+    if os.name != "nt" or seg in (".", ".."):
+        return seg
+    cleaned = seg.rstrip(". ")
+    if not cleaned or cleaned == "..":
+        raise WorkspaceError(f"Invalid Windows path segment {seg!r}: {raw_path}")
+    return cleaned
+
+
+def _atomic_write_text(path: Path, content: str, *, encoding: str = "utf-8") -> None:
+    """Atomically write *content* to *path* via same-directory temp file + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(
+        f".{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+    )
+    try:
+        with open(tmp, "w", encoding=encoding) as handle:
+            handle.write(content)
+            handle.flush()
+            try:
+                os.fsync(handle.fileno())
+            except OSError:
+                pass
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_copy_file(src: Path, dst: Path) -> None:
+    """Atomically copy *src* to *dst* via same-directory temp file + os.replace."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(
+        f".{dst.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+    )
+    try:
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _read_text_bounded(path: Path, *, max_bytes: int = _MAX_MANIFEST_BYTES) -> str:
+    """Stream-read UTF-8 text from *path* rejecting payloads larger than *max_bytes*."""
+    with open(path, "rb") as handle:
+        raw = handle.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise WorkspaceError(f"File exceeds size limit ({max_bytes} bytes): {path.name}")
+    return raw.decode("utf-8")
+
+
+def _validate_contained_path(root: Path, rel: str) -> Path:
+    """Validate *rel* contains no traversal/ADS/symlink/junction and resolves inside *root*."""
+    norm = _normalize_rel_rule(rel)
+    if norm == "." or _has_glob(norm):
+        raise WorkspaceError(f"Invalid concrete relative path: {rel!r}")
+    resolved_root = root.resolve()
+    cur = resolved_root
+    for seg in norm.split("/"):
+        cur = cur / seg
+        if _is_symlink_or_junction(cur):
+            raise WorkspaceError(f"Refusing symlink/junction path component: {rel!r}")
+    try:
+        resolved_target = cur.resolve()
+    except OSError as exc:
+        raise WorkspaceError(f"Unresolvable path: {rel!r}") from exc
+    if not resolved_target.is_relative_to(resolved_root):
+        raise WorkspaceError(f"Path escapes containment root: {rel!r}")
+    return cur
+
+
 def _strip_explicit_dot_slash(posix: str) -> str:
     """Strip only explicit './' prefixes without mangling dotfiles ('.env') or '..'."""
     out = posix
@@ -256,46 +398,68 @@ def _strip_explicit_dot_slash(posix: str) -> str:
 def _normalize_rel_rule(raw_path: str) -> str:
     """Normalize a relative path or glob rule without resolving against a root."""
     text = unicodedata.normalize("NFC", (raw_path or "").strip())
-    if text.startswith("\\\\?\\"):
-        text = text[4:]
     if not text or "\x00" in text:
         raise WorkspaceError("Empty path is not permitted")
+    if _has_device_or_extended_prefix(text):
+        raise WorkspaceError(f"Extended/device path prefix is forbidden: {raw_path}")
     if text.startswith(("/", "\\")):
         raise WorkspaceError(f"Rooted path is forbidden: {raw_path}")
     p = Path(text)
     if p.drive:
         raise WorkspaceError(f"Drive-relative path is forbidden: {raw_path}")
     posix = text.replace("\\", "/")
-    first_seg = posix.split("/", 1)[0]
-    if ":" in first_seg:
-        raise WorkspaceError(f"Drive-relative path is forbidden: {raw_path}")
+    raw_parts = posix.split("/")
+    if any(":" in part for part in raw_parts):
+        raise WorkspaceError(f"Colon/NTFS ADS stream is forbidden: {raw_path}")
     posix = _strip_explicit_dot_slash(posix)
     if posix.startswith("/"):
         raise WorkspaceError(f"Rooted path is forbidden: {raw_path}")
     if not posix or posix == ".":
         return "."
     raw_parts = posix.split("/")
-    if any(part == ".." for part in raw_parts):
-        raise WorkspaceError(f"Path traversal '..' is forbidden: {raw_path}")
-    parts = [part for part in raw_parts if part and part != "."]
+    parts: list[str] = []
+    for raw_part in raw_parts:
+        if not raw_part or raw_part == ".":
+            continue
+        if raw_part == "..":
+            raise WorkspaceError(f"Path traversal '..' is forbidden: {raw_path}")
+        if ":" in raw_part:
+            raise WorkspaceError(f"Colon/NTFS ADS stream is forbidden: {raw_path}")
+        cleaned = _normalize_nt_segment(raw_part, raw_path)
+        parts.append(cleaned)
     if not parts:
         return "."
-    if ":" in parts[0]:
-        raise WorkspaceError(f"Drive-relative path is forbidden: {raw_path}")
     return "/".join(parts)
 
 
 def canonicalize_rel_path(raw_path: str, project_root: Path) -> str:
     """Canonicalize a workspace-relative POSIX path, rejecting traversal and symlink escapes."""
     text = unicodedata.normalize("NFC", (raw_path or "").strip())
-    if text.startswith("\\\\?\\"):
-        text = text[4:]
     if not text or "\x00" in text:
         raise WorkspaceError("Empty path is not permitted")
+    if _has_device_or_extended_prefix(text):
+        raise WorkspaceError(f"Extended/device path prefix is forbidden: {raw_path}")
 
     resolved_root = project_root.resolve()
     p = Path(text)
     if p.is_absolute():
+        norm_sep = text.replace("\\", "/")
+        root_sep = str(resolved_root).replace("\\", "/")
+        if norm_sep.startswith("//") and not root_sep.startswith("//"):
+            raise WorkspaceError(f"UNC/network path is forbidden: {raw_path}")
+        abs_parts = norm_sep.split("/")
+        start_idx = 0
+        if p.drive and _DRIVE_PREFIX_RE.match(p.drive):
+            start_idx = 1
+        elif abs_parts and _DRIVE_PREFIX_RE.match(abs_parts[0]):
+            start_idx = 1
+        for seg in abs_parts[start_idx:]:
+            if not seg:
+                continue
+            if ":" in seg:
+                raise WorkspaceError(f"Colon/NTFS ADS stream is forbidden: {raw_path}")
+            if os.name == "nt" and seg not in (".", ".."):
+                _normalize_nt_segment(seg, raw_path)
         try:
             resolved_target = p.resolve()
         except OSError as exc:
@@ -303,7 +467,9 @@ def canonicalize_rel_path(raw_path: str, project_root: Path) -> str:
         if not resolved_target.is_relative_to(resolved_root):
             raise WorkspaceError(f"Path escapes project root: {raw_path}")
         rel = resolved_target.relative_to(resolved_root).as_posix()
-        return rel or "."
+        if not rel or rel == ".":
+            return "."
+        return "/".join(_normalize_nt_segment(seg, raw_path) for seg in rel.split("/") if seg) or "."
 
     rel = _normalize_rel_rule(text)
     if rel == ".":
@@ -316,9 +482,15 @@ def canonicalize_rel_path(raw_path: str, project_root: Path) -> str:
                 break
             prefix_parts.append(seg)
         if prefix_parts:
-            prefix_path = resolved_root.joinpath(*prefix_parts)
+            cur = resolved_root
+            for seg in prefix_parts:
+                cur = cur / seg
+                if _is_symlink_or_junction(cur):
+                    raise WorkspaceError(
+                        f"Path escapes project root via symlink or junction: {raw_path}"
+                    )
             try:
-                resolved_prefix = prefix_path.resolve()
+                resolved_prefix = cur.resolve()
             except OSError as exc:
                 raise WorkspaceError(f"Unresolvable path prefix: {raw_path}") from exc
             if not resolved_prefix.is_relative_to(resolved_root):
@@ -327,7 +499,20 @@ def canonicalize_rel_path(raw_path: str, project_root: Path) -> str:
                 )
         return rel
 
-    candidate = resolved_root.joinpath(*rel.split("/"))
+    candidate = resolved_root
+    for seg in rel.split("/"):
+        candidate = candidate / seg
+        if _is_symlink_or_junction(candidate):
+            try:
+                resolved_seg = candidate.resolve()
+            except OSError as exc:
+                raise WorkspaceError(
+                    f"Path escapes project root via symlink or junction: {raw_path}"
+                ) from exc
+            if not resolved_seg.is_relative_to(resolved_root):
+                raise WorkspaceError(
+                    f"Path escapes project root via symlink or junction: {raw_path}"
+                )
     try:
         resolved_target = candidate.resolve()
     except OSError as exc:
@@ -337,7 +522,12 @@ def canonicalize_rel_path(raw_path: str, project_root: Path) -> str:
             f"Path escapes project root via symlink or junction: {raw_path}"
         )
     resolved_rel = resolved_target.relative_to(resolved_root).as_posix()
-    return resolved_rel or "."
+    if not resolved_rel or resolved_rel == ".":
+        return "."
+    return (
+        "/".join(_normalize_nt_segment(seg, raw_path) for seg in resolved_rel.split("/") if seg)
+        or "."
+    )
 
 
 def _norm_case(path: str) -> str:
@@ -348,13 +538,65 @@ def _has_glob(pattern: str) -> bool:
     return any(ch in pattern for ch in ("*", "?", "["))
 
 
+@functools.lru_cache(maxsize=512)
+def _glob_to_regex(pattern: str) -> re.Pattern[str]:
+    """Compile a POSIX glob where single '*' matches '[^/]*' and only '**' crosses '/'."""
+    out: list[str] = [r"\A"]
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "*":
+            if i + 1 < n and pattern[i + 1] == "*":
+                # Collapse consecutive **/ segments to prevent backtracking blowups.
+                if i + 2 < n and pattern[i + 2] == "/":
+                    while i + 2 < n and pattern[i : i + 3] == "**/":
+                        i += 3
+                    out.append("(?:.*/)?")
+                else:
+                    while i < n and pattern[i] == "*":
+                        i += 1
+                    out.append(".*")
+            else:
+                out.append("[^/]*")
+                i += 1
+        elif ch == "?":
+            out.append("[^/]")
+            i += 1
+        elif ch == "[":
+            j = i + 1
+            if j < n and pattern[j] in ("!", "^"):
+                j += 1
+            if j < n and pattern[j] == "]":
+                j += 1
+            while j < n and pattern[j] != "]":
+                j += 1
+            if j >= n:
+                out.append(r"\[")
+                i += 1
+            else:
+                stuff = pattern[i + 1 : j].replace("\\", "\\\\")
+                if stuff.startswith("!"):
+                    out.append("[^/" + stuff[1:] + "]")
+                elif stuff.startswith("^"):
+                    out.append("[^/" + stuff[1:] + "]")
+                else:
+                    out.append("(?!/)" + "[" + stuff + "]")
+                i = j + 1
+        else:
+            out.append(re.escape(ch))
+            i += 1
+    out.append(r"\Z")
+    return re.compile("".join(out))
+
+
 def _path_matches_rule(rel_path: str, rule: str) -> bool:
     p = _norm_case(rel_path.strip("/"))
     r = _norm_case(rule.strip("/"))
     if not r or r == ".":
         return True
     if _has_glob(r):
-        if fnmatch.fnmatchcase(p, r):
+        if _glob_to_regex(r).match(p) is not None:
             return True
         if r.endswith("/**") and (p == r[:-3] or p.startswith(r[:-3] + "/")):
             return True
@@ -468,25 +710,41 @@ def check_write_scope(
     read_only_paths: Sequence[str] = (),
     allow_swarm_artifacts: bool = True,
 ) -> tuple[bool, str]:
-    """Enforce owned_paths and read_only_paths confinement for a worker write operation."""
+    """Enforce read_only_paths first, runtime .swarm guards, and owned_paths confinement."""
     try:
         rel = canonicalize_rel_path(target_path, project_root)
     except WorkspaceError as exc:
         return False, str(exc)
 
-    if allow_swarm_artifacts and (
-        rel.startswith(".swarm/artifacts/") or rel.startswith(".swarm/workspaces/")
-    ):
-        return True, "allowed inside .swarm runtime workspace"
-
+    # 1. Always evaluate read_only_paths BEFORE any allow rule (including .swarm/artifacts/).
     for ro in read_only_paths:
-        clean_ro = canonicalize_rel_path(ro, project_root)
+        try:
+            clean_ro = canonicalize_rel_path(ro, project_root)
+        except WorkspaceError as exc:
+            return False, f"Write denied: invalid read_only_paths rule ({exc})"
         if _path_matches_rule(rel, clean_ro):
             return False, f"Write denied: '{rel}' falls under read_only_paths ({clean_ro})"
 
+    # 2. Enforce .swarm runtime directory boundary (zero bypass when allow_swarm_artifacts=False).
+    norm_rel = _norm_case(rel.strip("/"))
+    is_swarm_runtime = norm_rel in _SWARM_PROTECTED_DIRS or norm_rel.startswith(
+        _SWARM_PROTECTED_PREFIXES
+    )
+    if is_swarm_runtime:
+        if not allow_swarm_artifacts:
+            return (
+                False,
+                f"Write denied: '{rel}' targets protected .swarm runtime path",
+            )
+        return True, "allowed inside .swarm runtime workspace"
+
+    # 3. Enforce owned_paths allowlist if declared.
     if owned_paths:
         for owned in owned_paths:
-            clean_owned = canonicalize_rel_path(owned, project_root)
+            try:
+                clean_owned = canonicalize_rel_path(owned, project_root)
+            except WorkspaceError as exc:
+                return False, f"Write denied: invalid owned_paths rule ({exc})"
             if _path_matches_rule(rel, clean_owned):
                 return True, f"allowed within owned_paths ({clean_owned})"
         return (
@@ -543,11 +801,15 @@ def capture_manifest(
     clean_scopes = [canonicalize_rel_path(s, resolved) for s in scope_paths if s]
     manifest: dict[str, str] = {}
     for current, dirnames, filenames in os.walk(resolved):
-        dirnames[:] = sorted(d for d in dirnames if d not in _IGNORED_DIRS)
         cur_path = Path(current)
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if d not in _IGNORED_DIRS and not _is_symlink_or_junction(cur_path / d)
+        )
         for filename in sorted(filenames):
             full = cur_path / filename
-            if full.is_symlink():
+            if _is_symlink_or_junction(full):
                 continue
             rel = full.relative_to(resolved).as_posix()
             if clean_scopes and not any(_path_matches_rule(rel, rule) for rule in clean_scopes):
@@ -695,6 +957,18 @@ def provision_git_worktree(
     )
 
 
+def _resolve_lock_root_for_worktree(resolved_wt: Path) -> Path:
+    """Resolve the owning repository root for a .swarm/worktrees/<run_id>/<worker_id> path."""
+    parents = resolved_wt.parents
+    if (
+        len(parents) >= 4
+        and parents[1].name == "worktrees"
+        and parents[2].name == ".swarm"
+    ):
+        return parents[3]
+    return resolved_wt
+
+
 def ensure_worktree_committed(
     worktree_path: Path,
     *,
@@ -708,67 +982,77 @@ def ensure_worktree_committed(
     if not resolved_wt.is_dir():
         return True, False, "worktree directory absent"
 
-    status_proc = _run_git(
-        ["-c", "core.quotepath=false", "status", "--porcelain", "--", ".", ":(exclude).swarm"],
-        cwd=resolved_wt,
-    )
-    if status_proc.returncode != 0:
-        status_proc = _run_git(["-c", "core.quotepath=false", "status", "--porcelain"], cwd=resolved_wt)
-        if status_proc.returncode != 0:
-            return False, False, status_proc.stderr.strip() or "git status failed"
-
-    dirty_lines = [
-        line
-        for line in status_proc.stdout.splitlines()
-        if line.strip() and not line[3:].strip().startswith(".swarm/") and line[3:].strip() != ".swarm"
-    ]
-    if not dirty_lines:
-        return True, False, "worktree clean"
-
-    add_proc = _run_git(["add", "-A", "--", ".", ":(exclude).swarm"], cwd=resolved_wt)
-    if add_proc.returncode != 0:
-        add_proc = _run_git(["add", "-A"], cwd=resolved_wt)
-        if add_proc.returncode != 0:
-            return False, False, add_proc.stderr.strip() or "git add failed"
-        _run_git(["reset", "-q", "HEAD", "--", ".swarm"], cwd=resolved_wt)
-
-    safe_worker = _slug(worker_id, "worker")
-    commit_msg = f"swarm({safe_worker}): auto-commit worker edits"
-    commit_proc = _run_git(["commit", "-m", commit_msg], cwd=resolved_wt)
-    if commit_proc.returncode == 0:
-        return True, True, "auto-committed uncommitted worktree edits"
-
-    combined_out = f"{commit_proc.stdout}\n{commit_proc.stderr}".lower()
-    if "nothing to commit" in combined_out or "no changes added to commit" in combined_out:
-        return True, False, "no staged changes to commit"
-
-    if (
-        "please tell me who you are" in combined_out
-        or "author identity unknown" in combined_out
-        or "unable to auto-detect email" in combined_out
-        or "empty ident name" in combined_out
-    ):
-        retry_proc = _run_git(
-            [
-                "-c",
-                "user.name=hermes-swarm",
-                "-c",
-                "user.email=hermes-swarm@local",
-                "commit",
-                "-m",
-                commit_msg,
-            ],
+    lock_root = _resolve_lock_root_for_worktree(resolved_wt)
+    with _get_repo_lock(lock_root):
+        status_proc = _run_git(
+            ["-c", "core.quotepath=false", "status", "--porcelain", "--", ".", ":(exclude).swarm"],
             cwd=resolved_wt,
         )
-        if retry_proc.returncode == 0:
+        if status_proc.returncode != 0:
+            status_proc = _run_git(
+                ["-c", "core.quotepath=false", "status", "--porcelain"], cwd=resolved_wt
+            )
+            if status_proc.returncode != 0:
+                return False, False, status_proc.stderr.strip() or "git status failed"
+
+        dirty_lines = [
+            line
+            for line in status_proc.stdout.splitlines()
+            if line.strip()
+            and not line[3:].strip().startswith(".swarm/")
+            and line[3:].strip() != ".swarm"
+        ]
+        if not dirty_lines:
+            return True, False, "worktree clean"
+
+        add_proc = _run_git(["add", "-A", "--", ".", ":(exclude).swarm"], cwd=resolved_wt)
+        if add_proc.returncode != 0:
+            add_proc = _run_git(["add", "-A"], cwd=resolved_wt)
+            if add_proc.returncode != 0:
+                return False, False, add_proc.stderr.strip() or "git add failed"
+            _run_git(["reset", "-q", "HEAD", "--", ".swarm"], cwd=resolved_wt)
+
+        safe_worker = _slug(worker_id, "worker")
+        commit_msg = f"swarm({safe_worker}): auto-commit worker edits"
+        commit_proc = _run_git(["commit", "-m", commit_msg], cwd=resolved_wt)
+        if commit_proc.returncode == 0:
             return True, True, "auto-committed uncommitted worktree edits"
+
+        combined_out = f"{commit_proc.stdout}\n{commit_proc.stderr}".lower()
+        if "nothing to commit" in combined_out or "no changes added to commit" in combined_out:
+            return True, False, "no staged changes to commit"
+
+        if (
+            "please tell me who you are" in combined_out
+            or "author identity unknown" in combined_out
+            or "unable to auto-detect email" in combined_out
+            or "empty ident name" in combined_out
+        ):
+            retry_proc = _run_git(
+                [
+                    "-c",
+                    "user.name=hermes-swarm",
+                    "-c",
+                    "user.email=hermes-swarm@local",
+                    "commit",
+                    "-m",
+                    commit_msg,
+                ],
+                cwd=resolved_wt,
+            )
+            if retry_proc.returncode == 0:
+                return True, True, "auto-committed uncommitted worktree edits"
+            return (
+                False,
+                False,
+                retry_proc.stderr.strip() or retry_proc.stdout.strip() or "git commit failed",
+            )
+
         return (
             False,
             False,
-            retry_proc.stderr.strip() or retry_proc.stdout.strip() or "git commit failed",
+            commit_proc.stderr.strip() or commit_proc.stdout.strip() or "git commit failed",
         )
-
-    return False, False, commit_proc.stderr.strip() or commit_proc.stdout.strip() or "git commit failed"
 
 
 def check_git_branch_scope(
@@ -938,15 +1222,40 @@ def cleanup_git_worktree(
     boundary = resolved_repo / ".swarm" / "worktrees"
     with _get_repo_lock(resolved_repo):
         removed = False
-        if worktree_path.exists():
-            proc = _run_git(["worktree", "remove", "--force", str(worktree_path)], cwd=resolved_repo)
-            removed = proc.returncode == 0
-            if worktree_path.exists():
-                removed = swarm_resilience.safe_remove_tree(worktree_path, boundary=boundary) or removed
-        _run_git(["worktree", "prune"], cwd=resolved_repo)
+        try:
+            wt_exists = worktree_path.exists()
+        except OSError:
+            wt_exists = False
+        if wt_exists:
+            try:
+                proc = _run_git(
+                    ["worktree", "remove", "--force", str(worktree_path)], cwd=resolved_repo
+                )
+                removed = proc.returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                removed = False
+            try:
+                still_exists = worktree_path.exists()
+            except OSError:
+                still_exists = False
+            if still_exists:
+                try:
+                    removed = (
+                        swarm_resilience.safe_remove_tree(worktree_path, boundary=boundary)
+                        or removed
+                    )
+                except (OSError, ValueError):
+                    pass
+        try:
+            _run_git(["worktree", "prune"], cwd=resolved_repo)
+        except (OSError, subprocess.SubprocessError):
+            pass
         if branch_name:
-            safe_branch = _validate_git_ref(branch_name, label="branch_name")
-            _run_git(["branch", "-D", safe_branch], cwd=resolved_repo)
+            try:
+                safe_branch = _validate_git_ref(branch_name, label="branch_name")
+                _run_git(["branch", "-D", safe_branch], cwd=resolved_repo)
+            except (WorkspaceError, OSError, subprocess.SubprocessError):
+                pass
         # Prune empty .swarm/worktrees/<run_id> parent directory when last worker is removed.
         parent_dir = worktree_path.parent
         attempts = 4 if os.name == "nt" else 1
@@ -991,14 +1300,18 @@ def provision_non_git_workspace(
         if worker_dir.exists():
             swarm_resilience.safe_remove_tree(worker_dir, boundary=workspaces_boundary)
         worker_dir.mkdir(parents=True, exist_ok=True)
-        # Copy project files (excluding .swarm / .git / caches) into worker_dir
+        # Copy project files (excluding .swarm / .git / caches / venvs) into worker_dir
         for current, dirnames, filenames in os.walk(resolved_root):
-            dirnames[:] = sorted(d for d in dirnames if d not in _IGNORED_DIRS)
             cur_path = Path(current)
+            dirnames[:] = sorted(
+                d
+                for d in dirnames
+                if d not in _IGNORED_DIRS and not _is_symlink_or_junction(cur_path / d)
+            )
             rel_dir = cur_path.relative_to(resolved_root)
             for filename in sorted(filenames):
                 src = cur_path / filename
-                if src.is_symlink():
+                if _is_symlink_or_junction(src):
                     continue
                 rel_file = (rel_dir / filename).as_posix() if str(rel_dir) != "." else filename
                 dst = worker_dir / rel_file
@@ -1027,6 +1340,38 @@ def provision_non_git_workspace(
         read_only_paths=clean_ro,
         pre_manifest=pre,
     )
+
+
+def _record_backup_post_hashes(
+    project_root: Path,
+    run_id: str,
+    updates: Mapping[str, str | None],
+) -> None:
+    """Atomically record post-integrate SHA-256 hashes in _backup_manifest.json if it exists."""
+    if not updates:
+        return
+    resolved_root = project_root.resolve()
+    safe_run = _slug(run_id, "run")
+    try:
+        manifest_path = _validate_contained_path(
+            resolved_root, f".swarm/backups/{safe_run}/_backup_manifest.json"
+        )
+    except WorkspaceError:
+        return
+    if not manifest_path.is_file() or _is_symlink_or_junction(manifest_path):
+        return
+    try:
+        data = json.loads(_read_text_bounded(manifest_path))
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError, WorkspaceError):
+        return
+    if not isinstance(data, dict):
+        return
+    raw_post = data.get("post_hashes")
+    post_hashes: dict[str, str | None] = dict(raw_post) if isinstance(raw_post, dict) else {}
+    for rel, digest in updates.items():
+        post_hashes[rel] = digest
+    data["post_hashes"] = post_hashes
+    _atomic_write_text(manifest_path, json.dumps(data, indent=2))
 
 
 def integrate_non_git_copy(
@@ -1060,28 +1405,35 @@ def integrate_non_git_copy(
     clean = not diff.out_of_scope and not drift_conflicts
     applied: list[str] = []
     if apply and clean and lease.mode == "isolated_copy" and not is_shared:
+        # Validate ALL source and destination paths strictly before mutating any file.
+        copy_ops: list[tuple[str, Path, Path]] = []
         for rel in (*diff.added, *diff.modified):
-            src = resolved_ws / rel
-            dst = resolved_root / rel
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            tmp = dst.with_name(
-                f".{dst.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
-            )
-            try:
-                shutil.copy2(src, tmp)
-                os.replace(tmp, dst)
-            except BaseException:
-                try:
-                    tmp.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                raise
-            applied.append(rel)
+            src = _validate_contained_path(resolved_ws, rel)
+            dst = _validate_contained_path(resolved_root, rel)
+            if not src.is_file() or _is_symlink_or_junction(src):
+                raise WorkspaceError(f"Refusing non-regular source file: {rel!r}")
+            copy_ops.append((rel, src, dst))
+        delete_ops: list[tuple[str, Path]] = []
         for rel in diff.deleted:
-            dst = resolved_root / rel
-            if dst.exists():
-                dst.unlink()
+            dst = _validate_contained_path(resolved_root, rel)
+            delete_ops.append((rel, dst))
+
+        post_updates: dict[str, str | None] = {}
+        for rel, src, dst in copy_ops:
+            _atomic_copy_file(src, dst)
+            post_updates[rel] = _sha256_file(dst)
             applied.append(rel)
+        for rel, dst in delete_ops:
+            if dst.is_file() and not _is_symlink_or_junction(dst):
+                dst.unlink()
+            post_updates[rel] = None
+            applied.append(rel)
+        _record_backup_post_hashes(resolved_root, lease.run_id, post_updates)
+    elif apply and clean and is_shared and diff.changed_files:
+        post_updates = {
+            rel: post.get(rel) if rel not in diff.deleted else None for rel in diff.changed_files
+        }
+        _record_backup_post_hashes(resolved_root, lease.run_id, post_updates)
 
     return {
         "clean": clean,
@@ -1154,29 +1506,33 @@ def write_conflict_patch(
     base_ref: str,
     branch_name: str,
     conflicting_files: Sequence[str],
+    *,
+    services: Any = None,
 ) -> str:
-    """Spill a bounded 3-way conflict context patch for a Conflict Refinery packet."""
+    """Spill a bounded, redacted, atomically written 3-way conflict patch for Conflict Refinery."""
+    safe_base = _validate_git_ref(base_ref, label="base_ref")
+    safe_branch = _validate_git_ref(branch_name, label="branch_name")
     safe_run = _slug(run_id, "run")
     safe_worker = _slug(worker_id, "worker")
     rel_out = f".swarm/artifacts/{safe_run}/conflict-{safe_worker}.patch"
-    abs_out = repo_root.resolve() / rel_out
-    abs_out.parent.mkdir(parents=True, exist_ok=True)
+    resolved_repo = repo_root.resolve()
+    abs_out = _validate_contained_path(resolved_repo, rel_out)
     sections = [
         f"# Conflict Refinery Patch: {worker_id}",
-        f"base={base_ref} branch={branch_name}",
+        f"base={safe_base} branch={safe_branch}",
         f"files={', '.join(conflicting_files)}",
         "",
     ]
     for label in ("BASE", "BRANCH"):
         try:
             diff_spec = (
-                f"{base_ref}...{branch_name}"
+                f"{safe_base}...{safe_branch}"
                 if label == "BRANCH"
-                else f"{branch_name}...{base_ref}"
+                else f"{safe_branch}...{safe_base}"
             )
             proc = _run_git(
                 ["-c", "core.quotepath=false", "diff", diff_spec, "--", *conflicting_files],
-                cwd=repo_root.resolve(),
+                cwd=resolved_repo,
             )
             if proc.stdout.strip():
                 sections.append(f"## {label}")
@@ -1184,7 +1540,8 @@ def write_conflict_patch(
                 sections.append("")
         except (OSError, subprocess.SubprocessError):
             pass
-    abs_out.write_text(swarm_resilience.redact_secrets("\n".join(sections)), encoding="utf-8")
+    redacted = swarm_resilience.redact_secrets("\n".join(sections), services=services)
+    _atomic_write_text(abs_out, redacted)
     return rel_out
 
 
@@ -1195,45 +1552,73 @@ def inspect_git_worktree_changes(
     owned_paths: Sequence[str] = (),
     read_only_paths: Sequence[str] = (),
 ) -> tuple[list[str], list[str], list[str]]:
-    """Return ``(changed_files, deleted_files, out_of_scope)`` using Git ground truth."""
+    """Return ``(changed_files, deleted_files, out_of_scope)`` using Git ground truth.
+
+    Raises ``WorkspaceError`` if git subprocess calls fail or return non-zero.
+    """
     resolved_wt = worktree_path.resolve()
     if not resolved_wt.is_dir():
         return [], [], []
     changed_set: set[str] = set()
     deleted_set: set[str] = set()
     if base_sha:
+        safe_base = _validate_git_ref(base_sha, label="base_sha")
         try:
-            safe_base = _validate_git_ref(base_sha, label="base_sha")
             proc = _run_git(
-                ["-c", "core.quotepath=false", "diff", "--no-renames", "--name-status", safe_base, "--", ".", ":(exclude).swarm"],
+                [
+                    "-c",
+                    "core.quotepath=false",
+                    "diff",
+                    "--no-renames",
+                    "--name-status",
+                    safe_base,
+                    "--",
+                    ".",
+                    ":(exclude).swarm",
+                ],
                 cwd=resolved_wt,
             )
-            if proc.returncode == 0:
-                for line in proc.stdout.splitlines():
-                    parts = line.split("\t")
-                    if len(parts) < 2:
-                        continue
-                    code = parts[0].strip().upper()
-                    rel = parts[-1].strip().replace("\\", "/")
-                    if not rel or rel == ".swarm" or rel.startswith(".swarm/"):
-                        continue
-                    changed_set.add(rel)
-                    if code.startswith("D"):
-                        deleted_set.add(rel)
-        except (WorkspaceError, OSError, subprocess.SubprocessError):
-            pass
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise WorkspaceError(f"git diff failed in {resolved_wt}: {exc}") from exc
+        if proc.returncode != 0:
+            raise WorkspaceError(
+                f"git diff failed in {resolved_wt}: {proc.stderr.strip() or proc.stdout.strip() or proc.returncode}"
+            )
+        for line in proc.stdout.splitlines():
+            parts = line.split("\t")
+            if len(parts) < 2:
+                continue
+            code = parts[0].strip().upper()
+            rel = parts[-1].strip().replace("\\", "/")
+            if not rel or rel == ".swarm" or rel.startswith(".swarm/"):
+                continue
+            changed_set.add(rel)
+            if code.startswith("D"):
+                deleted_set.add(rel)
     try:
         untracked = _run_git(
-            ["-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard", "--", ".", ":(exclude).swarm"],
+            [
+                "-c",
+                "core.quotepath=false",
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "--",
+                ".",
+                ":(exclude).swarm",
+            ],
             cwd=resolved_wt,
         )
-        if untracked.returncode == 0:
-            for line in untracked.stdout.splitlines():
-                rel = line.strip().replace("\\", "/")
-                if rel and rel != ".swarm" and not rel.startswith(".swarm/"):
-                    changed_set.add(rel)
-    except (OSError, subprocess.SubprocessError):
-        pass
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise WorkspaceError(f"git ls-files failed in {resolved_wt}: {exc}") from exc
+    if untracked.returncode != 0:
+        raise WorkspaceError(
+            f"git ls-files failed in {resolved_wt}: {untracked.stderr.strip() or untracked.stdout.strip() or untracked.returncode}"
+        )
+    for line in untracked.stdout.splitlines():
+        rel = line.strip().replace("\\", "/")
+        if rel and rel != ".swarm" and not rel.startswith(".swarm/"):
+            changed_set.add(rel)
 
     changed_files = sorted(changed_set)
     deleted_files = sorted(deleted_set)
@@ -1272,31 +1657,42 @@ def backup_non_git_files(
     reset: bool = False,
 ) -> list[str]:
     """Incrementally snapshot existing files under .swarm/backups/<run_id>/ without clobbering Wave 0 baselines."""
-    import json
-
     resolved_root = project_root.resolve()
     safe_run = _slug(run_id, "run")
-    backup_root = resolved_root / ".swarm" / "backups" / safe_run
+    backup_root = _validate_contained_path(resolved_root, f".swarm/backups/{safe_run}")
     backup_root.mkdir(parents=True, exist_ok=True)
-    manifest_path = backup_root / "_backup_manifest.json"
+    manifest_path = _validate_contained_path(
+        resolved_root, f".swarm/backups/{safe_run}/_backup_manifest.json"
+    )
 
     saved_set: set[str] = set()
     created_set: set[str] = set()
-    if not reset and manifest_path.is_file():
+    post_hashes: dict[str, str | None] = {}
+    if not reset and manifest_path.is_file() and not _is_symlink_or_junction(manifest_path):
         try:
-            existing = json.loads(manifest_path.read_text(encoding="utf-8"))
-            saved_set = set(existing.get("saved") or [])
-            created_set = set(existing.get("created") or [])
-        except (json.JSONDecodeError, OSError):
+            existing = json.loads(_read_text_bounded(manifest_path))
+            if isinstance(existing, dict):
+                saved_set = set(existing.get("saved") or [])
+                created_set = set(existing.get("created") or [])
+                raw_post = existing.get("post_hashes")
+                if isinstance(raw_post, dict):
+                    post_hashes = dict(raw_post)
+        except (json.JSONDecodeError, OSError, UnicodeDecodeError, WorkspaceError):
             pass
 
     expanded: list[str] = []
     for rel in rel_paths:
         norm = _normalize_rel_rule(rel)
-        cand = resolved_root / norm
+        if _has_glob(norm):
+            expanded.extend(_expand_scope_files(resolved_root, [norm]))
+            continue
+        if norm == ".":
+            expanded.extend(_expand_scope_files(resolved_root, ["."]))
+            continue
+        cand = _validate_contained_path(resolved_root, norm)
         if cand.is_file():
             expanded.append(norm)
-        elif cand.is_dir() or any(ch in norm for ch in "*?[]"):
+        elif cand.is_dir():
             expanded.extend(_expand_scope_files(resolved_root, [norm]))
         elif norm not in saved_set:
             created_set.add(norm)
@@ -1305,11 +1701,10 @@ def backup_non_git_files(
     for norm in dict.fromkeys(expanded):
         if norm in saved_set or norm in created_set:
             continue
-        src = resolved_root / norm
-        if src.is_file():
-            dst = backup_root / norm
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dst)
+        src = _validate_contained_path(resolved_root, norm)
+        if src.is_file() and not _is_symlink_or_junction(src):
+            dst = _validate_contained_path(backup_root, norm)
+            _atomic_copy_file(src, dst)
             saved_set.add(norm)
             newly_saved.append(norm)
 
@@ -1318,38 +1713,139 @@ def backup_non_git_files(
         if norm not in saved_set:
             created_set.add(norm)
 
-    manifest_path.write_text(
-        json.dumps({"saved": sorted(saved_set), "created": sorted(created_set)}, indent=2),
-        encoding="utf-8",
-    )
+    payload: dict[str, Any] = {
+        "saved": sorted(saved_set),
+        "created": sorted(created_set),
+    }
+    if post_hashes:
+        payload["post_hashes"] = post_hashes
+    _atomic_write_text(manifest_path, json.dumps(payload, indent=2))
     return newly_saved
 
 
 def restore_non_git_backup(project_root: Path, run_id: str) -> tuple[bool, str]:
-    """Restore Non-Git files from .swarm/backups/<run_id>/."""
-    import json
-
+    """Restore Non-Git files from .swarm/backups/<run_id>/ with containment & SHA-256 drift checks."""
     resolved_root = project_root.resolve()
     safe_run = _slug(run_id, "run")
-    backup_root = resolved_root / ".swarm" / "backups" / safe_run
-    manifest_path = backup_root / "_backup_manifest.json"
-    if not manifest_path.is_file():
+    try:
+        backup_root = _validate_contained_path(resolved_root, f".swarm/backups/{safe_run}")
+        manifest_path = _validate_contained_path(
+            resolved_root, f".swarm/backups/{safe_run}/_backup_manifest.json"
+        )
+    except WorkspaceError as exc:
+        return False, f"Invalid backup directory for run {run_id}: {exc}"
+
+    if not manifest_path.is_file() or _is_symlink_or_junction(manifest_path):
         return False, f"No Non-Git backup found for run {run_id}"
-    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    try:
+        data = json.loads(_read_text_bounded(manifest_path))
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError, WorkspaceError) as exc:
+        return False, f"Invalid backup manifest for run {run_id}: {exc}"
+
+    if not isinstance(data, dict):
+        return False, f"Invalid backup manifest format for run {run_id}"
+
+    raw_saved = data.get("saved") or []
+    raw_created = data.get("created") or []
+    raw_post_hashes = data.get("post_hashes")
+    if not isinstance(raw_saved, list) or not isinstance(raw_created, list):
+        return False, f"Invalid backup manifest entries for run {run_id}"
+    post_hashes: dict[str, Any] | None = (
+        raw_post_hashes if isinstance(raw_post_hashes, dict) else None
+    )
+
+    # Phase 1: Validate ALL manifest paths & symlinks BEFORE mutating any file.
+    saved_ops: list[tuple[str, Path, Path]] = []
+    created_ops: list[tuple[str, Path]] = []
+    try:
+        for rel in raw_saved:
+            if not isinstance(rel, str):
+                raise WorkspaceError(f"Non-string saved manifest entry: {rel!r}")
+            norm = _normalize_rel_rule(rel)
+            src = _validate_contained_path(backup_root, norm)
+            dst = _validate_contained_path(resolved_root, norm)
+            saved_ops.append((norm, src, dst))
+        for rel in raw_created:
+            if not isinstance(rel, str):
+                raise WorkspaceError(f"Non-string created manifest entry: {rel!r}")
+            norm = _normalize_rel_rule(rel)
+            dst = _validate_contained_path(resolved_root, norm)
+            created_ops.append((norm, dst))
+    except WorkspaceError as exc:
+        return False, f"Refusing unsafe backup manifest: {exc}"
+
+    # Phase 2: Post-integrate SHA-256 drift check to prevent clobbering user edits after integration.
+    if post_hashes is not None:
+        drifted: list[str] = []
+        for norm, _src, dst in saved_ops:
+            if norm not in post_hashes:
+                continue
+            expected = post_hashes[norm]
+            if expected is None:
+                if dst.exists():
+                    drifted.append(norm)
+            elif isinstance(expected, str):
+                if not dst.is_file() or _is_symlink_or_junction(dst):
+                    drifted.append(norm)
+                else:
+                    try:
+                        if _sha256_file(dst) != expected:
+                            drifted.append(norm)
+                    except OSError:
+                        drifted.append(norm)
+        for norm, dst in created_ops:
+            if norm not in post_hashes:
+                continue
+            expected = post_hashes[norm]
+            if isinstance(expected, str) and dst.is_file() and not _is_symlink_or_junction(dst):
+                try:
+                    if _sha256_file(dst) != expected:
+                        drifted.append(norm)
+                except OSError:
+                    drifted.append(norm)
+        if drifted:
+            return (
+                False,
+                f"Refusing destructive undo: post-integrate drift detected in {', '.join(sorted(dict.fromkeys(drifted)))}",
+            )
+
+    # Phase 3: Apply validated atomic restore and removal.
     restored = 0
-    for rel in data.get("saved") or []:
-        src = backup_root / rel
-        if src.is_file():
-            dst = resolved_root / rel
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dst)
+    for _norm, src, dst in saved_ops:
+        if src.is_file() and not _is_symlink_or_junction(src):
+            _atomic_copy_file(src, dst)
             restored += 1
-    for rel in data.get("created") or []:
-        dst = resolved_root / rel
-        if dst.is_file():
+    for _norm, dst in created_ops:
+        if dst.is_file() and not _is_symlink_or_junction(dst):
             dst.unlink()
             restored += 1
     return True, f"Restored {restored} file(s) from Non-Git backup"
+
+
+def normalize_remote_path(raw_path: str, *, remote_root: str = "") -> str:
+    """Normalize a remote POSIX path strictly via PurePosixPath (never calling local Path.resolve())."""
+    text = unicodedata.normalize("NFC", (raw_path or "").strip())
+    if not text or "\x00" in text:
+        raise WorkspaceError("Empty remote path is not permitted")
+    if _has_device_or_extended_prefix(text):
+        raise WorkspaceError(f"Extended/device path prefix is forbidden: {raw_path}")
+    posix = text.replace("\\", "/")
+    raw_parts = posix.split("/")
+    for part in raw_parts:
+        if part == "..":
+            raise WorkspaceError(f"Path traversal '..' is forbidden in remote path: {raw_path}")
+        if ":" in part:
+            raise WorkspaceError(f"Colon/NTFS ADS stream is forbidden in remote path: {raw_path}")
+    pp = PurePosixPath(posix)
+    if remote_root:
+        root_text = unicodedata.normalize("NFC", remote_root.strip()).replace("\\", "/")
+        if _has_device_or_extended_prefix(root_text) or "\x00" in root_text:
+            raise WorkspaceError(f"Invalid remote_root: {remote_root}")
+        root_pp = PurePosixPath(root_text)
+        if pp.is_absolute() and root_pp.is_absolute() and not pp.is_relative_to(root_pp):
+            raise WorkspaceError(f"Remote path escapes remote_root {root_pp.as_posix()}: {raw_path}")
+    return pp.as_posix()
 
 
 def provision_remote_scoped_workspace(
@@ -1360,16 +1856,27 @@ def provision_remote_scoped_workspace(
     owned_paths: Sequence[str] = (),
     read_only_paths: Sequence[str] = (),
 ) -> WorkspaceLease:
-    """Create a logical scope lease for remote (SSH/Docker) backends without local git calls."""
+    """Create a logical scope lease for remote (SSH/Docker) backends without local git or Path.resolve()."""
     safe_run = _slug(run_id, "run")
     safe_worker = _slug(worker_id, "worker")
+    root_posix = project_root.as_posix() if isinstance(project_root, PurePosixPath) else str(project_root).replace("\\", "/")
+    clean_owned = tuple(
+        normalize_remote_path(str(p), remote_root=root_posix if root_posix.startswith("/") else "")
+        for p in owned_paths
+        if str(p).strip()
+    )
+    clean_ro = tuple(
+        normalize_remote_path(str(p), remote_root=root_posix if root_posix.startswith("/") else "")
+        for p in read_only_paths
+        if str(p).strip()
+    )
     return WorkspaceLease(
         mode="remote_scoped",  # type: ignore[arg-type]
         run_id=safe_run,
         worker_id=safe_worker,
         workspace_path=project_root,
         branch_name="",
-        owned_paths=tuple(str(p).strip().replace("\\", "/") for p in owned_paths if str(p).strip()),
-        read_only_paths=tuple(str(p).strip().replace("\\", "/") for p in read_only_paths if str(p).strip()),
+        owned_paths=clean_owned,
+        read_only_paths=clean_ro,
         pre_manifest={},
     )

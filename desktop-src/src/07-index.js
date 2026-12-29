@@ -130,10 +130,6 @@ const HermesSwarmPlugin = {
       SdkNs && SdkNs.STATUSBAR_AREAS && SdkNs.STATUSBAR_AREAS.right,
       'statusBar.right'
     )
-    const kanbanBadges = resolveArea(
-      SdkNs && SdkNs.KANBAN_CARD_AREAS && SdkNs.KANBAN_CARD_AREAS.badges,
-      'kanban.card.badges'
-    )
     const paletteArea = resolveArea(SdkNs && SdkNs.PALETTE_AREA, 'palette')
     const keybindsArea = resolveArea(SdkNs && SdkNs.KEYBINDS_AREA, 'keybinds')
 
@@ -147,18 +143,6 @@ const HermesSwarmPlugin = {
       id: 'statusbar-pill',
       area: statusBarRight,
       render: () => h(SwarmStatusBarPill, { ctx, onToggle: toggleCockpit })
-    })
-
-    ctx.register({
-      id: 'kanban-badges',
-      area: kanbanBadges,
-      data: {
-        decorate: card => {
-          const runId = String((card && (card.run_id || card.swarm_id)) || '').trim()
-          if (!runId) return null
-          return { label: `Swarm ${runId.slice(0, 8)}`, tone: 'blue' }
-        }
-      }
     })
 
     if (typeof ctx.registerMany === 'function') {

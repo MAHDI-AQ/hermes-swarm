@@ -8,10 +8,16 @@ const renderStatusDot = tone => {
 }
 
 const workerTone = status => {
-  if (status === 'failed' || status === 'error' || status === 'refused') return 'red'
-  if (status === 'blocked' || status === 'paused') return 'yellow'
-  if (status === 'running' || status === 'active' || status === 'dispatched') return 'blue'
-  if (status === 'completed' || status === 'done' || status === 'integrated') return 'green'
+  if (status === 'failed' || status === 'error' || status === 'refused') return 'bad'
+  if (status === 'blocked' || status === 'paused') return 'warn'
+  if (
+    status === 'running' ||
+    status === 'active' ||
+    status === 'dispatched' ||
+    status === 'completed' ||
+    status === 'done' ||
+    status === 'integrated'
+  ) return 'good'
   return 'muted'
 }
 

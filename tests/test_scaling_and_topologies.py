@@ -43,23 +43,18 @@ class _StubBackends:
 
 
 def test_concurrency_resolution_single_source_priority(tmp_path: Path) -> None:
-    # 1. HostSettings wins when available.
-    svc_host = FakeServices(host_settings=_StubHostSettings({"delegation.max_concurrent_children": 18}))
-    assert swarm_config.resolve_max_concurrent_children(svc_host.to_services()) == (18, "host_settings")
-    svc_host.dispose()
-
-    # 2. Backends config("delegation") fallback when host_settings rejects key.
+    # 1. Backends section("delegation") wins when available (dead host_settings.get & backends.config probes removed).
     svc_bk = FakeServices(
-        host_settings=_StubHostSettings({}),
-        backends=_StubBackends(cfg={"max_concurrent_children": 24}),
+        host_settings=_StubHostSettings({"delegation.max_concurrent_children": 18}),
+        backends=_StubBackends(cfg={"max_concurrent_children": 24}, sec={"max_concurrent_children": 22}),
     )
     assert swarm_config.resolve_max_concurrent_children(svc_bk.to_services()) == (
-        24,
-        "delegation_backend_config",
+        22,
+        "delegation_section",
     )
     svc_bk.dispose()
 
-    # 3. Profile config.yaml delegation.max_concurrent_children scalar fallback.
+    # 2. Profile config.yaml delegation.max_concurrent_children scalar fallback when section omits it.
     profile_home = tmp_path / "profile"
     profile_home.mkdir()
     (profile_home / "config.yaml").write_text(
@@ -77,7 +72,7 @@ def test_concurrency_resolution_single_source_priority(tmp_path: Path) -> None:
     )
     svc_profile.dispose()
 
-    # 4. Default falls back to Hermes core default 10.
+    # 3. Default falls back to Hermes core default 10.
     svc_default = FakeServices()
     assert swarm_config.resolve_max_concurrent_children(svc_default.to_services()) == (10, "hermes_default")
     svc_default.dispose()

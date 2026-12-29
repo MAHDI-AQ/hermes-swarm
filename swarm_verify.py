@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import re
 import shutil
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -9,6 +11,35 @@ from typing import Any
 
 VALID_POSTURES: frozenset[str] = frozenset({"light", "standard", "strict", "adversarial"})
 DEFAULT_POSTURE = "standard"
+
+_TEST_DIR_NAMES: frozenset[str] = frozenset(
+    {"test", "tests", "__tests__", "spec", "specs", "__spec__", "__specs__"}
+)
+_TEST_CONFIG_FILENAMES: frozenset[str] = frozenset(
+    {"conftest.py", "pytest.ini", ".pytest.ini"}
+)
+_TEST_CONFIG_PREFIXES: tuple[str, ...] = ("jest.config.", "vitest.config.")
+_ADVERSARIAL_RUNNER_MANIFESTS: frozenset[str] = frozenset(
+    {
+        "package.json",
+        "pyproject.toml",
+        "setup.cfg",
+        "tox.ini",
+        "noxfile.py",
+        ".mocharc",
+        "tsconfig.test.json",
+        "makefile",
+    }
+)
+_ADVERSARIAL_RUNNER_PREFIXES: tuple[str, ...] = (
+    ".mocharc.",
+    "karma.conf.",
+    "playwright.config.",
+    "cypress.config.",
+    "vitest.workspace.",
+    "jest.setup.",
+    "vitest.setup.",
+)
 
 
 def normalize_posture(raw: str | None) -> str:
@@ -201,34 +232,126 @@ def build_blinded_verifier_context(
     return "\n".join(lines)
 
 
-def _is_test_file_path(rel_path: str) -> bool:
-    """Return True if *rel_path* identifies an automated test or spec file."""
-    norm = str(rel_path or "").replace("\\", "/").strip().lstrip("./").lower()
-    if not norm:
+def _normalize_rel_path(raw: str) -> str:
+    """Normalize a relative path for case-insensitive, cross-OS test matching."""
+    out = str(raw or "").replace("\\", "/").strip()
+    while out.startswith("./"):
+        out = out[2:]
+    out = out.lower()
+    if not out:
+        return ""
+    segments: list[str] = []
+    for seg in out.split("/"):
+        if not seg or seg == ".":
+            continue
+        if seg != "..":
+            # Strip trailing dots and spaces to neutralize NTFS filename aliasing.
+            cleaned = seg.rstrip(". ")
+            if not cleaned:
+                continue
+            seg = cleaned
+        segments.append(seg)
+    return "/".join(segments)
+
+
+def _is_test_file_name(name: str, *, posture: str = "strict") -> bool:
+    """Return True if a single path segment names a test, spec, or test-config file."""
+    if not name or name in {".", "..", "*", "**"}:
         return False
-    parts = norm.split("/")
-    if any(seg in {"test", "tests", "__tests__"} for seg in parts[:-1]):
+    if name in _TEST_CONFIG_FILENAMES or name.startswith(_TEST_CONFIG_PREFIXES):
         return True
-    name = parts[-1]
     if name.startswith("test_") and name.endswith(".py"):
         return True
-    if name.endswith("_test.py") or name.endswith("_test.go") or name.endswith("_test.rs"):
+    if name.startswith("tests_"):
+        return True
+    if name.endswith(("_test.py", "_test.go", "_test.rs", "_spec.py", "_spec.rb")):
         return True
     if ".test." in name or ".spec." in name:
         return True
+    if posture == "adversarial":
+        if name in _ADVERSARIAL_RUNNER_MANIFESTS or name.startswith(_ADVERSARIAL_RUNNER_PREFIXES):
+            return True
     return False
 
 
-def _rule_explicitly_authorizes_tests(rule: str) -> bool:
-    """Return True only when an owned_paths rule intentionally targets test files."""
-    norm = str(rule or "").replace("\\", "/").strip().lstrip("./").lower().rstrip("/")
+def _is_test_file_path(rel_path: str, *, posture: str = DEFAULT_POSTURE) -> bool:
+    """Return True if *rel_path* identifies an automated test, spec, or harness file."""
+    norm = _normalize_rel_path(rel_path)
+    if not norm:
+        return False
+    mode = posture if posture in VALID_POSTURES else DEFAULT_POSTURE
+    parts = norm.split("/")
+    if any(seg in _TEST_DIR_NAMES or seg.startswith("tests_") for seg in parts[:-1]):
+        return True
+    return _is_test_file_name(parts[-1], posture=mode)
+
+
+def _glob_to_regex(pattern: str) -> re.Pattern[str]:
+    """Compile a normalized POSIX glob where single ``*`` never crosses ``/``."""
+    out: list[str] = ["^"]
+    idx = 0
+    length = len(pattern)
+    while idx < length:
+        ch = pattern[idx]
+        if ch == "*":
+            if idx + 1 < length and pattern[idx + 1] == "*":
+                if idx + 2 < length and pattern[idx + 2] == "/":
+                    out.append("(?:.*/)?")
+                    idx += 3
+                else:
+                    out.append(".*")
+                    idx += 2
+            else:
+                out.append("[^/]*")
+                idx += 1
+        elif ch == "?":
+            out.append("[^/]")
+            idx += 1
+        else:
+            out.append(re.escape(ch))
+            idx += 1
+    out.append("$")
+    return re.compile("".join(out))
+
+
+def _rule_matches_path(rule: str, rel_path: str) -> bool:
+    """Return True if normalized *rule* actually covers normalized *rel_path*."""
+    raw = str(rule or "").replace("\\", "/").strip()
+    is_dir_rule = raw.endswith("/")
+    norm_rule = _normalize_rel_path(raw)
+    norm_path = _normalize_rel_path(rel_path)
+    if not norm_rule or not norm_path:
+        return False
+    if any(ch in norm_rule for ch in ("*", "?")):
+        return bool(_glob_to_regex(norm_rule).match(norm_path))
+    if is_dir_rule:
+        return norm_path.startswith(norm_rule + "/")
+    return norm_path == norm_rule or norm_path.startswith(norm_rule + "/")
+
+
+def _rule_explicitly_authorizes_tests(
+    rule: str,
+    rel_path: str | None = None,
+    *,
+    posture: str = "strict",
+) -> bool:
+    """Return True only when an owned_paths rule segment-exactly targets test files and matches *rel_path*."""
+    norm = _normalize_rel_path(rule)
     if not norm or norm in {"*", "**", "**/*"}:
         return False
     parts = norm.split("/")
-    for seg in parts:
-        if "test" in seg or "spec" in seg:
-            return True
-    return False
+    if ".." in parts:
+        return False
+    mode = posture if posture in VALID_POSTURES else "strict"
+    explicit = any(
+        seg in _TEST_DIR_NAMES or seg.startswith("tests_") or _is_test_file_name(seg, posture=mode)
+        for seg in parts
+    )
+    if not explicit:
+        return False
+    if rel_path is not None and not _rule_matches_path(rule, rel_path):
+        return False
+    return True
 
 
 def is_protected_test_tamper(
@@ -243,14 +366,18 @@ def is_protected_test_tamper(
     """
     if str(packet_kind or "work").strip().lower() != "work":
         return None
-    if normalize_posture(posture) not in {"strict", "adversarial"}:
+    mode = normalize_posture(posture)
+    if mode not in {"strict", "adversarial"}:
         return None
-    if not _is_test_file_path(rel_path):
+    if not _is_test_file_path(rel_path, posture=mode):
         return None
-    if any(_rule_explicitly_authorizes_tests(rule) for rule in (owned_paths or ())):
+    if any(
+        _rule_explicitly_authorizes_tests(rule, rel_path, posture=mode)
+        for rule in (owned_paths or ())
+    ):
         return None
     return (
-        f"Protected test-file tamper guard ({normalize_posture(posture)} posture): "
+        f"Protected test-file tamper guard ({mode} posture): "
         f"work packet may not modify test file '{rel_path}' unless explicitly listed in owned_paths "
         "(e.g. 'tests/' or the exact test path)."
     )

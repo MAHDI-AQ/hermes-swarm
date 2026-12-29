@@ -909,6 +909,7 @@ const GamificationHud = memo(function GamificationHud({
 })
 
 const MascotStudioModal = memo(function MascotStudioModal({ t }) {
+  const { dir } = useSwarmLocale()
   const item = useAtomValue($studio)
   const [previewState, setPreviewState] = useState('live')
   const [previewIdle, setPreviewIdle] = useState('coffee')
@@ -1033,7 +1034,9 @@ const MascotStudioModal = memo(function MascotStudioModal({ t }) {
         if (!open) closeMascotStudio()
       },
       children: jsxs(SdkNs.DialogContent, {
-        className: 'hsw-studio-card',
+        className: 'hsw-studio-dialog',
+        bodyClassName: 'hsw-studio-dialog-body',
+        dir,
         fitContent: true,
         showCloseButton: false,
         'aria-label': titleText,
@@ -1045,7 +1048,7 @@ const MascotStudioModal = memo(function MascotStudioModal({ t }) {
             {
               className: 'hsw-studio-head',
               children: [
-                jsx(SdkNs.DialogTitle, { className: 'hsw-studio-name hsw-mono', children: item.name || item.id }, 'nm'),
+                jsx(SdkNs.DialogTitle, { className: 'hsw-studio-name', children: item.name || item.id }, 'nm'),
                 jsx('span', { className: 'hsw-pill hsw-tone-violet', children: role }, 'rl'),
                 jsx('button', { type: 'button', className: 'hsw-btn hsw-studio-close', onClick: closeMascotStudio, children: t('mascot.close') }, 'cl')
               ]
@@ -1060,6 +1063,7 @@ const MascotStudioModal = memo(function MascotStudioModal({ t }) {
 
   return jsx('div', {
     className: 'hsw-studio-backdrop',
+    dir,
     role: 'dialog',
     'aria-modal': 'true',
     'aria-label': titleText,

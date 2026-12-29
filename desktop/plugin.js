@@ -4114,6 +4114,7 @@ Math.max(state.run.totalPackets, state.run.completedPackets),
 })
 })
 const MascotStudioModal = memo(function MascotStudioModal({ t }) {
+const { dir } = useSwarmLocale()
 const item = useAtomValue($studio)
 const [previewState, setPreviewState] = useState('live')
 const [previewIdle, setPreviewIdle] = useState('coffee')
@@ -4232,7 +4233,9 @@ onOpenChange: open => {
 if (!open) closeMascotStudio()
 },
 children: jsxs(SdkNs.DialogContent, {
-className: 'hsw-studio-card',
+className: 'hsw-studio-dialog',
+bodyClassName: 'hsw-studio-dialog-body',
+dir,
 fitContent: true,
 showCloseButton: false,
 'aria-label': titleText,
@@ -4244,7 +4247,7 @@ SdkNs.DialogHeader,
 {
 className: 'hsw-studio-head',
 children: [
-jsx(SdkNs.DialogTitle, { className: 'hsw-studio-name hsw-mono', children: item.name || item.id }, 'nm'),
+jsx(SdkNs.DialogTitle, { className: 'hsw-studio-name', children: item.name || item.id }, 'nm'),
 jsx('span', { className: 'hsw-pill hsw-tone-violet', children: role }, 'rl'),
 jsx('button', { type: 'button', className: 'hsw-btn hsw-studio-close', onClick: closeMascotStudio, children: t('mascot.close') }, 'cl')
 ]
@@ -4258,6 +4261,7 @@ studioBody
 }
 return jsx('div', {
 className: 'hsw-studio-backdrop',
+dir,
 role: 'dialog',
 'aria-modal': 'true',
 'aria-label': titleText,
@@ -4293,10 +4297,16 @@ return h(SdkNs.StatusDot, { tone, className: 'hsw-dot' })
 return h('span', { className: joinClasses('hsw-dot', `hsw-dot-${tone}`), 'aria-hidden': 'true' })
 }
 const workerTone = status => {
-if (status === 'failed' || status === 'error' || status === 'refused') return 'red'
-if (status === 'blocked' || status === 'paused') return 'yellow'
-if (status === 'running' || status === 'active' || status === 'dispatched') return 'blue'
-if (status === 'completed' || status === 'done' || status === 'integrated') return 'green'
+if (status === 'failed' || status === 'error' || status === 'refused') return 'bad'
+if (status === 'blocked' || status === 'paused') return 'warn'
+if (
+status === 'running' ||
+status === 'active' ||
+status === 'dispatched' ||
+status === 'completed' ||
+status === 'done' ||
+status === 'integrated'
+) return 'good'
 return 'muted'
 }
 const ScalingTopologyBadge = ({ scaling, t }) => {
@@ -4783,14 +4793,14 @@ extra
 )
 if (!res || res.ok === false) {
 const msg = (res && res.error) || t('panel.controlError')
-setControlError(msg)
+if (!throwOnError) setControlError(msg)
 if (throwOnError) throw new Error(msg)
 return { ok: false, error: msg }
 }
 return { ok: true, error: '' }
 } catch (err) {
 const msg = extractControlError(err)
-setControlError(msg)
+if (!throwOnError) setControlError(msg)
 if (throwOnError) throw new Error(msg)
 return { ok: false, error: msg }
 } finally {
@@ -4882,7 +4892,7 @@ h(
 h(
 'div',
 { className: 'hsw-header-title' },
-renderStatusDot(state.circuitBreaker.tripped ? 'red' : isLive ? 'blue' : 'green'),
+renderStatusDot(state.circuitBreaker.tripped ? 'bad' : isPaused ? 'warn' : 'good'),
 h('span', { className: 'hsw-title-text' }, state.run.goal || t('panel.title')),
 state.run.totalPackets > 0
 ? h('span', { className: 'hsw-pill hsw-tone-muted hsw-mono' }, `${state.run.completedPackets}/${state.run.totalPackets}`)
@@ -5146,7 +5156,7 @@ activityKind: bandMascotState,
 reaction: cbReaction,
 animated: !reducedMotion
 })
-: renderStatusDot(state.circuitBreaker.tripped ? 'red' : 'blue'),
+: renderStatusDot(state.circuitBreaker.tripped ? 'bad' : 'good'),
 h('span', { className: 'hsw-band-title' }, t('panel.title')),
 displayMode !== 'Minimal'
 ? h('span', { className: 'hsw-pill hsw-tone-violet hsw-mono' }, `${t('gamification.levelShort', rank.level)} · ${rank.xp} XP`)
@@ -5188,7 +5198,7 @@ const { state } = useSwarmState(ctx, sessionKey)
 const label = state.hasRun
 ? `${t('panel.title')} ${state.scaling.activeWorkers}/${state.scaling.maxConcurrentChildren || state.scaling.activeWorkers}`
 : t('panel.title')
-const tone = !state.hasRun ? 'muted' : state.circuitBreaker.tripped ? 'red' : 'blue'
+const tone = !state.hasRun ? 'muted' : state.circuitBreaker.tripped ? 'bad' : 'good'
 return h(
 SwarmErrorBoundary,
 null,
@@ -5514,7 +5524,8 @@ font-size:.78rem;
 line-height:1.35;
 container:hsw-root / inline-size
 }
-:is([data-theme="light"],.light,.theme-light) :is(.hsw-root,.hsw-fx-layer,.hsw-studio-card){
+[data-hermes-mode="light"] :is(.hsw-root,.hsw-fx-layer,.hsw-studio-card,.hsw-studio-dialog),
+:root:not(.dark):not([data-hermes-mode="dark"]) :is(.hsw-root,.hsw-fx-layer,.hsw-studio-card,.hsw-studio-dialog){
 color-scheme:light;
 --hsw-surface:var(--ui-bg-elevated,rgb(255,255,255));
 --hsw-surface-sub:var(--ui-bg-secondary,rgb(244,244,245));
@@ -5534,7 +5545,7 @@ color-scheme:light;
 --hsw-muted-bg:rgba(24,24,27,.07)
 }
 @media (prefers-color-scheme: light){
-:root:not([data-theme="dark"]):not(.dark):not(.theme-dark) :is(.hsw-root,.hsw-fx-layer,.hsw-studio-card){
+:root:not(.dark):not([data-hermes-mode="dark"]) :is(.hsw-root,.hsw-fx-layer,.hsw-studio-card,.hsw-studio-dialog){
 color-scheme:light;
 --hsw-surface:var(--ui-bg-elevated,rgb(255,255,255));
 --hsw-surface-sub:var(--ui-bg-secondary,rgb(244,244,245));
@@ -5554,13 +5565,12 @@ color-scheme:light;
 --hsw-muted-bg:rgba(24,24,27,.07)
 }
 }
-.hsw-root *,.hsw-studio-card *{box-sizing:border-box}
+.hsw-root *,.hsw-studio-card *,.hsw-studio-dialog *{box-sizing:border-box}
 .hsw-mono{font-family:var(--dt-font-mono,ui-monospace,SFMono-Regular,Menlo,monospace);font-size:.71rem;font-variant-numeric:tabular-nums}
-.hsw-dot{display:inline-block;width:7px;height:7px;border-radius:999px;flex:none;background:var(--hsw-fg-muted)}
-.hsw-dot-blue{background:var(--hsw-info-fg)}
-.hsw-dot-green{background:var(--hsw-good-fg)}
-.hsw-dot-yellow{background:var(--hsw-warn-fg)}
-.hsw-dot-red{background:var(--hsw-bad-fg)}
+.hsw-dot{display:inline-block;width:7px;height:7px;border-radius:999px;flex:none}
+.hsw-dot-good{background:var(--hsw-good-fg)}
+.hsw-dot-warn{background:var(--hsw-warn-fg)}
+.hsw-dot-bad{background:var(--hsw-bad-fg)}
 .hsw-dot-muted{background:var(--hsw-fg-muted)}
 .hsw-composer-wrap{width:100%}
 .hsw-band{display:flex;align-items:center;flex-wrap:wrap;gap:6px;width:100%;min-height:30px;padding:4px 8px;border:1px solid var(--hsw-border);border-radius:8px;background:var(--hsw-surface);color:var(--hsw-fg);text-align:start;cursor:pointer}
@@ -5693,11 +5703,15 @@ color-scheme:light;
 .hsw-settings-key{display:flex;align-items:center;gap:6px;font-weight:600}
 .hsw-settings-desc{margin:2px 0 0;color:var(--hsw-fg-muted);font-size:.74rem}
 .hsw-studio-backdrop{position:fixed;inset:0;z-index:10010;display:flex;align-items:center;justify-content:center;padding:16px;background:rgba(0,0,0,.62)}
-.hsw-studio-card{display:flex;flex-direction:column;width:min(92vw,640px);max-height:88vh;border:1px solid var(--hsw-border);border-radius:12px;background:var(--hsw-surface);overflow:hidden}
-.hsw-studio-head{display:flex;flex-direction:row;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--hsw-border)}
+.hsw-studio-dialog{width:min(92vw,640px)}
+.hsw-studio-dialog-body{gap:12px}
+.hsw-studio-card{display:flex;flex-direction:column;width:min(92vw,640px);max-height:85vh;border:1px solid var(--hsw-border);border-radius:12px;background:var(--hsw-surface);overflow:hidden}
+.hsw-studio-head{display:flex;flex-direction:row;align-items:center;gap:8px;padding-bottom:8px;border-bottom:1px solid var(--hsw-border)}
+.hsw-studio-card .hsw-studio-head{padding:10px 12px}
 .hsw-studio-name{font-weight:700}
 .hsw-studio-close{margin-inline-start:auto}
-.hsw-studio-body{display:flex;flex-wrap:wrap;gap:12px;padding:12px;overflow-y:auto}
+.hsw-studio-body{display:flex;flex-wrap:wrap;gap:12px}
+.hsw-studio-card .hsw-studio-body{padding:12px;overflow-y:auto}
 .hsw-studio-stage{display:flex;flex-direction:column;align-items:center;gap:8px;flex:1 1 200px}
 .hsw-studio-frame{display:flex;align-items:center;justify-content:center;width:208px;height:208px;border:1px solid var(--hsw-border);border-radius:12px;background:var(--hsw-surface-sub);padding:6px}
 .hsw-studio-avatar{width:192px;height:192px}
@@ -5854,10 +5868,6 @@ const statusBarRight = resolveArea(
 SdkNs && SdkNs.STATUSBAR_AREAS && SdkNs.STATUSBAR_AREAS.right,
 'statusBar.right'
 )
-const kanbanBadges = resolveArea(
-SdkNs && SdkNs.KANBAN_CARD_AREAS && SdkNs.KANBAN_CARD_AREAS.badges,
-'kanban.card.badges'
-)
 const paletteArea = resolveArea(SdkNs && SdkNs.PALETTE_AREA, 'palette')
 const keybindsArea = resolveArea(SdkNs && SdkNs.KEYBINDS_AREA, 'keybinds')
 ctx.register({
@@ -5869,17 +5879,6 @@ ctx.register({
 id: 'statusbar-pill',
 area: statusBarRight,
 render: () => h(SwarmStatusBarPill, { ctx, onToggle: toggleCockpit })
-})
-ctx.register({
-id: 'kanban-badges',
-area: kanbanBadges,
-data: {
-decorate: card => {
-const runId = String((card && (card.run_id || card.swarm_id)) || '').trim()
-if (!runId) return null
-return { label: `Swarm ${runId.slice(0, 8)}`, tone: 'blue' }
-}
-}
 })
 if (typeof ctx.registerMany === 'function') {
 ctx.registerMany([

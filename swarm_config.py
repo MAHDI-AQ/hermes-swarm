@@ -10,7 +10,6 @@ from typing import Any
 
 from hermes_sdk import Services
 
-PLUGIN_ID = "hermes-swarm"
 DEFAULT_MAX_CONCURRENT_CHILDREN = 10
 WORKSPACE_MODES: tuple[str, ...] = (
     "auto",
@@ -133,49 +132,36 @@ def resolve_max_concurrent_children(services: Services | None) -> tuple[int, str
     if services is None:
         return DEFAULT_MAX_CONCURRENT_CHILDREN, "hermes_default"
 
-    # 1. HostSettings (if host exposes delegation.max_concurrent_children)
+    # 1. Backends public delegation section (supported read-only SDK API).
     try:
-        host_val = services.host_settings.get("delegation.max_concurrent_children")
-        parsed = _positive_int(host_val, 0, minimum=1)
-        if parsed >= 1:
-            return parsed, "host_settings"
-    except (ValueError, RuntimeError, AttributeError, TypeError):
+        section_fn = getattr(services.backends, "section", None)
+        if callable(section_fn):
+            block = section_fn("delegation")
+            if isinstance(block, Mapping):
+                parsed = _positive_int(block.get("max_concurrent_children"), 0, minimum=1)
+                if parsed >= 1:
+                    return parsed, "delegation_section"
+    except (RuntimeError, AttributeError, TypeError):
         pass
 
-    # 2. Backends delegation config / section (when exposed by host or test fake)
-    for method_name, source_label in (
-        ("config", "delegation_backend_config"),
-        ("section", "delegation_section"),
-    ):
-        try:
-            fn = getattr(services.backends, method_name, None)
-            if callable(fn):
-                block = fn("delegation")
-                if isinstance(block, Mapping):
-                    parsed = _positive_int(block.get("max_concurrent_children"), 0, minimum=1)
-                    if parsed >= 1:
-                        return parsed, source_label
-        except (ValueError, RuntimeError, AttributeError, TypeError):
-            pass
-
-    # 3. Profile config.yaml delegation.max_concurrent_children scalar
+    # 2. Profile config.yaml delegation.max_concurrent_children scalar.
     try:
         profile_home = services.profile_home
         if isinstance(profile_home, Path):
             from_profile = _read_profile_delegation_max_children(profile_home)
             if from_profile is not None:
                 return from_profile, "profile_config"
-    except (ValueError, RuntimeError, AttributeError, TypeError):
+    except (RuntimeError, AttributeError, TypeError):
         pass
 
-    # 4. Plugin settings fallback (for explicit test overrides / offline hosts)
+    # 3. Plugin settings fallback (for explicit test overrides / offline hosts).
     for key in ("delegation.max_concurrent_children", "max_concurrent_children"):
         try:
             setting_val = services.settings.get(key)
             parsed = _positive_int(setting_val, 0, minimum=1)
             if parsed >= 1:
                 return parsed, "plugin_settings"
-        except (ValueError, RuntimeError, AttributeError, TypeError):
+        except (RuntimeError, AttributeError, TypeError):
             pass
 
     return DEFAULT_MAX_CONCURRENT_CHILDREN, "hermes_default"

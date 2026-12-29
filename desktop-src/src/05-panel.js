@@ -169,14 +169,14 @@ const SwarmCockpitPanel = ({
         )
         if (!res || res.ok === false) {
           const msg = (res && res.error) || t('panel.controlError')
-          setControlError(msg)
+          if (!throwOnError) setControlError(msg)
           if (throwOnError) throw new Error(msg)
           return { ok: false, error: msg }
         }
         return { ok: true, error: '' }
       } catch (err) {
         const msg = extractControlError(err)
-        setControlError(msg)
+        if (!throwOnError) setControlError(msg)
         if (throwOnError) throw new Error(msg)
         return { ok: false, error: msg }
       } finally {
@@ -276,7 +276,7 @@ const SwarmCockpitPanel = ({
         h(
           'div',
           { className: 'hsw-header-title' },
-          renderStatusDot(state.circuitBreaker.tripped ? 'red' : isLive ? 'blue' : 'green'),
+          renderStatusDot(state.circuitBreaker.tripped ? 'bad' : isPaused ? 'warn' : 'good'),
           h('span', { className: 'hsw-title-text' }, state.run.goal || t('panel.title')),
           state.run.totalPackets > 0
             ? h('span', { className: 'hsw-pill hsw-tone-muted hsw-mono' }, `${state.run.completedPackets}/${state.run.totalPackets}`)
@@ -549,7 +549,7 @@ const SwarmComposerBand = ({ ctx, onOpenSidecar }) => {
               reaction: cbReaction,
               animated: !reducedMotion
             })
-          : renderStatusDot(state.circuitBreaker.tripped ? 'red' : 'blue'),
+          : renderStatusDot(state.circuitBreaker.tripped ? 'bad' : 'good'),
         h('span', { className: 'hsw-band-title' }, t('panel.title')),
         displayMode !== 'Minimal'
           ? h('span', { className: 'hsw-pill hsw-tone-violet hsw-mono' }, `${t('gamification.levelShort', rank.level)} · ${rank.xp} XP`)
@@ -593,7 +593,7 @@ const SwarmStatusBarPill = ({ ctx, onToggle }) => {
   const label = state.hasRun
     ? `${t('panel.title')} ${state.scaling.activeWorkers}/${state.scaling.maxConcurrentChildren || state.scaling.activeWorkers}`
     : t('panel.title')
-  const tone = !state.hasRun ? 'muted' : state.circuitBreaker.tripped ? 'red' : 'blue'
+  const tone = !state.hasRun ? 'muted' : state.circuitBreaker.tripped ? 'bad' : 'good'
   return h(
     SwarmErrorBoundary,
     null,

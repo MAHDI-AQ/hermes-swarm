@@ -63,19 +63,25 @@ def test_transient_capacity_headers_backoff_and_adaptive_stepdown(code: int) -> 
 def test_adaptive_concurrency_stepdown_and_gradual_recovery() -> None:
     breaker = swarm_resilience.CircuitBreakerState(max_concurrency=10, adaptive_concurrency=10)
     transient = swarm_resilience.classify_provider_error(status_code=429, message="rate_limit")
-    breaker.record_failure(transient, rng=lambda: 0.2)
+    t0 = 1_750_000_000.0
+    breaker.record_failure(transient, now_ts=t0, rng=lambda: 0.2)
     assert breaker.adaptive_concurrency == 5
-    breaker.record_failure(transient, rng=lambda: 0.2)
+    breaker.record_failure(transient, now_ts=t0 + 1.0, rng=lambda: 0.2)
     assert breaker.adaptive_concurrency == 2
-    breaker.record_failure(transient, rng=lambda: 0.2)
+    breaker.record_failure(transient, now_ts=t0 + 2.0, rng=lambda: 0.2)
     assert breaker.adaptive_concurrency == 1
     assert breaker.tripped is True
 
-    # Three healthy calls un-trip and step concurrency up gradually.
-    breaker.record_success()
+    # Sibling success during active cooldown must NOT clear the tripped breaker.
+    breaker.record_success(now_ts=t0 + 2.1)
+    assert breaker.tripped is True
+
+    # Three healthy calls after cooldown expires un-trip and step concurrency up gradually.
+    after_cooldown = max(breaker.retry_after_until, t0 + 2.0) + 1.0
+    breaker.record_success(now_ts=after_cooldown)
     assert breaker.tripped is False
-    breaker.record_success()
-    breaker.record_success()
+    breaker.record_success(now_ts=after_cooldown + 1.0)
+    breaker.record_success(now_ts=after_cooldown + 2.0)
     assert breaker.adaptive_concurrency == 2
 
 

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ast
+import os
 import re
+import stat
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -12,6 +14,7 @@ from typing import Any
 _MAX_SCAN_FILES = 400
 _MAX_FILE_BYTES = 262_144
 _HUB_INDEGREE_THRESHOLD = 3
+_EXTENDED_PREFIXES: tuple[str, ...] = ("\\\\?\\", "\\\\.\\", "//?/", "//./")
 
 _SKIP_DIRS: frozenset[str] = frozenset(
     {".git", ".swarm", ".worktrees", "node_modules", "__pycache__", ".venv", "venv", "dist", "build"}
@@ -22,26 +25,102 @@ _SUPPORTED_SUFFIXES: frozenset[str] = frozenset(
 )
 
 _JS_IMPORT_RE = re.compile(
-    r"""(?:import\s+(?:[^'"]+\s+from\s+)?|export\s+[^'"]+\s+from\s+|require\s*\(\s*)['"]([^'"]+)['"]""",
+    r"""(?:\bimport[ \t]+(?:[^'"\r\n;]{1,256}[ \t]+from[ \t]+)?|\bexport[ \t]+[^'"\r\n;]{1,256}[ \t]+from[ \t]+|\brequire[ \t]*\([ \t]*)['"]([^'"\r\n]{1,512})['"]""",
 )
-_CS_USING_RE = re.compile(r"^\s*using\s+([A-Za-z_][A-Za-z0-9_.]*)\s*;", re.MULTILINE)
-_GD_PRELOAD_RE = re.compile(r"""(?:preload|load)\s*\(\s*['"]res://([^'"]+)['"]\s*\)""")
-_C_INCLUDE_RE = re.compile(r"""^\s*#include\s*"([^"]+)"\s*$""", re.MULTILINE)
-_RUST_MOD_RE = re.compile(r"^\s*(?:pub\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;", re.MULTILINE)
-_GO_IMPORT_RE = re.compile(r"""^\s*(?:import\s+)?(?:[A-Za-z_][A-Za-z0-9_]*\s+)?["']([^"']+)["']""", re.MULTILINE)
+_CS_USING_RE = re.compile(r"^\s*using\s+([A-Za-z_][A-Za-z0-9_.]{0,255})\s*;", re.MULTILINE)
+_GD_PRELOAD_RE = re.compile(r"""(?:preload|load)\s*\(\s*['"]res://([^'"\r\n]{1,512})['"]\s*\)""")
+_C_INCLUDE_RE = re.compile(r"""^\s*#include\s*"([^"\r\n]{1,512})"\s*$""", re.MULTILINE)
+_RUST_MOD_RE = re.compile(r"^\s*(?:pub\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]{0,127})\s*;", re.MULTILINE)
+_GO_IMPORT_RE = re.compile(r"""^\s*(?:import\s+)?(?:[A-Za-z_][A-Za-z0-9_]*\s+)?["']([^"'\r\n]{1,512})["']""", re.MULTILINE)
+
+
+def _is_junction(path: Path) -> bool:
+    if os.name != "nt":
+        return False
+    isjunction_fn = getattr(os.path, "isjunction", None)
+    if callable(isjunction_fn):
+        return bool(isjunction_fn(path))
+    try:
+        st = os.lstat(path)
+        attrs = getattr(st, "st_file_attributes", 0)
+        reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+        return bool(attrs & reparse) and not path.is_symlink()
+    except OSError:
+        return False
+
+
+def _safe_resolve_under_root(project_root: Path, rel: str) -> tuple[str, Path] | None:
+    """Validate *rel* against traversal, device prefixes, ADS, and symlinks before I/O."""
+    raw = str(rel or "")
+    if "\x00" in raw:
+        return None
+    stripped = raw.strip()
+    if not stripped or stripped.startswith(_EXTENDED_PREFIXES):
+        return None
+    cleaned = stripped.replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    if not cleaned or cleaned.startswith("/") or (len(cleaned) >= 2 and cleaned[1] == ":"):
+        return None
+    parts = [seg for seg in cleaned.split("/") if seg and seg != "."]
+    if not parts:
+        return None
+    for seg in parts:
+        if seg == ".." or ":" in seg:
+            return None
+        if os.name == "nt" and seg.endswith((".", " ")):
+            return None
+    try:
+        root_resolved = project_root.resolve()
+        cur = root_resolved
+        for seg in parts:
+            cur = cur / seg
+            if cur.is_symlink() or _is_junction(cur):
+                return None
+        candidate = cur.resolve()
+        if not candidate.is_relative_to(root_resolved):
+            return None
+        return "/".join(parts), candidate
+    except OSError:
+        return None
+
+
+def _read_bounded_text(path: Path, max_bytes: int = _MAX_FILE_BYTES) -> str | None:
+    """Stream-read at most *max_bytes*; return None if oversized or unreadable."""
+    try:
+        with path.open("rb") as fh:
+            raw = fh.read(max_bytes + 1)
+    except OSError:
+        return None
+    if len(raw) > max_bytes:
+        return None
+    return raw.decode("utf-8", errors="ignore")
 
 
 def _iter_source_files(project_root: Path, explicit_files: Sequence[str] | None) -> list[str]:
+    try:
+        root_resolved = project_root.resolve()
+    except OSError:
+        return []
     if explicit_files is not None:
         cleaned: list[str] = []
         for item in explicit_files[:_MAX_SCAN_FILES]:
-            rel = str(item).strip().replace("\\", "/").lstrip("./")
-            if rel and (project_root / rel).is_file():
-                cleaned.append(rel)
+            validated = _safe_resolve_under_root(root_resolved, str(item))
+            if validated is None:
+                continue
+            rel, target = validated
+            if not target.is_file():
+                continue
+            try:
+                if target.stat().st_size > _MAX_FILE_BYTES:
+                    continue
+            except OSError:
+                continue
+            cleaned.append(rel)
         return cleaned
 
     out: list[str] = []
-    stack = [project_root]
+    stack = [root_resolved]
     while stack and len(out) < _MAX_SCAN_FILES:
         cur = stack.pop()
         try:
@@ -49,6 +128,14 @@ def _iter_source_files(project_root: Path, explicit_files: Sequence[str] | None)
         except OSError:
             continue
         for entry in entries:
+            if entry.is_symlink() or _is_junction(entry):
+                continue
+            try:
+                resolved = entry.resolve()
+                if not resolved.is_relative_to(root_resolved):
+                    continue
+            except OSError:
+                continue
             if entry.is_dir():
                 if entry.name in _SKIP_DIRS or entry.name.startswith(".venv"):
                     continue
@@ -59,7 +146,7 @@ def _iter_source_files(project_root: Path, explicit_files: Sequence[str] | None)
                         continue
                 except OSError:
                     continue
-                rel = entry.relative_to(project_root).as_posix()
+                rel = entry.relative_to(root_resolved).as_posix()
                 out.append(rel)
                 if len(out) >= _MAX_SCAN_FILES:
                     break
@@ -170,10 +257,12 @@ def analyze_import_coupling(
     indegree: dict[str, int] = defaultdict(int)
 
     for rel in rel_files:
-        abs_path = project_root / rel
-        try:
-            text = abs_path.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
+        validated = _safe_resolve_under_root(project_root, rel)
+        if validated is None:
+            continue
+        _, abs_path = validated
+        text = _read_bounded_text(abs_path, _MAX_FILE_BYTES)
+        if text is None:
             continue
         for raw_target in _extract_raw_imports(rel, text):
             resolved = _resolve_relative(rel, raw_target, known)
