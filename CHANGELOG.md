@@ -2,6 +2,28 @@
 
 All notable changes to `hermes-swarm` are documented in this file. This project follows [Semantic Versioning](https://semver.org/).
 
+## [1.0.5] - 2026-12-29
+
+Comprehensive security, concurrency, host-contract, and Desktop SDK hardening patch with **zero** new tools, **zero** new hooks, **zero** new slash commands, and **zero** new `plugin.yaml` settings.
+
+### Fixed
+
+- **Host-Contract & Isolation Hardening (`swarm_delegation.py`, `swarm_hooks.py`, `swarm_tools.py`, `swarm_config.py`):**
+  - Enforced verified `RESERVED_TASK_PARAMETERS` without emitting undeclared `"key"` fields in `delegate_task` payloads; removed dead `PLUGIN_ID`, `host_settings.get("delegation.max_concurrent_children")`, and `backends.config("delegation")` probes (`backends.section("delegation")` verified on `hermes-agent@v1.1.1` and `main`).
+  - Strict `[pkt:<id>]` correlation in `on_subagent_started` and `on_tool_finished` (zero positional `active_wave_packets[task_index]` fallback); fail-closed `ToolBlock` on relative writes in isolated worktrees/copies (including `patch`/`apply_patch`), empty extracted targets, and `policy.check_write` errors.
+  - Preserved `shlex.split(..., posix=False)` quotes in `_parse_diff_git_paths` before C-escape decoding; hardened shell `git` subcommand blocking; validated explicit `packet_ids`, two-phase provision-before-commit rollback, multi-builder `git_worktree` verifier rejection, and `finally` persistence of `pre_integrate_ref`/`undo_status='available'`.
+- **Path Containment, Parsers & Secret Redaction (`swarm_workspace.py`, `swarm_verify.py`, `swarm_oracles.py`, `swarm_coupling.py`, `swarm_retro.py`, `swarm_prefix.py`, `swarm_resilience.py`):**
+  - Rejected extended/device prefixes (`\\?\`, `\\.\`, `\\?\UNC\`, forward-slash equivalents), NTFS ADS `:` on every segment, and Windows trailing `.`/spaces; compiled single `*` strictly as `[^/]*`; evaluated `read_only_paths` first with `allow_swarm_artifacts=False` in worker hooks; enforced segment-by-segment symlink/junction checks, bounded reads, and SHA-256 post-integrate drift blocks on `restore_non_git_backup` and `integrate_non_git_copy`.
+  - Replaced loose substring test-tamper checks with segment-exact matching; bounded ZIP extraction (spoofed `file_size`, `<= 5000` entries, `<= 100x` ratio, streamed bytes), rejected XML `<!DOCTYPE`/`<!ENTITY>`, replaced backtracking `_JS_IMPORT_RE` with linear-time regexes, and added fail-closed local prompt-injection sanitization for `.swarm/LANDMINES.md`.
+  - Enforced Redact-Before-Clamp in `swarm_prefix.py`, expanded linear-time `_SECRET_PATTERNS` (including `(?<![A-Za-z0-9-])sk-...`, registry/cloud tokens, URL credentials, and bounded PEMs), and threaded `services=ctx.services` across all untrusted-payload sinks (`circuit_breaker`, `packets`, `refusal_resolution`, oracles, conflicts/patches, `HANDOVER.md`, `proof_capsule.json`, outbox, and dead ends).
+- **SQLite Concurrency, Circuit Breaker & Standalone Dashboard Parity (`swarm_store.py`, `dashboard/plugin_api.py`):**
+  - Eliminated all bare `ROLLBACK` statements outside `_safe_rollback`; added `_write_tx()` (`BEGIN IMMEDIATE`), thread-local connection pooling, `busy_timeout=10000`, `user_version` DDL guard, atomic `mutate_circuit_breaker`, `mutate_child_spin`, `claim_undo` (supporting both Git and non-Git `isolated_copy`), `reclaim_stale_running_packets`, and single-tx `prune_old_runs` with `remote_artifacts` GC.
+  - Preserved active `402`/`429` cooldowns across sibling `record_success()`, preserved `adaptive_concurrency == 0` and `updated_at` in `_breaker_from_row`, cleared expired transient breakers atomically in `swarm_dispatch`, and blocked `delegate_task` during active `429` cooldowns.
+  - Hardened `dashboard/plugin_api.py` (100% standalone): symlink-safe bounded `/artifact`, HTTP `503` on locked DB, `POST /control` `item_ids`/`note` caps, redacted `decision_note`, atomic `undo` claim with `undo_applied` rollback guard and deleted-branch `'reverted'` parity, and `/state` `child_rows` parity.
+  - Switched `remote_scoped` to strict `PurePosixPath` handling with atomic temp+`os.replace` writes across `conflict-*.patch`, `_backup_manifest.json`, `proof_capsule.json`, and `HANDOVER.md`.
+- **Desktop Cockpit SDK Compliance (`desktop-src/`, `desktop/plugin.js`):**
+  - Enforced `StatusDot` tones `'good'|'muted'|'warn'|'bad'` (removed unlayered `.hsw-dot` background override), switched Light mode selectors to `[data-hermes-mode="light"]` and `:root:not(.dark)`, aligned `DialogContent`/`MascotStudioModal` padding/overflow/`dir`, enforced `ConfirmDialog` throw-on-error UX, removed dead `KANBAN_CARD_AREAS`, and tightened `desktop-src/surface.test.mjs`.
+
 ## [1.0.4] - 2026-12-29
 
 ### Changed

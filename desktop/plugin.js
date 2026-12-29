@@ -2,7 +2,7 @@
 import * as SdkNs from '@hermes/plugin-sdk'
 import { Component, createContext, createElement, memo, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 const ID = 'hermes-swarm'
-const PLUGIN_VERSION_FALLBACK = '1.0.4'
+const PLUGIN_VERSION_FALLBACK = '1.0.5'
 const UI_STORAGE_KEY = 'hsw:ui:v1'
 const GAMIFICATION_STORAGE_KEY = 'hsw:gamification:v1'
 const WORKER_PAGE_SIZE = 12
