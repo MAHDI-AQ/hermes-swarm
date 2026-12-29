@@ -65,6 +65,18 @@ def distill_run_retrospective(
     }
 
 
+def _sanitize_landmines(text: str) -> str:
+    try:
+        from hermes_sdk.context import sanitize_memory_context
+    except (ImportError, AttributeError):
+        return text
+    try:
+        sanitized = sanitize_memory_context(text)
+    except (TypeError, ValueError, RuntimeError):
+        return text
+    return sanitized if isinstance(sanitized, str) else text
+
+
 def read_landmines_context(project_root: Path, *, max_chars: int = 800) -> str:
     """Read optional human-editable .swarm/LANDMINES.md for user-turn task context injection."""
     target = project_root / ".swarm" / "LANDMINES.md"
@@ -74,6 +86,9 @@ def read_landmines_context(project_root: Path, *, max_chars: int = 800) -> str:
         text = target.read_text(encoding="utf-8", errors="ignore").strip()
     except OSError:
         return ""
+    if not text:
+        return ""
+    text = _sanitize_landmines(text).strip()
     if not text:
         return ""
     if len(text) > max_chars:

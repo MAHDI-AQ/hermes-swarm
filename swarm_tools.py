@@ -693,6 +693,7 @@ def swarm_submit(
         max_parent_tokens=swarm_prefix.TARGET_PARENT_YIELD_MAX_TOKENS,
         max_stored_runs=cfg.max_stored_runs,
         keep_run_ids=(run_id,),
+        services=ctx.services,
     )
 
     ws_path = Path(pkt["workspace_path"]) if pkt.get("workspace_path") else project_root
@@ -806,7 +807,7 @@ def swarm_submit(
     if outbox_actions:
         try:
             normalized_outbox = swarm_outbox.normalize_outbox_actions(
-                outbox_actions, run_id=run_id, worker_id=pkt["worker_id"]
+                outbox_actions, run_id=run_id, worker_id=pkt["worker_id"], services=ctx.services
             )
             staged_outbox_ids = store.add_outbox_items(normalized_outbox)
         except ValueError as exc:
@@ -1334,7 +1335,8 @@ def swarm_integrate(
                 "clean": all_clean,
                 "retrospective": retro,
                 "timestamp": time.time(),
-            }
+            },
+            services=ctx.services,
         )
         capsule_abs.write_text(json.dumps(capsule_payload, indent=2), encoding="utf-8")
         proof_capsule_path = capsule_rel

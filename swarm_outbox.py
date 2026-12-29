@@ -16,6 +16,7 @@ def normalize_outbox_actions(
     *,
     run_id: str,
     worker_id: str,
+    services: Any = None,
 ) -> list[dict[str, Any]]:
     """Validate worker-submitted external/mutating actions staged for batch human review."""
     if not raw_actions:
@@ -25,7 +26,9 @@ def normalize_outbox_actions(
         if not isinstance(item, Mapping):
             raise ValueError(f"outbox_actions[{idx}] must be an object")
         action_type = str(item.get("action_type") or "external_op").strip()[:64]
-        summary = swarm_resilience.redact_secrets(" ".join(str(item.get("summary") or "").split()))[:240]
+        summary = swarm_resilience.redact_secrets(
+            " ".join(str(item.get("summary") or "").split()), services=services
+        )[:240]
         if not summary:
             raise ValueError(f"outbox_actions[{idx}].summary must be non-empty")
         payload = item.get("payload")
@@ -37,7 +40,7 @@ def normalize_outbox_actions(
             item_id = f"ob-{run_id[:16]}-{worker_id[:16]}-{safe_id}"
         else:
             item_id = f"ob-{uuid.uuid4().hex[:8]}"
-        redacted_payload = swarm_resilience.redact_value(dict(payload or {}))
+        redacted_payload = swarm_resilience.redact_value(dict(payload or {}), services=services)
         out.append(
             {
                 "item_id": item_id,

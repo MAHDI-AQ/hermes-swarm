@@ -530,11 +530,20 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 
-def redact_secrets(text: str, *, limit: int = 0) -> str:
+def redact_secrets(text: str, *, limit: int = 0, services: Any = None) -> str:
     """Replace credential and token literals in *text* with ``<redacted>``."""
     out = str(text or "")
     if not out:
         return ""
+    redaction = getattr(services, "redaction", None) if services is not None else None
+    redact_fn = getattr(redaction, "redact", None)
+    if callable(redact_fn):
+        try:
+            sdk_out = redact_fn(out)
+            if isinstance(sdk_out, str) and sdk_out != out:
+                out = sdk_out.replace("[REDACTED]", "<redacted>")
+        except (TypeError, ValueError, AttributeError, RuntimeError):
+            pass
     for pattern, repl in _SECRET_PATTERNS:
         out = pattern.sub(repl, out)
     if limit > 0 and len(out) > limit:
@@ -548,20 +557,63 @@ _SENSITIVE_KEY_RE = re.compile(
 )
 
 
-def redact_value(value: Any) -> Any:
-    """Recursively scrub secrets inside mappings, lists, tuples, and strings."""
+def _redact_value_fallback(value: Any, *, services: Any = None) -> Any:
     if isinstance(value, str):
-        return redact_secrets(value)
+        return redact_secrets(value, services=services)
     if isinstance(value, Mapping):
         out: dict[Any, Any] = {}
         for k, v in value.items():
             if isinstance(v, str) and v and _SENSITIVE_KEY_RE.search(str(k)):
                 out[k] = "<redacted>"
             else:
-                out[k] = redact_value(v)
+                out[k] = _redact_value_fallback(v, services=services)
         return out
     if isinstance(value, list):
-        return [redact_value(v) for v in value]
+        return [_redact_value_fallback(v, services=services) for v in value]
     if isinstance(value, tuple):
-        return tuple(redact_value(v) for v in value)
+        return tuple(_redact_value_fallback(v, services=services) for v in value)
     return value
+
+
+def _normalize_sdk_redaction_markers(original: Any, redacted: Any) -> Any:
+    if isinstance(redacted, str):
+        if isinstance(original, str) and redacted == original:
+            return redacted
+        return redacted.replace("[REDACTED]", "<redacted>")
+    if isinstance(redacted, Mapping):
+        orig_map = original if isinstance(original, Mapping) else {}
+        return {
+            (
+                k.replace("[REDACTED]", "<redacted>")
+                if isinstance(k, str) and k not in orig_map
+                else k
+            ): _normalize_sdk_redaction_markers(orig_map.get(k), v)
+            for k, v in redacted.items()
+        }
+    if isinstance(redacted, list):
+        orig_seq = original if isinstance(original, (list, tuple)) else ()
+        return [
+            _normalize_sdk_redaction_markers(
+                orig_seq[idx] if idx < len(orig_seq) else None, item
+            )
+            for idx, item in enumerate(redacted)
+        ]
+    return redacted
+
+
+def redact_value(value: Any, *, services: Any = None) -> Any:
+    """Recursively scrub secrets inside mappings, lists, tuples, and strings."""
+    if isinstance(value, str):
+        return redact_secrets(value, services=services)
+    leaf_services = services
+    if services is not None and isinstance(value, (Mapping, list, tuple)):
+        redaction = getattr(services, "redaction", None)
+        redact_val_fn = getattr(redaction, "redact_value", None)
+        if callable(redact_val_fn):
+            try:
+                sdk_out = redact_val_fn(value)
+                value = _normalize_sdk_redaction_markers(value, sdk_out)
+                leaf_services = None
+            except (TypeError, ValueError, AttributeError, RuntimeError):
+                pass
+    return _redact_value_fallback(value, services=leaf_services)

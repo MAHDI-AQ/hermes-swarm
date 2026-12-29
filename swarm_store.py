@@ -218,8 +218,9 @@ def _json_loads(text: str, default: Any) -> Any:
 class SwarmStore:
     """Thread-safe SQLite store backing swarm tools, hooks, commands, and dashboard API."""
 
-    def __init__(self, db_path: Path) -> None:
+    def __init__(self, db_path: Path, *, services: Services | None = None) -> None:
         self.db_path = Path(db_path)
+        self._services = services
         self._lock = threading.RLock()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
@@ -834,7 +835,10 @@ class SwarmStore:
         target = artifact_base / ".swarm" / "artifacts" / safe_run / "HANDOVER.md"
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_name(f".HANDOVER.{time.time_ns()}.tmp")
-        tmp.write_text(swarm_resilience.redact_secrets("\n".join(lines) + "\n"), encoding="utf-8")
+        tmp.write_text(
+            swarm_resilience.redact_secrets("\n".join(lines) + "\n", services=self._services),
+            encoding="utf-8",
+        )
         tmp.replace(target)
         return target
 
@@ -1787,8 +1791,9 @@ def get_store(services: Services) -> SwarmStore:
         existing = _STORE_CACHE.get(key)
         if existing is not None:
             _STORE_CACHE.move_to_end(key)
+            existing._services = services
             return existing
-        store = SwarmStore(key / "swarm.db")
+        store = SwarmStore(key / "swarm.db", services=services)
         _STORE_CACHE[key] = store
         while len(_STORE_CACHE) > _MAX_CACHED_STORES:
             _evicted_key, evicted = _STORE_CACHE.popitem(last=False)

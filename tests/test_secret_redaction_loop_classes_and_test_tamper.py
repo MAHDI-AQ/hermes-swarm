@@ -7,9 +7,16 @@ import subprocess
 from pathlib import Path
 
 from hermes_sdk.hooks import ToolBlock, subagent, tool, turn
-from hermes_sdk.testing import FakeServices, TestHost
+from hermes_sdk.testing import FakePolicy, FakeRedaction, FakeServices, TestHost
 
-from hermes_swarm import plugin, swarm_resilience, swarm_store, swarm_verify, swarm_workspace
+from hermes_swarm import (
+    plugin,
+    swarm_resilience,
+    swarm_retro,
+    swarm_store,
+    swarm_verify,
+    swarm_workspace,
+)
 
 
 def _git(args: list[str], cwd: Path) -> None:
@@ -378,3 +385,202 @@ def test_protected_test_file_tamper_guard_by_posture_and_ownership(tmp_path: Pat
             {"session_id": "c-test", "tool_name": "edit_file", "args": {"path": "tests/test_app.py"}},
         )
         assert not _has_tool_block(allowed_test)
+
+
+def test_sdk_first_redaction_uses_services_and_falls_back(tmp_path: Path) -> None:
+    custom_secret = "opaque-profile-marker-9f8e7d6c5b"
+    fake_sk = "sk-ant-" + "api03-FALLBACKTOKEN1234567890abcd"
+    services = FakeServices(
+        session_id="sess-sdk-redact",
+        cwd=tmp_path,
+        redaction=FakeRedaction(registered=[custom_secret]),
+    )
+    scrubbed = swarm_resilience.redact_secrets(
+        f"note={custom_secret} key={fake_sk}",
+        services=services,
+    )
+    assert custom_secret not in scrubbed
+    assert fake_sk not in scrubbed
+    assert "note=<redacted>" in scrubbed
+    assert "key=<redacted>" in scrubbed
+
+    nested = swarm_resilience.redact_value(
+        {"msg": f"leaked {custom_secret}", "password": "pw-value", "items": [custom_secret]},
+        services=services,
+    )
+    assert nested["msg"] == "leaked <redacted>"
+    assert nested["password"] == "<redacted>"
+    assert nested["items"] == ["<redacted>"]
+
+    class _BrokenRedaction:
+        def redact(self, text: str) -> str:
+            raise RuntimeError("boom")
+
+        def redact_value(self, value: object) -> object:
+            raise RuntimeError("boom")
+
+    class _BrokenServices:
+        redaction = _BrokenRedaction()
+
+    fallback = swarm_resilience.redact_secrets(f"key={fake_sk}", services=_BrokenServices())
+    assert fake_sk not in fallback
+    assert "<redacted>" in fallback
+    fallback_val = swarm_resilience.redact_value(
+        {"secret": "supersecret", "note": fake_sk},
+        services=_BrokenServices(),
+    )
+    assert fallback_val["secret"] == "<redacted>"
+    assert fake_sk not in fallback_val["note"]
+
+
+def test_sdk_redaction_threaded_through_submit_outbox_handover_and_capsule(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    custom_secret = "internal-custom-credential-44aabbcc"
+    services = FakeServices(
+        session_id="sess-sdk-e2e",
+        cwd=repo,
+        redaction=FakeRedaction(registered=[custom_secret]),
+    )
+    with TestHost(plugin, services=services) as host:
+        plan = host.call_tool(
+            "swarm_plan",
+            {
+                "goal": f"Deliver feature avoiding {custom_secret}",
+                "workspace_root": str(repo),
+                "packets": [
+                    {
+                        "worker_id": "w1",
+                        "role": "coder",
+                        "goal": "Update src/app.py",
+                        "owned_paths": ["src/app.py"],
+                    }
+                ],
+            },
+        )
+        rid = plan["run_id"]
+        store = swarm_store.get_store(services)
+        host.call_tool("swarm_dispatch", {"run_id": rid})
+        wt_path = Path(store.get_packet(rid, "w1")["workspace_path"])
+        (wt_path / "src" / "app.py").write_text("VALUE = 3\n", encoding="utf-8")
+
+        sub = host.call_tool(
+            "swarm_submit",
+            {
+                "run_id": rid,
+                "worker_id": "w1",
+                "status": "failed",
+                "summary": f"Failed with {custom_secret}",
+                "detailed_report": f"Trace contained {custom_secret}",
+                "risks_or_blockers": [f"Rotate {custom_secret}"],
+                "outbox_actions": [
+                    {
+                        "action_type": "notify",
+                        "summary": f"Ping about {custom_secret}",
+                        "payload": {"blob": f"val={custom_secret}"},
+                    }
+                ],
+            },
+        )
+        assert sub["ok"] is True
+        assert custom_secret not in sub["result"]["summary"]
+        assert "<redacted>" in sub["result"]["summary"]
+        report_text = (repo / sub["result"]["artifact_report_path"]).read_text(encoding="utf-8")
+        assert custom_secret not in report_text
+        assert "<redacted>" in report_text
+
+        outbox = store.list_outbox_items(rid)
+        assert len(outbox) == 1
+        assert custom_secret not in outbox[0]["summary"]
+        assert custom_secret not in json.dumps(outbox[0]["payload"])
+
+        handover_text = (repo / ".swarm" / "artifacts" / rid / "HANDOVER.md").read_text(encoding="utf-8")
+        assert custom_secret not in handover_text
+        assert "<redacted>" in handover_text
+
+
+def test_read_landmines_context_uses_sanitize_memory_context(tmp_path: Path, monkeypatch) -> None:
+    landmines = tmp_path / ".swarm" / "LANDMINES.md"
+    landmines.parent.mkdir(parents=True, exist_ok=True)
+    fake_sk = "sk-ant-" + "api03-abcdefghijklmnopqrstuvwx"
+    landmines.write_text(
+        f"Avoid https://deploy:s3cr3tpass@example.com/hook and watch for {fake_sk}\n",
+        encoding="utf-8",
+    )
+    out = swarm_retro.read_landmines_context(tmp_path)
+    assert out.startswith("Project Landmines (advisory):\n")
+    assert "s3cr3tpass" not in out
+    assert "abcdefghijklmnopqrstuvwx" not in out
+
+    import hermes_sdk.context as sdk_ctx
+
+    seen: list[str] = []
+
+    def _fake_sanitize(raw: str) -> str:
+        seen.append(raw)
+        return raw.replace("INJECTION_MARKER", "[neutralized]")
+
+    monkeypatch.setattr(sdk_ctx, "sanitize_memory_context", _fake_sanitize)
+    landmines.write_text("Note: INJECTION_MARKER keep builds deterministic", encoding="utf-8")
+    sanitized = swarm_retro.read_landmines_context(tmp_path)
+    assert seen == ["Note: INJECTION_MARKER keep builds deterministic"]
+    assert "INJECTION_MARKER" not in sanitized
+    assert "[neutralized]" in sanitized
+
+
+def test_host_write_policy_blocks_child_edit_file(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    (repo / "src" / "other.py").write_text("OTHER = 1\n", encoding="utf-8")
+    _git(["add", "src/other.py"], repo)
+    _git(["commit", "-m", "add other"], repo)
+
+    denied_target = str((repo / "src" / "app.py").resolve())
+    services = FakeServices(
+        session_id="sess-policy",
+        cwd=repo,
+        policy=FakePolicy(denied_writes={denied_target}),
+    )
+    with TestHost(plugin, services=services) as host:
+        plan = host.call_tool(
+            "swarm_plan",
+            {
+                "goal": "Respect host write policy",
+                "workspace_root": str(repo),
+                "packets": [
+                    {
+                        "worker_id": "w_pol",
+                        "role": "coder",
+                        "goal": "Edit src files",
+                        "owned_paths": ["src/"],
+                    }
+                ],
+            },
+        )
+        rid = plan["run_id"]
+        store = swarm_store.get_store(services)
+        host.call_tool("swarm_dispatch", {"run_id": rid, "provision_workspaces": False})
+        pid = store.list_packets(rid)[0]["packet_id"]
+
+        host.fire_hook(
+            subagent.started,
+            {
+                "parent_session_id": "sess-policy",
+                "child_session_id": "c-pol",
+                "child_subagent_id": "sp1",
+                "child_role": "coder",
+                "child_goal": f"[pkt:{pid}] edit",
+            },
+        )
+
+        blocked = host.fire_hook(
+            tool.before_call,
+            {"session_id": "c-pol", "tool_name": "edit_file", "args": {"path": "src/app.py"}},
+        )
+        assert _has_tool_block(blocked, "Host write policy denied")
+
+        allowed = host.fire_hook(
+            tool.before_call,
+            {"session_id": "c-pol", "tool_name": "edit_file", "args": {"path": "src/other.py"}},
+        )
+        assert not _has_tool_block(allowed)

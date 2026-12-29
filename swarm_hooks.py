@@ -445,6 +445,17 @@ def on_tool_before_call(ctx: HookContext, event: ToolProposed) -> ToolBlock | No
                 )
                 if tamper_reason:
                     return ToolBlock(message=tamper_reason)
+                policy = getattr(ctx.services, "policy", None)
+                check_write = getattr(policy, "check_write", None)
+                if callable(check_write):
+                    try:
+                        refusal = check_write((base_root / rel_target).resolve())
+                    except (OSError, ValueError, AttributeError, RuntimeError):
+                        refusal = None
+                    if isinstance(refusal, str) and refusal.strip():
+                        return ToolBlock(
+                            message=f"Host write policy denied '{rel_target}': {refusal}"
+                        )
 
     # Guard 2c: Terminal workdir confinement & high-signal sandbox escape guard inside child workers.
     if event.tool_name in _SHELL_TOOLS and child is not None and child.get("run_id"):

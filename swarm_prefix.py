@@ -326,6 +326,7 @@ def _format_spill_markdown(
     run_id: str,
     worker_id: str,
     detailed_report: str = "",
+    services: Any = None,
 ) -> str:
     sections = [
         f"# Work Packet Report: {worker_id}",
@@ -351,7 +352,7 @@ def _format_spill_markdown(
     ]
     if detailed_report.strip():
         sections.extend(["", "## Detailed Output", detailed_report.strip()])
-    return swarm_resilience.redact_secrets("\n".join(sections) + "\n")
+    return swarm_resilience.redact_secrets("\n".join(sections) + "\n", services=services)
 
 
 def gc_stored_run_artifacts(
@@ -462,6 +463,7 @@ def compact_and_spill_yield(
     max_parent_tokens: int = TARGET_PARENT_YIELD_MAX_TOKENS,
     max_stored_runs: int = 25,
     keep_run_ids: Sequence[str] = (),
+    services: Any = None,
 ) -> tuple[WorkPacketResult, int]:
     """Persist full worker report to .swarm/artifacts and compact parent yield to <= max_parent_tokens."""
     safe_run = _safe_slug(run_id, "run")
@@ -469,10 +471,12 @@ def compact_and_spill_yield(
     rel_report = f".swarm/artifacts/{safe_run}/{safe_worker}.md"
     abs_report = workspace_root / ".swarm" / "artifacts" / safe_run / f"{safe_worker}.md"
 
-    safe_summary = swarm_resilience.redact_secrets(result.summary)
-    safe_ver = swarm_resilience.redact_value(dict(result.verification))
-    safe_risks = [swarm_resilience.redact_secrets(item) for item in result.risks_or_blockers]
-    safe_report = swarm_resilience.redact_secrets(detailed_report)
+    safe_summary = swarm_resilience.redact_secrets(result.summary, services=services)
+    safe_ver = swarm_resilience.redact_value(dict(result.verification), services=services)
+    safe_risks = [
+        swarm_resilience.redact_secrets(item, services=services) for item in result.risks_or_blockers
+    ]
+    safe_report = swarm_resilience.redact_secrets(detailed_report, services=services)
 
     raw_tokens = result.serialized_tokens() + estimate_tokens(safe_report)
     must_spill = bool(safe_report.strip()) or raw_tokens > max_parent_tokens
@@ -490,7 +494,11 @@ def compact_and_spill_yield(
     report_path = redacted_result.artifact_report_path
     if must_spill:
         markdown = _format_spill_markdown(
-            redacted_result, run_id=safe_run, worker_id=safe_worker, detailed_report=safe_report
+            redacted_result,
+            run_id=safe_run,
+            worker_id=safe_worker,
+            detailed_report=safe_report,
+            services=services,
         )
         _atomic_write_text(abs_report, markdown)
         report_path = rel_report
