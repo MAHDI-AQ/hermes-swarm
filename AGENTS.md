@@ -123,3 +123,11 @@ hermes plugins doctor hermes-swarm --ci
 ```
 
 Use a temporary `HERMES_HOME` only for automated CI clean-room tests, not as a blanket restriction on local development.
+
+## Autonomous Release & Push Discipline
+
+On `origin` (`MAHDI-AQ/hermes-swarm`), do not pause to ask routine permission before pushing verified work:
+
+1. Run the full pre-push checklist locally: all 8 required verification gates, Python 3.11 AST syntax check, diff/status audit, and secret/privacy scan (`0` hits) across `git diff origin/main..HEAD`.
+2. Commit with noreply author `MAHDI-AQ <133544056+MAHDI-AQ@users.noreply.github.com>`, tag releases cleanly, push fast-forward to `origin/main` (plus release tags), and watch GitHub Actions CI until every matrix job is green (fixing and re-pushing any CI failure immediately).
+3. Ask before acting only for destructive force-pushes or submissions to third-party/upstream repositories.
