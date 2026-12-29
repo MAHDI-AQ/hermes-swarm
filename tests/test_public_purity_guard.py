@@ -189,3 +189,92 @@ def test_zero_private_or_lab_terms_across_owned_files() -> None:
 def test_legacy_bloat_and_root_tools_py_are_removed() -> None:
     leftovers = [rel for rel in LEGACY_DELETED_PATHS if (REPO_ROOT / rel).exists()]
     assert leftovers == []
+
+
+def _is_os_ref(node: ast.AST) -> bool:
+    return isinstance(node, ast.Name) and node.id == "os"
+
+
+def _is_name_str(node: ast.AST) -> bool:
+    return isinstance(node, ast.Constant) and node.value == "name"
+
+
+def _is_os_name_str(node: ast.AST) -> bool:
+    return isinstance(node, ast.Constant) and node.value == "os.name"
+
+
+def _find_global_os_name_mutations(source: str, filename: str) -> list[str]:
+    """Detect global stdlib os.name mutations that break pathlib on POSIX Python 3.11."""
+    tree = ast.parse(source, filename=filename)
+    hits: list[str] = []
+    for node in ast.walk(tree):
+        # Direct assignment: os.name = ... (or annotated/augmented assignment).
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Attribute) and _is_os_ref(tgt.value) and tgt.attr == "name":
+                    hits.append(f"{filename}:{node.lineno} direct os.name assignment")
+        elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+            tgt = node.target
+            if isinstance(tgt, ast.Attribute) and _is_os_ref(tgt.value) and tgt.attr == "name":
+                hits.append(f"{filename}:{node.lineno} direct os.name assignment")
+        elif isinstance(node, ast.Call):
+            func = node.func
+            # monkeypatch.setattr(os, "name", ...) or monkeypatch.setattr("os.name", ...)
+            # or setattr(os, "name", ...)
+            if isinstance(func, ast.Attribute) and func.attr == "setattr":
+                if (
+                    len(node.args) >= 2
+                    and _is_os_ref(node.args[0])
+                    and _is_name_str(node.args[1])
+                ):
+                    hits.append(f"{filename}:{node.lineno} setattr(os, 'name', ...)")
+                elif len(node.args) >= 1 and _is_os_name_str(node.args[0]):
+                    hits.append(f"{filename}:{node.lineno} setattr('os.name', ...)")
+            elif isinstance(func, ast.Name) and func.id == "setattr":
+                if (
+                    len(node.args) >= 2
+                    and _is_os_ref(node.args[0])
+                    and _is_name_str(node.args[1])
+                ):
+                    hits.append(f"{filename}:{node.lineno} setattr(os, 'name', ...)")
+            # unittest.mock.patch("os.name", ...) / patch("os.name", ...)
+            elif (
+                (isinstance(func, ast.Name) and func.id == "patch")
+                or (isinstance(func, ast.Attribute) and func.attr == "patch")
+            ):
+                if node.args and _is_os_name_str(node.args[0]):
+                    hits.append(f"{filename}:{node.lineno} patch('os.name', ...)")
+                elif any(kw.arg == "target" and _is_os_name_str(kw.value) for kw in node.keywords):
+                    hits.append(f"{filename}:{node.lineno} patch(target='os.name', ...)")
+            # patch.object(os, "name", ...)
+            elif isinstance(func, ast.Attribute) and func.attr == "object":
+                if (
+                    len(node.args) >= 2
+                    and _is_os_ref(node.args[0])
+                    and _is_name_str(node.args[1])
+                ):
+                    hits.append(f"{filename}:{node.lineno} patch.object(os, 'name', ...)")
+    return hits
+
+
+def test_zero_global_os_name_mutations_in_tests() -> None:
+    # Self-check (red-before-green): detector catches all 4 forbidden patterns and allows module-scoped stubs.
+    bad_samples = (
+        "monkeypatch.set" + 'attr(os, "name", "nt")\n',
+        "monkeypatch.set" + 'attr("os.name", "nt")\n',
+        "mock.pat" + 'ch("os.name", "nt")\n',
+        "pat" + 'ch.object(os, "name", "nt")\n',
+        "os." + 'name = "nt"\n',
+    )
+    for sample in bad_samples:
+        assert _find_global_os_name_mutations(sample, "<bad>"), f"Failed to detect: {sample!r}"
+    assert _find_global_os_name_mutations('monkeypatch.setattr(mod, "os", fake_os)\n', "<ok>") == []
+
+    # Repository check: scan every test file under tests/ (no allowlist).
+    violations: list[str] = []
+    for path in sorted((REPO_ROOT / "tests").rglob("*.py")):
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        violations.extend(
+            _find_global_os_name_mutations(path.read_text(encoding="utf-8"), rel)
+        )
+    assert violations == [], f"Global os.name mutation(s) break POSIX Python 3.11: {violations}"
