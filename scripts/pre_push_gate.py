@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -48,6 +49,14 @@ fi
 """
 
 
+def _win32_subprocess_kwargs() -> dict[str, int]:
+    if os.name == "nt":
+        cf = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if cf:
+            return {"creationflags": cf}
+    return {}
+
+
 def _git(repo_root: Path, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["git", "-C", str(repo_root), *args],
@@ -56,6 +65,8 @@ def _git(repo_root: Path, *args: str) -> subprocess.CompletedProcess[str]:
         encoding="utf-8",
         errors="replace",
         check=False,
+        timeout=60,
+        **_win32_subprocess_kwargs(),
     )
 
 

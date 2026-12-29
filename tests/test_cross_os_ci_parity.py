@@ -456,14 +456,10 @@ def test_python_311_sentinel_allows_datetime_utc_and_catches_312_apis() -> None:
 # 3. Cross-OS UTF-8 encoding & subprocess discipline sentinel
 # ---------------------------------------------------------------------------
 
-# Documented maintenance-CLI exceptions where subprocess invokes local repo scripts without timeout=.
-# Reported to ci-integrator to add explicit timeout= bounds and remove these entries.
-_SUBPROCESS_TIMEOUT_EXCEPTIONS: dict[tuple[str, str], str] = {
-    ("scripts/bump_version.py", "DESKTOP_BUILD"): "maintainer CLI build step; report to ci-integrator for timeout=",
-    ("scripts/bump_version.py", "VERIFY_DOC_TRUTH"): "maintainer CLI doc check; report to ci-integrator for timeout=",
-}
+# No subprocess timeout exceptions permitted in runtime or maintenance scripts.
+_SUBPROCESS_TIMEOUT_EXCEPTIONS: dict[tuple[str, str], str] = {}
 
-_BINARY_SKIP_OPEN_RECEIVERS: frozenset[str] = frozenset({"zf", "zipfile", "tar", "gzip", "urllib"})
+_BINARY_SKIP_OPEN_RECEIVERS: frozenset[str] = frozenset({"zf", "zipfile", "tar", "tarfile", "gzip", "urllib"})
 
 
 def _find_encoding_issues(source: str, filename: str) -> list[str]:
@@ -560,7 +556,18 @@ def _find_subprocess_issues(source: str, filename: str) -> list[str]:
             ):
                 continue
             call_src = ast.unparse(node)
-            if not _call_has_kwarg(node, "timeout", dict_keys):
+            if func.attr == "Popen":
+                # Popen itself does not accept timeout=; ensure enclosing scope uses communicate/wait with timeout=.
+                has_bounded_wait = any(
+                    isinstance(sub, ast.Call)
+                    and isinstance(sub.func, ast.Attribute)
+                    and sub.func.attr in {"communicate", "wait"}
+                    and any(kw.arg == "timeout" for kw in sub.keywords)
+                    for sub in ast.walk(scope_node)
+                )
+                if not has_bounded_wait:
+                    issues.append(f"{filename}:{node.lineno}: subprocess.Popen missing bounded communicate/wait timeout=")
+            elif not _call_has_kwarg(node, "timeout", dict_keys):
                 exempt = any(
                     fname == filename and marker in call_src
                     for (fname, marker) in _SUBPROCESS_TIMEOUT_EXCEPTIONS

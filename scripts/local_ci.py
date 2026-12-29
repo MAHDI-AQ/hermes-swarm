@@ -93,7 +93,7 @@ class DockerBackend:
     memory: str = DEFAULT_REMOTE_DOCKER_MEMORY
 
 
-def _subprocess_nt_kwargs() -> dict[str, Any]:
+def _win32_subprocess_kwargs() -> dict[str, Any]:
     if os.name == "nt":
         cf = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         if cf:
@@ -118,7 +118,7 @@ def _run_cmd(
         errors="replace",
         timeout=timeout,
         check=False,
-        **_subprocess_nt_kwargs(),
+        **_win32_subprocess_kwargs(),
     )
 
 
@@ -507,7 +507,7 @@ def export_git_archive(repo: Path, ref: str, dest: Path) -> None:
             env=_git_clean_env(),
             timeout=120,
             check=False,
-            **_subprocess_nt_kwargs(),
+            **_win32_subprocess_kwargs(),
         )
         if proc.returncode != 0:
             err = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
@@ -747,7 +747,7 @@ def _default_archive_streamer(repo: Path, ref: str, ssh_cmd: Sequence[str]) -> i
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         env=_git_clean_env(),
-        **_subprocess_nt_kwargs(),
+        **_win32_subprocess_kwargs(),
     )
     assert git_proc.stdout is not None
     ssh_proc = subprocess.Popen(
@@ -755,7 +755,7 @@ def _default_archive_streamer(repo: Path, ref: str, ssh_cmd: Sequence[str]) -> i
         stdin=git_proc.stdout,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        **_subprocess_nt_kwargs(),
+        **_win32_subprocess_kwargs(),
     )
     git_proc.stdout.close()
     _ssh_out, ssh_err = ssh_proc.communicate(timeout=300)

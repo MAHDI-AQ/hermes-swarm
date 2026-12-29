@@ -227,11 +227,21 @@ def find_global_platform_mutations(source: str, filename: str) -> list[str]:
     return hits
 
 
+def _win32_subprocess_kwargs() -> dict[str, int]:
+    if os.name == "nt":
+        cf = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if cf:
+            return {"creationflags": cf}
+    return {}
+
+
 def _run_git(root: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
     return subprocess.run(
         ["git", "-C", str(root), *args],
         capture_output=True,
         check=False,
+        timeout=60,
+        **_win32_subprocess_kwargs(),
     )
 
 

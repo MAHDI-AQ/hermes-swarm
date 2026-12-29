@@ -284,7 +284,7 @@ def _sync_all(version: str, *, rebuild: bool = True, check_docs: bool = True) ->
         node = shutil.which("node")
         if not node:
             raise SystemExit("bump_version: node is required to rebuild desktop/plugin.js")
-        res = subprocess.run([node, str(DESKTOP_BUILD)], cwd=str(REPO_ROOT), check=False, **nt_kw)  # type: ignore[arg-type]
+        res = subprocess.run([node, str(DESKTOP_BUILD)], cwd=str(REPO_ROOT), check=False, timeout=120, **nt_kw)  # type: ignore[arg-type]
         if res.returncode != 0:
             raise SystemExit(f"bump_version: desktop-src/build.mjs failed (exit {res.returncode})")
 
@@ -295,6 +295,7 @@ def _sync_all(version: str, *, rebuild: bool = True, check_docs: bool = True) ->
             cwd=str(REPO_ROOT),
             env=doc_env,
             check=False,
+            timeout=120,
             **nt_kw,  # type: ignore[arg-type]
         )
         if res.returncode != 0:
