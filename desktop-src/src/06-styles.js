@@ -222,6 +222,10 @@ const CSS = `
 .hsw-studio-avatar{width:192px;height:192px}
 .hsw-studio-sidebar{display:flex;flex-direction:column;gap:8px;flex:1 1 220px;min-width:0}
 .hsw-studio-pills{display:flex;flex-wrap:wrap;gap:4px}
+.hsw-gantt-wrap{display:flex;flex-direction:column;gap:4px;padding:8px 0;border-top:1px solid var(--hsw-border)}
+.hsw-gantt-scroll{max-height:180px;overflow-y:auto;width:100%}
+.hsw-history-wrap{display:flex;flex-direction:column;gap:6px;padding:8px 0;border-top:1px solid var(--hsw-border)}
+.hsw-artifact-pre{max-height:220px;overflow:auto;padding:8px;border:1px solid var(--hsw-border);border-radius:8px;background:var(--hsw-surface-sub);font-size:11px;white-space:pre-wrap;word-break:break-word;margin:0}
 @keyframes hsw-bubble-dot{0%,100%{opacity:.3;transform:scale(.85)}50%{opacity:1;transform:scale(1.15)}}
 @media (prefers-reduced-motion: reduce){
   .hsw-xp-fill,.hsw-avatar-inspectable{transition:none;transform:none}

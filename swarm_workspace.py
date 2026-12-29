@@ -20,8 +20,8 @@ from typing import Any, Literal
 
 from . import swarm_resilience
 
-EffectiveWorkspaceMode = Literal["git_worktree", "shared_scoped", "isolated_copy"]
-UiWorkspaceMode = Literal["git_worktree", "non_git_workspace"]
+EffectiveWorkspaceMode = Literal["git_worktree", "shared_scoped", "isolated_copy", "remote_scoped"]
+UiWorkspaceMode = Literal["git_worktree", "non_git_workspace", "remote_scoped"]
 
 _SAFE_SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _IGNORED_DIRS: frozenset[str] = frozenset(
@@ -148,8 +148,27 @@ class WorkspaceResolution:
 def resolve_workspace_mode(
     project_root: Path,
     configured_mode: str = "auto",
+    *,
+    terminal_backend: str = "local",
 ) -> WorkspaceResolution:
     """Resolve Dual Project Engine mode without ever requiring git init on non-Git dirs."""
+    mode = (configured_mode or "auto").strip().lower()
+    if mode not in {"auto", "git_worktree", "shared_scoped", "isolated_copy", "remote_scoped"}:
+        raise WorkspaceError(
+            f"Unsupported workspace_mode {configured_mode!r}; expected auto, git_worktree, shared_scoped, isolated_copy, or remote_scoped."
+        )
+    backend = (terminal_backend or "local").strip().lower()
+    if mode == "remote_scoped" or (mode == "auto" and backend in {"ssh", "docker"}):
+        return WorkspaceResolution(
+            effective_mode="remote_scoped",
+            ui_mode="remote_scoped",
+            configured_mode=mode,
+            project_root=project_root,
+            is_git_repo=False,
+            git_toplevel=None,
+            reason=f"remote_scoped mode (terminal.backend={backend})",
+        )
+
     resolved_root = project_root.resolve()
     if _is_forbidden_root(resolved_root):
         raise WorkspaceError(
@@ -158,7 +177,6 @@ def resolve_workspace_mode(
     if not resolved_root.exists():
         resolved_root.mkdir(parents=True, exist_ok=True)
 
-    mode = (configured_mode or "auto").strip().lower()
     git_top = detect_git_root(resolved_root)
     is_git = git_top is not None
     has_head = is_git and _git_has_head(git_top) if git_top is not None else False
@@ -663,7 +681,8 @@ def provision_git_worktree(
                 f"Failed to provision git worktree at {wt_path}: {proc.stderr.strip() or proc.stdout.strip()}"
             )
 
-    pre = capture_manifest(wt_path)
+    base_sha = get_git_head_sha(wt_path)
+    pre = {"__git_base_sha__": base_sha} if base_sha else capture_manifest(wt_path)
     return WorkspaceLease(
         mode="git_worktree",
         run_id=safe_run,
@@ -1072,3 +1091,285 @@ def integrate_non_git_copy(
         "diff": diff.to_dict(),
         "post_manifest": post,
     }
+
+
+def get_git_head_sha(repo_root: Path) -> str:
+    """Return the current HEAD commit SHA, or empty string if unavailable."""
+    try:
+        proc = _run_git(["rev-parse", "HEAD"], cwd=repo_root.resolve())
+        return proc.stdout.strip() if proc.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def get_git_branch_diff_summary(
+    repo_root: Path,
+    base_ref: str,
+    branch_name: str,
+) -> str:
+    """Return compact --stat summary of a worker branch relative to base_ref."""
+    try:
+        safe_base = _validate_git_ref(base_ref, label="base_ref")
+        safe_branch = _validate_git_ref(branch_name, label="branch_name")
+        proc = _run_git(["diff", "--stat", f"{safe_base}...{safe_branch}"], cwd=repo_root.resolve())
+        return proc.stdout.strip() if proc.returncode == 0 else ""
+    except (WorkspaceError, OSError, subprocess.SubprocessError):
+        return ""
+
+
+def reset_git_to_ref(
+    repo_root: Path,
+    pre_ref: str,
+    *,
+    expected_head: str = "",
+) -> tuple[bool, str]:
+    """Safely undo a wave integration via ``git reset --keep <pre_ref>``.
+
+    Refuses if working tree is dirty or if HEAD moved past ``expected_head``.
+    """
+    resolved_repo = repo_root.resolve()
+    safe_pre = _validate_git_ref(pre_ref, label="pre_integrate_ref")
+    with _get_repo_lock(resolved_repo):
+        status = _run_git(["status", "--porcelain", "--", ".", ":(exclude).swarm"], cwd=resolved_repo)
+        if status.returncode != 0:
+            return False, status.stderr.strip() or "git status failed"
+        if status.stdout.strip():
+            return False, "Working tree has uncommitted edits; refusing to undo integration."
+        cur_head = get_git_head_sha(resolved_repo)
+        if expected_head and cur_head != expected_head:
+            return (
+                False,
+                f"HEAD ({cur_head[:10]}) has moved past post_integrate_ref ({expected_head[:10]}); refusing to reset.",
+            )
+        proc = _run_git(["reset", "--keep", safe_pre], cwd=resolved_repo)
+        if proc.returncode == 0:
+            return True, f"reset --keep {safe_pre[:10]}"
+        return False, proc.stderr.strip() or proc.stdout.strip() or "git reset --keep failed"
+
+
+def write_conflict_patch(
+    repo_root: Path,
+    run_id: str,
+    worker_id: str,
+    base_ref: str,
+    branch_name: str,
+    conflicting_files: Sequence[str],
+) -> str:
+    """Spill a bounded 3-way conflict context patch for a Conflict Refinery packet."""
+    safe_run = _slug(run_id, "run")
+    safe_worker = _slug(worker_id, "worker")
+    rel_out = f".swarm/artifacts/{safe_run}/conflict-{safe_worker}.patch"
+    abs_out = repo_root.resolve() / rel_out
+    abs_out.parent.mkdir(parents=True, exist_ok=True)
+    sections = [
+        f"# Conflict Refinery Patch: {worker_id}",
+        f"base={base_ref} branch={branch_name}",
+        f"files={', '.join(conflicting_files)}",
+        "",
+    ]
+    for label in ("BASE", "BRANCH"):
+        try:
+            diff_spec = (
+                f"{base_ref}...{branch_name}"
+                if label == "BRANCH"
+                else f"{branch_name}...{base_ref}"
+            )
+            proc = _run_git(
+                ["-c", "core.quotepath=false", "diff", diff_spec, "--", *conflicting_files],
+                cwd=repo_root.resolve(),
+            )
+            if proc.stdout.strip():
+                sections.append(f"## {label}")
+                sections.append(proc.stdout.strip()[:12000])
+                sections.append("")
+        except (OSError, subprocess.SubprocessError):
+            pass
+    abs_out.write_text("\n".join(sections), encoding="utf-8")
+    return rel_out
+
+
+def inspect_git_worktree_changes(
+    worktree_path: Path,
+    base_sha: str,
+    *,
+    owned_paths: Sequence[str] = (),
+    read_only_paths: Sequence[str] = (),
+) -> tuple[list[str], list[str], list[str]]:
+    """Return ``(changed_files, deleted_files, out_of_scope)`` using Git ground truth."""
+    resolved_wt = worktree_path.resolve()
+    if not resolved_wt.is_dir():
+        return [], [], []
+    changed_set: set[str] = set()
+    deleted_set: set[str] = set()
+    if base_sha:
+        try:
+            safe_base = _validate_git_ref(base_sha, label="base_sha")
+            proc = _run_git(
+                ["-c", "core.quotepath=false", "diff", "--no-renames", "--name-status", safe_base, "--", ".", ":(exclude).swarm"],
+                cwd=resolved_wt,
+            )
+            if proc.returncode == 0:
+                for line in proc.stdout.splitlines():
+                    parts = line.split("\t")
+                    if len(parts) < 2:
+                        continue
+                    code = parts[0].strip().upper()
+                    rel = parts[-1].strip().replace("\\", "/")
+                    if not rel or rel == ".swarm" or rel.startswith(".swarm/"):
+                        continue
+                    changed_set.add(rel)
+                    if code.startswith("D"):
+                        deleted_set.add(rel)
+        except (WorkspaceError, OSError, subprocess.SubprocessError):
+            pass
+    try:
+        untracked = _run_git(
+            ["-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard", "--", ".", ":(exclude).swarm"],
+            cwd=resolved_wt,
+        )
+        if untracked.returncode == 0:
+            for line in untracked.stdout.splitlines():
+                rel = line.strip().replace("\\", "/")
+                if rel and rel != ".swarm" and not rel.startswith(".swarm/"):
+                    changed_set.add(rel)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    changed_files = sorted(changed_set)
+    deleted_files = sorted(deleted_set)
+    out_of_scope: list[str] = []
+    for rel in changed_files:
+        if any(_path_matches_rule(rel, ro) for ro in read_only_paths):
+            out_of_scope.append(rel)
+        elif owned_paths and not any(_path_matches_rule(rel, ow) for ow in owned_paths):
+            out_of_scope.append(rel)
+    return changed_files, deleted_files, out_of_scope
+
+
+def _expand_scope_files(project_root: Path, rules: Sequence[str]) -> list[str]:
+    """Expand file/directory/glob scope rules to concrete existing file paths."""
+    resolved_root = project_root.resolve()
+    if not rules:
+        return []
+    matched: list[str] = []
+    for current, dirnames, filenames in os.walk(resolved_root):
+        dirnames[:] = sorted(d for d in dirnames if d not in _IGNORED_DIRS)
+        cur_path = Path(current)
+        rel_dir = cur_path.relative_to(resolved_root)
+        for filename in sorted(filenames):
+            rel = (rel_dir / filename).as_posix() if str(rel_dir) != "." else filename
+            if any(_path_matches_rule(rel, rule) for rule in rules):
+                matched.append(rel)
+    return matched
+
+
+def backup_non_git_files(
+    project_root: Path,
+    run_id: str,
+    rel_paths: Sequence[str] = (),
+    *,
+    added_paths: Sequence[str] = (),
+    reset: bool = False,
+) -> list[str]:
+    """Incrementally snapshot existing files under .swarm/backups/<run_id>/ without clobbering Wave 0 baselines."""
+    import json
+
+    resolved_root = project_root.resolve()
+    safe_run = _slug(run_id, "run")
+    backup_root = resolved_root / ".swarm" / "backups" / safe_run
+    backup_root.mkdir(parents=True, exist_ok=True)
+    manifest_path = backup_root / "_backup_manifest.json"
+
+    saved_set: set[str] = set()
+    created_set: set[str] = set()
+    if not reset and manifest_path.is_file():
+        try:
+            existing = json.loads(manifest_path.read_text(encoding="utf-8"))
+            saved_set = set(existing.get("saved") or [])
+            created_set = set(existing.get("created") or [])
+        except (json.JSONDecodeError, OSError):
+            pass
+
+    expanded: list[str] = []
+    for rel in rel_paths:
+        norm = _normalize_rel_rule(rel)
+        cand = resolved_root / norm
+        if cand.is_file():
+            expanded.append(norm)
+        elif cand.is_dir() or any(ch in norm for ch in "*?[]"):
+            expanded.extend(_expand_scope_files(resolved_root, [norm]))
+        elif norm not in saved_set:
+            created_set.add(norm)
+
+    newly_saved: list[str] = []
+    for norm in dict.fromkeys(expanded):
+        if norm in saved_set or norm in created_set:
+            continue
+        src = resolved_root / norm
+        if src.is_file():
+            dst = backup_root / norm
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            saved_set.add(norm)
+            newly_saved.append(norm)
+
+    for rel in added_paths:
+        norm = _normalize_rel_rule(rel)
+        if norm not in saved_set:
+            created_set.add(norm)
+
+    manifest_path.write_text(
+        json.dumps({"saved": sorted(saved_set), "created": sorted(created_set)}, indent=2),
+        encoding="utf-8",
+    )
+    return newly_saved
+
+
+def restore_non_git_backup(project_root: Path, run_id: str) -> tuple[bool, str]:
+    """Restore Non-Git files from .swarm/backups/<run_id>/."""
+    import json
+
+    resolved_root = project_root.resolve()
+    safe_run = _slug(run_id, "run")
+    backup_root = resolved_root / ".swarm" / "backups" / safe_run
+    manifest_path = backup_root / "_backup_manifest.json"
+    if not manifest_path.is_file():
+        return False, f"No Non-Git backup found for run {run_id}"
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    restored = 0
+    for rel in data.get("saved") or []:
+        src = backup_root / rel
+        if src.is_file():
+            dst = resolved_root / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            restored += 1
+    for rel in data.get("created") or []:
+        dst = resolved_root / rel
+        if dst.is_file():
+            dst.unlink()
+            restored += 1
+    return True, f"Restored {restored} file(s) from Non-Git backup"
+
+
+def provision_remote_scoped_workspace(
+    project_root: Path,
+    run_id: str,
+    worker_id: str,
+    *,
+    owned_paths: Sequence[str] = (),
+    read_only_paths: Sequence[str] = (),
+) -> WorkspaceLease:
+    """Create a logical scope lease for remote (SSH/Docker) backends without local git calls."""
+    safe_run = _slug(run_id, "run")
+    safe_worker = _slug(worker_id, "worker")
+    return WorkspaceLease(
+        mode="remote_scoped",  # type: ignore[arg-type]
+        run_id=safe_run,
+        worker_id=safe_worker,
+        workspace_path=project_root,
+        branch_name="",
+        owned_paths=tuple(str(p).strip().replace("\\", "/") for p in owned_paths if str(p).strip()),
+        read_only_paths=tuple(str(p).strip().replace("\\", "/") for p in read_only_paths if str(p).strip()),
+        pre_manifest={},
+    )

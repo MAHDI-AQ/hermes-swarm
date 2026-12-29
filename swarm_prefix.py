@@ -129,6 +129,11 @@ def build_user_tail_context(
     budget_directive: str = "",
     circuit_breaker_tripped: bool = False,
     circuit_breaker_reason: str = "",
+    ready_next_wave: int = 0,
+    blocked_dag: int = 0,
+    dead_end_count: int = 0,
+    outbox_pending_count: int = 0,
+    outbox_approved_count: int = 0,
 ) -> str:
     """Build compact dynamic state injected ONLY at user-message tail via AddContext."""
     lines = [
@@ -137,6 +142,14 @@ def build_user_tail_context(
         f"workers={active_workers}/{max_concurrent_children} workspace={workspace_mode} "
         f"packets={completed_packets}/{total_packets} (cap={max_total_packets})",
     ]
+    if ready_next_wave or blocked_dag or dead_end_count:
+        lines.append(
+            f"dag: ready_next_wave={ready_next_wave} blocked_dag={blocked_dag} dead_ends={dead_end_count}"
+        )
+    if outbox_pending_count or outbox_approved_count:
+        lines.append(
+            f"outbox: pending={outbox_pending_count} approved={outbox_approved_count}"
+        )
     clean_goal = " ".join(goal.split())[:240]
     if clean_goal:
         lines.append(f"goal={clean_goal}")
@@ -146,6 +159,41 @@ def build_user_tail_context(
         reason = " ".join(circuit_breaker_reason.split())[:200] or "provider circuit breaker open"
         lines.append(f"ALERT circuit_breaker=OPEN reason={reason}")
     return "\n".join(lines)
+
+
+def build_child_spin_nudge(
+    *,
+    worker_id: str,
+    owned_paths: Sequence[str],
+    repeat_count: int,
+) -> str:
+    """Build a compact user-tail pivot nudge when a worker repeats the same failing call."""
+    scope = ", ".join(str(p) for p in owned_paths) or "(project scoped)"
+    return (
+        f"[Swarm Spin Guard — Identical Failure x{repeat_count}]\n"
+        f"worker={worker_id} repeated the same failing call without state change. "
+        "Do NOT retry it unchanged.\n"
+        f"Owned Paths: {scope}\n"
+        "Pivot approach now, or call swarm_submit(status='blocked', risks_or_blockers=[...])."
+    )
+
+
+def build_child_goal_recitation(
+    *,
+    worker_id: str,
+    goal: str,
+    owned_paths: Sequence[str],
+    distinct_steps: int,
+) -> str:
+    """Build a compact user-tail goal recitation to prevent drift on long-running workers."""
+    scope = ", ".join(str(p) for p in owned_paths) or "(project scoped)"
+    clean_goal = " ".join(str(goal or "").split())[:220]
+    return (
+        f"[Swarm Goal Recitation — step {distinct_steps}]\n"
+        f"worker={worker_id} owned_paths={scope}\n"
+        f"goal={clean_goal}\n"
+        "Stay within owned_paths and call swarm_submit when complete or blocked."
+    )
 
 
 def _safe_slug(raw: str, fallback: str) -> str:

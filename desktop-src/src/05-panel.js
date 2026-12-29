@@ -26,7 +26,7 @@ const resolveWorkerMascotState = (worker, state) => {
   return { animState, reaction }
 }
 
-const WorkerRow = memo(function WorkerRow({ worker, state, displayMode, animated, throttled, t }) {
+const WorkerRow = memo(function WorkerRow({ worker, state, displayMode, animated, throttled, onInspectReport, t }) {
   const { animState, reaction } = resolveWorkerMascotState(worker, state)
   const isMinimal = displayMode === 'Minimal'
   const isCompact = displayMode === 'Compact'
@@ -87,7 +87,19 @@ const WorkerRow = memo(function WorkerRow({ worker, state, displayMode, animated
       h(
         'div',
         { className: 'hsw-worker-meta' },
-        h(WorkerRouteBadge, { worker, t })
+        h(WorkerRouteBadge, { worker, t }),
+        typeof onInspectReport === 'function'
+          ? h(
+              'button',
+              {
+                type: 'button',
+                className: 'hsw-btn',
+                'data-hsw-inspect-report': worker.id,
+                onClick: () => onInspectReport(worker.id)
+              },
+              'Report'
+            )
+          : null
       )
     )
   )
@@ -108,6 +120,7 @@ const SwarmCockpitPanel = ({
   const systemReduced = useReducedMotion()
   const [busy, setBusy] = useState(false)
   const [controlError, setControlError] = useState('')
+  const [inspectReq, setInspectReq] = useState(null)
   const panelRef = useRef(null)
   const celebratedRunRef = useRef('')
 
@@ -135,7 +148,7 @@ const SwarmCockpitPanel = ({
   }, [state, gamifyEval.deltas.waveCompleted, displayMode, reducedMotion])
 
   const handleControl = useCallback(
-    async action => {
+    async (action, extra = null) => {
       if (!ctx || busy) return
       setBusy(true)
       setControlError('')
@@ -144,7 +157,8 @@ const SwarmCockpitPanel = ({
           ctx,
           action,
           state && state.run ? state.run.id : '',
-          sessionKey
+          sessionKey,
+          extra
         )
         if (!res || res.ok === false) {
           setControlError((res && res.error) || t('panel.controlError'))
@@ -210,6 +224,7 @@ const SwarmCockpitPanel = ({
       displayMode,
       animated: canAnimate,
       throttled: isHighScale && !canAnimate,
+      onInspectReport: wid => setInspectReq({ kind: 'report', workerId: wid, ts: Date.now() }),
       t
     })
   }
@@ -267,6 +282,19 @@ const SwarmCockpitPanel = ({
                   onClick: () => handleControl('stop')
                 },
                 t('panel.stop')
+              )
+            : null,
+          state.run.undoStatus === 'available'
+            ? h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'hsw-btn hsw-btn-danger',
+                  'data-hsw-action': 'undo',
+                  disabled: busy,
+                  onClick: () => handleControl('undo')
+                },
+                'Undo'
               )
             : null,
           typeof onOpenSidecar === 'function'
@@ -369,6 +397,8 @@ const SwarmCockpitPanel = ({
               : null
           )
         : null,
+      h(WaveGanttChart, { workers, displayMode }),
+      h(HistoryAndArtifactDrawer, { ctx, sessionKey, state, onControl: handleControl, busy, inspectReq }),
       h(MascotStudioModal, { t })
     )
   )
@@ -475,7 +505,7 @@ const SwarmStatusBarPill = ({ ctx, onToggle }) => {
 }
 
 const V1_SETTINGS_ROWS = [
-  ['workspace_mode', 'auto', 'Workspace isolation strategy: auto, git_worktree, shared_scoped, or isolated_copy.'],
+  ['workspace_mode', 'auto', 'Workspace isolation strategy: auto, git_worktree, shared_scoped, isolated_copy, or remote_scoped.'],
   ['role_routes', '{}', 'Optional map of swarm roles to advanced-delegation option or profile names.'],
   ['fallback_to_default_route', 'true', 'Fall back to the active default Hermes route if a mapped route is refused or unavailable.'],
   ['max_swarm_depth', '2', 'Maximum nested orchestrator depth for pyramid scaling.'],

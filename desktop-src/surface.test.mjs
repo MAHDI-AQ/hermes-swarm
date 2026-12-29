@@ -689,6 +689,53 @@ try {
     assert.ok(settingsHtml.includes(key), `Settings page missing key/control: ${key}`)
   }
 
+  // ── 14. Wave Gantt, History/Outbox Drawer, Undo button, Report trigger & Remote Scoped badge ─
+  const ganttState = mod.normalizeSwarmState({
+    ok: true,
+    api_version: 1,
+    plugin_version: mod.PLUGIN_VERSION_FALLBACK,
+    run: {
+      run_id: 'run-gantt-1',
+      goal: 'Multi-wave DAG UI check',
+      status: 'completed',
+      total_packets: 3,
+      completed_packets: 3,
+      undo_status: 'available',
+      outbox_pending_count: 1,
+      outbox_approved_count: 1
+    },
+    outbox_pending: [
+      { item_id: 'ob-1', worker_id: 'w1', action_type: 'deploy', summary: 'Restart app', payload: { env: 'staging' }, status: 'pending' }
+    ],
+    outbox_recent: [
+      { item_id: 'ob-0', worker_id: 'w0', action_type: 'tag', summary: 'Tag release', status: 'approved' }
+    ],
+    scaling: { active_workers: 1, max_concurrent_children: 10, mode: 'flat', tier_count: 1, leads: 0, workers_per_lead: 0 },
+    workspace: { mode: 'remote_scoped', is_git_repo: false, conflicts: [], scope_healthy: true },
+    workers: [
+      { id: 'w0', packet_id: 'p0', role: 'architect', status: 'integrated', wave: 0, started_at: 1000, finished_at: 1010, duration_ms: 10000 },
+      { id: 'w1', packet_id: 'p1', role: 'coder', status: 'running', wave: 1, depends_on: ['w0'], started_at: 1010, finished_at: 0, duration_ms: 0 },
+      { id: 'w2', packet_id: 'p2', role: 'verifier', status: 'queued', wave: 2, depends_on: ['w1'], started_at: 0, finished_at: 0, duration_ms: 0 }
+    ],
+    telemetry: { cache_hit_pct: 80, yield_tokens_saved: 500 },
+    circuit_breaker: { tripped: false }
+  })
+  assert.equal(ganttState.workspace.isRemoteScoped, true)
+  const v101Html = renderToStaticMarkup(
+    h(mod.SwarmCockpitPanel, { ctx, sessionKey: 'gantt-sess', state: ganttState, forceShowAll: true })
+  )
+  assert.ok(v101Html.includes('data-hsw-wave-gantt="1"'), 'WaveGanttChart must render for multi-wave DAG')
+  assert.ok(v101Html.includes('hsw-gantt-scroll'), 'WaveGanttChart must be wrapped in height-capped scroll container')
+  assert.ok(v101Html.includes('data-hsw-action="undo"'), 'Undo button must render when undoStatus is available')
+  assert.ok(v101Html.includes('data-hsw-inspect-report="w0"'), 'WorkerRow must expose Report button')
+  assert.ok(v101Html.includes('data-hsw-outbox-pending="1"'), 'Action Outbox pending card must render')
+  assert.ok(v101Html.includes('staging'), 'Action Outbox must display payload preview')
+  assert.ok(v101Html.includes('Remote Scoped'), 'WorkspaceModeBadge must display Remote Scoped')
+  const ganttMinimalHtml = renderToStaticMarkup(
+    h(mod.WaveGanttChart, { workers: ganttState.workers, displayMode: 'Minimal' })
+  )
+  assert.equal(ganttMinimalHtml, '', 'WaveGanttChart must hide in Minimal displayMode')
+
   for (const fn of disposers) fn()
   console.log(
     `surface.test.mjs: OK (bundle ${bundleBytes} B / ${(bundleBytes / 1024).toFixed(1)} KB < 500 KB, ` +

@@ -1,6 +1,6 @@
 # Architecture Overview
 
-Hermes Swarm (`1.0.0`) is designed as a lean, strictly public-API orchestration layer that composes with Hermes Agent core rather than re-implementing or monkey-patching it.
+Hermes Swarm (`1.0.1`) is designed as a lean, strictly public-API orchestration layer that composes with Hermes Agent core rather than re-implementing or monkey-patching it.
 
 ## 1. Elastic Scaling Math (`M` Single Source of Truth)
 
@@ -52,32 +52,40 @@ Raw subagent transcripts and verbose terminal logs rapidly bloat parent coordina
 - Runs `git merge-tree` dry-run conflict checks before merging changes back, halting cleanly with actionable conflict metadata if two lanes collide.
 - Performs Windows-safe worktree pruning (clearing read-only attributes and closing handles cleanly).
 
-### Non-Git Workspace Mode (`shared_scoped` / `isolated_copy`)
+### Non-Git & Remote Scoped Workspace Modes (`shared_scoped` / `isolated_copy` / `remote_scoped`)
 
 - Operates on plain directories (research corpora, data analysis folders, writing workspaces) without requiring `git init`.
-- Isolates parallel writers either inside `.swarm/workspaces/<run_id>/<worker_id>/` (`isolated_copy`) or through disjoint `owned_paths` enforced by write-scope locks (`shared_scoped`).
-- Captures SHA-256 pre/post file manifests so `swarm_integrate` can detect unexpected concurrent mutations and preserve clean provenance.
+- Isolates parallel writers either inside `.swarm/workspaces/<run_id>/<worker_id>/` (`isolated_copy`), through disjoint `owned_paths` enforced by write-scope locks (`shared_scoped`), or via `remote_scoped` (auto-selected on `ssh`/`docker` backends with artifacts persisted under plugin data storage).
+- Captures SHA-256 pre/post file manifests and incremental `.swarm/backups/<run_id>/` snapshots so `swarm_integrate` can detect unexpected concurrent mutations and support rollback.
 
-## 5. Resilience & Circuit-Breaker Architecture
+## 5. Multi-Wave DAG, Verification Oracles, Outbox & FinOps (`v1.0.1`)
+
+`v1.0.1` adds composable, zero-daemon kernel primitives without expanding the 6-tool / 10-hook / 5-command / 7-setting public surface:
+
+- **Multi-Wave Step DAG & Import Coupling (`swarm_dag.py`, `swarm_coupling.py`):** Validates `depends_on` graphs via Kahn acyclicity checks, assigns topological waves, applies anti-chain reachability (allowing sequential waves to touch the same files while blocking concurrent overlap), dispatches Ready Frontier waves with bounded upstream digests, expands `pipeline`/`generator_critic` patterns, and surfaces advisory multi-language import-coupling warnings (`Python`, `JS/TS`, `C#`, `GDScript`, `C/C++`, `Rust`, `Go`).
+- **Verification Rubrics, Oracles, Conflict Refinery & Retrospective (`swarm_verify.py`, `swarm_oracles.py`, `swarm_retro.py`):** Zero-subprocess toolchain preflight, adaptive verification postures (`light`, `standard`, `strict`, `adversarial`), frozen Turn-0 acceptance criteria, phantom-edit and pure-stdlib artifact/office/numeric/visual oracles, Blinded Verifier context stripping builder prose, 1-shot Conflict Refinery packet emission on Git merge conflicts, advisory retrospective distillation, and bounded `.swarm/LANDMINES.md` injection.
+- **One-Click Undo, Action Outbox & Empirical FinOps (`swarm_outbox.py`, `swarm_finops.py`):** Writes `proof_capsule.json`, supports Git `reset --keep` and Non-Git `.swarm/backups/` rollback via `swarm_control(action="undo")`, stages worker `outbox_actions` for batch `approve_outbox`/`dismiss_outbox` review, and aggregates per-role/per-model empirical FinOps metrics from `telemetry` and `child_sessions`.
+
+## 6. Resilience & Circuit-Breaker Architecture
 
 `swarm_resilience.py` separates terminal provider faults from transient capacity spikes:
 
 - **Terminal Billing & Auth Faults (`401`, `402`, `403`, `insufficient_quota`, `billing_hard_limit_reached`, `enforced_spend_limit_reached`, `credit balance is too low`):** Immediately trips the circuit breaker, stops further dispatch to avoid wasted retries, preserves all already-completed work packets, and surfaces a prominent alert in `/swarm-status` and Hermes Desktop.
 - **Transient Capacity Faults (`429`, `502`, `503`, `504`, `529`):** Parses `Retry-After` and `x-ratelimit-reset-*` headers, applies bounded exponential backoff with positive random jitter, and steps down active concurrency elastically.
 
-## 6. Clean Composition with Hermes Core & Host Isolation
+## 7. Clean Composition with Hermes Core & Host Isolation
 
 Hermes Swarm is engineered to pass `hermes plugins validate . --require-sdk --install-deps` and run cleanly under `plugins.isolation: host`:
 
 | Layer | Implementation Boundary |
 |---|---|
 | Python Plugin Entry (`__init__.py`) | Exports module-level `plugin = hermes_sdk.Plugin()` using strictly the 14 public `hermes_sdk` modules; zero private core imports, zero core overrides |
-| Coordination Store (`swarm_store.py`) | Local SQLite database configured via `hermes_sdk.services.configure_sqlite()` under `$HERMES_HOME/plugin-data/hermes-swarm/` |
+| Coordination Store (`swarm_store.py`) | Local SQLite database (`SCHEMA_VERSION = 3`, `API_VERSION = 1`) configured via `hermes_sdk.services.configure_sqlite()` under `$HERMES_HOME/plugin-data/hermes-swarm/`, projecting read-only `HANDOVER.md` snapshots |
 | Delegation Routing (`swarm_delegation.py`) | Inspects active backends via `services.backends.list("delegation")`; never registers a competing `DelegationProvider` so `advanced-delegation` stays authoritative |
-| Dashboard REST API (`dashboard/plugin_api.py`) | Standalone pure JSON REST endpoints (`/state`, `/runs`, `/control`) with zero SSE/WebSocket streams, ensuring `host_ready: true` under host isolation |
-| Desktop Cockpit (`desktop-src/` -> `desktop/plugin.js`) | Zero-dependency ESM bundle (`< 500 KB`) importing strictly `@hermes/plugin-sdk` and `react`; zero `eval`, `localStorage`, `EventSource`, or app DOM queries |
+| Dashboard REST API (`dashboard/plugin_api.py`) | Standalone pure JSON REST endpoints (`/state`, `/runs`, `/artifact`, `/control`) with zero SSE/WebSocket streams, ensuring `host_ready: true` under host isolation |
+| Desktop Cockpit (`desktop-src/` -> `desktop/plugin.js`) | Zero-dependency ESM bundle (`< 500 KB`) importing strictly `@hermes/plugin-sdk` and `react`; includes `WaveGanttChart`, `HistoryAndArtifactDrawer`, One-Click Undo, per-worker Report inspection, and Action Outbox approval with zero `eval`, `localStorage`, `EventSource`, or app DOM queries |
 
-## 7. Desktop Living Mascots, WAAPI Animations & Gamification
+## 8. Desktop Living Mascots, WAAPI Animations & Gamification
 
 The Desktop cockpit couples live `/api/plugins/hermes-swarm/state` snapshots with an ultra-optimized, SDK-pure visual telemetry layer (`desktop-src/src/03a-mascot-data.js` through `03d-gamification.js`):
 

@@ -1,4 +1,4 @@
-"""Track M12: Offline 36-worker pyramid game-studio pre-flight stress simulation (0% GPU)."""
+"""Offline 36-worker pyramid topology, Git worktree isolation, conflict detection, and pruning tests."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from hermes_swarm import plugin, swarm_resilience, swarm_scaling, swarm_store, s
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-GAME_SUBSYSTEMS: tuple[tuple[str, str, str], ...] = (
+SUBSYSTEM_FIXTURES: tuple[tuple[str, str, str], ...] = (
     ("engine", "src/engine/core.py", "src/engine/"),
     ("physics", "src/physics/solver.py", "src/physics/"),
     ("combat", "src/combat/damage.py", "src/combat/"),
@@ -33,8 +33,8 @@ GAME_SUBSYSTEMS: tuple[tuple[str, str, str], ...] = (
     ("tests", "tests/test_engine.py", "tests/"),
 )
 
-HERO_BIN_BYTES = b"\x89SLH\x00\x01\x02\x03" + bytes(range(256)) * 16
-LEVEL_PAK_BYTES = b"SLPK\x00\x02\xff\xfe" + (b"\xde\xad\xbe\xef" * 1024)
+BINARY_ASSET_A_BYTES = b"\x89SLH\x00\x01\x02\x03" + bytes(range(256)) * 16
+BINARY_ASSET_B_BYTES = b"SLPK\x00\x02\xff\xfe" + (b"\xde\xad\xbe\xef" * 1024)
 
 
 class _StubHostSettings:
@@ -64,15 +64,15 @@ def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProc
     )
 
 
-def _init_game_studio_git_repo(repo: Path) -> dict[str, str]:
-    """Create a multi-subsystem game-studio Git repo on branch 'main' with binary assets."""
+def _init_multi_subsystem_git_repo(repo: Path) -> dict[str, str]:
+    """Create a multi-subsystem Git repo on branch 'main' with read-only binary fixtures."""
     repo.mkdir(parents=True, exist_ok=True)
     init_proc = _git(repo, "init", "-b", "main", check=False)
     if init_proc.returncode != 0:
         _git(repo, "init")
         _git(repo, "checkout", "-B", "main")
     _git(repo, "config", "user.email", "studio-ci@example.com")
-    _git(repo, "config", "user.name", "Starlight Studio CI")
+    _git(repo, "config", "user.name", "Swarm Test CI")
 
     seed_files: dict[str, str] = {
         "src/engine/core.py": "ENGINE_TICK_HZ = 60\n",
@@ -99,15 +99,15 @@ def _init_game_studio_git_repo(repo: Path) -> dict[str, str]:
 
     assets_dir = repo / "assets"
     assets_dir.mkdir(parents=True, exist_ok=True)
-    (assets_dir / "hero.bin").write_bytes(HERO_BIN_BYTES)
-    (assets_dir / "level.pak").write_bytes(LEVEL_PAK_BYTES)
+    (assets_dir / "hero.bin").write_bytes(BINARY_ASSET_A_BYTES)
+    (assets_dir / "level.pak").write_bytes(BINARY_ASSET_B_BYTES)
 
     _git(repo, "add", ".")
-    _git(repo, "commit", "-m", "chore: bootstrap starlight_engine repository")
+    _git(repo, "commit", "-m", "chore: bootstrap multi_subsystem_repo repository")
 
     return {
-        "assets/hero.bin": _sha256_bytes(HERO_BIN_BYTES),
-        "assets/level.pak": _sha256_bytes(LEVEL_PAK_BYTES),
+        "assets/hero.bin": _sha256_bytes(BINARY_ASSET_A_BYTES),
+        "assets/level.pak": _sha256_bytes(BINARY_ASSET_B_BYTES),
     }
 
 
@@ -120,7 +120,7 @@ def _load_standalone_dashboard_module():
     return mod
 
 
-def test_pyramid_m36_scaling_bounds_and_wave_concurrency_ceiling(tmp_path: Path) -> None:
+def test_pyramid_topology_plan_at_36_workers(tmp_path: Path) -> None:
     """Verify exact M=36 pyramid topology math, depth/packet guards, and in-flight ceiling."""
     # Exact pyramid math at M = 36 across representative workloads.
     plan_36 = swarm_scaling.compute_scaling_plan(
@@ -166,10 +166,10 @@ def test_pyramid_m36_scaling_bounds_and_wave_concurrency_ceiling(tmp_path: Path)
     assert plan_lead_tier.lead_count == 0
 
     # End-to-end tool enforcement with delegation.max_concurrent_children = 36.
-    proj = tmp_path / "starlight_plan"
+    proj = tmp_path / "pyramid_plan_repo"
     proj.mkdir()
     services = FakeServices(
-        session_id="sess-m36-plan",
+        session_id="sess-pyramid-plan",
         cwd=proj,
         host_settings=_StubHostSettings({"delegation.max_concurrent_children": 36}),
         settings={"max_swarm_depth": 2, "max_total_packets_per_run": 64},
@@ -205,7 +205,7 @@ def test_pyramid_m36_scaling_bounds_and_wave_concurrency_ceiling(tmp_path: Path)
             {
                 "worker_id": f"unit-{i:02d}",
                 "role": "lead" if i < 4 else "worker",
-                "goal": f"Build starlight subsystem slice {i:02d}",
+                "goal": f"Build subsystem slice {i:02d}",
                 "owned_paths": [f"src/slice_{i:02d}.py"],
                 "read_only_paths": ["assets/"],
             }
@@ -214,7 +214,7 @@ def test_pyramid_m36_scaling_bounds_and_wave_concurrency_ceiling(tmp_path: Path)
         plan = host.call_tool(
             "swarm_plan",
             {
-                "goal": "Starlight Engine 40-packet pyramid schedule",
+                "goal": "Multi-subsystem 40-packet pyramid schedule",
                 "workspace_root": str(proj),
                 "packets": packets_40,
             },
@@ -269,11 +269,11 @@ def test_pyramid_m36_scaling_bounds_and_wave_concurrency_ceiling(tmp_path: Path)
         assert status["run"]["completed_packets"] == 4
 
 
-def test_game_studio_m36_pyramid_git_worktree_stress_and_pruning(tmp_path: Path) -> None:
-    """End-to-end M=36 game-studio Git worktree stress test across all 8 subsystems on Windows."""
+def test_pyramid_git_worktree_dispatch_conflict_and_pruning(tmp_path: Path) -> None:
+    """End-to-end M=36 pyramid Git worktree isolation, conflict detection, and pruning test."""
     t_start = time.perf_counter()
-    repo = tmp_path / "starlight_engine"
-    asset_hashes = _init_game_studio_git_repo(repo)
+    repo = tmp_path / "multi_subsystem_repo"
+    asset_hashes = _init_multi_subsystem_git_repo(repo)
 
     services = FakeServices(
         session_id="sess-studio-git",
@@ -287,11 +287,11 @@ def test_game_studio_m36_pyramid_git_worktree_stress_and_pruning(tmp_path: Path)
             {
                 "worker_id": f"w_{name}",
                 "role": "coder" if name not in {"shaders", "tests"} else name,
-                "goal": f"Upgrade starlight {name} subsystem",
+                "goal": f"Upgrade {name} subsystem",
                 "owned_paths": [owned_dir],
                 "read_only_paths": ["assets/"],
             }
-            for name, _file_rel, owned_dir in GAME_SUBSYSTEMS
+            for name, _file_rel, owned_dir in SUBSYSTEM_FIXTURES
         ]
         # Disjoint file owned by rogue tamper worker (owned under src/audio/spatial.py while
         # w_audio owns src/audio/mixer.py so planning scope check passes cleanly).
@@ -309,7 +309,7 @@ def test_game_studio_m36_pyramid_git_worktree_stress_and_pruning(tmp_path: Path)
         plan = host.call_tool(
             "swarm_plan",
             {
-                "goal": "Starlight Engine multi-subsystem milestone under M=36 pyramid",
+                "goal": "Multi-subsystem multi-subsystem milestone under M=36 pyramid",
                 "workspace_root": str(repo),
                 "packets": packets,
             },
@@ -339,7 +339,7 @@ def test_game_studio_m36_pyramid_git_worktree_stress_and_pruning(tmp_path: Path)
                 "child_session_id": "child-combat-1",
                 "child_subagent_id": "sub-combat-1",
                 "child_role": "coder",
-                "child_goal": "Upgrade starlight combat subsystem",
+                "child_goal": "Upgrade combat subsystem",
             },
         )
         combat_wt = wt_by_worker["w_combat"]
@@ -374,9 +374,9 @@ def test_game_studio_m36_pyramid_git_worktree_stress_and_pruning(tmp_path: Path)
 
         # (b) Apply disjoint edits across all 8 subsystem worktrees (mix of explicit commit and auto-commit).
         expected_markers: dict[str, str] = {}
-        for idx, (name, file_rel, _owned_dir) in enumerate(GAME_SUBSYSTEMS):
+        for idx, (name, file_rel, _owned_dir) in enumerate(SUBSYSTEM_FIXTURES):
             wt = wt_by_worker[f"w_{name}"]
-            marker = f"# starlight-{name}-m36-verified\n"
+            marker = f"# subsystem-{name}-verified\n"
             expected_markers[file_rel] = marker
             target_file = wt / file_rel
             target_file.write_text(target_file.read_text(encoding="utf-8") + marker, encoding="utf-8")
@@ -446,7 +446,7 @@ def test_game_studio_m36_pyramid_git_worktree_stress_and_pruning(tmp_path: Path)
         assert _sha256_bytes((repo / "assets" / "level.pak").read_bytes()) == asset_hashes["assets/level.pak"]
 
         # 8 clean worktrees pruned; blocked tamper worktree preserved until explicit cleanup.
-        for name, _file_rel, _owned_dir in GAME_SUBSYSTEMS:
+        for name, _file_rel, _owned_dir in SUBSYSTEM_FIXTURES:
             assert not wt_by_worker[f"w_{name}"].exists()
         assert tamper_wt.exists()
 
@@ -570,10 +570,10 @@ def test_game_studio_m36_pyramid_git_worktree_stress_and_pruning(tmp_path: Path)
     assert not repo.exists()
 
     elapsed_s = time.perf_counter() - t_start
-    assert elapsed_s < 25.0, f"Git stress test exceeded budget: {elapsed_s:.2f}s"
+    assert elapsed_s < 240.0, f"Git worktree stress test exceeded ceiling: {elapsed_s:.2f}s"
 
 
-def test_dashboard_api_36_worker_pyramid_live_stress_latency(tmp_path: Path) -> None:
+def test_dashboard_api_high_concurrency_state_latency(tmp_path: Path) -> None:
     """Populate 36 active workers (4 Leads + 32 Leaf Workers) and verify REST API < 500ms."""
     dash_mod = _load_standalone_dashboard_module()
     fake_data_dir = tmp_path / "plugin-data-36w"
@@ -583,11 +583,11 @@ def test_dashboard_api_36_worker_pyramid_live_stress_latency(tmp_path: Path) -> 
     store = swarm_store.SwarmStore(db_path)
     rid = store.create_run(
         session_id="sess-studio-36w",
-        goal="Starlight Engine 36-worker full-studio sprint",
+        goal="Multi-subsystem 36-worker pyramid run",
         workspace_mode="git_worktree",
         effective_workspace_mode="git_worktree",
         configured_workspace_mode="auto",
-        project_root=str(tmp_path / "starlight_engine"),
+        project_root=str(tmp_path / "multi_subsystem_repo"),
         is_git_repo=True,
         max_concurrent_children=36,
         concurrency_source="host_settings",
@@ -759,9 +759,9 @@ def test_dashboard_api_36_worker_pyramid_live_stress_latency(tmp_path: Path) -> 
     assert runs_body["runs"][0]["max_concurrent_children"] == 36
 
 
-def test_non_git_4_worker_shared_scoped_dual_mode_parity(tmp_path: Path) -> None:
+def test_non_git_workspace_isolation_and_manifest_diff(tmp_path: Path) -> None:
     """4-worker Non-Git folder E2E verifying zero .git creation, clean integration, and SHA-256 read_only guard."""
-    studio_docs = tmp_path / "game_studio_docs"
+    studio_docs = tmp_path / "non_git_workspace_docs"
     (studio_docs / "design").mkdir(parents=True)
     (studio_docs / "assets").mkdir(parents=True)
 

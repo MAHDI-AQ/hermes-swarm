@@ -15,9 +15,10 @@ from typing import Any
 from hermes_sdk import Services
 from hermes_sdk.services import configure_sqlite
 
-from . import swarm_config
+from . import swarm_config, swarm_finops
 
-SCHEMA_VERSION = 1
+API_VERSION = 1
+SCHEMA_VERSION = 3
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -46,6 +47,14 @@ CREATE TABLE IF NOT EXISTS runs (
     conflicts_json TEXT NOT NULL DEFAULT '[]',
     scope_healthy INTEGER NOT NULL DEFAULT 1,
     refusal_resolution_json TEXT NOT NULL DEFAULT '{}',
+    parent_run_id TEXT NOT NULL DEFAULT '',
+    requirements_json TEXT NOT NULL DEFAULT '[]',
+    dead_ends_json TEXT NOT NULL DEFAULT '[]',
+    posture TEXT NOT NULL DEFAULT 'standard',
+    detected_checks_json TEXT NOT NULL DEFAULT '[]',
+    pre_integrate_ref TEXT NOT NULL DEFAULT '',
+    post_integrate_ref TEXT NOT NULL DEFAULT '',
+    undo_status TEXT NOT NULL DEFAULT 'none',
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL
 );
@@ -62,6 +71,12 @@ CREATE TABLE IF NOT EXISTS packets (
     status TEXT NOT NULL DEFAULT 'queued',
     owned_paths_json TEXT NOT NULL DEFAULT '[]',
     read_only_paths_json TEXT NOT NULL DEFAULT '[]',
+    depends_on_json TEXT NOT NULL DEFAULT '[]',
+    wave INTEGER NOT NULL DEFAULT 0,
+    packet_kind TEXT NOT NULL DEFAULT 'work',
+    rubric_json TEXT NOT NULL DEFAULT '{}',
+    verify_verdict_json TEXT NOT NULL DEFAULT '{}',
+    retry_count INTEGER NOT NULL DEFAULT 0,
     workspace_path TEXT NOT NULL DEFAULT '',
     branch_name TEXT NOT NULL DEFAULT '',
     route_backend TEXT NOT NULL DEFAULT '',
@@ -76,6 +91,8 @@ CREATE TABLE IF NOT EXISTS packets (
     post_manifest_json TEXT NOT NULL DEFAULT '{}',
     tokens_saved INTEGER NOT NULL DEFAULT 0,
     duration_ms INTEGER NOT NULL DEFAULT 0,
+    started_at REAL NOT NULL DEFAULT 0.0,
+    finished_at REAL NOT NULL DEFAULT 0.0,
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL,
     FOREIGN KEY(run_id) REFERENCES runs(run_id) ON DELETE CASCADE
@@ -89,6 +106,7 @@ CREATE TABLE IF NOT EXISTS child_sessions (
     run_id TEXT NOT NULL DEFAULT '',
     parent_session_id TEXT NOT NULL DEFAULT '',
     worker_id TEXT NOT NULL DEFAULT '',
+    packet_id TEXT NOT NULL DEFAULT '',
     child_subagent_id TEXT NOT NULL DEFAULT '',
     role TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'running',
@@ -100,6 +118,9 @@ CREATE TABLE IF NOT EXISTS child_sessions (
     completion_tokens INTEGER NOT NULL DEFAULT 0,
     cost_usd REAL NOT NULL DEFAULT 0.0,
     duration_ms INTEGER NOT NULL DEFAULT 0,
+    distinct_steps INTEGER NOT NULL DEFAULT 0,
+    last_tool_fp TEXT NOT NULL DEFAULT '',
+    repeat_fp_count INTEGER NOT NULL DEFAULT 0,
     started_at REAL NOT NULL,
     stopped_at REAL NOT NULL DEFAULT 0.0
 );
@@ -140,6 +161,20 @@ CREATE TABLE IF NOT EXISTS armed_sessions (
     goal TEXT NOT NULL DEFAULT '',
     armed_at REAL NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS outbox_items (
+    item_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    worker_id TEXT NOT NULL,
+    action_type TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'pending',
+    decision_note TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_outbox_run ON outbox_items(run_id, status);
 """
 
 
@@ -154,6 +189,14 @@ def _configure_conn(conn: sqlite3.Connection) -> None:
             conn.execute("PRAGMA journal_mode=DELETE")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA busy_timeout=5000")
+
+
+def _safe_rollback(conn: sqlite3.Connection) -> None:
+    if conn.in_transaction:
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.OperationalError:
+            pass
 
 
 def _json_dumps(value: Any) -> str:
@@ -189,24 +232,80 @@ class SwarmStore:
             conn = self._connect()
             try:
                 conn.executescript(_SCHEMA_SQL)
-                cb_cols = {
-                    str(row["name"])
-                    for row in conn.execute("PRAGMA table_info(circuit_breaker)").fetchall()
-                }
-                if "retry_after_until" not in cb_cols:
-                    conn.execute(
-                        "ALTER TABLE circuit_breaker ADD COLUMN retry_after_until REAL NOT NULL DEFAULT 0.0"
-                    )
-                run_cols = {
-                    str(row["name"])
-                    for row in conn.execute("PRAGMA table_info(runs)").fetchall()
-                }
-                if "refusal_resolution_json" not in run_cols:
-                    conn.execute(
-                        "ALTER TABLE runs ADD COLUMN refusal_resolution_json TEXT NOT NULL DEFAULT '{}'"
-                    )
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                except sqlite3.OperationalError:
+                    pass
+                self._ensure_columns(
+                    conn,
+                    "circuit_breaker",
+                    [("retry_after_until", "REAL NOT NULL DEFAULT 0.0")],
+                )
+                self._ensure_columns(
+                    conn,
+                    "runs",
+                    [
+                        ("refusal_resolution_json", "TEXT NOT NULL DEFAULT '{}'"),
+                        ("parent_run_id", "TEXT NOT NULL DEFAULT ''"),
+                        ("requirements_json", "TEXT NOT NULL DEFAULT '[]'"),
+                        ("dead_ends_json", "TEXT NOT NULL DEFAULT '[]'"),
+                        ("posture", "TEXT NOT NULL DEFAULT 'standard'"),
+                        ("detected_checks_json", "TEXT NOT NULL DEFAULT '[]'"),
+                        ("pre_integrate_ref", "TEXT NOT NULL DEFAULT ''"),
+                        ("post_integrate_ref", "TEXT NOT NULL DEFAULT ''"),
+                        ("undo_status", "TEXT NOT NULL DEFAULT 'none'"),
+                    ],
+                )
+                self._ensure_columns(
+                    conn,
+                    "packets",
+                    [
+                        ("depends_on_json", "TEXT NOT NULL DEFAULT '[]'"),
+                        ("wave", "INTEGER NOT NULL DEFAULT 0"),
+                        ("packet_kind", "TEXT NOT NULL DEFAULT 'work'"),
+                        ("rubric_json", "TEXT NOT NULL DEFAULT '{}'"),
+                        ("verify_verdict_json", "TEXT NOT NULL DEFAULT '{}'"),
+                        ("retry_count", "INTEGER NOT NULL DEFAULT 0"),
+                        ("started_at", "REAL NOT NULL DEFAULT 0.0"),
+                        ("finished_at", "REAL NOT NULL DEFAULT 0.0"),
+                    ],
+                )
+                self._ensure_columns(
+                    conn,
+                    "child_sessions",
+                    [
+                        ("packet_id", "TEXT NOT NULL DEFAULT ''"),
+                        ("distinct_steps", "INTEGER NOT NULL DEFAULT 0"),
+                        ("last_tool_fp", "TEXT NOT NULL DEFAULT ''"),
+                        ("repeat_fp_count", "INTEGER NOT NULL DEFAULT 0"),
+                    ],
+                )
+                conn.execute(f"PRAGMA user_version = {int(SCHEMA_VERSION)}")
+                if conn.in_transaction:
+                    conn.execute("COMMIT")
+            except Exception:
+                _safe_rollback(conn)
+                raise
             finally:
                 conn.close()
+
+    @staticmethod
+    def _ensure_columns(
+        conn: sqlite3.Connection,
+        table: str,
+        columns: Sequence[tuple[str, str]],
+    ) -> None:
+        existing = {
+            str(row["name"])
+            for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
+        }
+        for col_name, col_def in columns:
+            if col_name not in existing:
+                try:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
+                except sqlite3.OperationalError as exc:
+                    if "duplicate column" not in str(exc).lower():
+                        raise
 
     def close(self) -> None:
         """No-op hook for orderly activation cleanup (connections are short-lived)."""
@@ -285,10 +384,52 @@ class SwarmStore:
         budget_directive: str,
         conflicts: Sequence[Mapping[str, Any]] = (),
         run_id: str | None = None,
+        parent_run_id: str = "",
+        requirements: Sequence[str] | None = None,
+        posture: str = "standard",
+        detected_checks: Sequence[str] = (),
     ) -> str:
         rid = run_id or f"run-{uuid.uuid4().hex[:10]}"
         now = time.time()
         scope_healthy = 0 if conflicts else 1
+        clean_parent = (parent_run_id or "").strip()
+        inherited_reqs: list[dict[str, Any]] = []
+        inherited_dead_ends: list[dict[str, Any]] = []
+        if clean_parent:
+            parent = self.get_run(clean_parent)
+            if parent is not None:
+                raw_parent_reqs = _json_loads(str(parent.get("requirements_json") or "[]"), [])
+                if isinstance(raw_parent_reqs, list):
+                    for item in raw_parent_reqs:
+                        if isinstance(item, Mapping) and str(item.get("status") or "") != "done":
+                            inherited_reqs.append(dict(item))
+                raw_parent_dead = _json_loads(str(parent.get("dead_ends_json") or "[]"), [])
+                if isinstance(raw_parent_dead, list):
+                    inherited_dead_ends = [dict(x) for x in raw_parent_dead if isinstance(x, Mapping)]
+
+        req_items = list(inherited_reqs)
+        existing_texts = {str(item.get("text") or "").strip().lower() for item in req_items}
+        max_req_num = 0
+        for item in req_items:
+            raw_id = str(item.get("id") or "")
+            if raw_id.upper().startswith("R") and raw_id[1:].isdigit():
+                max_req_num = max(max_req_num, int(raw_id[1:]))
+        for text in requirements or ():
+            clean_text = str(text or "").strip()
+            if not clean_text or clean_text.lower() in existing_texts:
+                continue
+            existing_texts.add(clean_text.lower())
+            max_req_num += 1
+            req_items.append(
+                {
+                    "id": f"R{max_req_num}",
+                    "text": clean_text,
+                    "status": "open",
+                    "worker_id": "",
+                    "note": "",
+                }
+            )
+
         with self._lock:
             conn = self._connect()
             try:
@@ -303,8 +444,10 @@ class SwarmStore:
                         workers_per_lead, depth, max_swarm_depth, max_total_packets,
                         packet_timeout_s, prefix_sha256, prefix_invariant,
                         budget_directive, conflicts_json, scope_healthy,
+                        parent_run_id, requirements_json, dead_ends_json,
+                        posture, detected_checks_json,
                         created_at, updated_at
-                    ) VALUES (?, ?, ?, 'planned', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, 'planned', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         rid,
@@ -329,6 +472,11 @@ class SwarmStore:
                         budget_directive,
                         _json_dumps(list(conflicts)),
                         scope_healthy,
+                        clean_parent,
+                        _json_dumps(req_items),
+                        _json_dumps(inherited_dead_ends),
+                        str(posture or "standard"),
+                        _json_dumps(list(detected_checks or ())),
                         now,
                         now,
                     ),
@@ -476,8 +624,10 @@ class SwarmStore:
                 conn.execute("BEGIN IMMEDIATE")
                 placeholders = ",".join("?" for _ in victims)
                 conn.execute(f"DELETE FROM circuit_breaker WHERE run_id IN ({placeholders})", victims)
+                conn.execute(f"DELETE FROM outbox_items WHERE run_id IN ({placeholders})", victims)
                 conn.execute(f"DELETE FROM telemetry WHERE run_id IN ({placeholders})", victims)
                 conn.execute(f"DELETE FROM child_sessions WHERE run_id IN ({placeholders})", victims)
+                conn.execute(f"DELETE FROM packets WHERE run_id IN ({placeholders})", victims)
                 conn.execute(f"DELETE FROM runs WHERE run_id IN ({placeholders})", victims)
                 conn.execute("COMMIT")
                 return victims
@@ -511,6 +661,388 @@ class SwarmStore:
             finally:
                 conn.close()
 
+    def get_run_ledger(self, run_id: str) -> dict[str, Any]:
+        """Return deserialized requirements and dead_ends for a run."""
+        run = self.get_run(run_id)
+        if run is None:
+            return {"parent_run_id": "", "requirements": [], "dead_ends": []}
+        reqs = _json_loads(str(run.get("requirements_json") or "[]"), [])
+        dead = _json_loads(str(run.get("dead_ends_json") or "[]"), [])
+        return {
+            "parent_run_id": str(run.get("parent_run_id") or ""),
+            "requirements": reqs if isinstance(reqs, list) else [],
+            "dead_ends": dead if isinstance(dead, list) else [],
+        }
+
+    def record_dead_end(
+        self,
+        run_id: str,
+        worker_id: str,
+        approach: str,
+        reason: str,
+        *,
+        max_entries: int = 40,
+    ) -> None:
+        """Append a failed/blocked approach to runs.dead_ends_json (bounded FIFO)."""
+        clean_reason = " ".join(str(reason or "").split())[:240]
+        clean_approach = " ".join(str(approach or "").split())[:180]
+        if not clean_reason and not clean_approach:
+            return
+        now = time.time()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT dead_ends_json FROM runs WHERE run_id=?", (run_id,)
+                ).fetchone()
+                if row is None:
+                    conn.execute("COMMIT")
+                    return
+                items = _json_loads(str(row["dead_ends_json"] or "[]"), [])
+                if not isinstance(items, list):
+                    items = []
+                items.append(
+                    {
+                        "worker_id": str(worker_id or ""),
+                        "approach": clean_approach,
+                        "reason": clean_reason,
+                        "ts": now,
+                    }
+                )
+                if len(items) > max_entries:
+                    items = items[-max_entries:]
+                conn.execute(
+                    "UPDATE runs SET dead_ends_json=?, updated_at=? WHERE run_id=?",
+                    (_json_dumps(items), now, run_id),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+    def update_requirements(
+        self,
+        run_id: str,
+        *,
+        fulfilled: Sequence[str] = (),
+        failed: Sequence[str] = (),
+        worker_id: str = "",
+    ) -> None:
+        """Update requirement statuses inside runs.requirements_json by id or text."""
+        done_keys = {str(k).strip().lower() for k in fulfilled if str(k).strip()}
+        fail_keys = {str(k).strip().lower() for k in failed if str(k).strip()}
+        if not done_keys and not fail_keys:
+            return
+        now = time.time()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT requirements_json FROM runs WHERE run_id=?", (run_id,)
+                ).fetchone()
+                if row is None:
+                    conn.execute("COMMIT")
+                    return
+                items = _json_loads(str(row["requirements_json"] or "[]"), [])
+                if not isinstance(items, list):
+                    items = []
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    rid_key = str(item.get("id") or "").strip().lower()
+                    txt_key = str(item.get("text") or "").strip().lower()
+                    if rid_key in done_keys or txt_key in done_keys:
+                        item["status"] = "done"
+                        if worker_id:
+                            item["worker_id"] = worker_id
+                    elif rid_key in fail_keys or txt_key in fail_keys:
+                        item["status"] = "failed"
+                        if worker_id:
+                            item["worker_id"] = worker_id
+                conn.execute(
+                    "UPDATE runs SET requirements_json=?, updated_at=? WHERE run_id=?",
+                    (_json_dumps(items), now, run_id),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+    def write_handover_markdown(self, run_id: str) -> Path | None:
+        """Render a read-only .swarm/artifacts/<run_id>/HANDOVER.md projection from swarm.db."""
+        run = self.get_run(run_id)
+        if run is None:
+            return None
+        if str(run.get("effective_workspace_mode") or "") == "remote_scoped":
+            artifact_base = self.db_path.parent / "remote_artifacts"
+        else:
+            project_root = Path(str(run.get("project_root") or ""))
+            if not project_root.is_dir():
+                return None
+            artifact_base = project_root
+        packets = self.list_packets(run_id, include_manifests=False)
+        ledger = self.get_run_ledger(run_id)
+
+        lines = [
+            f"# Swarm Handover: {run_id}",
+            f"- Status: `{run['status']}`",
+            f"- Goal: {run['goal']}",
+        ]
+        if ledger["parent_run_id"]:
+            lines.append(f"- Parent Run: `{ledger['parent_run_id']}`")
+        lines.extend(["", "## Packets"])
+        for pkt in packets:
+            wave = int(pkt.get("wave") or 0)
+            deps = list(pkt.get("depends_on") or ())
+            dep_note = f" depends_on={','.join(deps)}" if deps else ""
+            lines.append(
+                f"- `[W{wave}]` `{pkt['worker_id']}` ({pkt['role']}/{pkt.get('packet_kind') or 'work'}) "
+                f"status=`{pkt['status']}`{dep_note}"
+            )
+        lines.extend(["", "## Requirements Ledger"])
+        if ledger["requirements"]:
+            for req in ledger["requirements"]:
+                lines.append(
+                    f"- `[{req.get('status') or 'open'}]` **{req.get('id')}**: {req.get('text')}"
+                )
+        else:
+            lines.append("- (none recorded)")
+        lines.extend(["", "## Dead Ends (Do Not Retry Unchanged)"])
+        if ledger["dead_ends"]:
+            for entry in ledger["dead_ends"]:
+                lines.append(
+                    f"- `{entry.get('worker_id') or 'worker'}`: {entry.get('approach')} — {entry.get('reason')}"
+                )
+        else:
+            lines.append("- (none)")
+
+        safe_run = "".join(
+            ch if (ch.isalnum() or ch in "._-") else "-" for ch in run_id
+        ).strip(".-")[:64] or "run"
+        target = artifact_base / ".swarm" / "artifacts" / safe_run / "HANDOVER.md"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(f".HANDOVER.{time.time_ns()}.tmp")
+        tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        tmp.replace(target)
+        return target
+
+    def update_run_integration(
+        self,
+        run_id: str,
+        *,
+        pre_integrate_ref: str | None = None,
+        post_integrate_ref: str | None = None,
+        undo_status: str | None = None,
+    ) -> bool:
+        now = time.time()
+        clauses = ["updated_at=?"]
+        params: list[Any] = [now]
+        if pre_integrate_ref is not None:
+            clauses.append("pre_integrate_ref=?")
+            params.append(pre_integrate_ref)
+        if post_integrate_ref is not None:
+            clauses.append("post_integrate_ref=?")
+            params.append(post_integrate_ref)
+        if undo_status is not None:
+            clauses.append("undo_status=?")
+            params.append(undo_status)
+        params.append(run_id)
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                cur = conn.execute(
+                    f"UPDATE runs SET {', '.join(clauses)} WHERE run_id=?",
+                    tuple(params),
+                )
+                conn.execute("COMMIT")
+                return cur.rowcount > 0
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+    # --- Action Outbox ---
+
+    def add_outbox_items(self, items: Sequence[Mapping[str, Any]]) -> list[str]:
+        if not items:
+            return []
+        now = time.time()
+        created: list[str] = []
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                for item in items:
+                    iid = str(item["item_id"])
+                    conn.execute(
+                        """
+                        INSERT INTO outbox_items(
+                            item_id, run_id, worker_id, action_type, summary,
+                            payload_json, status, decision_note, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, 'pending', '', ?, ?)
+                        ON CONFLICT(item_id) DO UPDATE SET
+                            action_type=excluded.action_type,
+                            summary=excluded.summary,
+                            payload_json=excluded.payload_json,
+                            updated_at=excluded.updated_at
+                        """,
+                        (
+                            iid,
+                            str(item["run_id"]),
+                            str(item["worker_id"]),
+                            str(item["action_type"]),
+                            str(item["summary"]),
+                            _json_dumps(item.get("payload") or {}),
+                            now,
+                            now,
+                        ),
+                    )
+                    created.append(iid)
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+        return created
+
+    def list_outbox_items(
+        self,
+        run_id: str,
+        *,
+        status: str | None = None,
+    ) -> list[dict[str, Any]]:
+        conn = self._connect()
+        try:
+            if status:
+                rows = conn.execute(
+                    "SELECT * FROM outbox_items WHERE run_id=? AND status=? ORDER BY created_at ASC",
+                    (run_id, status),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM outbox_items WHERE run_id=? ORDER BY created_at ASC",
+                    (run_id,),
+                ).fetchall()
+            out: list[dict[str, Any]] = []
+            for row in rows:
+                item = dict(row)
+                item["payload"] = _json_loads(item.pop("payload_json", "{}"), {})
+                out.append(item)
+            return out
+        finally:
+            conn.close()
+
+    def decide_outbox_items(
+        self,
+        run_id: str,
+        decision: str,
+        *,
+        item_ids: Sequence[str] | None = None,
+        note: str = "",
+    ) -> int:
+        if decision not in {"approved", "dismissed"}:
+            return 0
+        now = time.time()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                if item_ids:
+                    placeholders = ",".join("?" for _ in item_ids)
+                    cur = conn.execute(
+                        f"UPDATE outbox_items SET status=?, decision_note=?, updated_at=? "
+                        f"WHERE run_id=? AND item_id IN ({placeholders})",
+                        (decision, note, now, run_id, *item_ids),
+                    )
+                else:
+                    cur = conn.execute(
+                        "UPDATE outbox_items SET status=?, decision_note=?, updated_at=? "
+                        "WHERE run_id=? AND status='pending'",
+                        (decision, note, now, run_id),
+                    )
+                conn.execute("COMMIT")
+                return cur.rowcount
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+    def revert_integrated_packets(self, run_id: str) -> int:
+        """Move integrated packets back to completed when an integration is undone."""
+        now = time.time()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                cur = conn.execute(
+                    "UPDATE packets SET status='completed', updated_at=? WHERE run_id=? AND status='integrated'",
+                    (now, run_id),
+                )
+                conn.execute("COMMIT")
+                return cur.rowcount
+            except Exception:
+                _safe_rollback(conn)
+                raise
+            finally:
+                conn.close()
+
+    def get_historical_cost_per_packet(self) -> float:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                """
+                SELECT
+                    (SELECT COALESCE(SUM(cost_usd), 0.0)
+                     FROM telemetry
+                     WHERE run_id IN (
+                         SELECT DISTINCT run_id FROM packets WHERE status IN ('completed', 'integrated')
+                     )) AS total_cost,
+                    (SELECT COUNT(*) FROM packets WHERE status IN ('completed', 'integrated')) AS done_packets
+                """
+            ).fetchone()
+            if row is None or int(row["done_packets"] or 0) <= 0:
+                return 0.0
+            return float(row["total_cost"] or 0.0) / float(row["done_packets"])
+        finally:
+            conn.close()
+
+    def build_finops_payload(self, run_id: str) -> dict[str, Any]:
+        packets = self.list_packets(run_id, include_manifests=False)
+        conn = self._connect()
+        try:
+            child_rows = conn.execute(
+                "SELECT * FROM child_sessions WHERE run_id=? ORDER BY started_at ASC",
+                (run_id,),
+            ).fetchall()
+            tele_rows = conn.execute(
+                """
+                SELECT t.*, COALESCE(NULLIF(cs.role, ''), 'coordinator') AS role
+                FROM telemetry t
+                LEFT JOIN child_sessions cs ON cs.child_session_id = t.session_id
+                WHERE t.run_id=?
+                ORDER BY t.created_at ASC
+                """,
+                (run_id,),
+            ).fetchall()
+        finally:
+            conn.close()
+        return swarm_finops.compute_finops_summary(
+            packets,
+            [dict(r) for r in child_rows],
+            historical_cost_per_packet=self.get_historical_cost_per_packet(),
+            telemetry_rows=[dict(r) for r in tele_rows],
+        )
+
     # --- Packets ---
 
     def add_packets(self, run_id: str, packets: Sequence[Mapping[str, Any]]) -> list[str]:
@@ -527,8 +1059,11 @@ class SwarmStore:
                         """
                         INSERT INTO packets(
                             packet_id, run_id, worker_id, role, goal, status,
-                            owned_paths_json, read_only_paths_json, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)
+                            owned_paths_json, read_only_paths_json,
+                            depends_on_json, wave, packet_kind,
+                            rubric_json, retry_count,
+                            created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             pid,
@@ -538,6 +1073,11 @@ class SwarmStore:
                             str(pkt.get("goal") or ""),
                             _json_dumps(list(pkt.get("owned_paths") or ())),
                             _json_dumps(list(pkt.get("read_only_paths") or ())),
+                            _json_dumps(list(pkt.get("depends_on") or ())),
+                            int(pkt.get("wave") or 0),
+                            str(pkt.get("packet_kind") or "work"),
+                            _json_dumps(pkt.get("rubric") or {}),
+                            int(pkt.get("retry_count") or 0),
                             now,
                             now,
                         ),
@@ -554,9 +1094,11 @@ class SwarmStore:
 
     _PACKET_SUMMARY_COLS = (
         "packet_id, run_id, worker_id, role, goal, status, "
-        "owned_paths_json, read_only_paths_json, workspace_path, branch_name, "
+        "owned_paths_json, read_only_paths_json, depends_on_json, wave, packet_kind, "
+        "rubric_json, verify_verdict_json, retry_count, "
+        "workspace_path, branch_name, "
         "route_backend, route_label, model, provider, fallback_activated, "
-        "refused, error, tokens_saved, duration_ms, created_at, updated_at"
+        "refused, error, tokens_saved, duration_ms, started_at, finished_at, created_at, updated_at"
     )
 
     @staticmethod
@@ -564,6 +1106,14 @@ class SwarmStore:
         item = dict(row)
         item["owned_paths"] = _json_loads(item.pop("owned_paths_json", "[]"), [])
         item["read_only_paths"] = _json_loads(item.pop("read_only_paths_json", "[]"), [])
+        item["depends_on"] = _json_loads(item.pop("depends_on_json", "[]"), [])
+        item["rubric"] = _json_loads(item.pop("rubric_json", "{}"), {})
+        item["verify_verdict"] = _json_loads(item.pop("verify_verdict_json", "{}"), {})
+        item["retry_count"] = int(item.get("retry_count") or 0)
+        item["wave"] = int(item.get("wave") or 0)
+        item["packet_kind"] = str(item.get("packet_kind") or "work")
+        item["started_at"] = float(item.get("started_at") or 0.0)
+        item["finished_at"] = float(item.get("finished_at") or 0.0)
         if include_manifests:
             item["result"] = _json_loads(item.pop("result_json", "{}"), {})
             item["pre_manifest"] = _json_loads(item.pop("pre_manifest_json", "{}"), {})
@@ -627,6 +1177,14 @@ class SwarmStore:
             "error": "error",
             "tokens_saved": "tokens_saved",
             "duration_ms": "duration_ms",
+            "started_at": "started_at",
+            "finished_at": "finished_at",
+            "wave": "wave",
+            "packet_kind": "packet_kind",
+            "depends_on": "depends_on_json",
+            "rubric": "rubric_json",
+            "verify_verdict": "verify_verdict_json",
+            "retry_count": "retry_count",
             "result": "result_json",
             "pre_manifest": "pre_manifest_json",
             "post_manifest": "post_manifest_json",
@@ -672,6 +1230,7 @@ class SwarmStore:
         role: str,
         run_id: str = "",
         worker_id: str = "",
+        packet_id: str = "",
     ) -> None:
         now = time.time()
         with self._lock:
@@ -681,15 +1240,61 @@ class SwarmStore:
                 conn.execute(
                     """
                     INSERT INTO child_sessions(
-                        child_session_id, run_id, parent_session_id, worker_id,
+                        child_session_id, run_id, parent_session_id, worker_id, packet_id,
                         child_subagent_id, role, status, started_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, 'running', ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?)
                     ON CONFLICT(child_session_id) DO UPDATE SET
                         run_id=CASE WHEN excluded.run_id != '' THEN excluded.run_id ELSE child_sessions.run_id END,
+                        worker_id=CASE WHEN excluded.worker_id != '' THEN excluded.worker_id ELSE child_sessions.worker_id END,
+                        packet_id=CASE WHEN excluded.packet_id != '' THEN excluded.packet_id ELSE child_sessions.packet_id END,
                         child_subagent_id=excluded.child_subagent_id,
                         status='running'
                     """,
-                    (child_session_id, run_id, parent_session_id, worker_id, child_subagent_id, role, now),
+                    (
+                        child_session_id,
+                        run_id,
+                        parent_session_id,
+                        worker_id,
+                        packet_id,
+                        child_subagent_id,
+                        role,
+                        now,
+                    ),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+    def update_child_spin(
+        self,
+        child_session_id: str,
+        *,
+        distinct_steps: int,
+        last_tool_fp: str,
+        repeat_fp_count: int,
+    ) -> None:
+        """Persist zero-progress spin detector and step-recitation counters on child_sessions."""
+        if not child_session_id:
+            return
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    """
+                    UPDATE child_sessions
+                    SET distinct_steps=?, last_tool_fp=?, repeat_fp_count=?
+                    WHERE child_session_id=?
+                    """,
+                    (
+                        max(0, int(distinct_steps)),
+                        str(last_tool_fp or ""),
+                        max(0, int(repeat_fp_count)),
+                        child_session_id,
+                    ),
                 )
                 conn.execute("COMMIT")
             except Exception:
@@ -895,7 +1500,7 @@ class SwarmStore:
         if run is None:
             return {
                 "ok": True,
-                "api_version": SCHEMA_VERSION,
+                "api_version": API_VERSION,
                 "plugin_version": plugin_version,
                 "run": None,
                 "scaling": {
@@ -1039,6 +1644,11 @@ class SwarmStore:
                     "cache_hit_pct": w_cache_pct,
                     "duration_ms": int(pkt.get("duration_ms") or 0),
                     "branch": str(pkt.get("branch_name") or ""),
+                    "wave": int(pkt.get("wave") or 0),
+                    "depends_on": list(pkt.get("depends_on") or ()),
+                    "packet_kind": str(pkt.get("packet_kind") or "work"),
+                    "started_at": float(pkt.get("started_at") or 0.0),
+                    "finished_at": float(pkt.get("finished_at") or 0.0),
                 }
             )
 
@@ -1069,9 +1679,13 @@ class SwarmStore:
         conflicts = _json_loads(str(run.get("conflicts_json") or "[]"), [])
         conflict_count = len(conflicts) if isinstance(conflicts, list) else int(conflicts or 0)
         refusal_resolution = _json_loads(str(run.get("refusal_resolution_json") or "{}"), {})
+        outbox_pending = self.list_outbox_items(rid, status="pending")
+        outbox_all = self.list_outbox_items(rid)
+        outbox_recent = [x for x in outbox_all if x.get("status") != "pending"][-20:]
+        outbox_approved_count = sum(1 for x in outbox_all if x.get("status") == "approved")
         payload: dict[str, Any] = {
             "ok": True,
-            "api_version": SCHEMA_VERSION,
+            "api_version": API_VERSION,
             "plugin_version": plugin_version,
             "run": {
                 "id": rid,
@@ -1090,7 +1704,13 @@ class SwarmStore:
                 "max_total_packets": int(run["max_total_packets"]),
                 "packet_timeout_s": int(run["packet_timeout_s"]),
                 "budget_directive": str(run.get("budget_directive") or ""),
+                "posture": str(run.get("posture") or "standard"),
+                "undo_status": str(run.get("undo_status") or "none"),
+                "outbox_pending_count": len(outbox_pending),
+                "outbox_approved_count": outbox_approved_count,
             },
+            "outbox_pending": outbox_pending,
+            "outbox_recent": outbox_recent,
             "scaling": {
                 "active_workers": active_workers,
                 "max_concurrent_children": int(run["max_concurrent_children"]),

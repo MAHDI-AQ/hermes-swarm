@@ -286,6 +286,11 @@ const normalizeWorker = (item, idx) => {
     detail: String(w.detail || w.current_task || '').trim(),
     steps: Math.max(0, Number(w.steps || w.tool_calls || 0) || 0),
     durationMs: Math.max(0, Number(w.duration_ms || w.durationMs || 0) || 0),
+    wave: Math.max(0, Number(w.wave || 0) || 0),
+    dependsOn: Array.isArray(w.depends_on) ? w.depends_on.map(String) : [],
+    packetKind: String(w.packet_kind || 'work').trim().toLowerCase(),
+    startedAt: Math.max(0, Number(w.started_at || 0) || 0),
+    finishedAt: Math.max(0, Number(w.finished_at || 0) || 0),
     branch: String(w.branch || '').trim(),
     route: routeInfo.label,
     routeBackend: String(w.backend || routeInfo.backend || '').trim(),
@@ -367,6 +372,7 @@ const normalizeSwarmState = raw => {
   const wsRaw = raw.workspace && typeof raw.workspace === 'object' ? raw.workspace : {}
   const rawWsMode = String(wsRaw.mode || 'non_git_workspace').trim().toLowerCase()
   const isGitWorktree = rawWsMode === 'git_worktree' || rawWsMode === 'worktree'
+  const isRemoteScoped = rawWsMode === 'remote_scoped'
   const conflicts = Math.max(
     0,
     Array.isArray(wsRaw.conflicts) ? wsRaw.conflicts.length : Number(wsRaw.conflicts || 0) || 0
@@ -422,8 +428,14 @@ const normalizeSwarmState = raw => {
       status: runStatus || 'running',
       completedPackets,
       failedPackets,
-      totalPackets: Math.max(0, Number(rawTotalPackets) || 0)
+      totalPackets: Math.max(0, Number(rawTotalPackets) || 0),
+      posture: String((runObj && runObj.posture) || 'standard'),
+      undoStatus: String((runObj && runObj.undo_status) || 'none'),
+      outboxPendingCount: Math.max(0, Number((runObj && runObj.outbox_pending_count) || 0) || 0),
+      outboxApprovedCount: Math.max(0, Number((runObj && runObj.outbox_approved_count) || 0) || 0)
     },
+    outboxPending: Array.isArray(raw.outbox_pending) ? raw.outbox_pending : [],
+    outboxRecent: Array.isArray(raw.outbox_recent) ? raw.outbox_recent : [],
     scaling: {
       activeWorkers,
       maxConcurrentChildren: maxChildren,
@@ -435,6 +447,7 @@ const normalizeSwarmState = raw => {
     workspace: {
       mode: rawWsMode,
       isGitWorktree,
+      isRemoteScoped,
       conflicts,
       scopeHealthy
     },

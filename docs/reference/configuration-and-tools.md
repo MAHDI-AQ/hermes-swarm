@@ -1,6 +1,6 @@
 # Configuration, Commands, Tools & API Reference
 
-Authoritative `v1.0.0` specification for `hermes-swarm` (`manifest_version: 2`, `requires_hermes: ">=1.1.0,<2.0.0"`, `requires-python = ">=3.11,<4.0"`, zero Python dependencies).
+Authoritative `v1.0.1` specification for `hermes-swarm` (`manifest_version: 2`, `requires_hermes: ">=1.1.0,<2.0.0"`, `requires-python = ">=3.11,<4.0"`, zero Python dependencies).
 
 ## 1. Plugin Configuration (`plugin.yaml` `config_schema`)
 
@@ -8,7 +8,7 @@ All plugin settings are optional and live under `plugins.config.hermes-swarm` in
 
 | Setting | Type | Default | Allowed Values / Bounds | Description |
 |---|---|---|---|---|
-| `workspace_mode` | `string` | `"auto"` | `"auto"`, `"git_worktree"`, `"shared_scoped"`, `"isolated_copy"` | Workspace isolation engine. `"auto"` selects `"git_worktree"` inside valid Git repositories and Non-Git scoped isolation elsewhere. |
+| `workspace_mode` | `string` | `"auto"` | `"auto"`, `"git_worktree"`, `"shared_scoped"`, `"isolated_copy"`, `"remote_scoped"` | Workspace isolation engine. `"auto"` selects `"git_worktree"` inside valid Git repositories, `"remote_scoped"` on `ssh`/`docker` terminal backends, and Non-Git scoped isolation elsewhere. |
 | `role_routes` | `object` | `{}` | Map of role name to route/profile string | Optional mapping from logical swarm roles (for example `coordinator`, `lead`, `builder`, `reviewer`, `researcher`) to `advanced-delegation` `option` (`model_map`) or `profile` (`profile_routes`) names. |
 | `fallback_to_default_route` | `boolean` | `true` | `true`, `false` | When `true`, falls back to the active Hermes default route if a mapped `advanced-delegation` route is unavailable or refused. |
 | `max_swarm_depth` | `integer` | `2` | `>= 1` | Maximum orchestration depth for pyramid scaling (`0` coordinator, `1` leads, `2` leaf workers). Prevents unbounded recursive delegation. |
@@ -46,7 +46,7 @@ All 6 tools are registered declaratively via `hermes_sdk.Plugin` and return comp
 | `swarm_submit` | Worker | Validates and records a worker's structured `WorkPacketResult`, spills verbose logs/evidence to `.swarm/artifacts/<run_id>/<worker_id>.md`, and returns a compact confirmation (`<= 600` tokens in parent context). |
 | `swarm_status` | Any | Returns current run metadata, scaling state (`active_workers`, `max_concurrent_children`, `mode`), workspace health, worker route/model telemetry, cache efficiency, and circuit-breaker status. |
 | `swarm_integrate` | Coordinator | Verifies completed packets, executes `git merge-tree` conflict dry-runs (Git Worktree mode) or SHA-256 provenance checks (Non-Git mode), merges clean outputs, optionally prunes temporary worktrees/copies, and finalizes run state. |
-| `swarm_control` | Coordinator | Applies explicit lifecycle transitions (`pause`, `resume`, `stop`, `reset_breaker`, `cleanup`) to an active or halted run while preserving completed packets. |
+| `swarm_control` | Coordinator | Applies explicit lifecycle transitions (`pause`, `resume`, `stop`, `reset_breaker`, `cleanup`, `undo`, `approve_outbox`, `dismiss_outbox`) to an active or halted run while preserving completed packets. |
 
 ## 4. `WorkPacketResult` Schema
 
@@ -70,7 +70,8 @@ The standalone `dashboard/plugin_api.py` router exposes pure JSON REST endpoints
 |---|---|
 | `GET / HEAD /api/plugins/hermes-swarm/state` | Returns the active run snapshot for the Desktop Cockpit (`?run_id=<id>` and `?session_id=<id>` optional; returns `run: null` when idle). |
 | `GET / HEAD /api/plugins/hermes-swarm/runs` | Lists recent stored runs (`?limit=<1..100>` default `25`, `?session_id=<id>` optional). |
-| `POST /api/plugins/hermes-swarm/control` | Applies a control action (`{"action": "pause" \| "resume" \| "stop" \| "reset_breaker", "run_id": "...", "session_id": "..."}`) and returns the updated state payload. Returns HTTP `409` if `resume` is attempted on a stopped run or while a `billing_or_auth` circuit breaker is open. |
+| `GET / HEAD /api/plugins/hermes-swarm/artifact` | Returns buffered UTF-8 artifact content (`<= 64 KB`, `?run_id=<id>&kind=handover\|proof\|report\|conflict&worker_id=<id>`). For `kind=report`, falls back to SQLite `result_json` when compact yields were not spilled to disk. |
+| `POST /api/plugins/hermes-swarm/control` | Applies a control action (`{"action": "pause" \| "resume" \| "stop" \| "reset_breaker" \| "undo" \| "approve_outbox" \| "dismiss_outbox", "run_id": "...", "session_id": "...", "item_ids": [...], "note": "..."}`) and returns the updated state payload. Returns HTTP `409` if `resume` or `undo` is rejected by state guards. |
 
 ### Canonical `/api/plugins/hermes-swarm/state` Payload
 
@@ -78,7 +79,7 @@ The standalone `dashboard/plugin_api.py` router exposes pure JSON REST endpoints
 {
   "ok": true,
   "api_version": 1,
-  "plugin_version": "1.0.0",
+  "plugin_version": "1.0.1",
   "run": {
     "run_id": "run-2026-001",
     "session_id": "sess-001",

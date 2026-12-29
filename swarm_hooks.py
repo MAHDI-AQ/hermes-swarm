@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -30,6 +33,7 @@ from hermes_sdk.hooks import (
 
 from . import (
     swarm_config,
+    swarm_dag,
     swarm_delegation,
     swarm_prefix,
     swarm_resilience,
@@ -42,11 +46,31 @@ hooks_group = Plugin()
 _FILE_WRITE_TOOLS: frozenset[str] = frozenset(
     {"write_file", "patch", "edit_file", "delete_file", "create_file", "apply_patch"}
 )
+_SHELL_TOOLS: frozenset[str] = frozenset(
+    {"terminal", "bash", "execute_command", "run_command", "shell"}
+)
+_SPIN_NUDGE_THRESHOLD = 3
+_SPIN_BLOCK_THRESHOLD = 5
+_RECITATION_INTERVAL_STEPS = 4
 
 _V4A_TARGET_RE = re.compile(
     r"^\*{3}\s+(?:(?:Update|Add|Delete)\s+File|Move\s+to(?:\s+File)?)\s*:\s*(.+?)\s*$",
     re.MULTILINE,
 )
+_UNIFIED_DIFF_TARGET_RE = re.compile(
+    r"^(?:\+\+\+|---)\s+(?:[ab]/)?([^\t\r\n]+)",
+    re.MULTILINE,
+)
+_GIT_RENAME_RE = re.compile(r"^rename\s+(?:from|to)\s+(.+?)\s*$", re.MULTILINE)
+_PACKET_TAG_RE = re.compile(r"\[pkt:([A-Za-z0-9._-]+)\]")
+_HEX_NOISE_RE = re.compile(r"0x[0-9a-fA-F]+")
+_DIGIT_NOISE_RE = re.compile(r"\b\d+\b")
+_FORBIDDEN_CHILD_GIT_RE = re.compile(
+    r"\bgit(?:\s+(?:-[A-Za-z]|--[A-Za-z0-9-]+)(?:=[^\s]+|\s+[^\s-]+)?)*\s+(?:push|worktree)\b",
+    re.IGNORECASE,
+)
+_EXIT_CODE_TEXT_RE = re.compile(r"(?:exited with code|exit[_ ]code[:=\s])\s*([1-9]\d*)", re.IGNORECASE)
+_PARENT_ESCAPE_RE = re.compile(r"(?:^|[\s'\"=/])(?:\.\.[/\\]){2,}")
 
 
 def _emit_safe(ctx: HookContext, event_name: str, payload: dict[str, Any]) -> None:
@@ -74,7 +98,63 @@ def _extract_target_paths(args: Mapping[str, Any]) -> list[str]:
                 if target and target not in seen:
                     seen.add(target)
                     targets.append(target)
+            for match in _UNIFIED_DIFF_TARGET_RE.finditer(patch_val):
+                target = match.group(1).strip().strip('"').strip("'")
+                if target.startswith(("a/", "b/")):
+                    target = target[2:]
+                if target and target != "/dev/null" and target not in seen:
+                    seen.add(target)
+                    targets.append(target)
+            for match in _GIT_RENAME_RE.finditer(patch_val):
+                target = match.group(1).strip().strip('"').strip("'")
+                if target and target not in seen:
+                    seen.add(target)
+                    targets.append(target)
     return targets
+
+
+def _extract_error_snippet(result: Any) -> str | None:
+    if isinstance(result, Mapping):
+        if result.get("ok") is False:
+            return str(result.get("error") or result.get("message") or "tool_error")
+        err = result.get("error")
+        if err:
+            return str(err)
+        for code_key in ("returncode", "exit_code"):
+            code = result.get(code_key)
+            if isinstance(code, int) and code != 0:
+                tail = str(result.get("stderr") or result.get("output") or f"exit_{code}")
+                return f"exit={code} {tail}"
+        return None
+    if isinstance(result, str):
+        stripped = result.strip()
+        if stripped.startswith("{"):
+            try:
+                parsed = json.loads(stripped)
+            except (json.JSONDecodeError, TypeError):
+                parsed = None
+            if isinstance(parsed, Mapping):
+                return _extract_error_snippet(parsed)
+        if stripped.startswith(("Error:", "ToolError:", "Traceback ")):
+            return stripped
+        exit_match = _EXIT_CODE_TEXT_RE.search(stripped)
+        if exit_match:
+            return f"exit={exit_match.group(1)} {stripped[:180]}"
+    return None
+
+
+def _tool_failure_fingerprint(tool_name: str, args: Any, error_text: str) -> str:
+    primary = ""
+    if isinstance(args, Mapping):
+        for key in ("command", "cmd", "path", "file_path", "target_path", "query"):
+            val = args.get(key)
+            if isinstance(val, str) and val.strip():
+                primary = " ".join(val.split())[:120]
+                break
+    norm_err = _HEX_NOISE_RE.sub("0xH", " ".join(error_text.split()))
+    norm_err = _DIGIT_NOISE_RE.sub("N", norm_err)[:160]
+    raw = f"{tool_name}|{primary}|{norm_err}".encode("utf-8", errors="replace")
+    return hashlib.sha256(raw).hexdigest()[:16]
 
 
 @hooks_group.on(turn.before_start)
@@ -82,6 +162,43 @@ def on_turn_before_start(ctx: HookContext, event: TurnInput) -> AddContext | Non
     """Inject compact dynamic swarm state ONLY at user-message tail, never mutating system prompt."""
     store = swarm_store.get_store(ctx.services)
     sid = str(event.session_id or ctx.session.session_id or "")
+
+    # 0. Delegated child worker: zero-token tax unless spinning or due for periodic goal recitation.
+    child = store.get_child_session(sid) if sid else None
+    if child is not None and child.get("run_id"):
+        if str(child.get("status") or "") != "running":
+            return None
+        pkt = (
+            store.get_packet(
+                str(child["run_id"]),
+                str(child.get("packet_id") or child.get("worker_id") or ""),
+                include_manifests=False,
+            )
+            if (child.get("packet_id") or child.get("worker_id"))
+            else None
+        )
+        wid = str(child.get("worker_id") or (pkt["worker_id"] if pkt else "worker"))
+        owned = list(pkt["owned_paths"]) if pkt else []
+        repeats = int(child.get("repeat_fp_count") or 0)
+        steps = int(child.get("distinct_steps") or 0)
+        if repeats >= _SPIN_NUDGE_THRESHOLD:
+            return AddContext(
+                text=swarm_prefix.build_child_spin_nudge(
+                    worker_id=wid,
+                    owned_paths=owned,
+                    repeat_count=repeats,
+                )
+            )
+        if steps > 0 and steps % _RECITATION_INTERVAL_STEPS == 0 and pkt is not None:
+            return AddContext(
+                text=swarm_prefix.build_child_goal_recitation(
+                    worker_id=wid,
+                    goal=str(pkt.get("goal") or ""),
+                    owned_paths=owned,
+                    distinct_steps=steps,
+                )
+            )
+        return None
 
     # 1. Check armed /swarm session goal
     armed_goal = store.get_armed_goal(sid)
@@ -109,6 +226,11 @@ def on_turn_before_start(ctx: HookContext, event: TurnInput) -> AddContext | Non
     packets = store.list_packets(rid, include_manifests=False)
     active = sum(1 for p in packets if p["status"] in {"running", "dispatched"})
     completed = sum(1 for p in packets if p["status"] in {"completed", "integrated"})
+    ready_frontier, blocked_dag = swarm_dag.select_ready_frontier(packets)
+    ledger = store.get_run_ledger(rid)
+    outbox_all = store.list_outbox_items(rid)
+    outbox_pending_n = sum(1 for x in outbox_all if x.get("status") == "pending")
+    outbox_approved_n = sum(1 for x in outbox_all if x.get("status") == "approved")
     cb = store.get_circuit_breaker(rid)
 
     tail = swarm_prefix.build_user_tail_context(
@@ -125,6 +247,11 @@ def on_turn_before_start(ctx: HookContext, event: TurnInput) -> AddContext | Non
         budget_directive=str(run.get("budget_directive") or ""),
         circuit_breaker_tripped=bool(cb["tripped"]),
         circuit_breaker_reason=str(cb["reason"]),
+        ready_next_wave=len(ready_frontier),
+        blocked_dag=len(blocked_dag),
+        dead_end_count=len(ledger["dead_ends"]),
+        outbox_pending_count=outbox_pending_n,
+        outbox_approved_count=outbox_approved_n,
     )
     refusal = store.get_refusal_resolution(rid)
     if refusal.get("action") in {"retry_default_route", "error"}:
@@ -153,45 +280,129 @@ def on_tool_before_call(ctx: HookContext, event: ToolProposed) -> ToolBlock | No
                     )
                 )
 
-    # Guard 2: Enforce owned_paths / read_only_paths confinement inside delegated child workers.
-    if event.tool_name in _FILE_WRITE_TOOLS:
-        child = store.get_child_session(sid) if sid else None
-        if child is not None and child.get("run_id"):
-            run = store.get_run(str(child["run_id"]))
-            pkt = (
-                store.get_packet(
-                    str(child["run_id"]),
-                    str(child.get("worker_id") or ""),
-                    include_manifests=False,
+    # Guard 2a: Zero-progress spin circuit breaker inside delegated child workers.
+    child = store.get_child_session(sid) if sid else None
+    if child is not None and child.get("run_id"):
+        if (
+            int(child.get("repeat_fp_count") or 0) >= _SPIN_BLOCK_THRESHOLD
+            and event.tool_name != "swarm_submit"
+        ):
+            return ToolBlock(
+                message=(
+                    f"Zero-progress spin circuit breaker tripped "
+                    f"({int(child.get('repeat_fp_count') or 0)}x identical failure). "
+                    "Submit partial or blocked WorkPacketResult via swarm_submit now."
                 )
-                if child.get("worker_id")
-                else None
             )
-            if run is not None and pkt is not None:
-                targets = _extract_target_paths(
-                    event.args if isinstance(event.args, Mapping) else {}
+
+    # Guard 2b: Enforce owned_paths / read_only_paths confinement inside delegated child workers.
+    if event.tool_name in _FILE_WRITE_TOOLS and child is not None and child.get("run_id"):
+        run = store.get_run(str(child["run_id"]))
+        pkt_key = str(child.get("packet_id") or child.get("worker_id") or "")
+        pkt = (
+            store.get_packet(str(child["run_id"]), pkt_key, include_manifests=False)
+            if pkt_key
+            else None
+        )
+        if run is not None and pkt is not None:
+            targets = _extract_target_paths(
+                event.args if isinstance(event.args, Mapping) else {}
+            )
+            base_root = Path(pkt["workspace_path"] or run["project_root"])
+            for target in targets:
+                allowed, reason = swarm_workspace.check_write_scope(
+                    target,
+                    project_root=base_root,
+                    owned_paths=pkt["owned_paths"],
+                    read_only_paths=pkt["read_only_paths"],
                 )
-                base_root = Path(pkt["workspace_path"] or run["project_root"])
-                for target in targets:
-                    allowed, reason = swarm_workspace.check_write_scope(
-                        target,
-                        project_root=base_root,
-                        owned_paths=pkt["owned_paths"],
-                        read_only_paths=pkt["read_only_paths"],
+                if not allowed:
+                    return ToolBlock(message=reason)
+
+    # Guard 2c: Terminal workdir confinement & high-signal sandbox escape guard inside child workers.
+    if event.tool_name in _SHELL_TOOLS and child is not None and child.get("run_id"):
+        run = store.get_run(str(child["run_id"]))
+        pkt_key = str(child.get("packet_id") or child.get("worker_id") or "")
+        pkt = (
+            store.get_packet(str(child["run_id"]), pkt_key, include_manifests=False)
+            if pkt_key
+            else None
+        )
+        if run is not None and pkt is not None and isinstance(event.args, Mapping):
+            base_root = Path(pkt["workspace_path"] or run["project_root"]).resolve()
+            project_root = Path(run["project_root"]).resolve()
+            isolated = base_root != project_root
+            for wd_key in ("workdir", "cwd", "directory"):
+                raw_wd = event.args.get(wd_key)
+                if isinstance(raw_wd, str) and raw_wd.strip():
+                    resolved_wd = Path(raw_wd.strip()).expanduser()
+                    if not resolved_wd.is_absolute():
+                        resolved_wd = base_root / resolved_wd
+                    resolved_wd = resolved_wd.resolve()
+                    if not resolved_wd.is_relative_to(base_root):
+                        return ToolBlock(
+                            message=(
+                                f"Terminal {wd_key} '{raw_wd}' escapes assigned workspace '{base_root}'."
+                            )
+                        )
+            cmd = str(event.args.get("command") or event.args.get("cmd") or "")
+            if cmd and _FORBIDDEN_CHILD_GIT_RE.search(cmd):
+                return ToolBlock(
+                    message=(
+                        "Child workers may not run 'git push' or 'git worktree'; "
+                        "commit locally and let swarm_integrate handle integration."
                     )
-                    if not allowed:
-                        return ToolBlock(message=reason)
+                )
+            if cmd and isolated and _PARENT_ESCAPE_RE.search(cmd):
+                return ToolBlock(
+                    message=(
+                        f"Command contains parent-directory escape ('../..') outside isolated workspace '{base_root}'."
+                    )
+                )
 
     return None
 
 
 @hooks_group.on(tool.finished)
 def on_tool_finished(ctx: HookContext, event: ToolFinished) -> None:
-    """Capture resolved route/model/provider and refusal resolution from delegate_task results."""
-    if event.tool_name != "delegate_task":
-        return
+    """Capture spin/recitation counters for children and delegation telemetry for coordinators."""
     store = swarm_store.get_store(ctx.services)
     sid = str(event.session_id or ctx.session.session_id or "")
+
+    # Update child worker spin detector on every tool completion.
+    child = store.get_child_session(sid) if sid else None
+    if child is not None and child.get("run_id") and event.tool_name != "delegate_task":
+        err_text = _extract_error_snippet(event.result)
+        prev_steps = int(child.get("distinct_steps") or 0)
+        prev_fp = str(child.get("last_tool_fp") or "")
+        prev_rep = int(child.get("repeat_fp_count") or 0)
+        if err_text is None:
+            store.update_child_spin(
+                sid,
+                distinct_steps=prev_steps + 1,
+                last_tool_fp="",
+                repeat_fp_count=0,
+            )
+        else:
+            fp = _tool_failure_fingerprint(event.tool_name, event.args, err_text)
+            if fp == prev_fp:
+                store.update_child_spin(
+                    sid,
+                    distinct_steps=prev_steps,
+                    last_tool_fp=fp,
+                    repeat_fp_count=prev_rep + 1,
+                )
+            else:
+                store.update_child_spin(
+                    sid,
+                    distinct_steps=prev_steps + 1,
+                    last_tool_fp=fp,
+                    repeat_fp_count=1,
+                )
+        return
+
+    if event.tool_name != "delegate_task":
+        return
     run = store.get_latest_run(sid) if sid else None
     if run is None:
         return
@@ -266,10 +477,18 @@ def on_tool_finished(ctx: HookContext, event: ToolFinished) -> None:
             refused_packets_updated += 1
         elif entry.status in {"completed", "error", "failed"} and pkt["status"] not in {
             "completed",
+            "partial",
+            "blocked",
+            "failed",
             "integrated",
+            "refused",
         }:
-            updates["status"] = "failed" if entry.status == "error" else entry.status
-        if entry.duration_ms > 0:
+            if entry.status == "completed":
+                updates["status"] = "failed"
+                updates["error"] = "Worker exited without calling swarm_submit"
+            else:
+                updates["status"] = "failed"
+        if entry.duration_ms > 0 and int(pkt.get("duration_ms") or 0) <= 0:
             updates["duration_ms"] = entry.duration_ms
         if updates:
             store.update_packet(pkt["packet_id"], **updates)
@@ -315,16 +534,31 @@ def on_subagent_started(ctx: HookContext, event: ChildRequested) -> None:
     run = store.get_latest_run(parent_sid) if parent_sid else None
     rid = str(run["run_id"]) if run is not None else ""
     worker_id = ""
+    packet_id = ""
     if rid:
         packets = store.list_packets(rid, include_manifests=False)
         child_goal = str(event.child_goal or "").strip()
-        chosen = next(
-            (p for p in packets if p["status"] == "dispatched" and child_goal and p["goal"].strip() == child_goal),
-            None,
-        ) or next((p for p in packets if p["status"] == "dispatched"), None)
+        tag_match = _PACKET_TAG_RE.search(child_goal)
+        chosen = None
+        if tag_match:
+            tagged_id = tag_match.group(1)
+            chosen = next(
+                (p for p in packets if p["packet_id"] == tagged_id or p["worker_id"] == tagged_id),
+                None,
+            )
+        if chosen is None:
+            chosen = next(
+                (p for p in packets if p["status"] == "dispatched" and child_goal and p["goal"].strip() == child_goal),
+                None,
+            ) or next((p for p in packets if p["status"] == "dispatched"), None)
         if chosen is not None:
             worker_id = str(chosen["worker_id"])
-            store.update_packet(chosen["packet_id"], status="running")
+            packet_id = str(chosen["packet_id"])
+            store.update_packet(
+                packet_id,
+                status="running",
+                started_at=float(chosen.get("started_at") or 0.0) or time.time(),
+            )
     store.record_child_started(
         child_session_id=child_sid,
         parent_session_id=parent_sid,
@@ -332,6 +566,7 @@ def on_subagent_started(ctx: HookContext, event: ChildRequested) -> None:
         role=str(event.child_role or "worker"),
         run_id=rid,
         worker_id=worker_id,
+        packet_id=packet_id,
     )
     _emit_safe(ctx, "worker.started", {"run_id": rid, "child_session_id": child_sid})
 
@@ -351,13 +586,26 @@ def on_subagent_stopped(ctx: HookContext, event: ChildFinished) -> None:
         duration_ms=duration_ms,
     )
     child = store.get_child_session(child_sid)
-    if child and child.get("run_id") and child.get("worker_id"):
+    if child and child.get("run_id") and (child.get("packet_id") or child.get("worker_id")):
+        pkt_key = str(child.get("packet_id") or child.get("worker_id"))
         pkt = store.get_packet(
-            str(child["run_id"]), str(child["worker_id"]), include_manifests=False
+            str(child["run_id"]), pkt_key, include_manifests=False
         )
-        if pkt is not None and pkt["status"] in {"running", "dispatched"}:
-            mapped = "completed" if child_status == "completed" else "failed"
-            store.update_packet(pkt["packet_id"], status=mapped, duration_ms=duration_ms)
+        if pkt is not None:
+            updates: dict[str, Any] = {}
+            if duration_ms > 0 and int(pkt.get("duration_ms") or 0) <= 0:
+                updates["duration_ms"] = duration_ms
+            if float(pkt.get("finished_at") or 0.0) <= 0.0:
+                updates["finished_at"] = time.time()
+            if pkt["status"] in {"running", "dispatched"}:
+                updates["status"] = "failed"
+                updates["error"] = (
+                    "Worker exited without calling swarm_submit"
+                    if child_status == "completed"
+                    else f"Child exited with status={child_status}"
+                )
+            if updates:
+                store.update_packet(pkt["packet_id"], **updates)
     _emit_safe(ctx, "worker.stopped", {"child_session_id": child_sid, "status": child_status})
 
 
@@ -388,8 +636,10 @@ def on_model_request_finished(ctx: HookContext, event: ApiReceived) -> None:
         cost_usd=float(merged.get("cost_usd") or 0.0),
     )
 
-    if child is not None and child.get("worker_id"):
-        pkt = store.get_packet(rid, str(child["worker_id"]), include_manifests=False)
+    if child is not None and (child.get("packet_id") or child.get("worker_id")):
+        pkt = store.get_packet(
+            rid, str(child.get("packet_id") or child.get("worker_id")), include_manifests=False
+        )
         if pkt is not None:
             updates: dict[str, Any] = {}
             if merged.get("model"):

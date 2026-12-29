@@ -2,7 +2,7 @@
 import * as SdkNs from '@hermes/plugin-sdk'
 import { createContext, createElement, memo, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 const ID = 'hermes-swarm'
-const PLUGIN_VERSION_FALLBACK = '1.0.0'
+const PLUGIN_VERSION_FALLBACK = '1.0.1'
 const UI_STORAGE_KEY = 'hsw:ui:v1'
 const GAMIFICATION_STORAGE_KEY = 'hsw:gamification:v1'
 const WORKER_PAGE_SIZE = 12
@@ -246,6 +246,11 @@ activity: String(w.activity || w.activity_kind || w.phase || '').trim().toLowerC
 detail: String(w.detail || w.current_task || '').trim(),
 steps: Math.max(0, Number(w.steps || w.tool_calls || 0) || 0),
 durationMs: Math.max(0, Number(w.duration_ms || w.durationMs || 0) || 0),
+wave: Math.max(0, Number(w.wave || 0) || 0),
+dependsOn: Array.isArray(w.depends_on) ? w.depends_on.map(String) : [],
+packetKind: String(w.packet_kind || 'work').trim().toLowerCase(),
+startedAt: Math.max(0, Number(w.started_at || 0) || 0),
+finishedAt: Math.max(0, Number(w.finished_at || 0) || 0),
 branch: String(w.branch || '').trim(),
 route: routeInfo.label,
 routeBackend: String(w.backend || routeInfo.backend || '').trim(),
@@ -322,6 +327,7 @@ const tierCount = Math.max(1, Number(scalingRaw.tier_count || (scalingMode === '
 const wsRaw = raw.workspace && typeof raw.workspace === 'object' ? raw.workspace : {}
 const rawWsMode = String(wsRaw.mode || 'non_git_workspace').trim().toLowerCase()
 const isGitWorktree = rawWsMode === 'git_worktree' || rawWsMode === 'worktree'
+const isRemoteScoped = rawWsMode === 'remote_scoped'
 const conflicts = Math.max(
 0,
 Array.isArray(wsRaw.conflicts) ? wsRaw.conflicts.length : Number(wsRaw.conflicts || 0) || 0
@@ -374,8 +380,14 @@ goal: String((runObj && runObj.goal) || ''),
 status: runStatus || 'running',
 completedPackets,
 failedPackets,
-totalPackets: Math.max(0, Number(rawTotalPackets) || 0)
+totalPackets: Math.max(0, Number(rawTotalPackets) || 0),
+posture: String((runObj && runObj.posture) || 'standard'),
+undoStatus: String((runObj && runObj.undo_status) || 'none'),
+outboxPendingCount: Math.max(0, Number((runObj && runObj.outbox_pending_count) || 0) || 0),
+outboxApprovedCount: Math.max(0, Number((runObj && runObj.outbox_approved_count) || 0) || 0)
 },
+outboxPending: Array.isArray(raw.outbox_pending) ? raw.outbox_pending : [],
+outboxRecent: Array.isArray(raw.outbox_recent) ? raw.outbox_recent : [],
 scaling: {
 activeWorkers,
 maxConcurrentChildren: maxChildren,
@@ -387,6 +399,7 @@ tierCount
 workspace: {
 mode: rawWsMode,
 isGitWorktree,
+isRemoteScoped,
 conflicts,
 scopeHealthy
 },
@@ -441,6 +454,7 @@ title: 'Concurrency ceiling inherited from Hermes delegation.max_concurrent_chil
 workspace: {
 gitWorktree: 'Git Worktree',
 nonGit: 'Non-Git Workspace',
+remoteScoped: 'Remote Scoped',
 healthy: 'Healthy',
 scopeWarn: 'Scope warning',
 conflicts: n => (n === 1 ? '1 conflict' : `${n} conflicts`)
@@ -647,18 +661,23 @@ if (detail) return String(detail)
 if (status >= 400) return `Control request failed (HTTP ${status})`
 return 'Control request failed'
 }
-const sendSwarmControl = async (ctx, action, runId, sessionId) => {
+const sendSwarmControl = async (ctx, action, runId, sessionId, extra = null) => {
 if (!ctx || typeof ctx.rest !== 'function') {
 return { ok: false, status: 0, error: 'Dashboard REST client unavailable' }
 }
-try {
-const res = await ctx.rest('/control', {
-method: 'POST',
-body: {
+const payload = {
 action,
 run_id: runId || undefined,
 session_id: sessionId || undefined
 }
+if (extra && typeof extra === 'object') {
+if (Array.isArray(extra.itemIds) && extra.itemIds.length > 0) payload.item_ids = extra.itemIds
+if (extra.note) payload.note = String(extra.note)
+}
+try {
+const res = await ctx.rest('/control', {
+method: 'POST',
+body: payload
 })
 const status = Number((res && (res.status || res.statusCode)) || 0)
 if (status >= 400 || (res && res.ok === false)) {
@@ -671,6 +690,28 @@ return { ok: true, status: status || 200, data: res }
 } catch (err) {
 const status = Number((err && (err.status || err.statusCode)) || 0)
 return { ok: false, status, error: extractControlError(err) }
+}
+}
+const fetchSwarmRuns = async (ctx, limit = 15, sessionId = '') => {
+if (!ctx || typeof ctx.rest !== 'function') return []
+const qs = [`limit=${encodeURIComponent(String(limit))}`]
+if (sessionId) qs.push(`session_id=${encodeURIComponent(sessionId)}`)
+try {
+const res = await ctx.rest(`/runs?${qs.join('&')}`)
+return res && Array.isArray(res.runs) ? res.runs : []
+} catch {
+return []
+}
+}
+const fetchSwarmArtifact = async (ctx, runId, kind = 'handover', workerId = '') => {
+if (!ctx || typeof ctx.rest !== 'function' || !runId) return null
+const qs = [`run_id=${encodeURIComponent(runId)}`, `kind=${encodeURIComponent(kind)}`]
+if (workerId) qs.push(`worker_id=${encodeURIComponent(workerId)}`)
+try {
+const res = await ctx.rest(`/artifact?${qs.join('&')}`)
+return res && res.ok ? res : null
+} catch {
+return null
 }
 }
 const PX_SIZE = 64
@@ -4020,8 +4061,12 @@ h('span', { className: joinClasses('hsw-pill', modeTone) }, modeLabel)
 }
 const WorkspaceModeBadge = ({ workspace, t }) => {
 if (!workspace) return null
-const modeLabel = workspace.isGitWorktree ? t('workspace.gitWorktree') : t('workspace.nonGit')
-const modeClass = workspace.isGitWorktree ? 'hsw-tone-good' : 'hsw-tone-info'
+const modeLabel = workspace.isRemoteScoped
+? t('workspace.remoteScoped')
+: workspace.isGitWorktree
+? t('workspace.gitWorktree')
+: t('workspace.nonGit')
+const modeClass = workspace.isGitWorktree ? 'hsw-tone-good' : workspace.isRemoteScoped ? 'hsw-tone-violet' : 'hsw-tone-info'
 let healthText = t('workspace.healthy')
 let healthClass = 'hsw-tone-good'
 if (workspace.conflicts > 0) {
@@ -4199,6 +4244,101 @@ opt
 )
 )
 }
+const WaveGanttChart = memo(function WaveGanttChart({ workers, displayMode }) {
+if (displayMode === 'Minimal' || !Array.isArray(workers) || !workers.length) return null
+const maxWave = workers.reduce((m, w) => Math.max(m, Number(w.wave || 0)), 0)
+const hasTiming = workers.some(
+w => w.startedAt > 0 || w.finishedAt > 0 || w.durationMs > 0
+)
+if (maxWave === 0 && !hasTiming) return null
+const sorted = [...workers].sort((a, b) => a.wave - b.wave || a.id.localeCompare(b.id)).slice(0, 40)
+const nowSec = Date.now() / 1000
+const minStart = sorted.reduce(
+(m, w) => (w.startedAt > 0 && w.startedAt < m ? w.startedAt : m),
+Infinity
+)
+const maxEnd = sorted.reduce((m, w) => {
+const end =
+w.finishedAt > 0
+? w.finishedAt
+: w.startedAt > 0
+? Math.max(w.startedAt + Math.max(0.05, w.durationMs / 1000), w.status === 'running' ? nowSec : w.startedAt)
+: 0
+return end > m ? end : m
+}, 0)
+const hasWallClock = Number.isFinite(minStart) && maxEnd > minStart
+const span = hasWallClock ? maxEnd - minStart : 1
+const rowH = 18
+const labelW = 104
+const barAreaW = 240
+const svgW = labelW + barAreaW + 16
+const svgH = sorted.length * rowH + 10
+const barColorVar = status => {
+if (status === 'completed' || status === 'integrated') return 'var(--hsw-good-fg)'
+if (status === 'failed' || status === 'blocked' || status === 'refused') return 'var(--hsw-bad-fg)'
+if (status === 'running' || status === 'dispatched') return 'var(--hsw-accent)'
+return 'var(--hsw-border)'
+}
+return h(
+'div',
+{ className: 'hsw-gantt-wrap', 'data-hsw-wave-gantt': '1' },
+h(
+'div',
+{ className: 'hsw-section-head' },
+h('span', { className: 'hsw-section-label' }, `Wave Timeline (${maxWave + 1} wave${maxWave > 0 ? 's' : ''})`)
+),
+h(
+'div',
+{ className: 'hsw-gantt-scroll' },
+h(
+'svg',
+{
+width: '100%',
+height: svgH,
+viewBox: `0 0 ${svgW} ${svgH}`,
+preserveAspectRatio: 'xMinYMin meet',
+role: 'img',
+'aria-label': 'Swarm wave execution timeline'
+},
+sorted.map((w, idx) => {
+const y = idx * rowH + 4
+let xPct = 0.8 + (w.wave / Math.max(1, maxWave + 1)) * 0.16
+let wPct = 0.16 / Math.max(1, maxWave + 1)
+if (hasWallClock && w.startedAt > 0) {
+const end =
+w.finishedAt > 0
+? w.finishedAt
+: w.status === 'running'
+? Math.max(w.startedAt + 0.05, nowSec)
+: w.startedAt + Math.max(0.05, w.durationMs / 1000)
+xPct = Math.max(0, Math.min(0.74, ((w.startedAt - minStart) / span) * 0.78))
+wPct = Math.max(0.04, Math.min(0.78 - xPct, ((end - w.startedAt) / span) * 0.78))
+} else if (!hasWallClock) {
+xPct = (w.wave / Math.max(1, maxWave + 1)) * 0.9
+wPct = 0.9 / Math.max(1, maxWave + 1)
+}
+return h(
+'g',
+{ key: w.id },
+h(
+'text',
+{ x: 2, y: y + 11, fontSize: 10, fill: 'var(--hsw-fg-muted)' },
+`W${w.wave} ${clipText(w.id, 12)}`
+),
+h('rect', {
+x: labelW + xPct * barAreaW,
+y: y + 2,
+width: Math.max(6, wPct * barAreaW),
+height: 11,
+rx: 3,
+fill: barColorVar(w.status)
+})
+)
+})
+)
+)
+)
+})
 const resolveWorkerMascotState = (worker, state) => {
 const cb = state && state.circuitBreaker
 const waveDone = isWaveCompletedState(state)
@@ -4224,7 +4364,7 @@ reaction
 })
 return { animState, reaction }
 }
-const WorkerRow = memo(function WorkerRow({ worker, state, displayMode, animated, throttled, t }) {
+const WorkerRow = memo(function WorkerRow({ worker, state, displayMode, animated, throttled, onInspectReport, t }) {
 const { animState, reaction } = resolveWorkerMascotState(worker, state)
 const isMinimal = displayMode === 'Minimal'
 const isCompact = displayMode === 'Compact'
@@ -4284,7 +4424,19 @@ worker.tokensSaved > 0
 h(
 'div',
 { className: 'hsw-worker-meta' },
-h(WorkerRouteBadge, { worker, t })
+h(WorkerRouteBadge, { worker, t }),
+typeof onInspectReport === 'function'
+? h(
+'button',
+{
+type: 'button',
+className: 'hsw-btn',
+'data-hsw-inspect-report': worker.id,
+onClick: () => onInspectReport(worker.id)
+},
+'Report'
+)
+: null
 )
 )
 )
@@ -4304,6 +4456,7 @@ const gamification = useAtomValue($gamification)
 const systemReduced = useReducedMotion()
 const [busy, setBusy] = useState(false)
 const [controlError, setControlError] = useState('')
+const [inspectReq, setInspectReq] = useState(null)
 const panelRef = useRef(null)
 const celebratedRunRef = useRef('')
 const displayMode = displayModeOverride ? normalizeDisplayMode(displayModeOverride) : normalizeDisplayMode(ui.displayMode)
@@ -4326,7 +4479,7 @@ if (panelRef.current) spawnCelebrationSparkles(panelRef.current, 10)
 }
 }, [state, gamifyEval.deltas.waveCompleted, displayMode, reducedMotion])
 const handleControl = useCallback(
-async action => {
+async (action, extra = null) => {
 if (!ctx || busy) return
 setBusy(true)
 setControlError('')
@@ -4335,7 +4488,8 @@ const res = await sendSwarmControl(
 ctx,
 action,
 state && state.run ? state.run.id : '',
-sessionKey
+sessionKey,
+extra
 )
 if (!res || res.ok === false) {
 setControlError((res && res.error) || t('panel.controlError'))
@@ -4395,6 +4549,7 @@ state,
 displayMode,
 animated: canAnimate,
 throttled: isHighScale && !canAnimate,
+onInspectReport: wid => setInspectReq({ kind: 'report', workerId: wid, ts: Date.now() }),
 t
 })
 }
@@ -4451,6 +4606,19 @@ disabled: busy,
 onClick: () => handleControl('stop')
 },
 t('panel.stop')
+)
+: null,
+state.run.undoStatus === 'available'
+? h(
+'button',
+{
+type: 'button',
+className: 'hsw-btn hsw-btn-danger',
+'data-hsw-action': 'undo',
+disabled: busy,
+onClick: () => handleControl('undo')
+},
+'Undo'
 )
 : null,
 typeof onOpenSidecar === 'function'
@@ -4553,6 +4721,8 @@ showAll ? t('panel.showLess') : t('panel.showMore', workers.length)
 : null
 )
 : null,
+h(WaveGanttChart, { workers, displayMode }),
+h(HistoryAndArtifactDrawer, { ctx, sessionKey, state, onControl: handleControl, busy, inspectReq }),
 h(MascotStudioModal, { t })
 )
 )
@@ -4652,7 +4822,7 @@ h('span', { className: 'hsw-mono' }, label)
 )
 }
 const V1_SETTINGS_ROWS = [
-['workspace_mode', 'auto', 'Workspace isolation strategy: auto, git_worktree, shared_scoped, or isolated_copy.'],
+['workspace_mode', 'auto', 'Workspace isolation strategy: auto, git_worktree, shared_scoped, isolated_copy, or remote_scoped.'],
 ['role_routes', '{}', 'Optional map of swarm roles to advanced-delegation option or profile names.'],
 ['fallback_to_default_route', 'true', 'Fall back to the active default Hermes route if a mapped route is refused or unavailable.'],
 ['max_swarm_depth', '2', 'Maximum nested orchestrator depth for pyramid scaling.'],
@@ -4704,6 +4874,183 @@ h('dd', { className: 'hsw-settings-desc' }, desc)
 )
 )
 )
+)
+}
+const HistoryAndArtifactDrawer = ({ ctx, sessionKey = '', state, onControl, busy, inspectReq = null }) => {
+const [open, setOpen] = useState(false)
+const [runs, setRuns] = useState([])
+const [artifact, setArtifact] = useState(null)
+const [artifactErr, setArtifactErr] = useState('')
+const runId = state && state.run ? state.run.id : ''
+const outboxPending = state && Array.isArray(state.outboxPending) ? state.outboxPending : []
+const outboxRecent = state && Array.isArray(state.outboxRecent) ? state.outboxRecent : []
+const loadRuns = useCallback(async () => {
+const list = await fetchSwarmRuns(ctx, 12, sessionKey)
+setRuns(list)
+}, [ctx, sessionKey])
+const loadArtifact = useCallback(
+async (targetRunId, kind, workerId = '') => {
+setArtifactErr('')
+const res = await fetchSwarmArtifact(ctx, targetRunId, kind, workerId)
+if (res) {
+setArtifact(res)
+} else {
+setArtifact(null)
+setArtifactErr(`Artifact (${kind}) not found for ${targetRunId}`)
+}
+},
+[ctx]
+)
+useEffect(() => {
+if (open) loadRuns()
+}, [open, loadRuns])
+useEffect(() => {
+if (inspectReq && inspectReq.kind && runId) {
+setOpen(true)
+loadArtifact(runId, inspectReq.kind, inspectReq.workerId || '')
+}
+}, [inspectReq, runId, loadArtifact])
+return h(
+'div',
+{ className: 'hsw-history-wrap', 'data-hsw-history-drawer': open ? 'open' : 'closed' },
+h(
+'div',
+{ className: 'hsw-section-head' },
+h(
+'button',
+{ type: 'button', className: 'hsw-btn', onClick: () => setOpen(v => !v) },
+open ? 'Hide History & Artifacts' : 'History & Artifacts'
+),
+runId
+? h(
+'button',
+{
+type: 'button',
+className: 'hsw-btn',
+onClick: () => {
+setOpen(true)
+loadArtifact(runId, 'handover')
+}
+},
+'Handover'
+)
+: null,
+runId
+? h(
+'button',
+{
+type: 'button',
+className: 'hsw-btn',
+onClick: () => {
+setOpen(true)
+loadArtifact(runId, 'proof')
+}
+},
+'Proof Capsule'
+)
+: null
+),
+outboxPending.length > 0
+? h(
+'div',
+{ className: 'hsw-settings-card', 'data-hsw-outbox-pending': String(outboxPending.length) },
+h('strong', null, `Action Outbox (${outboxPending.length} pending)`),
+h(
+'ul',
+{ className: 'hsw-worker-list' },
+outboxPending.map(item =>
+h(
+'li',
+{ key: item.item_id, className: 'hsw-worker-row' },
+h('span', { className: 'hsw-pill hsw-tone-muted hsw-mono' }, item.action_type),
+h('span', { className: 'hsw-mono' }, item.worker_id || 'worker'),
+h('span', null, item.summary),
+item.payload && Object.keys(item.payload).length > 0
+? h('code', { className: 'hsw-mono' }, clipText(JSON.stringify(item.payload), 60))
+: null,
+h(
+'button',
+{
+type: 'button',
+className: 'hsw-btn',
+disabled: busy,
+onClick: () => onControl('approve_outbox', { itemIds: [item.item_id] })
+},
+'Approve'
+),
+h(
+'button',
+{
+type: 'button',
+className: 'hsw-btn hsw-btn-danger',
+disabled: busy,
+onClick: () => onControl('dismiss_outbox', { itemIds: [item.item_id] })
+},
+'Dismiss'
+)
+)
+)
+),
+h(
+'div',
+{ className: 'hsw-header-actions' },
+h(
+'button',
+{ type: 'button', className: 'hsw-btn', disabled: busy, onClick: () => onControl('approve_outbox') },
+'Approve All'
+),
+h(
+'button',
+{ type: 'button', className: 'hsw-btn hsw-btn-danger', disabled: busy, onClick: () => onControl('dismiss_outbox') },
+'Dismiss All'
+)
+)
+)
+: null,
+open
+? h(
+'div',
+{ className: 'hsw-settings-card' },
+runs.length > 0
+? h(
+'ul',
+{ className: 'hsw-worker-list' },
+runs.map(r =>
+h(
+'li',
+{ key: r.run_id, className: 'hsw-worker-row' },
+h('span', { className: 'hsw-mono' }, clipText(r.run_id, 18)),
+h('span', { className: 'hsw-pill hsw-tone-muted' }, r.status),
+h('span', null, clipText(r.goal || '', 38)),
+h(
+'button',
+{ type: 'button', className: 'hsw-btn', onClick: () => loadArtifact(r.run_id, 'handover') },
+'Handover'
+),
+h(
+'button',
+{ type: 'button', className: 'hsw-btn', onClick: () => loadArtifact(r.run_id, 'proof') },
+'Proof'
+)
+)
+)
+)
+: h('p', { className: 'hsw-settings-desc' }, 'No past runs recorded yet.'),
+outboxRecent.length > 0
+? h(
+'p',
+{ className: 'hsw-settings-desc hsw-mono' },
+`Decided outbox: ${outboxRecent.map(x => `${x.action_type}:${x.status}`).join(', ')}`
+)
+: null,
+artifactErr
+? h('p', { className: 'hsw-control-error', role: 'alert' }, artifactErr)
+: null,
+artifact
+? h('pre', { className: 'hsw-artifact-pre hsw-mono' }, String(artifact.content || '').slice(0, 6000))
+: null
+)
+: null
 )
 }
 const STYLE_ID = 'hermes-swarm-cockpit-styles-v1'
@@ -4927,6 +5274,10 @@ color-scheme:light;
 .hsw-studio-avatar{width:192px;height:192px}
 .hsw-studio-sidebar{display:flex;flex-direction:column;gap:8px;flex:1 1 220px;min-width:0}
 .hsw-studio-pills{display:flex;flex-wrap:wrap;gap:4px}
+.hsw-gantt-wrap{display:flex;flex-direction:column;gap:4px;padding:8px 0;border-top:1px solid var(--hsw-border)}
+.hsw-gantt-scroll{max-height:180px;overflow-y:auto;width:100%}
+.hsw-history-wrap{display:flex;flex-direction:column;gap:6px;padding:8px 0;border-top:1px solid var(--hsw-border)}
+.hsw-artifact-pre{max-height:220px;overflow:auto;padding:8px;border:1px solid var(--hsw-border);border-radius:8px;background:var(--hsw-surface-sub);font-size:11px;white-space:pre-wrap;word-break:break-word;margin:0}
 @keyframes hsw-bubble-dot{0%,100%{opacity:.3;transform:scale(.85)}50%{opacity:1;transform:scale(1.15)}}
 @media (prefers-reduced-motion: reduce){
 .hsw-xp-fill,.hsw-avatar-inspectable{transition:none;transform:none}
@@ -5121,5 +5472,5 @@ render: () => h(SwarmSettingsSummary)
 }
 }
 }
-export {$gamification,$ui,AbsorbMetric,AchievementBadgeRow,CacheEfficiencyIndicator,CircuitBreakerBanner,CockpitContext,DISPLAY_MODES,DisplayModeToggle,GAMIFICATION_STORAGE_KEY,GamificationHud,MASCOT_STATES,MAX_ANIMATED_MASCOTS,MascotActivityBubble,MascotStudioModal,MissionPhaseHud,PLUGIN_VERSION_FALLBACK,PixelMascotGlyph,RANK_TIERS,RoleAvatar,ScalingTopologyBadge,SwarmCockpitPanel,SwarmComposerBand,SwarmSettingsSummary,SwarmStatusBarPill,UI_STORAGE_KEY,WorkerRouteBadge,WorkspaceModeBadge,applySwarmSnapshotToGamification,attachPixelMascotWaapi,computeTelemetryDeltas,createEmptyGamificationProfile,fetchSwarmState,getAvatarPalette,getMemberPersona,getRankForXp,normalizeSwarmState,partitionPyramidWorkers,prefersReducedMotion,resolveAvatarAnimState,resolveMascotReaction,selectAnimatedWorkerIds,sendSwarmControl,setDisplayMode,toggleShowAllWorkers}
+export {$gamification,$ui,AbsorbMetric,AchievementBadgeRow,CacheEfficiencyIndicator,CircuitBreakerBanner,CockpitContext,DISPLAY_MODES,DisplayModeToggle,GAMIFICATION_STORAGE_KEY,GamificationHud,HistoryAndArtifactDrawer,MASCOT_STATES,MAX_ANIMATED_MASCOTS,MascotActivityBubble,MascotStudioModal,MissionPhaseHud,PLUGIN_VERSION_FALLBACK,PixelMascotGlyph,RANK_TIERS,RoleAvatar,ScalingTopologyBadge,SwarmCockpitPanel,SwarmComposerBand,SwarmSettingsSummary,SwarmStatusBarPill,UI_STORAGE_KEY,WaveGanttChart,WorkerRouteBadge,WorkspaceModeBadge,applySwarmSnapshotToGamification,attachPixelMascotWaapi,computeTelemetryDeltas,createEmptyGamificationProfile,fetchSwarmState,getAvatarPalette,getMemberPersona,getRankForXp,normalizeSwarmState,partitionPyramidWorkers,prefersReducedMotion,resolveAvatarAnimState,resolveMascotReaction,selectAnimatedWorkerIds,sendSwarmControl,setDisplayMode,toggleShowAllWorkers}
 export default HermesSwarmPlugin

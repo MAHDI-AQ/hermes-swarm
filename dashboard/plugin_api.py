@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import sqlite3
+import subprocess
 import time
 from pathlib import Path
 from typing import Any
@@ -20,7 +22,16 @@ API_VERSION = 1
 DEFAULT_MAX_CONCURRENT_CHILDREN = 10
 _FALLBACK_VERSION = "0.0.0-unknown"
 _YAML_VERSION_RE = re.compile(r'^\s*version:\s*["\']?([^"\'\r\n#]+)["\']?', re.MULTILINE)
-_VALID_CONTROL_ACTIONS: frozenset[str] = frozenset({"pause", "resume", "stop", "reset_breaker"})
+_VALID_CONTROL_ACTIONS: frozenset[str] = frozenset(
+    {"pause", "resume", "stop", "reset_breaker", "undo", "approve_outbox", "dismiss_outbox"}
+)
+_MAX_ARTIFACT_BYTES = 65_536
+_SAFE_SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _safe_slug(raw: str, fallback: str = "") -> str:
+    cleaned = _SAFE_SLUG_RE.sub("-", (raw or "").strip()).strip(".-")
+    return cleaned[:64] or fallback
 
 
 def _read_plugin_version() -> str:
@@ -131,19 +142,36 @@ def _read_state_from_db(
             return _empty_state()
 
         rid = str(run_row["run_id"])
+        pkt_cols = {
+            str(c["name"])
+            for c in conn.execute("PRAGMA table_info(packets)").fetchall()
+        }
+        extra_pkt_cols = [
+            col
+            for col in ("wave", "depends_on_json", "packet_kind", "started_at", "finished_at", "result_json")
+            if col in pkt_cols
+        ]
+        sel_cols = (
+            "packet_id, worker_id, role, status, "
+            "route_label, route_backend, model, provider, "
+            "fallback_activated, refused, tokens_saved, "
+            "duration_ms, branch_name"
+            + ((", " + ", ".join(extra_pkt_cols)) if extra_pkt_cols else "")
+        )
         packet_rows = conn.execute(
-            """
-            SELECT
-                packet_id, worker_id, role, status,
-                route_label, route_backend, model, provider,
-                fallback_activated, refused, tokens_saved,
-                duration_ms, branch_name
-            FROM packets
-            WHERE run_id=?
-            ORDER BY created_at ASC, packet_id ASC
-            """,
+            f"SELECT {sel_cols} FROM packets WHERE run_id=? ORDER BY created_at ASC, packet_id ASC",
             (rid,),
         ).fetchall()
+        outbox_rows: list[sqlite3.Row] = []
+        try:
+            outbox_rows = conn.execute(
+                "SELECT item_id, run_id, worker_id, action_type, summary, payload_json, "
+                "status, decision_note, created_at, updated_at "
+                "FROM outbox_items WHERE run_id=? ORDER BY created_at ASC",
+                (rid,),
+            ).fetchall()
+        except sqlite3.Error:
+            outbox_rows = []
         cb_row = conn.execute("SELECT * FROM circuit_breaker WHERE run_id=?", (rid,)).fetchone()
         tele_row = conn.execute(
             """
@@ -217,6 +245,7 @@ def _read_state_from_db(
         w_completion = int(wt["completion_tokens"]) if wt else 0
         w_steps = int(wt["steps"]) if wt else 0
         w_cache_pct = round((w_cached / w_prompt) * 100.0, 2) if w_prompt > 0 else 0.0
+        pkt_keys = set(pkt.keys())
         workers.append(
             {
                 "id": wid,
@@ -246,6 +275,12 @@ def _read_state_from_db(
                 "cache_hit_pct": w_cache_pct,
                 "duration_ms": int(pkt["duration_ms"] or 0),
                 "branch": str(pkt["branch_name"] or ""),
+                "wave": int(pkt["wave"] or 0) if "wave" in pkt_keys else 0,
+                "depends_on": _json_loads(str(pkt["depends_on_json"] or "[]"), []) if "depends_on_json" in pkt_keys else [],
+                "packet_kind": str(pkt["packet_kind"] or "work") if "packet_kind" in pkt_keys else "work",
+                "started_at": float(pkt["started_at"] or 0.0) if "started_at" in pkt_keys else 0.0,
+                "finished_at": float(pkt["finished_at"] or 0.0) if "finished_at" in pkt_keys else 0.0,
+                "has_report": bool(pkt["result_json"] and str(pkt["result_json"]).strip() not in {"", "{}"}) if "result_json" in pkt_keys else False,
             }
         )
 
@@ -281,6 +316,22 @@ def _read_state_from_db(
     else:
         cb_adaptive = int(run_row["max_concurrent_children"])
 
+    run_keys = set(run_row.keys())
+    outbox_pending: list[dict[str, Any]] = []
+    outbox_recent: list[dict[str, Any]] = []
+    outbox_approved_count = 0
+    for ob in outbox_rows:
+        item = dict(ob)
+        item["payload"] = _json_loads(item.pop("payload_json", "{}"), {})
+        st_ob = str(item.get("status") or "pending")
+        if st_ob == "pending":
+            outbox_pending.append(item)
+        else:
+            outbox_recent.append(item)
+            if st_ob == "approved":
+                outbox_approved_count += 1
+    outbox_recent = outbox_recent[-20:]
+
     return {
         "ok": True,
         "api_version": API_VERSION,
@@ -302,7 +353,13 @@ def _read_state_from_db(
             "max_total_packets": int(run_row["max_total_packets"]),
             "packet_timeout_s": int(run_row["packet_timeout_s"]),
             "budget_directive": str(run_row["budget_directive"] or ""),
+            "posture": str(run_row["posture"] or "standard") if "posture" in run_keys else "standard",
+            "undo_status": str(run_row["undo_status"] or "none") if "undo_status" in run_keys else "none",
+            "outbox_pending_count": len(outbox_pending),
+            "outbox_approved_count": outbox_approved_count,
         },
+        "outbox_pending": outbox_pending,
+        "outbox_recent": outbox_recent,
         "scaling": {
             "active_workers": active_workers,
             "max_concurrent_children": int(run_row["max_concurrent_children"]),
@@ -379,12 +436,83 @@ def _list_runs_from_db(
     return {"ok": True, "api_version": API_VERSION, "runs": runs, "count": len(runs)}
 
 
+def _standalone_undo(row: sqlite3.Row, rid: str) -> tuple[bool, str]:
+    """Perform standalone Git reset --keep or Non-Git backup restore without importing swarm_*."""
+    keys = set(row.keys())
+    if (str(row["undo_status"] or "none") if "undo_status" in keys else "none") != "available":
+        return False, f"Undo is not available for run {rid}."
+    raw_root = str(row["project_root"] or "").strip()
+    if not raw_root:
+        return False, "Project root missing for undo."
+    project_root = Path(raw_root).resolve()
+    eff_mode = str(row["effective_workspace_mode"] or "")
+    if eff_mode == "git_worktree":
+        pre_ref = str(row["pre_integrate_ref"] or "").strip() if "pre_integrate_ref" in keys else ""
+        post_ref = str(row["post_integrate_ref"] or "").strip() if "post_integrate_ref" in keys else ""
+        if not pre_ref or pre_ref.startswith("-") or not re.fullmatch(r"[0-9a-fA-F]{7,40}", pre_ref):
+            return False, "Invalid pre_integrate_ref for undo."
+        st = subprocess.run(
+            ["git", "status", "--porcelain", "--", ".", ":(exclude).swarm"],
+            cwd=str(project_root),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if st.returncode != 0 or st.stdout.strip():
+            return False, "Working tree has uncommitted edits; refusing to undo integration."
+        cur = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(project_root),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if post_ref and cur.stdout.strip() != post_ref:
+            return False, "HEAD has moved past post_integrate_ref; refusing to reset."
+        rst = subprocess.run(
+            ["git", "reset", "--keep", pre_ref],
+            cwd=str(project_root),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if rst.returncode != 0:
+            return False, rst.stderr.strip() or "git reset --keep failed"
+        return True, f"reset --keep {pre_ref[:10]}"
+
+    safe_run = _safe_slug(rid, "")
+    backup_root = project_root / ".swarm" / "backups" / safe_run
+    manifest_path = backup_root / "_backup_manifest.json"
+    if not manifest_path.is_file():
+        return False, f"No Non-Git backup found for run {rid}"
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError) as exc:
+        return False, f"Failed to read backup manifest: {exc}"
+    restored = 0
+    for rel in data.get("saved") or []:
+        src = (backup_root / rel).resolve()
+        dst = (project_root / rel).resolve()
+        if src.is_file() and src.is_relative_to(backup_root.resolve()) and dst.is_relative_to(project_root):
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            restored += 1
+    for rel in data.get("created") or []:
+        dst = (project_root / rel).resolve()
+        if dst.is_file() and dst.is_relative_to(project_root):
+            dst.unlink()
+            restored += 1
+    return True, f"Restored {restored} file(s) from Non-Git backup"
+
+
 def _apply_control_action(
     db_path: Path,
     *,
     action: str,
     run_id: str | None = None,
     session_id: str | None = None,
+    item_ids: list[str] | None = None,
+    note: str = "",
 ) -> dict[str, Any]:
     if action not in _VALID_CONTROL_ACTIONS:
         raise HTTPException(
@@ -447,6 +575,36 @@ def _apply_control_action(
                     "WHERE run_id=?",
                     (max_conc, now, rid),
                 )
+        elif action == "undo":
+            conn.execute("ROLLBACK")
+            ok_undo, msg_undo = _standalone_undo(row, rid)
+            if not ok_undo:
+                raise HTTPException(status_code=409, detail=msg_undo)
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "UPDATE runs SET status='paused', undo_status='undone', updated_at=? WHERE run_id=?",
+                (now, rid),
+            )
+            conn.execute(
+                "UPDATE packets SET status='completed', updated_at=? WHERE run_id=? AND status='integrated'",
+                (now, rid),
+            )
+        elif action in {"approve_outbox", "dismiss_outbox"}:
+            decision = "approved" if action == "approve_outbox" else "dismissed"
+            clean_ids = [str(x).strip() for x in (item_ids or []) if str(x).strip()]
+            if clean_ids:
+                placeholders = ",".join("?" for _ in clean_ids)
+                conn.execute(
+                    f"UPDATE outbox_items SET status=?, decision_note=?, updated_at=? "
+                    f"WHERE run_id=? AND item_id IN ({placeholders})",
+                    (decision, note, now, rid, *clean_ids),
+                )
+            else:
+                conn.execute(
+                    "UPDATE outbox_items SET status=?, decision_note=?, updated_at=? "
+                    "WHERE run_id=? AND status='pending'",
+                    (decision, note, now, rid),
+                )
         conn.execute("COMMIT")
     except HTTPException:
         raise
@@ -460,6 +618,114 @@ def _apply_control_action(
         conn.close()
 
     return _read_state_from_db(db_path, run_id=rid)
+
+
+def _read_artifact_from_db(
+    db_path: Path,
+    *,
+    run_id: str,
+    kind: str = "handover",
+    worker_id: str = "",
+) -> dict[str, Any]:
+    conn = _open_db(db_path, read_only=True)
+    if conn is None:
+        raise HTTPException(status_code=404, detail="Swarm database has not been initialized yet")
+    try:
+        row = conn.execute(
+            "SELECT project_root, effective_workspace_mode FROM runs WHERE run_id=?", (run_id,)
+        ).fetchone()
+    except sqlite3.Error as exc:
+        raise HTTPException(status_code=500, detail=f"Database error: {exc}") from exc
+    finally:
+        conn.close()
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
+    safe_run = _safe_slug(run_id, "")
+    eff_mode = str(row["effective_workspace_mode"] or "")
+    if eff_mode == "remote_scoped":
+        artifact_base = db_path.parent / "remote_artifacts"
+    else:
+        raw_root = str(row["project_root"] or "").strip()
+        if not raw_root:
+            raise HTTPException(status_code=404, detail="Project artifact directory unavailable")
+        artifact_base = Path(raw_root).resolve()
+    if not safe_run or (eff_mode != "remote_scoped" and not artifact_base.is_dir()):
+        raise HTTPException(status_code=404, detail="Project artifact directory unavailable")
+    artifacts_root = (artifact_base / ".swarm" / "artifacts" / safe_run).resolve()
+    kind_norm = (kind or "handover").strip().lower()
+    if kind_norm == "handover":
+        target = artifacts_root / "HANDOVER.md"
+    elif kind_norm == "proof":
+        target = artifacts_root / "proof_capsule.json"
+    elif kind_norm == "report":
+        safe_worker = _safe_slug(worker_id, "")
+        if not safe_worker:
+            raise HTTPException(status_code=400, detail="worker_id is required for kind=report")
+        target = artifacts_root / f"{safe_worker}.md"
+    elif kind_norm == "conflict":
+        safe_worker = _safe_slug(worker_id, "")
+        if not safe_worker:
+            raise HTTPException(status_code=400, detail="worker_id is required for kind=conflict")
+        target = artifacts_root / f"conflict-{safe_worker}.patch"
+    else:
+        raise HTTPException(status_code=400, detail=f"Unsupported artifact kind '{kind}'")
+
+    resolved_target = target.resolve()
+    if not resolved_target.is_relative_to(artifacts_root) or not resolved_target.is_file():
+        # Compact yields (<=600 tok) are stored in SQLite without spilling a .md file.
+        if kind_norm == "report" and worker_id and _safe_slug(worker_id, "") == worker_id.strip():
+            conn_rep = _open_db(db_path, read_only=True)
+            if conn_rep is not None:
+                try:
+                    pkt_row = conn_rep.execute(
+                        "SELECT worker_id, role, status, result_json, verify_verdict_json "
+                        "FROM packets WHERE run_id=? AND (worker_id=? OR packet_id=?) LIMIT 1",
+                        (run_id, worker_id, worker_id),
+                    ).fetchone()
+                except sqlite3.Error:
+                    pkt_row = None
+                finally:
+                    conn_rep.close()
+                if pkt_row is not None:
+                    res_obj = _json_loads(str(pkt_row["result_json"] or "{}"), {})
+                    ver_obj = _json_loads(str(pkt_row["verify_verdict_json"] or "{}"), {})
+                    lines = [
+                        f"# Work Packet Report: {pkt_row['worker_id']}",
+                        f"Status: `{pkt_row['status']}` | Role: `{pkt_row['role']}`",
+                        "",
+                        "## Summary",
+                        str(res_obj.get("summary") or "(no summary recorded)"),
+                    ]
+                    chg = res_obj.get("changed_files") or []
+                    if chg:
+                        lines.extend(["", "## Changed Files", *(f"- `{p}`" for p in chg)])
+                    if isinstance(ver_obj, dict) and ver_obj:
+                        lines.extend(["", "## Verification Gate", f"- ok: `{ver_obj.get('ok')}`"])
+                    return {
+                        "ok": True,
+                        "api_version": API_VERSION,
+                        "run_id": run_id,
+                        "kind": kind_norm,
+                        "worker_id": worker_id,
+                        "name": f"{pkt_row['worker_id']}.md",
+                        "truncated": False,
+                        "content": "\n".join(lines) + "\n",
+                    }
+        raise HTTPException(status_code=404, detail=f"Artifact '{resolved_target.name}' not found")
+
+    raw = resolved_target.read_bytes()
+    truncated = len(raw) > _MAX_ARTIFACT_BYTES
+    content = raw[:_MAX_ARTIFACT_BYTES].decode("utf-8", errors="replace")
+    return {
+        "ok": True,
+        "api_version": API_VERSION,
+        "run_id": run_id,
+        "kind": kind_norm,
+        "worker_id": worker_id,
+        "name": resolved_target.name,
+        "truncated": truncated,
+        "content": content,
+    }
 
 
 class SwarmDashboardBackend:
@@ -504,6 +770,17 @@ class SwarmDashboardBackend:
             db_path = self._resolve_db_path(services)
             return _list_runs_from_db(db_path, limit=limit, session_id=effective_session)
 
+        @router.api_route("/artifact", methods=["GET", "HEAD"])
+        def get_artifact(
+            run_id: str = Query(...),
+            kind: str = Query(default="handover"),
+            worker_id: str = Query(default=""),
+        ) -> dict[str, Any]:
+            db_path = self._resolve_db_path(services)
+            return _read_artifact_from_db(
+                db_path, run_id=run_id, kind=kind, worker_id=worker_id
+            )
+
         @router.post("/control")
         def post_control(body: dict[str, Any]) -> dict[str, Any]:
             action = str(body.get("action") or "").strip().lower()
@@ -511,9 +788,17 @@ class SwarmDashboardBackend:
             session_id = (
                 str(body.get("session_id") or body.get("session") or "").strip() or None
             )
+            raw_ids = body.get("item_ids")
+            item_ids = [str(x) for x in raw_ids] if isinstance(raw_ids, list) else None
+            note = str(body.get("note") or body.get("reason") or "")
             db_path = self._resolve_db_path(services)
             return _apply_control_action(
-                db_path, action=action, run_id=run_id, session_id=session_id
+                db_path,
+                action=action,
+                run_id=run_id,
+                session_id=session_id,
+                item_ids=item_ids,
+                note=note,
             )
 
         return router

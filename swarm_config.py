@@ -17,6 +17,7 @@ WORKSPACE_MODES: tuple[str, ...] = (
     "git_worktree",
     "shared_scoped",
     "isolated_copy",
+    "remote_scoped",
 )
 _FALLBACK_VERSION = "0.0.0-unknown"
 _YAML_VERSION_RE = re.compile(r'^\s*version:\s*["\']?([^"\'\r\n#]+)["\']?', re.MULTILINE)
@@ -193,6 +194,7 @@ class SwarmConfig:
     max_stored_runs: int = 25
     max_concurrent_children: int = DEFAULT_MAX_CONCURRENT_CHILDREN
     concurrency_source: str = "hermes_default"
+    terminal_backend: str = "local"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -205,7 +207,19 @@ class SwarmConfig:
             "max_stored_runs": self.max_stored_runs,
             "max_concurrent_children": self.max_concurrent_children,
             "concurrency_source": self.concurrency_source,
+            "terminal_backend": self.terminal_backend,
         }
+
+
+def _resolve_terminal_backend(services: Services | None) -> str:
+    if services is None:
+        return "local"
+    try:
+        raw = services.host_settings.get("terminal.backend")
+        val = str(raw or "local").strip().lower()
+        return val or "local"
+    except (ValueError, RuntimeError, AttributeError, TypeError):
+        return "local"
 
 
 def load_config(services: Services | None) -> SwarmConfig:
@@ -229,6 +243,7 @@ def load_config(services: Services | None) -> SwarmConfig:
     packet_timeout = _positive_int(_get("packet_timeout_s", 600), 600, minimum=10)
     max_stored = _positive_int(_get("max_stored_runs", 25), 25, minimum=1)
     max_children, source = resolve_max_concurrent_children(services)
+    terminal_backend = _resolve_terminal_backend(services)
 
     return SwarmConfig(
         workspace_mode=workspace_mode,
@@ -240,4 +255,5 @@ def load_config(services: Services | None) -> SwarmConfig:
         max_stored_runs=max_stored,
         max_concurrent_children=max_children,
         concurrency_source=source,
+        terminal_backend=terminal_backend,
     )

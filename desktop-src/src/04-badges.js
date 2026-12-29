@@ -43,8 +43,12 @@ const ScalingTopologyBadge = ({ scaling, t }) => {
 // 2. Workspace Mode Badge (`Git Worktree` vs `Non-Git Workspace` + conflict/scope health)
 const WorkspaceModeBadge = ({ workspace, t }) => {
   if (!workspace) return null
-  const modeLabel = workspace.isGitWorktree ? t('workspace.gitWorktree') : t('workspace.nonGit')
-  const modeClass = workspace.isGitWorktree ? 'hsw-tone-good' : 'hsw-tone-info'
+  const modeLabel = workspace.isRemoteScoped
+    ? t('workspace.remoteScoped')
+    : workspace.isGitWorktree
+      ? t('workspace.gitWorktree')
+      : t('workspace.nonGit')
+  const modeClass = workspace.isGitWorktree ? 'hsw-tone-good' : workspace.isRemoteScoped ? 'hsw-tone-violet' : 'hsw-tone-info'
   let healthText = t('workspace.healthy')
   let healthClass = 'hsw-tone-good'
   if (workspace.conflicts > 0) {

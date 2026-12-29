@@ -92,18 +92,23 @@ const extractControlError = errOrRes => {
   return 'Control request failed'
 }
 
-const sendSwarmControl = async (ctx, action, runId, sessionId) => {
+const sendSwarmControl = async (ctx, action, runId, sessionId, extra = null) => {
   if (!ctx || typeof ctx.rest !== 'function') {
     return { ok: false, status: 0, error: 'Dashboard REST client unavailable' }
+  }
+  const payload = {
+    action,
+    run_id: runId || undefined,
+    session_id: sessionId || undefined
+  }
+  if (extra && typeof extra === 'object') {
+    if (Array.isArray(extra.itemIds) && extra.itemIds.length > 0) payload.item_ids = extra.itemIds
+    if (extra.note) payload.note = String(extra.note)
   }
   try {
     const res = await ctx.rest('/control', {
       method: 'POST',
-      body: {
-        action,
-        run_id: runId || undefined,
-        session_id: sessionId || undefined
-      }
+      body: payload
     })
     const status = Number((res && (res.status || res.statusCode)) || 0)
     if (status >= 400 || (res && res.ok === false)) {
@@ -116,5 +121,29 @@ const sendSwarmControl = async (ctx, action, runId, sessionId) => {
   } catch (err) {
     const status = Number((err && (err.status || err.statusCode)) || 0)
     return { ok: false, status, error: extractControlError(err) }
+  }
+}
+
+const fetchSwarmRuns = async (ctx, limit = 15, sessionId = '') => {
+  if (!ctx || typeof ctx.rest !== 'function') return []
+  const qs = [`limit=${encodeURIComponent(String(limit))}`]
+  if (sessionId) qs.push(`session_id=${encodeURIComponent(sessionId)}`)
+  try {
+    const res = await ctx.rest(`/runs?${qs.join('&')}`)
+    return res && Array.isArray(res.runs) ? res.runs : []
+  } catch {
+    return []
+  }
+}
+
+const fetchSwarmArtifact = async (ctx, runId, kind = 'handover', workerId = '') => {
+  if (!ctx || typeof ctx.rest !== 'function' || !runId) return null
+  const qs = [`run_id=${encodeURIComponent(runId)}`, `kind=${encodeURIComponent(kind)}`]
+  if (workerId) qs.push(`worker_id=${encodeURIComponent(workerId)}`)
+  try {
+    const res = await ctx.rest(`/artifact?${qs.join('&')}`)
+    return res && res.ok ? res : null
+  } catch {
+    return null
   }
 }

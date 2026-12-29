@@ -2,7 +2,7 @@
 
 **Zero-config, SDK-pure multi-agent orchestration for Hermes Agent — elastic flat-to-pyramid scaling, byte-stable prompt-cache prefixes, dual Git/Non-Git workspace isolation, and a lightweight Desktop cockpit.**
 
-[![Version 1.0.0](https://img.shields.io/badge/version-1.0.0-blue.svg)](plugin.yaml)
+[![Version 1.0.1](https://img.shields.io/badge/version-1.0.1-blue.svg)](plugin.yaml)
 [![Hermes SDK](https://img.shields.io/badge/Hermes%20SDK-%3E%3D1.1.0-7c3aed.svg)](docs/reference/configuration-and-tools.md)
 [![Python 3.11+](https://img.shields.io/badge/python-%3E%3D3.11-3776ab.svg)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-16a34a.svg)](LICENSE)
@@ -51,8 +51,9 @@ flowchart LR
 No plugin configuration is required. Hermes Swarm automatically:
 - Reads your concurrency ceiling `M` directly from Hermes core `delegation.max_concurrent_children` (single source of truth).
 - Selects **Flat** parallel dispatch when `M <= 12` or proportional **Pyramid** scaling (`@coordinator -> @lead -> @worker`) when `M > 12`.
-- Detects whether your workspace is a Git repository (**Git Worktree Mode**) or a plain folder (**Non-Git Workspace Mode**) with zero `git init` required.
+- Detects whether your workspace is a Git repository (**Git Worktree Mode**), a plain folder (**Non-Git Workspace Mode**, zero `git init` required), or an SSH/Docker backend (**Remote Scoped Mode**).
 - Uses your active Hermes model route standalone, or maps logical roles seamlessly if `advanced-delegation` is installed.
+- Supports multi-wave dependency DAGs (`depends_on`), advisory import-coupling checks, pure-stdlib verification oracles, Blinded Verifier checks, 1-shot Conflict Refinery recovery, staged Action Outbox approvals, empirical FinOps telemetry, and one-click `undo` rollbacks — all without adding extra tools, hooks, or settings.
 
 ## Three Real-World Workflows
 
@@ -116,8 +117,9 @@ When `delegation.backend: model_map` is active, `swarm_dispatch` populates per-t
 When opened in Hermes Desktop, `desktop/plugin.js` (`< 500 KB`, importing strictly `@hermes/plugin-sdk` and `react`) mounts cleanly into `composer.top`, `statusBar.right`, `kanban.card.badges`, `palette`, `keybinds` (`mod+alt+s`), and Settings without ever auto-opening on idle chats. It surfaces:
 
 - **Concurrency & Topology Badge:** Live `Active / M` workers and `Flat` vs `Pyramid` mode.
-- **Workspace Mode Badge:** `Git Worktree` vs `Non-Git Workspace` plus conflict and scope health status.
-- **Per-Worker Route & Model Badge:** Active `advanced-delegation` route label, model, and provider (or standalone `Default` model).
+- **Workspace Mode Badge:** `Git Worktree`, `Non-Git Workspace`, or `Remote Scoped` plus conflict and scope health status.
+- **Per-Worker Route & Model Badge:** Active `advanced-delegation` route label, model, and provider (or standalone `Default` model), plus per-worker `Report` inspection.
+- **Wave Gantt, History/Artifact/Outbox Drawer & One-Click Undo:** Inline height-capped `<svg>` DAG wave timeline, past-runs and artifact inspector (`GET /api/plugins/hermes-swarm/artifact`), worker-staged Action Outbox approve/dismiss controls with payload previews, and a one-click `Undo` button when rollback state is available.
 - **Context & Cache Efficiency + Circuit-Breaker Alerts:** Prompt-cache hit percentage, structured yield token savings, and immediate `role="alert"` banners for `402` billing/quota halts, `429` rate-limit backoffs with `Retry-After`, or merge conflicts.
 - **64x64 HD Pixel-Art Living Mascots & WAAPI Animations:** Crisp `crispEdges` pixel-art role personas across thinking, writing, reviewing, coordinating, standby (`coffee`/`phone`/`music`), wave celebration, and `402`/`429`/conflict reaction states, animated via GPU-composited `transform`/`opacity` WAAPI loops that automatically pause on `document.hidden`, respect `prefers-reduced-motion: reduce`, and cap live animations at 12 spotlight cards so 36-worker Pyramid runs stay smooth at 60 FPS.
 - **Gamification Telemetry HUD & Display Modes:** Floating `+N steps` and `+N tok` delta pop-ups, progressive XP bar with rank titles, completion streaks, achievement badges, wave completion celebrations, interactive Mascot Studio preview, and `"Full" | "Compact" | "Minimal"` display presets persisted strictly through `@hermes/plugin-sdk` `ctx.storage`.
@@ -131,6 +133,6 @@ When opened in Hermes Desktop, `desktop/plugin.js` (`< 500 KB`, importing strict
 | [Providers & `advanced-delegation`](docs/guides/providers-and-advanced-delegation.md) | Recipes for cloud providers (Anthropic, OpenAI, DeepSeek, Gemini, OpenRouter), local engines (`vLLM`, `SGLang`, `llama.cpp`, `Ollama`), and `advanced-delegation` |
 | [Configuration & Tools Reference](docs/reference/configuration-and-tools.md) | Complete specification for all 7 settings, 5 slash commands, 6 tools, `WorkPacketResult`, and Dashboard REST API |
 | [Marketplace Catalog Entry](docs/plugin-catalog-hermes-swarm.yaml) | Official `NousResearch/hermes-agent` `plugin-catalog` manifest template |
-| [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Privacy](PRIVACY.md) · [Changelog](CHANGELOG.md) | Contributor setup, security boundary, local-first privacy guarantees, and `1.0.0` release notes |
+| [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Privacy](PRIVACY.md) · [Changelog](CHANGELOG.md) | Contributor setup, security boundary, local-first privacy guarantees, and release notes |
 
-Canonical version in `plugin.yaml`: `1.0.0`. Licensed under the [MIT License](LICENSE).
+Canonical version in `plugin.yaml`: `1.0.1`. Licensed under the [MIT License](LICENSE).

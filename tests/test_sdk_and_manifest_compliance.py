@@ -47,7 +47,8 @@ def test_manifest_matches_sdk_declarations_1_to_1() -> None:
     assert manifest["name"] == "hermes-swarm"
     assert manifest["manifest_version"] == 2
     assert manifest["api_version"] == 1
-    assert manifest["version"] == "1.0.0"
+    assert manifest["version"] == swarm_config.read_plugin_version(REPO_ROOT)
+    assert re.fullmatch(r"\d+\.\d+\.\d+", manifest["version"])
     assert manifest["requires_hermes"] == ">=1.1.0,<2.0.0"
 
     declared = plugin.declarations()
@@ -81,10 +82,11 @@ def test_manifest_matches_sdk_declarations_1_to_1() -> None:
 
 def test_pyproject_and_dynamic_version_lockstep() -> None:
     pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "1.0.0"' in pyproject_text
+    canonical_version = swarm_config.read_plugin_version(REPO_ROOT)
+    assert f'version = "{canonical_version}"' in pyproject_text
     assert 'requires-python = ">=3.11,<4.0"' in pyproject_text
     assert "dependencies = []" in pyproject_text
-    assert swarm_config.read_plugin_version(REPO_ROOT) == "1.0.0"
+    assert re.fullmatch(r"\d+\.\d+\.\d+", canonical_version)
 
     # No runtime .py file may hardcode a bare X.Y.Z semver literal (bump_version.py AST gate).
     runtime_files = [
@@ -110,7 +112,7 @@ def test_skill_has_valid_frontmatter_and_no_body_horizontal_rules() -> None:
     assert len(parts) == 3
     frontmatter = yaml.safe_load(parts[1])
     assert frontmatter["name"] == "swarm"
-    assert frontmatter["version"] == "1.0.0"
+    assert frontmatter["version"] == swarm_config.read_plugin_version(REPO_ROOT)
     body = parts[2]
     assert not any(line.strip() == "---" for line in body.splitlines())
 

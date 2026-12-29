@@ -2,6 +2,30 @@
 
 All notable changes to `hermes-swarm` are documented in this file. This project follows [Semantic Versioning](https://semver.org/).
 
+## [1.0.1] - 2026-12-27
+
+Additive vertical-slice expansion built cleanly on the `v1.0.0` `hermes_sdk` kernel with **zero** new tools, **zero** new hooks, **zero** new slash commands, **zero** new `plugin.yaml` settings, and **zero** background daemons.
+
+### Added
+
+- **Multi-Wave Step DAG & Import Coupling (`swarm_dag.py`, `swarm_coupling.py`):**
+  - `depends_on`, Kahn cycle/missing-dependency validation, topological waves, anti-chain reachability (allowing sequential waves to edit the same files while blocking concurrent overlaps), Ready Frontier dispatch, bounded upstream digests, and `pipeline`/`generator_critic` pattern expansion.
+  - Multi-language static import-coupling analyzer (Python `ast` + regex extractors for JS/TS, C#, GDScript, C/C++, Rust, Go) surfacing advisory `coupling_warnings` and hub files in `swarm_plan`.
+- **Campaign Lineage, Run Ledger & Zero-Daemon Spin/Recitation (`swarm_store.py`, `swarm_prefix.py`, `swarm_hooks.py`):**
+  - Decoupled `API_VERSION = 1` from SQLite `SCHEMA_VERSION = 3` with idempotent `ALTER TABLE` migrations (`parent_run_id`, `requirements_json`, `dead_ends_json`, `posture`, `detected_checks_json`, `pre_integrate_ref`, `post_integrate_ref`, `undo_status`, `rubric_json`, `verify_verdict_json`, `retry_count`, and `outbox_items`).
+  - Atomic read-only `.swarm/artifacts/<run_id>/HANDOVER.md` projection, deterministic `[pkt:<id>]` child binding, Zero-Progress Spin Detector (`3x` user-tail nudge, `5x` `ToolBlock`), Goal Recitation every `4` distinct steps, and hardened unified-diff + terminal `workdir`/escape write-scope fencing.
+- **Verification Rubrics, Oracles, Blinded Verifier, Conflict Refinery & Retrospective (`swarm_verify.py`, `swarm_oracles.py`, `swarm_retro.py`):**
+  - Zero-subprocess toolchain preflight, adaptive verification postures (`light`, `standard`, `strict`, `adversarial`), Turn-0 frozen acceptance criteria, phantom-edit gate, Blinded Verifier context stripping builder prose, pure-stdlib artifact/office/numeric/claim-vs-diff/visual QA oracles, 1-shot Conflict Refinery packet emission on `git merge-tree` conflicts, advisory retrospective distillation, and bounded `.swarm/LANDMINES.md` context injection.
+- **One-Click Undo, Proof Capsules, Action Outbox, Empirical FinOps & Remote Scope (`swarm_outbox.py`, `swarm_finops.py`, `swarm_workspace.py`):**
+  - `proof_capsule.json`, Git `reset --keep` and Non-Git `.swarm/backups/` undo via `swarm_control(action="undo")`, worker-staged `outbox_actions` with batch `approve_outbox`/`dismiss_outbox`, empirical per-role/per-model FinOps & wall-clock speedup metrics, and `remote_scoped` workspace mode.
+- **Pure-REST Artifact Inspector, Wave Gantt & Declarative Blueprints (`dashboard/plugin_api.py`, `desktop-src/src/`, `skills/swarm/blueprints/`):**
+  - Added buffered, path-traversal-safe `GET /api/plugins/hermes-swarm/artifact`, `04a-wave-gantt.js` inline `<svg>` wave timeline, `05a-history-drawer.js` past-runs/artifact/outbox drawer, and 5 pure Markdown blueprints under `skills/swarm/blueprints/`.
+
+### Changed
+
+- Added the **Systems-Design & Engineering Constitution** (including Functional, Domain-Agnostic Naming and banning vanity SLOC/file caps) to `AGENTS.md`.
+- Renamed `tests/test_game_studio_36w_stress.py` to `tests/test_high_concurrency_worktree_stress.py` with functional, domain-agnostic identifiers.
+
 ## [1.0.0] - 2026-12-25
 
 Initial public open-source release built cleanly on the official `hermes_sdk` Python SDK and `@hermes/plugin-sdk` Desktop SDK.

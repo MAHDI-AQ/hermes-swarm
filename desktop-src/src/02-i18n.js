@@ -30,6 +30,7 @@ const EN = {
   workspace: {
     gitWorktree: 'Git Worktree',
     nonGit: 'Non-Git Workspace',
+    remoteScoped: 'Remote Scoped',
     healthy: 'Healthy',
     scopeWarn: 'Scope warning',
     conflicts: n => (n === 1 ? '1 conflict' : `${n} conflicts`)

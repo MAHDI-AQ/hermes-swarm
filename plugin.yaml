@@ -1,5 +1,5 @@
 name: hermes-swarm
-version: "1.0.0"
+version: "1.0.1"
 manifest_version: 2
 api_version: 1
 description: "Native multi-agent swarm orchestration, scaling topologies, dual Git and non-Git workspace isolation, and Desktop cockpit for Hermes Agent."
@@ -33,7 +33,7 @@ config_schema:
     type: string
     label: "Workspace Isolation Mode"
     description: "How parallel workers isolate file writes: auto selects Git worktrees inside Git repositories and scoped workspaces otherwise."
-    choices: [auto, git_worktree, shared_scoped, isolated_copy]
+    choices: [auto, git_worktree, shared_scoped, isolated_copy, remote_scoped]
     default: auto
   role_routes:
     type: object

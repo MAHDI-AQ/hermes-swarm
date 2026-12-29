@@ -481,9 +481,9 @@ def cleanup_stale_run_directories(
     """Run bounded garbage collection across .swarm/artifacts and .swarm/workspaces."""
     cap = max(1, int(max_stored_runs))
     keep = {rid.strip() for rid in active_run_ids if isinstance(rid, str) and rid.strip()}
-    removed: dict[str, list[str]] = {"artifacts": [], "workspaces": []}
+    removed: dict[str, list[str]] = {"artifacts": [], "workspaces": [], "backups": []}
 
-    for bucket in ("artifacts", "workspaces"):
+    for bucket in ("artifacts", "workspaces", "backups"):
         bucket_dir = workspace_root / ".swarm" / bucket
         if not bucket_dir.is_dir():
             continue
