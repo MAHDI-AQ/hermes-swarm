@@ -38,11 +38,11 @@ jobs:
       PIP_DISABLE_PIP_VERSION_CHECK: "1"
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
 
@@ -53,7 +53,7 @@ jobs:
           git clone --depth 1 --branch v1.1.1 https://github.com/NousResearch/hermes-agent.git "$RUNNER_TEMP/hermes-agent"
           python -m pip install --no-deps -e "$RUNNER_TEMP/hermes-agent"
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
 
@@ -62,6 +62,12 @@ jobs:
 
       - name: Documentation truth, links & leak gate
         run: python scripts/verify_doc_truth.py
+
+      - name: Tree hygiene, EOL, case-collision & AST gate
+        run: python scripts/check_tree_hygiene.py
+
+      - name: GitHub Actions workflow hygiene gate
+        run: python scripts/check_workflows.py
 
       - name: Python 3.11 AST syntax check
         run: |
@@ -116,9 +122,9 @@ jobs:
       PIP_DISABLE_PIP_VERSION_CHECK: "1"
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
 
