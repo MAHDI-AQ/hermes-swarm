@@ -113,13 +113,13 @@ hermes plugins validate . --require-sdk --install-deps
 hermes plugins doctor . --ci
 ```
 
-## Isolated Live Testing
+## Local Install & Live Testing
 
-Test live plugin behavior only inside a throwaway `HERMES_HOME` directory — never mutate an operator's primary Hermes configuration:
+Install and update `hermes-swarm` via the normal Hermes CLI — never create Windows NTFS Junctions or symlinks inside `$HERMES_HOME/plugins/`:
 
 ```bash
-HERMES_HOME=/tmp/hermes-swarm-test hermes plugins install "file://$PWD" --enable
-HERMES_HOME=/tmp/hermes-swarm-test hermes plugins doctor hermes-swarm --ci
+hermes plugins install "file://$PWD" --enable
+hermes plugins doctor hermes-swarm --ci
 ```
 
-Remove the throwaway directory after verification so no temporary state or credentials remain on disk.
+Use a temporary `HERMES_HOME` only for automated CI clean-room tests, not as a blanket restriction on local development.

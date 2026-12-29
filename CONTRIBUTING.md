@@ -4,7 +4,7 @@ Hermes Swarm is a **100% plugin-only** Hermes Agent extension built exclusively 
 
 ## Before You Start
 
-- Read [Architecture Overview](docs/architecture/overview.md) for the `v1.0.0` scaling, prefix-cache, workspace, and SDK composition design.
+- Read [Architecture Overview](docs/architecture/overview.md) for the `v1.0.1` scaling, prefix-cache, workspace, and SDK composition design.
 - Read [Configuration & Tools Reference](docs/reference/configuration-and-tools.md) for the canonical tools, slash commands, settings, and REST API contract.
 - Read [AGENTS.md](AGENTS.md) for standing repository invariants and validation gates.
 - Participation is governed by [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
@@ -37,13 +37,14 @@ pip install --no-deps -e /tmp/hermes-agent
 The repository root IS the unified Hermes Marketplace package (`plugin.yaml`, `__init__.py`, `pyproject.toml`, `dashboard/`, `desktop/plugin.js`, `skills/`).
 
 - End users install with `hermes plugins install MAHDI-AQ/hermes-swarm --enable`.
-- Contributors can install and test a local checkout inside an isolated throwaway `HERMES_HOME`:
+- Contributors install and update a local checkout normally via the Hermes CLI (never symlink or NTFS-junction the repo into `$HERMES_HOME/plugins/`):
 
 ```bash
-HERMES_HOME=/tmp/hermes-swarm-dev hermes plugins install "file://$PWD" --enable
-HERMES_HOME=/tmp/hermes-swarm-dev hermes plugins doctor hermes-swarm --ci
-HERMES_HOME=/tmp/hermes-swarm-dev hermes plugins remove hermes-swarm
+hermes plugins install "file://$PWD" --enable
+hermes plugins doctor hermes-swarm --ci
 ```
+
+For clean-room CI tests, pass a temporary `HERMES_HOME=/tmp/hermes-swarm-dev`.
 
 ## Verification Commands
 
