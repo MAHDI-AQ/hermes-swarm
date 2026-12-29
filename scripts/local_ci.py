@@ -758,6 +758,7 @@ def _default_archive_streamer(repo: Path, ref: str, ssh_cmd: Sequence[str]) -> i
         **_win32_subprocess_kwargs(),
     )
     git_proc.stdout.close()
+    git_proc.stdout = None
     _ssh_out, ssh_err = ssh_proc.communicate(timeout=300)
     _git_out, git_err = git_proc.communicate(timeout=60)
     if git_proc.returncode != 0:

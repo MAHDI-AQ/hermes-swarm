@@ -544,6 +544,17 @@ def test_remote_ssh_docker_full_matrix_success_no_host_leak_in_receipt(
     secret_host = "private-remote-host-99"
     cfg = _write_config(tmp_path, {"ssh_host": secret_host, "forbid_local_docker": True})
     monkeypatch.setattr(mod, "DEFAULT_CONFIG_PATH", cfg)
+    monkeypatch.setattr(mod, "preflight_docker_backend", lambda _b: None)
+
+    real_os = mod.os
+
+    class _OsProxy:
+        name = "nt"
+
+        def __getattr__(self, attr: str):
+            return getattr(real_os, attr)
+
+    monkeypatch.setattr(mod, "os", _OsProxy())
 
     monkeypatch.setattr(
         mod,
@@ -616,6 +627,7 @@ def test_cli_linux_only_and_windows_only_always_push_ineligible(
     repo = _init_fake_git_repo(tmp_path)
     cfg = _write_config(tmp_path, {"ssh_host": ALLOWED_SSH_HOST_SYNTHETIC, "forbid_local_docker": True})
     monkeypatch.setattr(mod, "DEFAULT_CONFIG_PATH", cfg)
+    monkeypatch.setattr(mod, "preflight_docker_backend", lambda _b: None)
     monkeypatch.setattr(
         mod,
         "run_native_lane",
