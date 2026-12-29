@@ -1,5 +1,5 @@
 name: hermes-swarm
-version: "1.0.2"
+version: "1.0.3"
 manifest_version: 2
 api_version: 1
 description: "Native multi-agent swarm orchestration, scaling topologies, dual Git and non-Git workspace isolation, and Desktop cockpit for Hermes Agent."

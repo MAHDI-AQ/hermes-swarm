@@ -109,6 +109,18 @@ const { renderToStaticMarkup } = await import(
 const h = react.createElement
 
 let activeQueryData = { no_room: true }
+let hostLocale = 'en'
+const i18nBundles = {}
+const resolveI18n = (locale, key, args = []) => {
+  const lookup = bundle =>
+    String(key || '')
+      .split('.')
+      .reduce((acc, part) => (acc && typeof acc === 'object' ? acc[part] : undefined), bundle)
+  const val = lookup(i18nBundles[locale]) ?? lookup(i18nBundles.en)
+  if (typeof val === 'function') return String(val(...args))
+  if (typeof val === 'string') return val
+  return key
+}
 const workspaceOpens = []
 
 const sdkStub = {
@@ -128,7 +140,8 @@ const sdkStub = {
     }
   },
   useValue: store => store.get(),
-  usePluginI18n: () => key => key,
+  useI18n: () => ({ locale: hostLocale }),
+  usePluginI18n: () => (key, ...args) => resolveI18n(hostLocale, key, args),
   useComposerSession: () => ({ sessionId: 'sess-1', storedSessionId: 'stored-1' }),
   useQuery: opts => {
     if (!opts.enabled) return { data: undefined, isError: false, isLoading: false }
@@ -226,7 +239,13 @@ try {
     onDispose: fn => disposers.push(fn),
     onEvent: () => () => {},
     rest: async () => activeQueryData,
-    i18n: { register: () => {} },
+    i18n: {
+      register: bundles => {
+        Object.assign(i18nBundles, bundles || {})
+        return () => {}
+      },
+      t: (key, ...args) => resolveI18n(hostLocale, key, args)
+    },
     storage: {
       get: (k, fb) => (storageMap.has(k) ? storageMap.get(k) : fb),
       set: (k, v) => storageMap.set(k, v),
@@ -760,15 +779,21 @@ try {
   assert.equal(mod.isRtlLocale('ar'), true)
   assert.equal(mod.isRtlLocale('en'), false)
 
-  mod.setUiLocale('ar')
+  hostLocale = 'ar'
   const rtlPanelHtml = renderToStaticMarkup(
     h(mod.SwarmCockpitPanel, { ctx, sessionKey: 'rtl-sess', state: ganttState, forceShowAll: true })
   )
-  assert.ok(rtlPanelHtml.includes('dir="rtl"'), 'Cockpit panel must render dir="rtl" when locale is ar')
-  assert.ok(rtlPanelHtml.includes('تراجع'), 'Arabic Undo label must render in ar locale')
+  assert.ok(rtlPanelHtml.includes('dir="rtl"'), 'Cockpit panel must follow host ar locale with dir="rtl"')
+  assert.ok(rtlPanelHtml.includes('تراجع'), 'Arabic Undo label must follow host ar locale')
   const rtlSettingsHtml = renderToStaticMarkup(h(mod.SwarmSettingsSummary))
-  assert.ok(rtlSettingsHtml.includes('data-hsw-locale-opt="ar"'), 'Settings must include locale toggle')
-  mod.setUiLocale('auto')
+  assert.ok(rtlSettingsHtml.includes('سرب هيرميس'), 'Settings must follow host ar locale')
+  assert.ok(!rtlSettingsHtml.includes('data-hsw-locale-opt'), 'Settings must NOT render manual locale toggle')
+  hostLocale = 'en'
+  const ltrPanelHtml = renderToStaticMarkup(
+    h(mod.SwarmCockpitPanel, { ctx, sessionKey: 'ltr-sess', state: ganttState, forceShowAll: true })
+  )
+  assert.ok(ltrPanelHtml.includes('dir="ltr"'), 'Cockpit panel must switch back to dir="ltr" when host locale is en')
+  assert.ok(ltrPanelHtml.includes('Undo'), 'English Undo label must follow host en locale')
 
   const errState = mod.SwarmErrorBoundary.getDerivedStateFromError(new Error('Boom render'))
   assert.ok(errState && errState.error instanceof Error)

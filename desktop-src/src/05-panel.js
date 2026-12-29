@@ -115,6 +115,7 @@ const SwarmCockpitPanel = ({
   reducedMotionOverride = null
 }) => {
   const t = useSwarmText()
+  const { dir } = useSwarmLocale()
   const ui = useAtomValue($ui)
   const gamification = useAtomValue($gamification)
   const systemReduced = useReducedMotion()
@@ -237,7 +238,7 @@ const SwarmCockpitPanel = ({
       {
         ref: panelRef,
         className: joinClasses('hsw-root hsw-panel', isHighScale && 'hsw-panel-highscale'),
-        dir: isRtlLocale(resolveActiveLocale($ui.get().locale)) ? 'rtl' : 'ltr',
+        dir,
         'data-hsw-surface': 'cockpit',
         'data-hsw-display-mode': displayMode,
         'data-hsw-worker-count': String(workers.length),
@@ -405,34 +406,6 @@ const SwarmCockpitPanel = ({
   )
 }
 
-const LocaleToggle = ({ locale, onChange, t }) => {
-  const active = normalizeUiLocale(locale)
-  const opts = [
-    ['auto', t('settings.localeAuto')],
-    ['en', t('settings.localeEn')],
-    ['ar', t('settings.localeAr')]
-  ]
-  return h(
-    'div',
-    { className: 'hsw-mode-toggle', role: 'radiogroup', 'aria-label': t('settings.localeTitle') },
-    opts.map(([val, label]) =>
-      h(
-        'button',
-        {
-          key: val,
-          type: 'button',
-          role: 'radio',
-          'aria-checked': active === val,
-          'data-hsw-locale-opt': val,
-          className: joinClasses('hsw-mode-btn', active === val && 'hsw-mode-btn-active'),
-          onClick: () => onChange(val)
-        },
-        label
-      )
-    )
-  )
-}
-
 class SwarmErrorBoundary extends Component {
   constructor(props) {
     super(props)
@@ -450,8 +423,8 @@ class SwarmErrorBoundary extends Component {
   render() {
     if (this.state.error) {
       const msg = String((this.state.error && this.state.error.message) || this.state.error)
-      const locale = resolveActiveLocale($ui.get().locale)
-      const bundle = locale === 'ar' ? AR : EN
+      const locale = resolveHostLocale()
+      const bundle = isRtlLocale(locale) ? AR : EN
       const title = bundle.panel.errorBoundaryTitle
       const retry = bundle.panel.errorBoundaryRetry
       return h(
@@ -625,13 +598,6 @@ const SwarmSettingsSummary = () => {
           h(DisplayModeToggle, { mode: ui.displayMode, onChange: setDisplayMode, t })
         ),
         h('p', { className: 'hsw-settings-desc' }, t('settings.displayDesc')),
-        h(
-          'div',
-          { className: 'hsw-settings-card-head' },
-          h('strong', { className: 'hsw-settings-card-title' }, t('settings.localeTitle')),
-          h(LocaleToggle, { locale: ui.locale, onChange: setUiLocale, t })
-        ),
-        h('p', { className: 'hsw-settings-desc' }, t('settings.localeDesc')),
         h(
           'div',
           { className: 'hsw-settings-prog hsw-mono' },

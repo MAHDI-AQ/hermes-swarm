@@ -64,11 +64,23 @@ const HermesSwarmPlugin = {
       setSidecarOpen(false)
     }
 
+    const hostT = (key, ...args) => {
+      if (ctx.i18n && typeof ctx.i18n.t === 'function') {
+        try {
+          const out = ctx.i18n.t(key, ...args)
+          if (out && out !== key) return out
+        } catch {
+          /* fall back to built-in bundle */
+        }
+      }
+      return fallbackTranslate(key, ...args)
+    }
+
     const openSidecar = () => {
       if (SdkNs && SdkNs.host && typeof SdkNs.host.openWorkspace === 'function') {
         if (closeSidecarHandle) return
         closeSidecarHandle = SdkNs.host.openWorkspace(SIDECAR_WORKSPACE_ID, {
-          title: EN.panel.title,
+          title: hostT('panel.title'),
           surface: 'tool-panel',
           minWidth: '22rem',
           render: () => h(SwarmSidecarSurface, { ctx }),
@@ -157,8 +169,8 @@ const HermesSwarmPlugin = {
           data: {
             id: 'hermes-swarm.toggle',
             action: 'hermes-swarm.toggle',
-            label: EN.cmd.toggle,
-            keywords: EN.cmd.keywords.split(' '),
+            label: hostT('cmd.toggle'),
+            keywords: hostT('cmd.keywords').split(' '),
             run: toggleCockpit
           }
         },
@@ -169,7 +181,7 @@ const HermesSwarmPlugin = {
             id: 'hermes-swarm.toggle',
             category: 'view',
             defaults: ['mod+alt+s'],
-            label: EN.cmd.toggle,
+            label: hostT('cmd.toggle'),
             run: toggleCockpit
           }
         }
@@ -179,7 +191,7 @@ const HermesSwarmPlugin = {
     if (typeof ctx.registerSettingsPage === 'function') {
       ctx.registerSettingsPage({
         id: 'swarm-settings',
-        title: EN.settings.title,
+        title: hostT('settings.title'),
         icon: 'organization',
         order: 40,
         render: () => h(SwarmSettingsSummary)
@@ -203,7 +215,6 @@ export {
   GAMIFICATION_STORAGE_KEY,
   GamificationHud,
   HistoryAndArtifactDrawer,
-  LocaleToggle,
   MASCOT_STATES,
   MAX_ANIMATED_MASCOTS,
   MascotActivityBubble,
@@ -219,7 +230,6 @@ export {
   SwarmErrorBoundary,
   SwarmSettingsSummary,
   SwarmStatusBarPill,
-  UI_LOCALES,
   UI_STORAGE_KEY,
   WaveGanttChart,
   WorkerRouteBadge,
@@ -234,16 +244,15 @@ export {
   getRankForXp,
   isRtlLocale,
   normalizeSwarmState,
-  normalizeUiLocale,
   partitionPyramidWorkers,
   prefersReducedMotion,
-  resolveActiveLocale,
+  resolveHostLocale,
   resolveAvatarAnimState,
   resolveMascotReaction,
   selectAnimatedWorkerIds,
   sendSwarmControl,
   setDisplayMode,
-  setUiLocale,
-  toggleShowAllWorkers
+  toggleShowAllWorkers,
+  useSwarmLocale
 }
 export default HermesSwarmPlugin

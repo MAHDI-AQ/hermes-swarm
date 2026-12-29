@@ -2,13 +2,12 @@
 import * as SdkNs from '@hermes/plugin-sdk'
 import { Component, createContext, createElement, memo, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 const ID = 'hermes-swarm'
-const PLUGIN_VERSION_FALLBACK = '1.0.2'
+const PLUGIN_VERSION_FALLBACK = '1.0.3'
 const UI_STORAGE_KEY = 'hsw:ui:v1'
 const GAMIFICATION_STORAGE_KEY = 'hsw:gamification:v1'
 const WORKER_PAGE_SIZE = 12
 const MAX_ANIMATED_MASCOTS = 12
 const DISPLAY_MODES = ['Full', 'Compact', 'Minimal']
-const UI_LOCALES = ['auto', 'en', 'ar']
 const h = createElement
 const jsx = (type, props, key) => {
 if (!props) return key !== undefined ? h(type, { key }) : h(type)
@@ -45,18 +44,11 @@ if (s === 'compact') return 'Compact'
 if (s === 'minimal') return 'Minimal'
 return 'Full'
 }
-const normalizeUiLocale = raw => {
-const s = String(raw || '').trim().toLowerCase()
-if (s === 'en' || s.startsWith('en-')) return 'en'
-if (s === 'ar' || s.startsWith('ar-')) return 'ar'
-return 'auto'
-}
 const $ui = safeAtom({
 expanded: {},
 showAllWorkers: {},
 sidecarOpen: false,
-displayMode: 'Full',
-locale: 'auto'
+displayMode: 'Full'
 })
 const $studio = safeAtom(null)
 const useAtomValue = store => {
@@ -115,8 +107,7 @@ return {
 expanded,
 showAllWorkers,
 sidecarOpen: Boolean(src.sidecarOpen),
-displayMode: normalizeDisplayMode(src.displayMode),
-locale: normalizeUiLocale(src.locale)
+displayMode: normalizeDisplayMode(src.displayMode)
 }
 }
 const setExpanded = (sessionKey, nextOpen) => {
@@ -144,12 +135,6 @@ const next = normalizeDisplayMode(mode)
 const cur = $ui.get()
 if (cur.displayMode === next) return
 $ui.set({ ...cur, displayMode: next })
-}
-const setUiLocale = locale => {
-const next = normalizeUiLocale(locale)
-const cur = $ui.get()
-if (cur.locale === next) return
-$ui.set({ ...cur, locale: next })
 }
 const openMascotStudio = item => $studio.set(item || null)
 const closeMascotStudio = () => $studio.set(null)
@@ -580,12 +565,7 @@ title: 'Hermes Swarm',
 subtitle: 'Zero-config multi-agent orchestration built on hermes_sdk.',
 ceilingNote: 'Concurrency ceiling M is inherited directly from Hermes delegation.max_concurrent_children (single source of truth).',
 displayTitle: 'Mascot & Gamification Display',
-displayDesc: 'Controls 64x64 crispEdges pixel-art mascots, WAAPI animations, delta pop-ups, XP progression, and achievement badges. Stored locally via plugin SDK ctx.storage.',
-localeTitle: 'Language & Direction',
-localeDesc: 'Choose automatic host language detection, English (LTR), or Arabic (RTL).',
-localeAuto: 'Auto',
-localeEn: 'EN',
-localeAr: 'AR'
+displayDesc: 'Controls 64x64 crispEdges pixel-art mascots, WAAPI animations, delta pop-ups, XP progression, and achievement badges. Stored locally via plugin SDK ctx.storage.'
 }
 }
 const AR = {
@@ -729,27 +709,23 @@ title: 'سرب هيرميس',
 subtitle: 'تنسيق وكلاء متعددين بدون إعداد مسبق ومبني على hermes_sdk.',
 ceilingNote: 'سقف التوازي M موروث مباشرة من إعداد Hermes delegation.max_concurrent_children (مصدر واحد للحقيقة).',
 displayTitle: 'عرض الشخصيات والمكافآت',
-displayDesc: 'يتحكم في شخصيات 64x64 البكسلية، وحركات WAAPI، وإشعارات الفروقات، ونقاط الخبرة، والشارات. يُحفظ محلياً عبر ctx.storage.',
-localeTitle: 'اللغة والاتجاه',
-localeDesc: 'اختر كشف اللغة التلقائي أو الإنجليزية (LTR) أو العربية (RTL).',
-localeAuto: 'تلقائي',
-localeEn: 'EN',
-localeAr: 'AR'
+displayDesc: 'يتحكم في شخصيات 64x64 البكسلية، وحركات WAAPI، وإشعارات الفروقات، ونقاط الخبرة، والشارات. يُحفظ محلياً عبر ctx.storage.'
 }
 }
 const isRtlLocale = locale => String(locale || '').trim().toLowerCase().startsWith('ar')
-const resolveActiveLocale = uiLocale => {
-const pref = normalizeUiLocale(uiLocale)
-if (pref === 'en' || pref === 'ar') return pref
+const resolveHostLocale = explicitLocale => {
+const explicit = String(explicitLocale || '').trim().toLowerCase()
+if (explicit) return explicit
 if (typeof document !== 'undefined' && document.documentElement) {
-const lang = String(document.documentElement.lang || '').toLowerCase()
-if (lang.startsWith('ar')) return 'ar'
+const lang = String(document.documentElement.lang || '').trim().toLowerCase()
+if (lang) return lang
+if (String(document.documentElement.dir || '').trim().toLowerCase() === 'rtl') return 'ar'
 }
 return 'en'
 }
 const useSwarmLocale = () => {
-const ui = useAtomValue($ui)
-const locale = resolveActiveLocale(ui && ui.locale)
+const hostI18n = SdkNs && typeof SdkNs.useI18n === 'function' ? SdkNs.useI18n() : null
+const locale = resolveHostLocale(hostI18n && hostI18n.locale)
 const isRtl = isRtlLocale(locale)
 return { locale, isRtl, dir: isRtl ? 'rtl' : 'ltr' }
 }
@@ -766,17 +742,11 @@ return ''
 const fallbackTranslate = (key, ...args) =>
 translateFromBundle(EN, key, ...args) || String(key || '')
 const useSwarmText = () => {
-const ui = useAtomValue($ui)
-const pref = normalizeUiLocale(ui && ui.locale)
-const activeLocale = resolveActiveLocale(pref)
-const localBundle = activeLocale === 'ar' ? AR : EN
+const { locale } = useSwarmLocale()
+const localBundle = isRtlLocale(locale) ? AR : EN
 const sdkT = SdkNs && typeof SdkNs.usePluginI18n === 'function' ? SdkNs.usePluginI18n(ID) : null
 return useCallback(
 (key, ...args) => {
-if (pref === 'en' || pref === 'ar') {
-const direct = translateFromBundle(localBundle, key, ...args)
-if (direct) return direct
-}
 if (typeof sdkT === 'function') {
 try {
 const out = sdkT(key, ...args)
@@ -786,7 +756,7 @@ if (out && out !== key) return out
 }
 return translateFromBundle(localBundle, key, ...args) || fallbackTranslate(key, ...args)
 },
-[pref, localBundle, sdkT]
+[localBundle, sdkT]
 )
 }
 const SWARM_QUERY_KEY_PREFIX = 'hermes-swarm:state'
@@ -4663,6 +4633,7 @@ displayModeOverride = '',
 reducedMotionOverride = null
 }) => {
 const t = useSwarmText()
+const { dir } = useSwarmLocale()
 const ui = useAtomValue($ui)
 const gamification = useAtomValue($gamification)
 const systemReduced = useReducedMotion()
@@ -4773,7 +4744,7 @@ h(
 {
 ref: panelRef,
 className: joinClasses('hsw-root hsw-panel', isHighScale && 'hsw-panel-highscale'),
-dir: isRtlLocale(resolveActiveLocale($ui.get().locale)) ? 'rtl' : 'ltr',
+dir,
 'data-hsw-surface': 'cockpit',
 'data-hsw-display-mode': displayMode,
 'data-hsw-worker-count': String(workers.length),
@@ -4940,33 +4911,6 @@ h(MascotStudioModal, { t })
 )
 )
 }
-const LocaleToggle = ({ locale, onChange, t }) => {
-const active = normalizeUiLocale(locale)
-const opts = [
-['auto', t('settings.localeAuto')],
-['en', t('settings.localeEn')],
-['ar', t('settings.localeAr')]
-]
-return h(
-'div',
-{ className: 'hsw-mode-toggle', role: 'radiogroup', 'aria-label': t('settings.localeTitle') },
-opts.map(([val, label]) =>
-h(
-'button',
-{
-key: val,
-type: 'button',
-role: 'radio',
-'aria-checked': active === val,
-'data-hsw-locale-opt': val,
-className: joinClasses('hsw-mode-btn', active === val && 'hsw-mode-btn-active'),
-onClick: () => onChange(val)
-},
-label
-)
-)
-)
-}
 class SwarmErrorBoundary extends Component {
 constructor(props) {
 super(props)
@@ -4980,8 +4924,8 @@ componentDidCatch() {
 render() {
 if (this.state.error) {
 const msg = String((this.state.error && this.state.error.message) || this.state.error)
-const locale = resolveActiveLocale($ui.get().locale)
-const bundle = locale === 'ar' ? AR : EN
+const locale = resolveHostLocale()
+const bundle = isRtlLocale(locale) ? AR : EN
 const title = bundle.panel.errorBoundaryTitle
 const retry = bundle.panel.errorBoundaryRetry
 return h(
@@ -5147,13 +5091,6 @@ h('strong', { className: 'hsw-settings-card-title' }, t('settings.displayTitle')
 h(DisplayModeToggle, { mode: ui.displayMode, onChange: setDisplayMode, t })
 ),
 h('p', { className: 'hsw-settings-desc' }, t('settings.displayDesc')),
-h(
-'div',
-{ className: 'hsw-settings-card-head' },
-h('strong', { className: 'hsw-settings-card-title' }, t('settings.localeTitle')),
-h(LocaleToggle, { locale: ui.locale, onChange: setUiLocale, t })
-),
-h('p', { className: 'hsw-settings-desc' }, t('settings.localeDesc')),
 h(
 'div',
 { className: 'hsw-settings-prog hsw-mono' },
@@ -5667,11 +5604,21 @@ fn()
 }
 setSidecarOpen(false)
 }
+const hostT = (key, ...args) => {
+if (ctx.i18n && typeof ctx.i18n.t === 'function') {
+try {
+const out = ctx.i18n.t(key, ...args)
+if (out && out !== key) return out
+} catch {
+}
+}
+return fallbackTranslate(key, ...args)
+}
 const openSidecar = () => {
 if (SdkNs && SdkNs.host && typeof SdkNs.host.openWorkspace === 'function') {
 if (closeSidecarHandle) return
 closeSidecarHandle = SdkNs.host.openWorkspace(SIDECAR_WORKSPACE_ID, {
-title: EN.panel.title,
+title: hostT('panel.title'),
 surface: 'tool-panel',
 minWidth: '22rem',
 render: () => h(SwarmSidecarSurface, { ctx }),
@@ -5752,8 +5699,8 @@ area: paletteArea,
 data: {
 id: 'hermes-swarm.toggle',
 action: 'hermes-swarm.toggle',
-label: EN.cmd.toggle,
-keywords: EN.cmd.keywords.split(' '),
+label: hostT('cmd.toggle'),
+keywords: hostT('cmd.keywords').split(' '),
 run: toggleCockpit
 }
 },
@@ -5764,7 +5711,7 @@ data: {
 id: 'hermes-swarm.toggle',
 category: 'view',
 defaults: ['mod+alt+s'],
-label: EN.cmd.toggle,
+label: hostT('cmd.toggle'),
 run: toggleCockpit
 }
 }
@@ -5773,7 +5720,7 @@ run: toggleCockpit
 if (typeof ctx.registerSettingsPage === 'function') {
 ctx.registerSettingsPage({
 id: 'swarm-settings',
-title: EN.settings.title,
+title: hostT('settings.title'),
 icon: 'organization',
 order: 40,
 render: () => h(SwarmSettingsSummary)
@@ -5781,5 +5728,5 @@ render: () => h(SwarmSettingsSummary)
 }
 }
 }
-export {$gamification,$ui,AR,AbsorbMetric,AchievementBadgeRow,CacheEfficiencyIndicator,CircuitBreakerBanner,CockpitContext,DISPLAY_MODES,DisplayModeToggle,EN,GAMIFICATION_STORAGE_KEY,GamificationHud,HistoryAndArtifactDrawer,LocaleToggle,MASCOT_STATES,MAX_ANIMATED_MASCOTS,MascotActivityBubble,MascotStudioModal,MissionPhaseHud,PLUGIN_VERSION_FALLBACK,PixelMascotGlyph,RANK_TIERS,RoleAvatar,ScalingTopologyBadge,SwarmCockpitPanel,SwarmComposerBand,SwarmErrorBoundary,SwarmSettingsSummary,SwarmStatusBarPill,UI_LOCALES,UI_STORAGE_KEY,WaveGanttChart,WorkerRouteBadge,WorkspaceModeBadge,applySwarmSnapshotToGamification,attachPixelMascotWaapi,computeTelemetryDeltas,createEmptyGamificationProfile,fetchSwarmState,getAvatarPalette,getMemberPersona,getRankForXp,isRtlLocale,normalizeSwarmState,normalizeUiLocale,partitionPyramidWorkers,prefersReducedMotion,resolveActiveLocale,resolveAvatarAnimState,resolveMascotReaction,selectAnimatedWorkerIds,sendSwarmControl,setDisplayMode,setUiLocale,toggleShowAllWorkers}
+export {$gamification,$ui,AR,AbsorbMetric,AchievementBadgeRow,CacheEfficiencyIndicator,CircuitBreakerBanner,CockpitContext,DISPLAY_MODES,DisplayModeToggle,EN,GAMIFICATION_STORAGE_KEY,GamificationHud,HistoryAndArtifactDrawer,MASCOT_STATES,MAX_ANIMATED_MASCOTS,MascotActivityBubble,MascotStudioModal,MissionPhaseHud,PLUGIN_VERSION_FALLBACK,PixelMascotGlyph,RANK_TIERS,RoleAvatar,ScalingTopologyBadge,SwarmCockpitPanel,SwarmComposerBand,SwarmErrorBoundary,SwarmSettingsSummary,SwarmStatusBarPill,UI_STORAGE_KEY,WaveGanttChart,WorkerRouteBadge,WorkspaceModeBadge,applySwarmSnapshotToGamification,attachPixelMascotWaapi,computeTelemetryDeltas,createEmptyGamificationProfile,fetchSwarmState,getAvatarPalette,getMemberPersona,getRankForXp,isRtlLocale,normalizeSwarmState,partitionPyramidWorkers,prefersReducedMotion,resolveHostLocale,resolveAvatarAnimState,resolveMascotReaction,selectAnimatedWorkerIds,sendSwarmControl,setDisplayMode,toggleShowAllWorkers,useSwarmLocale}
 export default HermesSwarmPlugin

@@ -141,12 +141,7 @@ const EN = {
     subtitle: 'Zero-config multi-agent orchestration built on hermes_sdk.',
     ceilingNote: 'Concurrency ceiling M is inherited directly from Hermes delegation.max_concurrent_children (single source of truth).',
     displayTitle: 'Mascot & Gamification Display',
-    displayDesc: 'Controls 64x64 crispEdges pixel-art mascots, WAAPI animations, delta pop-ups, XP progression, and achievement badges. Stored locally via plugin SDK ctx.storage.',
-    localeTitle: 'Language & Direction',
-    localeDesc: 'Choose automatic host language detection, English (LTR), or Arabic (RTL).',
-    localeAuto: 'Auto',
-    localeEn: 'EN',
-    localeAr: 'AR'
+    displayDesc: 'Controls 64x64 crispEdges pixel-art mascots, WAAPI animations, delta pop-ups, XP progression, and achievement badges. Stored locally via plugin SDK ctx.storage.'
   }
 }
 
@@ -291,30 +286,26 @@ const AR = {
     subtitle: 'تنسيق وكلاء متعددين بدون إعداد مسبق ومبني على hermes_sdk.',
     ceilingNote: 'سقف التوازي M موروث مباشرة من إعداد Hermes delegation.max_concurrent_children (مصدر واحد للحقيقة).',
     displayTitle: 'عرض الشخصيات والمكافآت',
-    displayDesc: 'يتحكم في شخصيات 64x64 البكسلية، وحركات WAAPI، وإشعارات الفروقات، ونقاط الخبرة، والشارات. يُحفظ محلياً عبر ctx.storage.',
-    localeTitle: 'اللغة والاتجاه',
-    localeDesc: 'اختر كشف اللغة التلقائي أو الإنجليزية (LTR) أو العربية (RTL).',
-    localeAuto: 'تلقائي',
-    localeEn: 'EN',
-    localeAr: 'AR'
+    displayDesc: 'يتحكم في شخصيات 64x64 البكسلية، وحركات WAAPI، وإشعارات الفروقات، ونقاط الخبرة، والشارات. يُحفظ محلياً عبر ctx.storage.'
   }
 }
 
 const isRtlLocale = locale => String(locale || '').trim().toLowerCase().startsWith('ar')
 
-const resolveActiveLocale = uiLocale => {
-  const pref = normalizeUiLocale(uiLocale)
-  if (pref === 'en' || pref === 'ar') return pref
+const resolveHostLocale = explicitLocale => {
+  const explicit = String(explicitLocale || '').trim().toLowerCase()
+  if (explicit) return explicit
   if (typeof document !== 'undefined' && document.documentElement) {
-    const lang = String(document.documentElement.lang || '').toLowerCase()
-    if (lang.startsWith('ar')) return 'ar'
+    const lang = String(document.documentElement.lang || '').trim().toLowerCase()
+    if (lang) return lang
+    if (String(document.documentElement.dir || '').trim().toLowerCase() === 'rtl') return 'ar'
   }
   return 'en'
 }
 
 const useSwarmLocale = () => {
-  const ui = useAtomValue($ui)
-  const locale = resolveActiveLocale(ui && ui.locale)
+  const hostI18n = SdkNs && typeof SdkNs.useI18n === 'function' ? SdkNs.useI18n() : null
+  const locale = resolveHostLocale(hostI18n && hostI18n.locale)
   const isRtl = isRtlLocale(locale)
   return { locale, isRtl, dir: isRtl ? 'rtl' : 'ltr' }
 }
@@ -335,27 +326,21 @@ const fallbackTranslate = (key, ...args) =>
   translateFromBundle(EN, key, ...args) || String(key || '')
 
 const useSwarmText = () => {
-  const ui = useAtomValue($ui)
-  const pref = normalizeUiLocale(ui && ui.locale)
-  const activeLocale = resolveActiveLocale(pref)
-  const localBundle = activeLocale === 'ar' ? AR : EN
+  const { locale } = useSwarmLocale()
+  const localBundle = isRtlLocale(locale) ? AR : EN
   const sdkT = SdkNs && typeof SdkNs.usePluginI18n === 'function' ? SdkNs.usePluginI18n(ID) : null
   return useCallback(
     (key, ...args) => {
-      if (pref === 'en' || pref === 'ar') {
-        const direct = translateFromBundle(localBundle, key, ...args)
-        if (direct) return direct
-      }
       if (typeof sdkT === 'function') {
         try {
           const out = sdkT(key, ...args)
           if (out && out !== key) return out
         } catch {
-          /* fall back to built-in bundle */
+          /* fall back to built-in locale bundle */
         }
       }
       return translateFromBundle(localBundle, key, ...args) || fallbackTranslate(key, ...args)
     },
-    [pref, localBundle, sdkT]
+    [localBundle, sdkT]
   )
 }

@@ -2,6 +2,12 @@
 
 All notable changes to `hermes-swarm` are documented in this file. This project follows [Semantic Versioning](https://semver.org/).
 
+## [1.0.3] - 2026-12-29
+
+### Fixed
+
+- **Automatic Hermes Host Language Tracking (`desktop-src/src/`):** Removed the redundant manual language toggle from Desktop Settings; `desktop/plugin.js` now follows Hermes's active `display.language` reactively through `@hermes/plugin-sdk` (`useI18n` + `usePluginI18n` + `ctx.i18n.register({ en, ar })`), switching both copy and `dir="rtl"`/`dir="ltr"` automatically whenever the user changes Hermes's language.
+
 ## [1.0.2] - 2026-12-29
 
 Focused hardening patch closing the highest-value gaps identified in the pre-`v1.0` vs `v1.0.1` comparison with **zero** new tools, **zero** new hooks, **zero** new slash commands, and **zero** new `plugin.yaml` settings.
