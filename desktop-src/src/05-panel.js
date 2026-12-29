@@ -123,6 +123,7 @@ const SwarmCockpitPanel = ({
   const [controlError, setControlError] = useState('')
   const [inspectReq, setInspectReq] = useState(null)
   const [confirmAction, setConfirmAction] = useState('')
+  const [lastConfirmKind, setLastConfirmKind] = useState('stop')
   const panelRef = useRef(null)
   const celebratedRunRef = useRef('')
 
@@ -150,8 +151,12 @@ const SwarmCockpitPanel = ({
   }, [state, gamifyEval.deltas.waveCompleted, displayMode, reducedMotion])
 
   const handleControl = useCallback(
-    async (action, extra = null) => {
-      if (!ctx || busy) return
+    async (action, extra = null, opts = null) => {
+      const throwOnError = Boolean(opts && opts.throwOnError)
+      if (!ctx || busy) {
+        if (throwOnError) throw new Error(t('panel.controlError'))
+        return { ok: false, error: t('panel.controlError') }
+      }
       setBusy(true)
       setControlError('')
       try {
@@ -163,10 +168,17 @@ const SwarmCockpitPanel = ({
           extra
         )
         if (!res || res.ok === false) {
-          setControlError((res && res.error) || t('panel.controlError'))
+          const msg = (res && res.error) || t('panel.controlError')
+          setControlError(msg)
+          if (throwOnError) throw new Error(msg)
+          return { ok: false, error: msg }
         }
+        return { ok: true, error: '' }
       } catch (err) {
-        setControlError(extractControlError(err))
+        const msg = extractControlError(err)
+        setControlError(msg)
+        if (throwOnError) throw new Error(msg)
+        return { ok: false, error: msg }
       } finally {
         setBusy(false)
       }
@@ -178,6 +190,7 @@ const SwarmCockpitPanel = ({
   const handleRequestedControl = useCallback(
     (action, extra = null) => {
       if ((action === 'stop' || action === 'undo') && hasConfirmDialog) {
+        setLastConfirmKind(action)
         setConfirmAction(action)
         return
       }
@@ -419,13 +432,13 @@ const SwarmCockpitPanel = ({
         ? h(SdkNs.ConfirmDialog, {
             open: Boolean(confirmAction),
             onClose: () => setConfirmAction(''),
-            onConfirm: () => {
+            onConfirm: async () => {
               const action = confirmAction
-              if (action) return handleControl(action)
+              if (action) await handleControl(action, null, { throwOnError: true })
             },
-            title: confirmAction === 'undo' ? t('panel.confirmUndoTitle') : t('panel.confirmStopTitle'),
-            description: confirmAction === 'undo' ? t('panel.confirmUndoDesc') : t('panel.confirmStopDesc'),
-            confirmLabel: confirmAction === 'undo' ? t('panel.undo') : t('panel.stop'),
+            title: (confirmAction || lastConfirmKind) === 'undo' ? t('panel.confirmUndoTitle') : t('panel.confirmStopTitle'),
+            description: (confirmAction || lastConfirmKind) === 'undo' ? t('panel.confirmUndoDesc') : t('panel.confirmStopDesc'),
+            confirmLabel: (confirmAction || lastConfirmKind) === 'undo' ? t('panel.undo') : t('panel.stop'),
             cancelLabel: t('panel.cancel'),
             destructive: true
           })

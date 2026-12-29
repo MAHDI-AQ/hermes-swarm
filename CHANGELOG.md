@@ -2,6 +2,17 @@
 
 All notable changes to `hermes-swarm` are documented in this file. This project follows [Semantic Versioning](https://semver.org/).
 
+## [1.0.4] - 2026-12-29
+
+### Changed
+
+- **Native Python `hermes_sdk` Adoption (`swarm_resilience.py`, `swarm_retro.py`, `swarm_hooks.py`, `swarm_store.py`, `swarm_prefix.py`, `swarm_outbox.py`, `swarm_tools.py`):**
+  - `redact_secrets` / `redact_value` now invoke `services.redaction` (`redact` / `redact_value`) first (scrubbing profile-registered secrets) with pure-stdlib regex fallback, threaded across spilled artifacts, `HANDOVER.md`, `proof_capsule.json`, and Action Outbox items.
+  - `swarm_retro.read_landmines_context` now sanitizes `.swarm/LANDMINES.md` via `hermes_sdk.context.sanitize_memory_context` before injection.
+  - `swarm_hooks.on_tool_before_call` Guard 2b now enforces `ctx.services.policy.check_write(...)` alongside `owned_paths` and protected test-file tamper checks.
+- **Native Desktop `@hermes/plugin-sdk` Adoption (`desktop-src/src/`):**
+  - Adopted `LruCache` (256-entry sprite cache), `errorPageText` (proxy HTML error simplification), `DisclosureCaret`, `SegmentedControl` (`DisplayModeToggle`), `Dialog` (`MascotStudioModal`), `ConfirmDialog` (gating destructive `Undo` and `Stop` with EN/AR copy), `LogView` + `CopyButton` (artifact inspector), and `ErrorState` (`SwarmErrorBoundary`) with graceful fallbacks.
+
 ## [1.0.3] - 2026-12-29
 
 ### Fixed

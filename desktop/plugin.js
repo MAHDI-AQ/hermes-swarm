@@ -2,7 +2,7 @@
 import * as SdkNs from '@hermes/plugin-sdk'
 import { Component, createContext, createElement, memo, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 const ID = 'hermes-swarm'
-const PLUGIN_VERSION_FALLBACK = '1.0.3'
+const PLUGIN_VERSION_FALLBACK = '1.0.4'
 const UI_STORAGE_KEY = 'hsw:ui:v1'
 const GAMIFICATION_STORAGE_KEY = 'hsw:gamification:v1'
 const WORKER_PAGE_SIZE = 12
@@ -4742,6 +4742,7 @@ const [busy, setBusy] = useState(false)
 const [controlError, setControlError] = useState('')
 const [inspectReq, setInspectReq] = useState(null)
 const [confirmAction, setConfirmAction] = useState('')
+const [lastConfirmKind, setLastConfirmKind] = useState('stop')
 const panelRef = useRef(null)
 const celebratedRunRef = useRef('')
 const displayMode = displayModeOverride ? normalizeDisplayMode(displayModeOverride) : normalizeDisplayMode(ui.displayMode)
@@ -4764,8 +4765,12 @@ if (panelRef.current) spawnCelebrationSparkles(panelRef.current, 10)
 }
 }, [state, gamifyEval.deltas.waveCompleted, displayMode, reducedMotion])
 const handleControl = useCallback(
-async (action, extra = null) => {
-if (!ctx || busy) return
+async (action, extra = null, opts = null) => {
+const throwOnError = Boolean(opts && opts.throwOnError)
+if (!ctx || busy) {
+if (throwOnError) throw new Error(t('panel.controlError'))
+return { ok: false, error: t('panel.controlError') }
+}
 setBusy(true)
 setControlError('')
 try {
@@ -4777,10 +4782,17 @@ sessionKey,
 extra
 )
 if (!res || res.ok === false) {
-setControlError((res && res.error) || t('panel.controlError'))
+const msg = (res && res.error) || t('panel.controlError')
+setControlError(msg)
+if (throwOnError) throw new Error(msg)
+return { ok: false, error: msg }
 }
+return { ok: true, error: '' }
 } catch (err) {
-setControlError(extractControlError(err))
+const msg = extractControlError(err)
+setControlError(msg)
+if (throwOnError) throw new Error(msg)
+return { ok: false, error: msg }
 } finally {
 setBusy(false)
 }
@@ -4791,6 +4803,7 @@ const hasConfirmDialog = Boolean(SdkNs && typeof SdkNs.ConfirmDialog === 'functi
 const handleRequestedControl = useCallback(
 (action, extra = null) => {
 if ((action === 'stop' || action === 'undo') && hasConfirmDialog) {
+setLastConfirmKind(action)
 setConfirmAction(action)
 return
 }
@@ -5025,13 +5038,13 @@ hasConfirmDialog
 ? h(SdkNs.ConfirmDialog, {
 open: Boolean(confirmAction),
 onClose: () => setConfirmAction(''),
-onConfirm: () => {
+onConfirm: async () => {
 const action = confirmAction
-if (action) return handleControl(action)
+if (action) await handleControl(action, null, { throwOnError: true })
 },
-title: confirmAction === 'undo' ? t('panel.confirmUndoTitle') : t('panel.confirmStopTitle'),
-description: confirmAction === 'undo' ? t('panel.confirmUndoDesc') : t('panel.confirmStopDesc'),
-confirmLabel: confirmAction === 'undo' ? t('panel.undo') : t('panel.stop'),
+title: (confirmAction || lastConfirmKind) === 'undo' ? t('panel.confirmUndoTitle') : t('panel.confirmStopTitle'),
+description: (confirmAction || lastConfirmKind) === 'undo' ? t('panel.confirmUndoDesc') : t('panel.confirmStopDesc'),
+confirmLabel: (confirmAction || lastConfirmKind) === 'undo' ? t('panel.undo') : t('panel.stop'),
 cancelLabel: t('panel.cancel'),
 destructive: true
 })
@@ -5471,7 +5484,7 @@ hasLogView
 }
 const STYLE_ID = 'hermes-swarm-cockpit-styles-v1'
 const CSS = `
-.hsw-root,.hsw-fx-layer{
+.hsw-root,.hsw-fx-layer,.hsw-studio-card{
 color-scheme:dark;
 --hsw-surface:var(--ui-bg-elevated,rgba(24,24,27,.94));
 --hsw-surface-sub:var(--ui-bg-secondary,rgba(18,18,21,.78));
@@ -5501,7 +5514,7 @@ font-size:.78rem;
 line-height:1.35;
 container:hsw-root / inline-size
 }
-:is([data-theme="light"],.light,.theme-light) :is(.hsw-root,.hsw-fx-layer){
+:is([data-theme="light"],.light,.theme-light) :is(.hsw-root,.hsw-fx-layer,.hsw-studio-card){
 color-scheme:light;
 --hsw-surface:var(--ui-bg-elevated,rgb(255,255,255));
 --hsw-surface-sub:var(--ui-bg-secondary,rgb(244,244,245));
@@ -5521,7 +5534,7 @@ color-scheme:light;
 --hsw-muted-bg:rgba(24,24,27,.07)
 }
 @media (prefers-color-scheme: light){
-:root:not([data-theme="dark"]):not(.dark):not(.theme-dark) :is(.hsw-root,.hsw-fx-layer){
+:root:not([data-theme="dark"]):not(.dark):not(.theme-dark) :is(.hsw-root,.hsw-fx-layer,.hsw-studio-card){
 color-scheme:light;
 --hsw-surface:var(--ui-bg-elevated,rgb(255,255,255));
 --hsw-surface-sub:var(--ui-bg-secondary,rgb(244,244,245));
@@ -5541,7 +5554,7 @@ color-scheme:light;
 --hsw-muted-bg:rgba(24,24,27,.07)
 }
 }
-.hsw-root *{box-sizing:border-box}
+.hsw-root *,.hsw-studio-card *{box-sizing:border-box}
 .hsw-mono{font-family:var(--dt-font-mono,ui-monospace,SFMono-Regular,Menlo,monospace);font-size:.71rem;font-variant-numeric:tabular-nums}
 .hsw-dot{display:inline-block;width:7px;height:7px;border-radius:999px;flex:none;background:var(--hsw-fg-muted)}
 .hsw-dot-blue{background:var(--hsw-info-fg)}

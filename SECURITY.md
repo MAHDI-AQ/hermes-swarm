@@ -7,7 +7,7 @@
 | `1.x` (`1.0.0`, `main` branch) | Supported — security fixes land on `main` and ship as `1.x.y` patch releases. |
 | Pre-1.0 development tags (`< 1.0.0`) | Unsupported — upgrade to `1.0.0` or newer before reporting. |
 
-The canonical source version in `plugin.yaml` is `1.0.3`.
+The canonical source version in `plugin.yaml` is `1.0.4`.
 
 ## Reporting a Vulnerability
 

@@ -3,7 +3,7 @@
 const STYLE_ID = 'hermes-swarm-cockpit-styles-v1'
 
 const CSS = `
-.hsw-root,.hsw-fx-layer{
+.hsw-root,.hsw-fx-layer,.hsw-studio-card{
   color-scheme:dark;
   --hsw-surface:var(--ui-bg-elevated,rgba(24,24,27,.94));
   --hsw-surface-sub:var(--ui-bg-secondary,rgba(18,18,21,.78));
@@ -33,7 +33,7 @@ const CSS = `
   line-height:1.35;
   container:hsw-root / inline-size
 }
-:is([data-theme="light"],.light,.theme-light) :is(.hsw-root,.hsw-fx-layer){
+:is([data-theme="light"],.light,.theme-light) :is(.hsw-root,.hsw-fx-layer,.hsw-studio-card){
   color-scheme:light;
   --hsw-surface:var(--ui-bg-elevated,rgb(255,255,255));
   --hsw-surface-sub:var(--ui-bg-secondary,rgb(244,244,245));
@@ -53,7 +53,7 @@ const CSS = `
   --hsw-muted-bg:rgba(24,24,27,.07)
 }
 @media (prefers-color-scheme: light){
-  :root:not([data-theme="dark"]):not(.dark):not(.theme-dark) :is(.hsw-root,.hsw-fx-layer){
+  :root:not([data-theme="dark"]):not(.dark):not(.theme-dark) :is(.hsw-root,.hsw-fx-layer,.hsw-studio-card){
     color-scheme:light;
     --hsw-surface:var(--ui-bg-elevated,rgb(255,255,255));
     --hsw-surface-sub:var(--ui-bg-secondary,rgb(244,244,245));
@@ -73,7 +73,7 @@ const CSS = `
     --hsw-muted-bg:rgba(24,24,27,.07)
   }
 }
-.hsw-root *{box-sizing:border-box}
+.hsw-root *,.hsw-studio-card *{box-sizing:border-box}
 .hsw-mono{font-family:var(--dt-font-mono,ui-monospace,SFMono-Regular,Menlo,monospace);font-size:.71rem;font-variant-numeric:tabular-nums}
 .hsw-dot{display:inline-block;width:7px;height:7px;border-radius:999px;flex:none;background:var(--hsw-fg-muted)}
 .hsw-dot-blue{background:var(--hsw-info-fg)}
