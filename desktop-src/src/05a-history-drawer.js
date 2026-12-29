@@ -1,11 +1,20 @@
 // ── Past runs history drawer, artifact/report inspector, and outbox tray ───
 
-const HistoryAndArtifactDrawer = ({ ctx, sessionKey = '', state, onControl, busy, inspectReq = null }) => {
+const HistoryAndArtifactDrawer = ({
+  ctx,
+  sessionKey = '',
+  state,
+  onControl,
+  busy,
+  inspectReq = null,
+  initialOpen = false,
+  initialArtifact = null
+}) => {
   const t = useSwarmText()
   const { dir } = useSwarmLocale()
-  const [open, setOpen] = useState(false)
+  const [open, setOpen] = useState(Boolean(initialOpen))
   const [runs, setRuns] = useState([])
-  const [artifact, setArtifact] = useState(null)
+  const [artifact, setArtifact] = useState(initialArtifact)
   const [artifactErr, setArtifactErr] = useState('')
 
   const runId = state && state.run ? state.run.id : ''
@@ -179,7 +188,34 @@ const HistoryAndArtifactDrawer = ({ ctx, sessionKey = '', state, onControl, busy
             ? h('p', { className: 'hsw-control-error', role: 'alert' }, artifactErr)
             : null,
           artifact
-            ? h('pre', { className: 'hsw-artifact-pre hsw-mono', dir: 'ltr' }, String(artifact.content || '').slice(0, 6000))
+            ? (() => {
+                const artifactText = String(artifact.content || '').slice(0, 6000)
+                const hasLogView = Boolean(SdkNs && typeof SdkNs.LogView === 'function')
+                const hasCopyButton = Boolean(SdkNs && typeof SdkNs.CopyButton === 'function')
+                return h(
+                  'div',
+                  { className: 'hsw-artifact-wrap', 'data-hsw-artifact-viewer': '1' },
+                  hasCopyButton || artifact.path
+                    ? h(
+                        'div',
+                        { className: 'hsw-artifact-head' },
+                        artifact.path
+                          ? h('span', { className: 'hsw-mono hsw-artifact-path' }, h('bdi', { dir: 'ltr' }, clipText(artifact.path, 56)))
+                          : h('span', null),
+                        hasCopyButton
+                          ? h(SdkNs.CopyButton, {
+                              text: artifactText,
+                              appearance: 'button',
+                              buttonSize: 'sm'
+                            })
+                          : null
+                      )
+                    : null,
+                  hasLogView
+                    ? h(SdkNs.LogView, { className: 'hsw-artifact-pre hsw-mono', dir: 'ltr' }, artifactText)
+                    : h('pre', { className: 'hsw-artifact-pre hsw-mono', dir: 'ltr' }, artifactText)
+                )
+              })()
             : null
         )
       : null

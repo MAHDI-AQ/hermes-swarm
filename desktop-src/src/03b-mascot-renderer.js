@@ -591,8 +591,25 @@ const paintFaceLight = (g, pal) => {
 }
 
 const _LAYER_CACHE_CAP = 256
-const _charLayerCache = new Map()
-const _wsLayerCache = new Map()
+const _makeLayerCache = () => {
+  if (SdkNs && typeof SdkNs.LruCache === 'function') {
+    const inst = new SdkNs.LruCache(_LAYER_CACHE_CAP)
+    return {
+      get: key => inst.get(key),
+      set: (key, val) => {
+        inst.set(key, val)
+        return val
+      }
+    }
+  }
+  const map = new Map()
+  return {
+    get: key => _lruGet(map, key),
+    set: (key, val) => _lruSet(map, key, val, _LAYER_CACHE_CAP)
+  }
+}
+const _charLayerCache = _makeLayerCache()
+const _wsLayerCache = _makeLayerCache()
 
 const buildCharacterLayers = ({ persona, pal, animState = 'standby', idleVariant = 'coffee' } = {}) => {
   const p = persona || getMemberPersona('coder')
@@ -600,7 +617,7 @@ const buildCharacterLayers = ({ persona, pal, animState = 'standby', idleVariant
   const st = MASCOT_STATES.includes(animState) ? animState : 'standby'
   const ivKey = st === 'standby' ? (idleVariant === 'phone' || idleVariant === 'music' ? idleVariant : 'coffee') : '-'
   const cacheKey = `${st}|${ivKey}|${p.variantId || p.role}|${palette.outfit}|${palette.accent}`
-  const cached = _lruGet(_charLayerCache, cacheKey)
+  const cached = _charLayerCache.get(cacheKey)
   if (cached) return cached
 
   let expr = STATE_EXPR[st] || STATE_EXPR.standby
@@ -624,7 +641,7 @@ const buildCharacterLayers = ({ persona, pal, animState = 'standby', idleVariant
     accessory: makeLayer(g => paintAccessory(g, p, palette)),
     faceLight: makeLayer(g => paintFaceLight(g, palette))
   })
-  return _lruSet(_charLayerCache, cacheKey, layers, _LAYER_CACHE_CAP)
+  return _charLayerCache.set(cacheKey, layers)
 }
 
 const extractColorRamps = (persona, pal) => {
@@ -1217,7 +1234,7 @@ const buildWorkstationLayers = ({ animState = 'writing', idleVariant = 'coffee',
   const ivKey = animState === 'standby' ? (idleVariant === 'phone' || idleVariant === 'music' ? idleVariant : 'coffee') : '-'
   const rxKey = animState === 'blocked' ? String(reaction || '') : ''
   const cacheKey = `${animState}|${ivKey}|${rxKey}|${skin.base}|${outfit.base}|${accent.bright}|${jewel.bright}`
-  const cached = _lruGet(_wsLayerCache, cacheKey)
+  const cached = _wsLayerCache.get(cacheKey)
   if (cached) return cached
 
   const backdrop = buildBackdropPaths(accent, animState, rxKey)
@@ -1243,5 +1260,5 @@ const buildWorkstationLayers = ({ animState = 'writing', idleVariant = 'coffee',
     headphonesOverlay,
     fx: Object.freeze(fx)
   })
-  return _lruSet(_wsLayerCache, cacheKey, layers, _LAYER_CACHE_CAP)
+  return _wsLayerCache.set(cacheKey, layers)
 }

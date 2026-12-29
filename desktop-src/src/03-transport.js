@@ -77,7 +77,17 @@ const useSwarmState = (ctx, sessionKey) => {
 
 const extractControlError = errOrRes => {
   if (!errOrRes) return 'Control request failed'
-  if (typeof errOrRes === 'string') return errOrRes
+  const tryErrorPage = input => {
+    if (!SdkNs || typeof SdkNs.errorPageText !== 'function' || !input) return null
+    try {
+      return SdkNs.errorPageText(input) || null
+    } catch {
+      return null
+    }
+  }
+  if (typeof errOrRes === 'string') return tryErrorPage(errOrRes) || errOrRes
+  const pageFromErr = tryErrorPage(errOrRes)
+  if (pageFromErr) return pageFromErr
   const status = Number(errOrRes.status || errOrRes.statusCode || 0)
   const detail =
     errOrRes.detail ||
@@ -86,6 +96,10 @@ const extractControlError = errOrRes => {
     (errOrRes.data && (errOrRes.data.detail || errOrRes.data.error)) ||
     errOrRes.message ||
     ''
+  if (typeof detail === 'string') {
+    const pageFromDetail = tryErrorPage(status >= 400 ? `${status}: ${detail}` : detail)
+    if (pageFromDetail) return pageFromDetail
+  }
   if (detail && status >= 400) return `HTTP ${status}: ${detail}`
   if (detail) return String(detail)
   if (status >= 400) return `Control request failed (HTTP ${status})`

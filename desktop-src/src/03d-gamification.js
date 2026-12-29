@@ -927,11 +927,142 @@ const MascotStudioModal = memo(function MascotStudioModal({ t }) {
   const effectiveReaction = previewState === 'live' ? item.reaction || '' : previewReaction
   const effectiveIdle = previewIdle || resolveIdleVariant(item.seed || item.id, role)
 
+  const titleText = t('mascot.studioTitle', item.name || item.id)
+  const hasSdkDialog = Boolean(
+    SdkNs &&
+      typeof SdkNs.Dialog === 'function' &&
+      typeof SdkNs.DialogContent === 'function' &&
+      typeof SdkNs.DialogHeader === 'function' &&
+      typeof SdkNs.DialogTitle === 'function'
+  )
+
+  const studioBody = jsxs(
+    'div',
+    {
+      className: 'hsw-studio-body',
+      children: [
+        jsxs(
+          'div',
+          {
+            className: 'hsw-studio-stage',
+            children: [
+              jsx(MascotActivityBubble, { t, animState: effectiveState, reaction: effectiveReaction, idleVariant: effectiveIdle }, 'bub'),
+              jsx(
+                'div',
+                {
+                  className: 'hsw-studio-frame',
+                  children: jsx(RoleAvatar, {
+                    role,
+                    memberName: item.name || item.id,
+                    seed: item.seed || item.id,
+                    size: 192,
+                    activityKind: effectiveState,
+                    reaction: effectiveReaction,
+                    idleVariant: effectiveIdle,
+                    animated: true,
+                    className: 'hsw-studio-avatar'
+                  })
+                },
+                'fr'
+              )
+            ]
+          },
+          'st'
+        ),
+        jsxs(
+          'div',
+          {
+            className: 'hsw-studio-sidebar',
+            children: [
+              jsx('div', { className: 'hsw-section-label', children: t('mascot.previewStates') }, 'sl'),
+              jsxs(
+                'div',
+                {
+                  className: 'hsw-studio-pills',
+                  children: [
+                    jsx('button', { type: 'button', className: joinClasses('hsw-btn', previewState === 'live' && 'hsw-btn-active'), onClick: () => { setPreviewState('live'); setPreviewReaction('') }, children: t('mascot.liveMode') }, 'lv'),
+                    ...MASCOT_STATES.map(st =>
+                      jsx('button', { type: 'button', className: joinClasses('hsw-btn', previewState === st && !previewReaction && 'hsw-btn-active'), onClick: () => { setPreviewState(st); setPreviewReaction('') }, children: t(`mascot.state.${st}`) }, st)
+                    ),
+                    ...['402', '429', 'conflict'].map(rx =>
+                      jsx('button', { type: 'button', className: joinClasses('hsw-btn', previewReaction === rx && 'hsw-btn-active'), onClick: () => { setPreviewState('blocked'); setPreviewReaction(rx) }, children: t(`mascot.reaction.${rx}`) }, `rx-${rx}`)
+                    )
+                  ]
+                },
+                'sp'
+              ),
+              effectiveState === 'standby'
+                ? jsxs(
+                    'div',
+                    {
+                      className: 'hsw-studio-pills',
+                      children: IDLE_VARIANTS.map(v =>
+                        jsx('button', { type: 'button', className: joinClasses('hsw-btn', effectiveIdle === v && 'hsw-btn-active'), onClick: () => setPreviewIdle(v), children: t(`mascot.idle.${v}`) }, v)
+                      )
+                    },
+                    'iv'
+                  )
+                : null,
+              jsx('div', { className: 'hsw-section-label', children: t('mascot.persona') }, 'pl'),
+              jsxs(
+                'div',
+                {
+                  className: 'hsw-studio-pills',
+                  children: [
+                    jsx('span', { className: 'hsw-pill hsw-tone-muted', children: persona.skinTone }, 'sk'),
+                    jsx('span', { className: 'hsw-pill hsw-tone-muted', children: persona.hairstyle }, 'hr'),
+                    jsx('span', { className: 'hsw-pill hsw-tone-muted', children: persona.wardrobe }, 'wd'),
+                    jsx('span', { className: 'hsw-pill hsw-tone-muted', children: persona.accessory }, 'ac')
+                  ]
+                },
+                'pm'
+              )
+            ]
+          },
+          'sb'
+        )
+      ]
+    },
+    'bd'
+  )
+
+  if (hasSdkDialog) {
+    return jsx(SdkNs.Dialog, {
+      open: true,
+      onOpenChange: open => {
+        if (!open) closeMascotStudio()
+      },
+      children: jsxs(SdkNs.DialogContent, {
+        className: 'hsw-studio-card',
+        fitContent: true,
+        showCloseButton: false,
+        'aria-label': titleText,
+        'data-studio-role': role,
+        'data-studio-state': effectiveState,
+        children: [
+          jsxs(
+            SdkNs.DialogHeader,
+            {
+              className: 'hsw-studio-head',
+              children: [
+                jsx(SdkNs.DialogTitle, { className: 'hsw-studio-name hsw-mono', children: item.name || item.id }, 'nm'),
+                jsx('span', { className: 'hsw-pill hsw-tone-violet', children: role }, 'rl'),
+                jsx('button', { type: 'button', className: 'hsw-btn hsw-studio-close', onClick: closeMascotStudio, children: t('mascot.close') }, 'cl')
+              ]
+            },
+            'hd'
+          ),
+          studioBody
+        ]
+      })
+    })
+  }
+
   return jsx('div', {
     className: 'hsw-studio-backdrop',
     role: 'dialog',
     'aria-modal': 'true',
-    'aria-label': t('mascot.studioTitle', item.name || item.id),
+    'aria-label': titleText,
     onClick: e => {
       if (e.target === e.currentTarget) closeMascotStudio()
     },
@@ -952,95 +1083,7 @@ const MascotStudioModal = memo(function MascotStudioModal({ t }) {
           },
           'hd'
         ),
-        jsxs(
-          'div',
-          {
-            className: 'hsw-studio-body',
-            children: [
-              jsxs(
-                'div',
-                {
-                  className: 'hsw-studio-stage',
-                  children: [
-                    jsx(MascotActivityBubble, { t, animState: effectiveState, reaction: effectiveReaction, idleVariant: effectiveIdle }, 'bub'),
-                    jsx(
-                      'div',
-                      {
-                        className: 'hsw-studio-frame',
-                        children: jsx(RoleAvatar, {
-                          role,
-                          memberName: item.name || item.id,
-                          seed: item.seed || item.id,
-                          size: 192,
-                          activityKind: effectiveState,
-                          reaction: effectiveReaction,
-                          idleVariant: effectiveIdle,
-                          animated: true,
-                          className: 'hsw-studio-avatar'
-                        })
-                      },
-                      'fr'
-                    )
-                  ]
-                },
-                'st'
-              ),
-              jsxs(
-                'div',
-                {
-                  className: 'hsw-studio-sidebar',
-                  children: [
-                    jsx('div', { className: 'hsw-section-label', children: t('mascot.previewStates') }, 'sl'),
-                    jsxs(
-                      'div',
-                      {
-                        className: 'hsw-studio-pills',
-                        children: [
-                          jsx('button', { type: 'button', className: joinClasses('hsw-btn', previewState === 'live' && 'hsw-btn-active'), onClick: () => { setPreviewState('live'); setPreviewReaction('') }, children: t('mascot.liveMode') }, 'lv'),
-                          ...MASCOT_STATES.map(st =>
-                            jsx('button', { type: 'button', className: joinClasses('hsw-btn', previewState === st && !previewReaction && 'hsw-btn-active'), onClick: () => { setPreviewState(st); setPreviewReaction('') }, children: t(`mascot.state.${st}`) }, st)
-                          ),
-                          ...['402', '429', 'conflict'].map(rx =>
-                            jsx('button', { type: 'button', className: joinClasses('hsw-btn', previewReaction === rx && 'hsw-btn-active'), onClick: () => { setPreviewState('blocked'); setPreviewReaction(rx) }, children: t(`mascot.reaction.${rx}`) }, `rx-${rx}`)
-                          )
-                        ]
-                      },
-                      'sp'
-                    ),
-                    effectiveState === 'standby'
-                      ? jsxs(
-                          'div',
-                          {
-                            className: 'hsw-studio-pills',
-                            children: IDLE_VARIANTS.map(v =>
-                              jsx('button', { type: 'button', className: joinClasses('hsw-btn', effectiveIdle === v && 'hsw-btn-active'), onClick: () => setPreviewIdle(v), children: t(`mascot.idle.${v}`) }, v)
-                            )
-                          },
-                          'iv'
-                        )
-                      : null,
-                    jsx('div', { className: 'hsw-section-label', children: t('mascot.persona') }, 'pl'),
-                    jsxs(
-                      'div',
-                      {
-                        className: 'hsw-studio-pills',
-                        children: [
-                          jsx('span', { className: 'hsw-pill hsw-tone-muted', children: persona.skinTone }, 'sk'),
-                          jsx('span', { className: 'hsw-pill hsw-tone-muted', children: persona.hairstyle }, 'hr'),
-                          jsx('span', { className: 'hsw-pill hsw-tone-muted', children: persona.wardrobe }, 'wd'),
-                          jsx('span', { className: 'hsw-pill hsw-tone-muted', children: persona.accessory }, 'ac')
-                        ]
-                      },
-                      'pm'
-                    )
-                  ]
-                },
-                'sb'
-              )
-            ]
-          },
-          'bd'
-        )
+        studioBody
       ]
     })
   })

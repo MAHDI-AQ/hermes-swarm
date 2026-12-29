@@ -122,6 +122,55 @@ const resolveI18n = (locale, key, args = []) => {
   return key
 }
 const workspaceOpens = []
+const lruInstances = []
+let lastConfirmDialogProps = null
+let lastDisclosureCaretProps = null
+let lastSegmentedControlProps = null
+let lastCopyButtonProps = null
+
+class StubLruCache {
+  constructor(max) {
+    this.max = max
+    this.entries = new Map()
+    lruInstances.push(this)
+  }
+  get size() {
+    return this.entries.size
+  }
+  get(key) {
+    const val = this.entries.get(key)
+    if (val === undefined) return undefined
+    this.entries.delete(key)
+    this.entries.set(key, val)
+    return val
+  }
+  has(key) {
+    return this.entries.has(key)
+  }
+  set(key, val) {
+    if (this.entries.has(key)) this.entries.delete(key)
+    else if (this.entries.size >= this.max) {
+      const oldest = this.entries.keys().next().value
+      if (oldest !== undefined) this.entries.delete(oldest)
+    }
+    this.entries.set(key, val)
+  }
+  delete(key) {
+    return this.entries.delete(key)
+  }
+  keys() {
+    return this.entries.keys()
+  }
+}
+
+const stubErrorPageText = error => {
+  const raw = error instanceof Error ? error.message : typeof error === 'string' ? error : ''
+  const msg = raw.replace(/^Error invoking remote method '[^']+': Error: /, '')
+  const status = /^(\d{3}):\s*/.exec(msg)
+  const body = status ? msg.slice(status[0].length) : msg
+  if (!/^\s*<(?:!doctype\s+html|html|head|body|title)[\s>]/i.test(body)) return null
+  return status ? `The server returned an error page (HTTP ${Number(status[1])}).` : 'The server returned an error page.'
+}
 
 const sdkStub = {
   atom: initial => {
@@ -167,7 +216,107 @@ const sdkStub = {
   KANBAN_CARD_AREAS: { badges: 'kanban.card.badges' },
   PANES_AREA: 'panes',
   StatusDot: ({ tone, className }) => h('span', { className: `dot-${tone} ${className || ''}`.trim() }),
-  PanelEmpty: ({ title, description }) => h('div', { className: 'sdk-empty' }, title, description)
+  PanelEmpty: ({ title, description }) => h('div', { className: 'sdk-empty' }, title, description),
+  LruCache: StubLruCache,
+  errorPageText: stubErrorPageText,
+  DisclosureCaret: ({ open, instant, className, ...props }) => {
+    lastDisclosureCaretProps = { open, instant, className }
+    return h('span', {
+      ...props,
+      className: `sdk-disclosure-caret ${className || ''}`.trim(),
+      'data-sdk-disclosure-caret': open ? 'open' : 'closed',
+      'data-sdk-caret-instant': instant ? '1' : '0'
+    })
+  },
+  SegmentedControl: ({ options, value, onChange, sizing = 'equal', disabled = false, className }) => {
+    lastSegmentedControlProps = { options, value, onChange, sizing, disabled }
+    return h(
+      'div',
+      {
+        className: `sdk-segmented ${className || ''}`.trim(),
+        'data-sdk-segmented-control': sizing,
+        'data-sdk-segmented-value': value
+      },
+      (options || []).map(opt =>
+        h(
+          'button',
+          {
+            key: opt.id,
+            type: 'button',
+            disabled,
+            'aria-pressed': value === opt.id,
+            onClick: () => onChange && onChange(opt.id)
+          },
+          opt.label
+        )
+      )
+    )
+  },
+  Dialog: ({ open, children }) =>
+    open ? h('div', { 'data-sdk-dialog': 'open', role: 'dialog', 'aria-modal': 'true' }, children) : null,
+  DialogContent: ({ className, children, fitContent, showCloseButton, ...props }) =>
+    h(
+      'div',
+      {
+        ...props,
+        className: `sdk-dialog-content ${className || ''}`.trim(),
+        'data-sdk-dialog-content': fitContent ? 'fit' : 'default',
+        'data-sdk-dialog-close-btn': showCloseButton === false ? '0' : '1'
+      },
+      children
+    ),
+  DialogHeader: ({ className, children, ...props }) =>
+    h('div', { ...props, className: `sdk-dialog-header ${className || ''}`.trim(), 'data-sdk-dialog-header': '1' }, children),
+  DialogTitle: ({ className, children, ...props }) =>
+    h('h2', { ...props, className: `sdk-dialog-title ${className || ''}`.trim(), 'data-sdk-dialog-title': '1' }, children),
+  ConfirmDialog: props => {
+    lastConfirmDialogProps = props
+    if (!props || !props.open) return null
+    return h(
+      'div',
+      {
+        'data-sdk-confirm-dialog': props.destructive ? 'destructive' : 'default',
+        role: 'alertdialog'
+      },
+      h('h2', null, props.title),
+      props.description ? h('p', null, props.description) : null,
+      h('button', { type: 'button', onClick: props.onClose }, props.cancelLabel || 'Cancel'),
+      h('button', { type: 'button', onClick: props.onConfirm }, props.confirmLabel || 'Confirm')
+    )
+  },
+  LogView: ({ className, children, ...props }) =>
+    h(
+      'div',
+      {
+        ...props,
+        className: `sdk-log-view ${className || ''}`.trim(),
+        'data-sdk-log-view': '1',
+        'data-selectable-text': 'true'
+      },
+      children
+    ),
+  CopyButton: props => {
+    lastCopyButtonProps = props
+    return h(
+      'button',
+      {
+        type: 'button',
+        'data-sdk-copy-button': props.appearance || 'button',
+        'data-sdk-copy-size': props.buttonSize || 'default',
+        'aria-label': 'Copy'
+      },
+      props.children || 'Copy'
+    )
+  },
+  ErrorState: ({ title, description, icon, className, children }) =>
+    h(
+      'div',
+      { className: `sdk-error-state ${className || ''}`.trim(), 'data-sdk-error-state': '1' },
+      icon || h('span', { 'data-sdk-error-icon': '1' }, '!'),
+      h('h2', null, title),
+      description ? h('p', null, description) : null,
+      children ? h('div', { className: 'sdk-error-actions' }, children) : null
+    )
 }
 
 globalThis.__HSW_V1_TEST__ = { sdk: sdkStub, react }
@@ -803,11 +952,126 @@ try {
   assert.ok(boundaryHtml.includes('data-hsw-error-boundary="1"'), 'ErrorBoundary must render fallback alert')
   assert.ok(boundaryHtml.includes('Boom render'), 'ErrorBoundary fallback must include error message')
 
+  // ── 16. Native @hermes/plugin-sdk primitives adoption verification ──────────
+  // 16a. LruCache (cap 256) used by 03b-mascot-renderer.js & evicts oldest past cap
+  assert.ok(lruInstances.length >= 2, `Expected at least 2 LruCache instances (_charLayerCache, _wsLayerCache), got ${lruInstances.length}`)
+  for (const inst of lruInstances) {
+    assert.equal(inst.max, 256, `Expected LruCache cap 256, got ${inst.max}`)
+  }
+  const charCache = lruInstances[0]
+  const evictStartSize = charCache.size
+  const uniquePalBase = mod.getAvatarPalette('builder', 'worker-evict-0')
+  const uniquePersona = mod.getMemberPersona('builder', 'worker-evict-0')
+  for (let i = 0; i < 270; i++) {
+    mod.buildCharacterLayers({
+      persona: uniquePersona,
+      pal: { ...uniquePalBase, outfit: `rgb(${Math.floor(i / 256)}, ${i % 256}, 17)` },
+      animState: 'writing'
+    })
+  }
+  assert.equal(charCache.size, 256, `LruCache must cap strictly at 256 after >256 inserts (started ${evictStartSize}, got ${charCache.size})`)
+  const oldestEvictKey = `writing|-|${uniquePersona.variantId || uniquePersona.role}|rgb(0, 0, 17)|${uniquePalBase.accent}`
+  assert.equal(charCache.has(oldestEvictKey), false, 'Oldest character layer entry must be evicted once cap 256 is exceeded')
+
+  // 16b. errorPageText converts proxy HTML pages cleanly while preserving JSON/text errors
+  assert.equal(
+    mod.extractControlError('502: <!doctype html><html><head><title>Bad Gateway</title></head><body><h1>502</h1></body></html>'),
+    'The server returned an error page (HTTP 502).'
+  )
+  assert.equal(
+    mod.extractControlError(new Error('503: <html><body>Service Unavailable</body></html>')),
+    'The server returned an error page (HTTP 503).'
+  )
+  assert.equal(
+    mod.extractControlError({ status: 504, detail: '<!DOCTYPE html><html><body>Gateway Timeout</body></html>' }),
+    'The server returned an error page (HTTP 504).'
+  )
+  assert.equal(
+    mod.extractControlError({ status: 409, detail: 'Cannot resume while breaker open' }),
+    'HTTP 409: Cannot resume while breaker open'
+  )
+
+  // 16c. DisclosureCaret inside SwarmComposerBand (closed & expanded)
+  activeQueryData = flatState
+  lastDisclosureCaretProps = null
+  const bandCaretHtml = renderToStaticMarkup(composerSurface.render())
+  assert.ok(bandCaretHtml.includes('data-sdk-disclosure-caret="closed"'), 'Composer band must use SdkNs.DisclosureCaret')
+  assert.equal(lastDisclosureCaretProps && lastDisclosureCaretProps.open, false)
+  assert.equal(typeof (lastDisclosureCaretProps && lastDisclosureCaretProps.instant), 'boolean')
+  mod.$ui.set({ ...mod.$ui.get(), expanded: { 'stored-1': true } })
+  const bandExpandedHtml = renderToStaticMarkup(composerSurface.render())
+  assert.ok(bandExpandedHtml.includes('data-sdk-disclosure-caret="open"'), 'Expanded composer band must set DisclosureCaret open=true')
+  mod.$ui.set({ ...mod.$ui.get(), expanded: {} })
+
+  // 16d. SegmentedControl inside DisplayModeToggle
+  lastSegmentedControlProps = null
+  const toggleHtml = renderToStaticMarkup(
+    h(mod.DisplayModeToggle, { mode: 'Compact', onChange: () => {}, t: k => k })
+  )
+  assert.ok(toggleHtml.includes('data-sdk-segmented-control="content"'), 'DisplayModeToggle must use SegmentedControl sizing="content"')
+  assert.ok(toggleHtml.includes('data-sdk-segmented-value="Compact"'), 'SegmentedControl must receive active mode value')
+  assert.ok(toggleHtml.includes('data-hsw-mode-opt="Full"'))
+  assert.ok(toggleHtml.includes('data-hsw-mode-opt="Compact"'))
+  assert.ok(toggleHtml.includes('data-hsw-mode-opt="Minimal"'))
+  assert.equal(lastSegmentedControlProps && lastSegmentedControlProps.options.length, 3)
+
+  // 16e. Dialog / DialogContent / DialogHeader / DialogTitle in MascotStudioModal
+  const studioClosedHtml = renderToStaticMarkup(h(mod.MascotStudioModal, { t: (k, ...a) => resolveI18n('en', k, a) }))
+  assert.equal(studioClosedHtml, '', 'MascotStudioModal must render nothing when closed')
+  mod.openMascotStudio({ id: 'w-studio', name: 'worker-studio', role: 'builder', seed: 'studio-seed', animState: 'writing', reaction: '' })
+  const studioOpenHtml = renderToStaticMarkup(h(mod.MascotStudioModal, { t: (k, ...a) => resolveI18n('en', k, a) }))
+  mod.closeMascotStudio()
+  assert.ok(studioOpenHtml.includes('data-sdk-dialog="open"'), 'MascotStudioModal must use SdkNs.Dialog')
+  assert.ok(studioOpenHtml.includes('data-sdk-dialog-content="fit"'), 'MascotStudioModal must use SdkNs.DialogContent fitContent')
+  assert.ok(studioOpenHtml.includes('data-sdk-dialog-header="1"'), 'MascotStudioModal must use SdkNs.DialogHeader')
+  assert.ok(studioOpenHtml.includes('data-sdk-dialog-title="1"'), 'MascotStudioModal must use SdkNs.DialogTitle')
+  assert.ok(studioOpenHtml.includes('worker-studio'), 'MascotStudioModal must render worker title')
+
+  // 16f. ConfirmDialog wired in SwarmCockpitPanel with localized EN/AR keys & destructive=true
+  lastConfirmDialogProps = null
+  renderToStaticMarkup(h(mod.SwarmCockpitPanel, { ctx, sessionKey: 'confirm-check', state: ganttState }))
+  assert.ok(lastConfirmDialogProps, 'SwarmCockpitPanel must mount SdkNs.ConfirmDialog')
+  assert.equal(lastConfirmDialogProps.open, false)
+  assert.equal(lastConfirmDialogProps.destructive, true)
+  assert.equal(lastConfirmDialogProps.cancelLabel, 'Cancel')
+  assert.ok(lastConfirmDialogProps.title && lastConfirmDialogProps.description && lastConfirmDialogProps.confirmLabel)
+  assert.ok(mod.EN.panel.confirmStopTitle && mod.AR.panel.confirmStopTitle)
+  assert.ok(mod.EN.panel.confirmUndoTitle && mod.AR.panel.confirmUndoTitle)
+
+  // 16g. LogView + CopyButton inside HistoryAndArtifactDrawer
+  lastCopyButtonProps = null
+  const artifactSample = { path: '.swarm/artifacts/run-gantt-1/report.md', content: 'line-1\nline-2\nOK' }
+  const drawerHtml = renderToStaticMarkup(
+    h(mod.HistoryAndArtifactDrawer, {
+      ctx,
+      sessionKey: 'gantt-sess',
+      state: ganttState,
+      onControl: () => {},
+      busy: false,
+      initialOpen: true,
+      initialArtifact: artifactSample
+    })
+  )
+  assert.ok(drawerHtml.includes('data-sdk-log-view="1"'), 'Artifact viewer must use SdkNs.LogView')
+  assert.ok(drawerHtml.includes('data-sdk-copy-button="button"'), 'Artifact viewer must use SdkNs.CopyButton appearance="button"')
+  assert.ok(drawerHtml.includes('data-sdk-copy-size="sm"'), 'CopyButton must use buttonSize="sm"')
+  assert.ok(drawerHtml.includes('line-1'), 'LogView must display artifact content')
+  assert.equal(lastCopyButtonProps && lastCopyButtonProps.text, 'line-1\nline-2\nOK')
+  assert.equal(lastCopyButtonProps && lastCopyButtonProps.appearance, 'button')
+  assert.equal(lastCopyButtonProps && lastCopyButtonProps.buttonSize, 'sm')
+
+  // 16h. ErrorState inside SwarmErrorBoundary (EN & AR)
+  assert.ok(boundaryHtml.includes('data-sdk-error-state="1"'), 'SwarmErrorBoundary must render SdkNs.ErrorState')
+  assert.ok(boundaryHtml.includes('role="alert"'), 'SwarmErrorBoundary must preserve role="alert"')
+  assert.ok(boundaryHtml.includes('dir="ltr"'), 'SwarmErrorBoundary must preserve dir attribute')
+  assert.ok(boundaryHtml.includes('Cockpit panel crashed unexpectedly'), 'SwarmErrorBoundary must render localized title')
+  assert.ok(boundaryHtml.includes('Retry'), 'SwarmErrorBoundary must render retry button child')
+
   for (const fn of disposers) fn()
   console.log(
     `surface.test.mjs: OK (bundle ${bundleBytes} B / ${(bundleBytes / 1024).toFixed(1)} KB < 500 KB, ` +
       `gzip ${gzipBytes} B, brotli ${brotliBytes} B, imports=[${importSpecs.join(', ')}], ` +
-      `0 forbidden patterns, Mascot 64x64 + WAAPI reduced-motion + Gamification + ctx.storage modes + 36-worker Pyramid stress verified)`
+      `0 forbidden patterns, 8 native SDK primitives + Mascot 64x64 + WAAPI reduced-motion + Gamification + ctx.storage modes + 36-worker Pyramid stress verified)`
   )
 } finally {
   rmSync(tempDir, { recursive: true, force: true })

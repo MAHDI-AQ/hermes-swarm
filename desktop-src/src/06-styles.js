@@ -213,7 +213,7 @@ const CSS = `
 .hsw-settings-desc{margin:2px 0 0;color:var(--hsw-fg-muted);font-size:.74rem}
 .hsw-studio-backdrop{position:fixed;inset:0;z-index:10010;display:flex;align-items:center;justify-content:center;padding:16px;background:rgba(0,0,0,.62)}
 .hsw-studio-card{display:flex;flex-direction:column;width:min(92vw,640px);max-height:88vh;border:1px solid var(--hsw-border);border-radius:12px;background:var(--hsw-surface);overflow:hidden}
-.hsw-studio-head{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--hsw-border)}
+.hsw-studio-head{display:flex;flex-direction:row;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--hsw-border)}
 .hsw-studio-name{font-weight:700}
 .hsw-studio-close{margin-inline-start:auto}
 .hsw-studio-body{display:flex;flex-wrap:wrap;gap:12px;padding:12px;overflow-y:auto}
@@ -225,8 +225,12 @@ const CSS = `
 .hsw-gantt-wrap{display:flex;flex-direction:column;gap:4px;padding:8px 0;border-top:1px solid var(--hsw-border)}
 .hsw-gantt-scroll{max-height:180px;overflow-y:auto;width:100%}
 .hsw-history-wrap{display:flex;flex-direction:column;gap:6px;padding:8px 0;border-top:1px solid var(--hsw-border)}
+.hsw-artifact-wrap{display:flex;flex-direction:column;gap:4px;min-width:0}
+.hsw-artifact-head{display:flex;align-items:center;justify-content:space-between;gap:6px;min-width:0}
+.hsw-artifact-path{color:var(--hsw-fg-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
 .hsw-artifact-pre{max-height:220px;overflow:auto;padding:8px;border:1px solid var(--hsw-border);border-radius:8px;background:var(--hsw-surface-sub);font-size:11px;white-space:pre-wrap;word-break:break-word;margin:0}
 .hsw-error-boundary{display:flex;flex-direction:column;gap:6px;padding:10px 12px;border:1px solid var(--hsw-bad-fg);border-radius:8px;background:var(--hsw-bad-bg);color:var(--hsw-bad-fg);font-size:.76rem}
+.hsw-error-boundary-fallback{display:flex;flex-direction:column;gap:6px}
 [dir="rtl"].hsw-root{text-align:right}
 [dir="rtl"] .hsw-band-title{text-align:right}
 @keyframes hsw-bubble-dot{0%,100%{opacity:.3;transform:scale(.85)}50%{opacity:1;transform:scale(1.15)}}

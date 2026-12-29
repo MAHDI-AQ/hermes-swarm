@@ -211,6 +211,26 @@ const CircuitBreakerBanner = ({ circuitBreaker, onControl, busy, controlError, t
 // 5. Accessible segmented toggle for Mascot & Gamification display mode (zero native <select>)
 const DisplayModeToggle = ({ mode, onChange, t, compact = false }) => {
   const active = normalizeDisplayMode(mode)
+  if (SdkNs && typeof SdkNs.SegmentedControl === 'function') {
+    return h(
+      'div',
+      {
+        className: joinClasses('hsw-mode-toggle', compact && 'hsw-mode-toggle-compact'),
+        role: 'group',
+        'aria-label': t('gamification.displayLabel'),
+        'data-hsw-display-mode': active
+      },
+      h(SdkNs.SegmentedControl, {
+        options: DISPLAY_MODES.map(opt => ({
+          id: opt,
+          label: h('span', { 'data-hsw-mode-opt': opt }, opt)
+        })),
+        value: active,
+        onChange,
+        sizing: 'content'
+      })
+    )
+  }
   return h(
     'div',
     {

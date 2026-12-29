@@ -437,6 +437,11 @@ resume: 'Resume',
 resetBreaker: 'Reset Breaker',
 stop: 'Stop',
 undo: 'Undo',
+cancel: 'Cancel',
+confirmStopTitle: 'Stop active swarm run?',
+confirmStopDesc: 'Stops remaining dispatched work while preserving completed packets and spilled artifacts.',
+confirmUndoTitle: 'Undo integrated swarm changes?',
+confirmUndoDesc: 'Rolls back the workspace changes applied by this swarm run using the saved undo backup.',
 report: 'Report',
 historyShow: 'History & Artifacts',
 historyHide: 'Hide History & Artifacts',
@@ -581,6 +586,11 @@ resume: 'استئناف',
 resetBreaker: 'إعادة ضبط القاطع',
 stop: 'إيقاف',
 undo: 'تراجع',
+cancel: 'إلغاء',
+confirmStopTitle: 'إيقاف تشغيل السرب النشط؟',
+confirmStopDesc: 'يوقف المهام المتبقية مع الحفاظ على الحزم المكتملة والمخرجات المحفوظة.',
+confirmUndoTitle: 'التراجع عن تغييرات السرب المدمجة؟',
+confirmUndoDesc: 'يعيد مساحة العمل إلى حالتها السابقة باستخدام نسخة التراجع المحفوظة.',
 report: 'التقرير',
 historyShow: 'السجل والمخرجات',
 historyHide: 'إخفاء السجل والمخرجات',
@@ -829,7 +839,17 @@ refetch: query && typeof query.refetch === 'function' ? query.refetch : () => {}
 }
 const extractControlError = errOrRes => {
 if (!errOrRes) return 'Control request failed'
-if (typeof errOrRes === 'string') return errOrRes
+const tryErrorPage = input => {
+if (!SdkNs || typeof SdkNs.errorPageText !== 'function' || !input) return null
+try {
+return SdkNs.errorPageText(input) || null
+} catch {
+return null
+}
+}
+if (typeof errOrRes === 'string') return tryErrorPage(errOrRes) || errOrRes
+const pageFromErr = tryErrorPage(errOrRes)
+if (pageFromErr) return pageFromErr
 const status = Number(errOrRes.status || errOrRes.statusCode || 0)
 const detail =
 errOrRes.detail ||
@@ -838,6 +858,10 @@ errOrRes.error ||
 (errOrRes.data && (errOrRes.data.detail || errOrRes.data.error)) ||
 errOrRes.message ||
 ''
+if (typeof detail === 'string') {
+const pageFromDetail = tryErrorPage(status >= 400 ? `${status}: ${detail}` : detail)
+if (pageFromDetail) return pageFromDetail
+}
 if (detail && status >= 400) return `HTTP ${status}: ${detail}`
 if (detail) return String(detail)
 if (status >= 400) return `Control request failed (HTTP ${status})`
@@ -2023,15 +2047,32 @@ setPx(g, 28, 31, soft)
 setPx(g, 29, 32, soft)
 }
 const _LAYER_CACHE_CAP = 256
-const _charLayerCache = new Map()
-const _wsLayerCache = new Map()
+const _makeLayerCache = () => {
+if (SdkNs && typeof SdkNs.LruCache === 'function') {
+const inst = new SdkNs.LruCache(_LAYER_CACHE_CAP)
+return {
+get: key => inst.get(key),
+set: (key, val) => {
+inst.set(key, val)
+return val
+}
+}
+}
+const map = new Map()
+return {
+get: key => _lruGet(map, key),
+set: (key, val) => _lruSet(map, key, val, _LAYER_CACHE_CAP)
+}
+}
+const _charLayerCache = _makeLayerCache()
+const _wsLayerCache = _makeLayerCache()
 const buildCharacterLayers = ({ persona, pal, animState = 'standby', idleVariant = 'coffee' } = {}) => {
 const p = persona || getMemberPersona('coder')
 const palette = pal || getAvatarPalette(p.role, p)
 const st = MASCOT_STATES.includes(animState) ? animState : 'standby'
 const ivKey = st === 'standby' ? (idleVariant === 'phone' || idleVariant === 'music' ? idleVariant : 'coffee') : '-'
 const cacheKey = `${st}|${ivKey}|${p.variantId || p.role}|${palette.outfit}|${palette.accent}`
-const cached = _lruGet(_charLayerCache, cacheKey)
+const cached = _charLayerCache.get(cacheKey)
 if (cached) return cached
 let expr = STATE_EXPR[st] || STATE_EXPR.standby
 if (st === 'standby' && ivKey === 'phone') expr = { ...expr, gaze: [0, 1], blush: 'warm' }
@@ -2053,7 +2094,7 @@ hairFront: makeLayer(g => paintHairFront(g, p, palette)),
 accessory: makeLayer(g => paintAccessory(g, p, palette)),
 faceLight: makeLayer(g => paintFaceLight(g, palette))
 })
-return _lruSet(_charLayerCache, cacheKey, layers, _LAYER_CACHE_CAP)
+return _charLayerCache.set(cacheKey, layers)
 }
 const extractColorRamps = (persona, pal) => {
 const accentT = parseRgbTuple((persona && persona.accentRgb) || (pal && pal.fg), [82, 210, 255])
@@ -2626,7 +2667,7 @@ const { skin, outfit, accent, jewel } = extractColorRamps(persona, pal)
 const ivKey = animState === 'standby' ? (idleVariant === 'phone' || idleVariant === 'music' ? idleVariant : 'coffee') : '-'
 const rxKey = animState === 'blocked' ? String(reaction || '') : ''
 const cacheKey = `${animState}|${ivKey}|${rxKey}|${skin.base}|${outfit.base}|${accent.bright}|${jewel.bright}`
-const cached = _lruGet(_wsLayerCache, cacheKey)
+const cached = _wsLayerCache.get(cacheKey)
 if (cached) return cached
 const backdrop = buildBackdropPaths(accent, animState, rxKey)
 const deskBg = buildDeskAndMonitorShellPaths(accent, animState)
@@ -2650,7 +2691,7 @@ poseAction,
 headphonesOverlay,
 fx: Object.freeze(fx)
 })
-return _lruSet(_wsLayerCache, cacheKey, layers, _LAYER_CACHE_CAP)
+return _wsLayerCache.set(cacheKey, layers)
 }
 const renderPathListJsx = (paths, keyPrefix) => {
 if (!paths || !paths.length) return null
@@ -4087,32 +4128,15 @@ const persona = getMemberPersona(role, item.name, item.seed || item.id)
 const effectiveState = previewState === 'live' ? item.animState || 'writing' : previewState
 const effectiveReaction = previewState === 'live' ? item.reaction || '' : previewReaction
 const effectiveIdle = previewIdle || resolveIdleVariant(item.seed || item.id, role)
-return jsx('div', {
-className: 'hsw-studio-backdrop',
-role: 'dialog',
-'aria-modal': 'true',
-'aria-label': t('mascot.studioTitle', item.name || item.id),
-onClick: e => {
-if (e.target === e.currentTarget) closeMascotStudio()
-},
-children: jsxs('div', {
-className: 'hsw-studio-card',
-'data-studio-role': role,
-'data-studio-state': effectiveState,
-children: [
-jsxs(
-'div',
-{
-className: 'hsw-studio-head',
-children: [
-jsx('span', { className: 'hsw-studio-name hsw-mono', children: item.name || item.id }, 'nm'),
-jsx('span', { className: 'hsw-pill hsw-tone-violet', children: role }, 'rl'),
-jsx('button', { type: 'button', className: 'hsw-btn hsw-studio-close', onClick: closeMascotStudio, children: t('mascot.close') }, 'cl')
-]
-},
-'hd'
-),
-jsxs(
+const titleText = t('mascot.studioTitle', item.name || item.id)
+const hasSdkDialog = Boolean(
+SdkNs &&
+typeof SdkNs.Dialog === 'function' &&
+typeof SdkNs.DialogContent === 'function' &&
+typeof SdkNs.DialogHeader === 'function' &&
+typeof SdkNs.DialogTitle === 'function'
+)
+const studioBody = jsxs(
 'div',
 {
 className: 'hsw-studio-body',
@@ -4201,6 +4225,63 @@ jsx('span', { className: 'hsw-pill hsw-tone-muted', children: persona.accessory 
 },
 'bd'
 )
+if (hasSdkDialog) {
+return jsx(SdkNs.Dialog, {
+open: true,
+onOpenChange: open => {
+if (!open) closeMascotStudio()
+},
+children: jsxs(SdkNs.DialogContent, {
+className: 'hsw-studio-card',
+fitContent: true,
+showCloseButton: false,
+'aria-label': titleText,
+'data-studio-role': role,
+'data-studio-state': effectiveState,
+children: [
+jsxs(
+SdkNs.DialogHeader,
+{
+className: 'hsw-studio-head',
+children: [
+jsx(SdkNs.DialogTitle, { className: 'hsw-studio-name hsw-mono', children: item.name || item.id }, 'nm'),
+jsx('span', { className: 'hsw-pill hsw-tone-violet', children: role }, 'rl'),
+jsx('button', { type: 'button', className: 'hsw-btn hsw-studio-close', onClick: closeMascotStudio, children: t('mascot.close') }, 'cl')
+]
+},
+'hd'
+),
+studioBody
+]
+})
+})
+}
+return jsx('div', {
+className: 'hsw-studio-backdrop',
+role: 'dialog',
+'aria-modal': 'true',
+'aria-label': titleText,
+onClick: e => {
+if (e.target === e.currentTarget) closeMascotStudio()
+},
+children: jsxs('div', {
+className: 'hsw-studio-card',
+'data-studio-role': role,
+'data-studio-state': effectiveState,
+children: [
+jsxs(
+'div',
+{
+className: 'hsw-studio-head',
+children: [
+jsx('span', { className: 'hsw-studio-name hsw-mono', children: item.name || item.id }, 'nm'),
+jsx('span', { className: 'hsw-pill hsw-tone-violet', children: role }, 'rl'),
+jsx('button', { type: 'button', className: 'hsw-btn hsw-studio-close', onClick: closeMascotStudio, children: t('mascot.close') }, 'cl')
+]
+},
+'hd'
+),
+studioBody
 ]
 })
 })
@@ -4401,6 +4482,26 @@ t('panel.stop')
 }
 const DisplayModeToggle = ({ mode, onChange, t, compact = false }) => {
 const active = normalizeDisplayMode(mode)
+if (SdkNs && typeof SdkNs.SegmentedControl === 'function') {
+return h(
+'div',
+{
+className: joinClasses('hsw-mode-toggle', compact && 'hsw-mode-toggle-compact'),
+role: 'group',
+'aria-label': t('gamification.displayLabel'),
+'data-hsw-display-mode': active
+},
+h(SdkNs.SegmentedControl, {
+options: DISPLAY_MODES.map(opt => ({
+id: opt,
+label: h('span', { 'data-hsw-mode-opt': opt }, opt)
+})),
+value: active,
+onChange,
+sizing: 'content'
+})
+)
+}
 return h(
 'div',
 {
@@ -4640,6 +4741,7 @@ const systemReduced = useReducedMotion()
 const [busy, setBusy] = useState(false)
 const [controlError, setControlError] = useState('')
 const [inspectReq, setInspectReq] = useState(null)
+const [confirmAction, setConfirmAction] = useState('')
 const panelRef = useRef(null)
 const celebratedRunRef = useRef('')
 const displayMode = displayModeOverride ? normalizeDisplayMode(displayModeOverride) : normalizeDisplayMode(ui.displayMode)
@@ -4684,6 +4786,17 @@ setBusy(false)
 }
 },
 [ctx, busy, state, sessionKey, t]
+)
+const hasConfirmDialog = Boolean(SdkNs && typeof SdkNs.ConfirmDialog === 'function')
+const handleRequestedControl = useCallback(
+(action, extra = null) => {
+if ((action === 'stop' || action === 'undo') && hasConfirmDialog) {
+setConfirmAction(action)
+return
+}
+return handleControl(action, extra)
+},
+[hasConfirmDialog, handleControl]
 )
 const ctxValue = useMemo(() => ({ displayMode, reducedMotion }), [displayMode, reducedMotion])
 if (!state || !state.hasRun) {
@@ -4787,7 +4900,7 @@ type: 'button',
 className: 'hsw-btn hsw-btn-danger',
 'data-hsw-action': 'stop',
 disabled: busy,
-onClick: () => handleControl('stop')
+onClick: () => handleRequestedControl('stop')
 },
 t('panel.stop')
 )
@@ -4800,7 +4913,7 @@ type: 'button',
 className: 'hsw-btn hsw-btn-danger',
 'data-hsw-action': 'undo',
 disabled: busy,
-onClick: () => handleControl('undo')
+onClick: () => handleRequestedControl('undo')
 },
 t('panel.undo')
 )
@@ -4815,7 +4928,7 @@ typeof onOpenSidecar === 'function'
 : null,
 h(CircuitBreakerBanner, {
 circuitBreaker: state.circuitBreaker,
-onControl: handleControl,
+onControl: handleRequestedControl,
 busy,
 controlError,
 t
@@ -4906,8 +5019,23 @@ showAll ? t('panel.showLess') : t('panel.showMore', workers.length)
 )
 : null,
 h(WaveGanttChart, { workers, displayMode }),
-h(HistoryAndArtifactDrawer, { ctx, sessionKey, state, onControl: handleControl, busy, inspectReq }),
-h(MascotStudioModal, { t })
+h(HistoryAndArtifactDrawer, { ctx, sessionKey, state, onControl: handleRequestedControl, busy, inspectReq }),
+h(MascotStudioModal, { t }),
+hasConfirmDialog
+? h(SdkNs.ConfirmDialog, {
+open: Boolean(confirmAction),
+onClose: () => setConfirmAction(''),
+onConfirm: () => {
+const action = confirmAction
+if (action) return handleControl(action)
+},
+title: confirmAction === 'undo' ? t('panel.confirmUndoTitle') : t('panel.confirmStopTitle'),
+description: confirmAction === 'undo' ? t('panel.confirmUndoDesc') : t('panel.confirmStopDesc'),
+confirmLabel: confirmAction === 'undo' ? t('panel.undo') : t('panel.stop'),
+cancelLabel: t('panel.cancel'),
+destructive: true
+})
+: null
 )
 )
 }
@@ -4928,17 +5056,8 @@ const locale = resolveHostLocale()
 const bundle = isRtlLocale(locale) ? AR : EN
 const title = bundle.panel.errorBoundaryTitle
 const retry = bundle.panel.errorBoundaryRetry
-return h(
-'div',
-{
-className: 'hsw-root hsw-error-boundary',
-role: 'alert',
-dir: isRtlLocale(locale) ? 'rtl' : 'ltr',
-'data-hsw-error-boundary': '1'
-},
-h('strong', null, title),
-h('span', { className: 'hsw-mono' }, h('bdi', { dir: 'ltr' }, clipText(msg, 180))),
-h(
+const description = h('span', { className: 'hsw-mono' }, h('bdi', { dir: 'ltr' }, clipText(msg, 180)))
+const retryBtn = h(
 'button',
 {
 type: 'button',
@@ -4947,6 +5066,17 @@ onClick: () => this.setState({ error: null })
 },
 retry
 )
+return h(
+'div',
+{
+className: 'hsw-root hsw-error-boundary',
+role: 'alert',
+dir: isRtlLocale(locale) ? 'rtl' : 'ltr',
+'data-hsw-error-boundary': '1'
+},
+SdkNs && typeof SdkNs.ErrorState === 'function'
+? h(SdkNs.ErrorState, { title, description }, retryBtn)
+: h('div', { className: 'hsw-error-boundary-fallback' }, h('strong', null, title), description, retryBtn)
 )
 }
 return this.props.children
@@ -5014,7 +5144,14 @@ h(CacheEfficiencyIndicator, { telemetry: state.telemetry, t }),
 state.circuitBreaker.tripped
 ? h('span', { className: 'hsw-pill hsw-tone-bad' }, classifyBreaker(state.circuitBreaker.category, t).title)
 : null,
-h('span', { className: 'hsw-band-caret', 'aria-hidden': 'true' }, expanded ? '▾' : '▸')
+SdkNs && typeof SdkNs.DisclosureCaret === 'function'
+? h(SdkNs.DisclosureCaret, {
+open: expanded,
+instant: reducedMotion,
+className: 'hsw-band-caret',
+'aria-hidden': 'true'
+})
+: h('span', { className: 'hsw-band-caret', 'aria-hidden': 'true' }, expanded ? '▾' : '▸')
 ),
 expanded
 ? h(SwarmCockpitPanel, { ctx, sessionKey, state, onOpenSidecar })
@@ -5117,12 +5254,21 @@ h('dd', { className: 'hsw-settings-desc' }, desc)
 )
 )
 }
-const HistoryAndArtifactDrawer = ({ ctx, sessionKey = '', state, onControl, busy, inspectReq = null }) => {
+const HistoryAndArtifactDrawer = ({
+ctx,
+sessionKey = '',
+state,
+onControl,
+busy,
+inspectReq = null,
+initialOpen = false,
+initialArtifact = null
+}) => {
 const t = useSwarmText()
 const { dir } = useSwarmLocale()
-const [open, setOpen] = useState(false)
+const [open, setOpen] = useState(Boolean(initialOpen))
 const [runs, setRuns] = useState([])
-const [artifact, setArtifact] = useState(null)
+const [artifact, setArtifact] = useState(initialArtifact)
 const [artifactErr, setArtifactErr] = useState('')
 const runId = state && state.run ? state.run.id : ''
 const outboxPending = state && Array.isArray(state.outboxPending) ? state.outboxPending : []
@@ -5290,7 +5436,34 @@ artifactErr
 ? h('p', { className: 'hsw-control-error', role: 'alert' }, artifactErr)
 : null,
 artifact
-? h('pre', { className: 'hsw-artifact-pre hsw-mono', dir: 'ltr' }, String(artifact.content || '').slice(0, 6000))
+? (() => {
+const artifactText = String(artifact.content || '').slice(0, 6000)
+const hasLogView = Boolean(SdkNs && typeof SdkNs.LogView === 'function')
+const hasCopyButton = Boolean(SdkNs && typeof SdkNs.CopyButton === 'function')
+return h(
+'div',
+{ className: 'hsw-artifact-wrap', 'data-hsw-artifact-viewer': '1' },
+hasCopyButton || artifact.path
+? h(
+'div',
+{ className: 'hsw-artifact-head' },
+artifact.path
+? h('span', { className: 'hsw-mono hsw-artifact-path' }, h('bdi', { dir: 'ltr' }, clipText(artifact.path, 56)))
+: h('span', null),
+hasCopyButton
+? h(SdkNs.CopyButton, {
+text: artifactText,
+appearance: 'button',
+buttonSize: 'sm'
+})
+: null
+)
+: null,
+hasLogView
+? h(SdkNs.LogView, { className: 'hsw-artifact-pre hsw-mono', dir: 'ltr' }, artifactText)
+: h('pre', { className: 'hsw-artifact-pre hsw-mono', dir: 'ltr' }, artifactText)
+)
+})()
 : null
 )
 : null
@@ -5508,7 +5681,7 @@ color-scheme:light;
 .hsw-settings-desc{margin:2px 0 0;color:var(--hsw-fg-muted);font-size:.74rem}
 .hsw-studio-backdrop{position:fixed;inset:0;z-index:10010;display:flex;align-items:center;justify-content:center;padding:16px;background:rgba(0,0,0,.62)}
 .hsw-studio-card{display:flex;flex-direction:column;width:min(92vw,640px);max-height:88vh;border:1px solid var(--hsw-border);border-radius:12px;background:var(--hsw-surface);overflow:hidden}
-.hsw-studio-head{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--hsw-border)}
+.hsw-studio-head{display:flex;flex-direction:row;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--hsw-border)}
 .hsw-studio-name{font-weight:700}
 .hsw-studio-close{margin-inline-start:auto}
 .hsw-studio-body{display:flex;flex-wrap:wrap;gap:12px;padding:12px;overflow-y:auto}
@@ -5520,8 +5693,12 @@ color-scheme:light;
 .hsw-gantt-wrap{display:flex;flex-direction:column;gap:4px;padding:8px 0;border-top:1px solid var(--hsw-border)}
 .hsw-gantt-scroll{max-height:180px;overflow-y:auto;width:100%}
 .hsw-history-wrap{display:flex;flex-direction:column;gap:6px;padding:8px 0;border-top:1px solid var(--hsw-border)}
+.hsw-artifact-wrap{display:flex;flex-direction:column;gap:4px;min-width:0}
+.hsw-artifact-head{display:flex;align-items:center;justify-content:space-between;gap:6px;min-width:0}
+.hsw-artifact-path{color:var(--hsw-fg-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
 .hsw-artifact-pre{max-height:220px;overflow:auto;padding:8px;border:1px solid var(--hsw-border);border-radius:8px;background:var(--hsw-surface-sub);font-size:11px;white-space:pre-wrap;word-break:break-word;margin:0}
 .hsw-error-boundary{display:flex;flex-direction:column;gap:6px;padding:10px 12px;border:1px solid var(--hsw-bad-fg);border-radius:8px;background:var(--hsw-bad-bg);color:var(--hsw-bad-fg);font-size:.76rem}
+.hsw-error-boundary-fallback{display:flex;flex-direction:column;gap:6px}
 [dir="rtl"].hsw-root{text-align:right}
 [dir="rtl"] .hsw-band-title{text-align:right}
 @keyframes hsw-bubble-dot{0%,100%{opacity:.3;transform:scale(.85)}50%{opacity:1;transform:scale(1.15)}}
@@ -5728,5 +5905,5 @@ render: () => h(SwarmSettingsSummary)
 }
 }
 }
-export {$gamification,$ui,AR,AbsorbMetric,AchievementBadgeRow,CacheEfficiencyIndicator,CircuitBreakerBanner,CockpitContext,DISPLAY_MODES,DisplayModeToggle,EN,GAMIFICATION_STORAGE_KEY,GamificationHud,HistoryAndArtifactDrawer,MASCOT_STATES,MAX_ANIMATED_MASCOTS,MascotActivityBubble,MascotStudioModal,MissionPhaseHud,PLUGIN_VERSION_FALLBACK,PixelMascotGlyph,RANK_TIERS,RoleAvatar,ScalingTopologyBadge,SwarmCockpitPanel,SwarmComposerBand,SwarmErrorBoundary,SwarmSettingsSummary,SwarmStatusBarPill,UI_STORAGE_KEY,WaveGanttChart,WorkerRouteBadge,WorkspaceModeBadge,applySwarmSnapshotToGamification,attachPixelMascotWaapi,computeTelemetryDeltas,createEmptyGamificationProfile,fetchSwarmState,getAvatarPalette,getMemberPersona,getRankForXp,isRtlLocale,normalizeSwarmState,partitionPyramidWorkers,prefersReducedMotion,resolveHostLocale,resolveAvatarAnimState,resolveMascotReaction,selectAnimatedWorkerIds,sendSwarmControl,setDisplayMode,toggleShowAllWorkers,useSwarmLocale}
+export {$gamification,$ui,AR,AbsorbMetric,AchievementBadgeRow,CacheEfficiencyIndicator,CircuitBreakerBanner,CockpitContext,DISPLAY_MODES,DisplayModeToggle,EN,GAMIFICATION_STORAGE_KEY,GamificationHud,HistoryAndArtifactDrawer,MASCOT_STATES,MAX_ANIMATED_MASCOTS,MascotActivityBubble,MascotStudioModal,MissionPhaseHud,PLUGIN_VERSION_FALLBACK,PixelMascotGlyph,RANK_TIERS,RoleAvatar,ScalingTopologyBadge,SwarmCockpitPanel,SwarmComposerBand,SwarmErrorBoundary,SwarmSettingsSummary,SwarmStatusBarPill,UI_STORAGE_KEY,WaveGanttChart,WorkerRouteBadge,WorkspaceModeBadge,applySwarmSnapshotToGamification,attachPixelMascotWaapi,buildCharacterLayers,closeMascotStudio,computeTelemetryDeltas,createEmptyGamificationProfile,extractControlError,fetchSwarmState,getAvatarPalette,getMemberPersona,getRankForXp,isRtlLocale,normalizeSwarmState,openMascotStudio,partitionPyramidWorkers,prefersReducedMotion,resolveHostLocale,resolveAvatarAnimState,resolveMascotReaction,selectAnimatedWorkerIds,sendSwarmControl,setDisplayMode,toggleShowAllWorkers,useSwarmLocale}
 export default HermesSwarmPlugin

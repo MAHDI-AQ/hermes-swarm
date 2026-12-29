@@ -122,6 +122,7 @@ const SwarmCockpitPanel = ({
   const [busy, setBusy] = useState(false)
   const [controlError, setControlError] = useState('')
   const [inspectReq, setInspectReq] = useState(null)
+  const [confirmAction, setConfirmAction] = useState('')
   const panelRef = useRef(null)
   const celebratedRunRef = useRef('')
 
@@ -171,6 +172,18 @@ const SwarmCockpitPanel = ({
       }
     },
     [ctx, busy, state, sessionKey, t]
+  )
+
+  const hasConfirmDialog = Boolean(SdkNs && typeof SdkNs.ConfirmDialog === 'function')
+  const handleRequestedControl = useCallback(
+    (action, extra = null) => {
+      if ((action === 'stop' || action === 'undo') && hasConfirmDialog) {
+        setConfirmAction(action)
+        return
+      }
+      return handleControl(action, extra)
+    },
+    [hasConfirmDialog, handleControl]
   )
 
   const ctxValue = useMemo(() => ({ displayMode, reducedMotion }), [displayMode, reducedMotion])
@@ -281,7 +294,7 @@ const SwarmCockpitPanel = ({
                   className: 'hsw-btn hsw-btn-danger',
                   'data-hsw-action': 'stop',
                   disabled: busy,
-                  onClick: () => handleControl('stop')
+                  onClick: () => handleRequestedControl('stop')
                 },
                 t('panel.stop')
               )
@@ -294,7 +307,7 @@ const SwarmCockpitPanel = ({
                   className: 'hsw-btn hsw-btn-danger',
                   'data-hsw-action': 'undo',
                   disabled: busy,
-                  onClick: () => handleControl('undo')
+                  onClick: () => handleRequestedControl('undo')
                 },
                 t('panel.undo')
               )
@@ -309,7 +322,7 @@ const SwarmCockpitPanel = ({
         : null,
       h(CircuitBreakerBanner, {
         circuitBreaker: state.circuitBreaker,
-        onControl: handleControl,
+        onControl: handleRequestedControl,
         busy,
         controlError,
         t
@@ -400,8 +413,23 @@ const SwarmCockpitPanel = ({
           )
         : null,
       h(WaveGanttChart, { workers, displayMode }),
-      h(HistoryAndArtifactDrawer, { ctx, sessionKey, state, onControl: handleControl, busy, inspectReq }),
-      h(MascotStudioModal, { t })
+      h(HistoryAndArtifactDrawer, { ctx, sessionKey, state, onControl: handleRequestedControl, busy, inspectReq }),
+      h(MascotStudioModal, { t }),
+      hasConfirmDialog
+        ? h(SdkNs.ConfirmDialog, {
+            open: Boolean(confirmAction),
+            onClose: () => setConfirmAction(''),
+            onConfirm: () => {
+              const action = confirmAction
+              if (action) return handleControl(action)
+            },
+            title: confirmAction === 'undo' ? t('panel.confirmUndoTitle') : t('panel.confirmStopTitle'),
+            description: confirmAction === 'undo' ? t('panel.confirmUndoDesc') : t('panel.confirmStopDesc'),
+            confirmLabel: confirmAction === 'undo' ? t('panel.undo') : t('panel.stop'),
+            cancelLabel: t('panel.cancel'),
+            destructive: true
+          })
+        : null
     )
   )
 }
@@ -427,6 +455,16 @@ class SwarmErrorBoundary extends Component {
       const bundle = isRtlLocale(locale) ? AR : EN
       const title = bundle.panel.errorBoundaryTitle
       const retry = bundle.panel.errorBoundaryRetry
+      const description = h('span', { className: 'hsw-mono' }, h('bdi', { dir: 'ltr' }, clipText(msg, 180)))
+      const retryBtn = h(
+        'button',
+        {
+          type: 'button',
+          className: 'hsw-btn',
+          onClick: () => this.setState({ error: null })
+        },
+        retry
+      )
       return h(
         'div',
         {
@@ -435,17 +473,9 @@ class SwarmErrorBoundary extends Component {
           dir: isRtlLocale(locale) ? 'rtl' : 'ltr',
           'data-hsw-error-boundary': '1'
         },
-        h('strong', null, title),
-        h('span', { className: 'hsw-mono' }, h('bdi', { dir: 'ltr' }, clipText(msg, 180))),
-        h(
-          'button',
-          {
-            type: 'button',
-            className: 'hsw-btn',
-            onClick: () => this.setState({ error: null })
-          },
-          retry
-        )
+        SdkNs && typeof SdkNs.ErrorState === 'function'
+          ? h(SdkNs.ErrorState, { title, description }, retryBtn)
+          : h('div', { className: 'hsw-error-boundary-fallback' }, h('strong', null, title), description, retryBtn)
       )
     }
     return this.props.children
@@ -517,7 +547,14 @@ const SwarmComposerBand = ({ ctx, onOpenSidecar }) => {
         state.circuitBreaker.tripped
           ? h('span', { className: 'hsw-pill hsw-tone-bad' }, classifyBreaker(state.circuitBreaker.category, t).title)
           : null,
-        h('span', { className: 'hsw-band-caret', 'aria-hidden': 'true' }, expanded ? '▾' : '▸')
+        SdkNs && typeof SdkNs.DisclosureCaret === 'function'
+          ? h(SdkNs.DisclosureCaret, {
+              open: expanded,
+              instant: reducedMotion,
+              className: 'hsw-band-caret',
+              'aria-hidden': 'true'
+            })
+          : h('span', { className: 'hsw-band-caret', 'aria-hidden': 'true' }, expanded ? '▾' : '▸')
       ),
       expanded
         ? h(SwarmCockpitPanel, { ctx, sessionKey, state, onOpenSidecar })
