@@ -7050,9 +7050,9 @@ const DisplayModeToggle = ({ mode, onChange, t, compact = false }) => {
     )
   )
 }
-return { ScalingTopologyBadge, WorkspaceModeBadge, CacheEfficiencyIndicator }
+return { ScalingTopologyBadge, WorkspaceModeBadge, CacheEfficiencyIndicator, CircuitBreakerBanner }
 })()
-const { ScalingTopologyBadge, WorkspaceModeBadge, CacheEfficiencyIndicator } = __HSW_MODULE_09
+const { ScalingTopologyBadge, WorkspaceModeBadge, CacheEfficiencyIndicator, CircuitBreakerBanner } = __HSW_MODULE_09
 
 // ── module 04-markdown.js ──────────────────────────────────────────────────────
 const __HSW_MODULE_10 = (() => {
@@ -10846,8 +10846,237 @@ return { _activeChips, TONE_PALETTE, getFxLayer, disposeFxLayer, retainFxLayer, 
 })()
 const { _activeChips, TONE_PALETTE, getFxLayer, disposeFxLayer, retainFxLayer, trimFxLayer, scopeMetricKey, quantizeCents, useZeroOrigin, AbsorbMetric, DualAbsorbMetric, StatusPulse, fmtDurationShort, useLiveAgeSeconds, FootUpdated } = __HSW_MODULE_13
 
-// ── module 06-transport.js ──────────────────────────────────────────────────────
+// ── module 05c-history-drawer.js ──────────────────────────────────────────────────────
 const __HSW_MODULE_14 = (() => {
+// ── Past runs history drawer, artifact/report inspector, and outbox tray ───
+
+const HistoryAndArtifactDrawer = ({
+  ctx,
+  t,
+  dir = 'ltr',
+  sessionKey = '',
+  state,
+  onControl,
+  busy,
+  inspectReq = null,
+  initialOpen = false,
+  initialArtifact = null
+}) => {
+  const [open, setOpen] = useState(Boolean(initialOpen))
+  const [runs, setRuns] = useState([])
+  const [artifact, setArtifact] = useState(initialArtifact)
+  const [artifactErr, setArtifactErr] = useState('')
+
+  const runId = state && state.run ? state.run.id : ''
+  const outboxPending = state && Array.isArray(state.outbox_pending) ? state.outbox_pending : []
+  const outboxRecent = state && Array.isArray(state.outbox_recent) ? state.outbox_recent : []
+
+  const loadRuns = useCallback(async () => {
+    const list = await fetchSwarmRuns(ctx, 12, sessionKey)
+    setRuns(list)
+  }, [ctx, sessionKey])
+
+  const loadArtifact = useCallback(
+    async (targetRunId, kind, workerId = '') => {
+      setArtifactErr('')
+      const res = await fetchSwarmArtifact(ctx, targetRunId, kind, workerId)
+      if (res) {
+        setArtifact(res)
+      } else {
+        setArtifact(null)
+        setArtifactErr(t('panel.artifactMissing', kind, targetRunId))
+      }
+    },
+    [ctx, t]
+  )
+
+  useEffect(() => {
+    if (open) loadRuns()
+  }, [open, loadRuns])
+
+  useEffect(() => {
+    if (inspectReq && inspectReq.kind && runId) {
+      setOpen(true)
+      loadArtifact(runId, inspectReq.kind, inspectReq.workerId || '')
+    }
+  }, [inspectReq, runId, loadArtifact])
+
+  return jsx(
+    'div',
+    { className: 'hsw-history-wrap', dir, 'data-hsw-history-drawer': open ? 'open' : 'closed' },
+    jsx(
+      'div',
+      { className: 'hsw-section-head' },
+      jsx(
+        'button',
+        { type: 'button', className: 'hsw-btn', onClick: () => setOpen(v => !v) },
+        open ? t('panel.historyHide') : t('panel.historyShow')
+      ),
+      runId
+        ? jsx(
+            'button',
+            {
+              type: 'button',
+              className: 'hsw-btn',
+              onClick: () => {
+                setOpen(true)
+                loadArtifact(runId, 'handover')
+              }
+            },
+            t('panel.handover')
+          )
+        : null,
+      runId
+        ? jsx(
+            'button',
+            {
+              type: 'button',
+              className: 'hsw-btn',
+              onClick: () => {
+                setOpen(true)
+                loadArtifact(runId, 'proof')
+              }
+            },
+            t('panel.proofCapsule')
+          )
+        : null
+    ),
+    outboxPending.length > 0
+      ? jsx(
+          'div',
+          { className: 'hsw-settings-card', 'data-hsw-outbox-pending': String(outboxPending.length) },
+          jsx('strong', null, t('panel.outboxTitle', outboxPending.length)),
+          jsx(
+            'ul',
+            { className: 'hsw-worker-list' },
+            outboxPending.map(item =>
+              jsx(
+                'li',
+                { key: item.item_id, className: 'hsw-worker-row' },
+                jsx('span', { className: 'hsw-pill hsw-tone-muted hsw-mono' }, item.action_type),
+                jsx('span', { className: 'hsw-mono' }, jsx('bdi', { dir: 'ltr' }, item.worker_id || 'worker')),
+                jsx('span', null, item.summary),
+                item.payload && Object.keys(item.payload).length > 0
+                  ? jsx('code', { className: 'hsw-mono' }, jsx('bdi', { dir: 'ltr' }, clipText(JSON.stringify(item.payload), 60)))
+                  : null,
+                jsx(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'hsw-btn',
+                    disabled: busy,
+                    onClick: () => onControl('approve_outbox', { itemIds: [item.item_id] })
+                  },
+                  t('panel.approve')
+                ),
+                jsx(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'hsw-btn hsw-btn-danger',
+                    disabled: busy,
+                    onClick: () => onControl('dismiss_outbox', { itemIds: [item.item_id] })
+                  },
+                  t('panel.dismiss')
+                )
+              )
+            )
+          ),
+          jsx(
+            'div',
+            { className: 'hsw-header-actions' },
+            jsx(
+              'button',
+              { type: 'button', className: 'hsw-btn', disabled: busy, onClick: () => onControl('approve_outbox') },
+              t('panel.approveAll')
+            ),
+            jsx(
+              'button',
+              { type: 'button', className: 'hsw-btn hsw-btn-danger', disabled: busy, onClick: () => onControl('dismiss_outbox') },
+              t('panel.dismissAll')
+            )
+          )
+        )
+      : null,
+    open
+      ? jsx(
+          'div',
+          { className: 'hsw-settings-card' },
+          runs.length > 0
+            ? jsx(
+                'ul',
+                { className: 'hsw-worker-list' },
+                runs.map(r =>
+                  jsx(
+                    'li',
+                    { key: r.run_id, className: 'hsw-worker-row' },
+                    jsx('span', { className: 'hsw-mono' }, jsx('bdi', { dir: 'ltr' }, clipText(r.run_id, 18))),
+                    jsx('span', { className: 'hsw-pill hsw-tone-muted' }, r.status),
+                    jsx('span', null, clipText(r.goal || '', 38)),
+                    jsx(
+                      'button',
+                      { type: 'button', className: 'hsw-btn', onClick: () => loadArtifact(r.run_id, 'handover') },
+                      t('panel.handover')
+                    ),
+                    jsx(
+                      'button',
+                      { type: 'button', className: 'hsw-btn', onClick: () => loadArtifact(r.run_id, 'proof') },
+                      t('panel.proof')
+                    )
+                  )
+                )
+              )
+            : jsx('p', { className: 'hsw-settings-desc' }, t('panel.noPastRuns')),
+          outboxRecent.length > 0
+            ? jsx(
+                'p',
+                { className: 'hsw-settings-desc hsw-mono' },
+                t('panel.decidedOutbox', outboxRecent.map(x => `${x.action_type}:${x.status}`).join(', '))
+              )
+            : null,
+          artifactErr
+            ? jsx('p', { className: 'hsw-control-error', role: 'alert' }, artifactErr)
+            : null,
+          artifact
+            ? (() => {
+                const artifactText = String(artifact.content || '').slice(0, 6000)
+                const hasLogView = Boolean(SdkNs && typeof SdkNs.LogView === 'function')
+                const hasCopyButton = Boolean(SdkNs && typeof SdkNs.CopyButton === 'function')
+                return jsx(
+                  'div',
+                  { className: 'hsw-artifact-wrap', 'data-hsw-artifact-viewer': '1' },
+                  hasCopyButton || artifact.path
+                    ? jsx(
+                        'div',
+                        { className: 'hsw-artifact-head' },
+                        artifact.path
+                          ? jsx('span', { className: 'hsw-mono hsw-artifact-path' }, jsx('bdi', { dir: 'ltr' }, clipText(artifact.path, 56)))
+                          : jsx('span', null),
+                        hasCopyButton
+                          ? jsx(SdkNs.CopyButton, {
+                              text: artifactText,
+                              appearance: 'button',
+                              buttonSize: 'sm'
+                            })
+                          : null
+                      )
+                    : null,
+                  hasLogView
+                    ? jsx(SdkNs.LogView, { className: 'hsw-artifact-pre hsw-mono', dir: 'ltr' }, artifactText)
+                    : jsx('pre', { className: 'hsw-artifact-pre hsw-mono', dir: 'ltr' }, artifactText)
+                )
+              })()
+            : null
+        )
+      : null
+  )
+}
+return { HistoryAndArtifactDrawer }
+})()
+const { HistoryAndArtifactDrawer } = __HSW_MODULE_14
+
+// ── module 06-transport.js ──────────────────────────────────────────────────────
+const __HSW_MODULE_15 = (() => {
 // ── data hooks & ref-counted transport lease (+250ms grace timer, REST polling + ctx.onEvent) ──
 
 const WS_LEASE_GRACE_MS = 250
@@ -11255,12 +11484,65 @@ function useLane(ctx, viewer, member, effectiveScopeId, tipSessionId, enabled, s
   return { query: effQuery, cacheKey, qKey, loadOlder, loadingOlder }
 }
 
-return { WS_LEASE_GRACE_MS, noteLiveEventSeen, acquireTransportLease, retryTransportLease, getTransportLeaseStats, useSwarmEvents, stateQueryKey, telemetryQueryKey, useSwarm, useTelemetry, laneCacheKey, laneQueryKey, useLane }
+// ── v0.40.0 parity: swarm run history, artifact inspector & dashboard /control channel ──
+
+const _controlErrorMessage = res => {
+  if (!res) return 'Control action failed'
+  const d = res.detail || res.error || res.message
+  return typeof d === 'string' && d.trim() ? d.trim() : 'Control action failed'
+}
+
+async function controlSwarmRun(ctx, action, { runId = '', sessionId = '', extra = null } = {}) {
+  if (!ctx || typeof ctx.rest !== 'function') {
+    return { ok: false, status: 0, error: 'Dashboard REST client unavailable' }
+  }
+  const payload = { action, run_id: runId || undefined, session_id: sessionId || undefined }
+  if (extra && typeof extra === 'object') {
+    if (Array.isArray(extra.itemIds) && extra.itemIds.length > 0) payload.item_ids = extra.itemIds
+    if (extra.note) payload.note = String(extra.note)
+  }
+  try {
+    const res = await ctx.rest('/control', { method: 'POST', body: payload })
+    const status = Number((res && (res.status || res.statusCode)) || 0)
+    if (status >= 400 || (res && res.ok === false)) {
+      return { ok: false, status: status || 400, error: _controlErrorMessage(res), data: res }
+    }
+    return { ok: true, status: status || 200, data: res }
+  } catch (err) {
+    return { ok: false, status: Number((err && (err.status || err.statusCode)) || 0), error: _controlErrorMessage(err) }
+  }
+}
+
+async function fetchSwarmRuns(ctx, limit = 15, sessionId = '') {
+  if (!ctx || typeof ctx.rest !== 'function') return []
+  const qs = [`limit=${encodeURIComponent(String(limit))}`]
+  if (sessionId) qs.push(`session_id=${encodeURIComponent(sessionId)}`)
+  try {
+    const res = await ctx.rest(`/runs?${qs.join('&')}`)
+    return res && Array.isArray(res.runs) ? res.runs : []
+  } catch {
+    return []
+  }
+}
+
+async function fetchSwarmArtifact(ctx, runId, kind = 'handover', workerId = '') {
+  if (!ctx || typeof ctx.rest !== 'function' || !runId) return null
+  const qs = [`run_id=${encodeURIComponent(runId)}`, `kind=${encodeURIComponent(kind)}`]
+  if (workerId) qs.push(`worker_id=${encodeURIComponent(workerId)}`)
+  try {
+    const res = await ctx.rest(`/artifact?${qs.join('&')}`)
+    return res && res.ok ? res : null
+  } catch {
+    return null
+  }
+}
+
+return { WS_LEASE_GRACE_MS, noteLiveEventSeen, acquireTransportLease, retryTransportLease, getTransportLeaseStats, useSwarmEvents, stateQueryKey, telemetryQueryKey, useSwarm, useTelemetry, laneCacheKey, laneQueryKey, useLane, controlSwarmRun, fetchSwarmRuns, fetchSwarmArtifact }
 })()
-const { WS_LEASE_GRACE_MS, noteLiveEventSeen, acquireTransportLease, retryTransportLease, getTransportLeaseStats, useSwarmEvents, stateQueryKey, telemetryQueryKey, useSwarm, useTelemetry, laneCacheKey, laneQueryKey, useLane } = __HSW_MODULE_14
+const { WS_LEASE_GRACE_MS, noteLiveEventSeen, acquireTransportLease, retryTransportLease, getTransportLeaseStats, useSwarmEvents, stateQueryKey, telemetryQueryKey, useSwarm, useTelemetry, laneCacheKey, laneQueryKey, useLane, controlSwarmRun, fetchSwarmRuns, fetchSwarmArtifact } = __HSW_MODULE_15
 
 // ── module 06b-cockpit-session.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_15 = (() => {
+const __HSW_MODULE_16 = (() => {
 // ── Unified Cockpit Session Data & Panel Prop Builder ──
 //
 // Single canonical source of truth for all three cockpit placements:
@@ -11816,10 +12098,10 @@ function buildPanelProps(s, { t, ctx, viewer, storedSessionId = '', uiKey, heigh
 }
 return { deriveStatusBarPauseState, useCockpitSessionData, buildPanelProps }
 })()
-const { deriveStatusBarPauseState, useCockpitSessionData, buildPanelProps } = __HSW_MODULE_15
+const { deriveStatusBarPauseState, useCockpitSessionData, buildPanelProps } = __HSW_MODULE_16
 
 // ── module 07a-overview-chrome.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_16 = (() => {
+const __HSW_MODULE_17 = (() => {
 // ── Wave 28.9B: CriticalSteps speedup telemetry badge ──────────────────────
 
 function topologyTelemetry(data) {
@@ -13434,10 +13716,10 @@ const WorkstreamFilterBar = memo(function WorkstreamFilterBar({ t, wsIndex, valu
 
 return { swarmSurface, StatusPillBand, Band, SwarmBandStandby, Head, Breadcrumbs, Foot, deriveWorkstreamsFallback, resolveWorkstreamDisplay, buildWorkstreamFilterIndex, matchesWorkstreamFilter, WorkstreamFilterBar }
 })()
-const { swarmSurface, StatusPillBand, Band, SwarmBandStandby, Head, Breadcrumbs, Foot, deriveWorkstreamsFallback, resolveWorkstreamDisplay, buildWorkstreamFilterIndex, matchesWorkstreamFilter, WorkstreamFilterBar } = __HSW_MODULE_16
+const { swarmSurface, StatusPillBand, Band, SwarmBandStandby, Head, Breadcrumbs, Foot, deriveWorkstreamsFallback, resolveWorkstreamDisplay, buildWorkstreamFilterIndex, matchesWorkstreamFilter, WorkstreamFilterBar } = __HSW_MODULE_17
 
 // ── module 07b-overview-workstreams.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_17 = (() => {
+const __HSW_MODULE_18 = (() => {
 function WorkstreamDetail({
   t,
   ctx,
@@ -15779,10 +16061,10 @@ const ShippedSummaryCard = memo(function ShippedSummaryCard({
 })
 return { WorkstreamDetail, wsChipTone, WorkstreamCard, TeamCard, isWatchdogEscalation, isCheckFileEntry, isNoteFileEntry, normalizeFilesData, normalizeBlackboardData, exportSwarmBundle, BlackboardPanel, wsFirstClassRecords, FirstClassWorkstreamsPanel, ShippedSummaryCard }
 })()
-const { WorkstreamDetail, wsChipTone, WorkstreamCard, TeamCard, isWatchdogEscalation, isCheckFileEntry, isNoteFileEntry, normalizeFilesData, normalizeBlackboardData, exportSwarmBundle, BlackboardPanel, wsFirstClassRecords, FirstClassWorkstreamsPanel, ShippedSummaryCard } = __HSW_MODULE_17
+const { WorkstreamDetail, wsChipTone, WorkstreamCard, TeamCard, isWatchdogEscalation, isCheckFileEntry, isNoteFileEntry, normalizeFilesData, normalizeBlackboardData, exportSwarmBundle, BlackboardPanel, wsFirstClassRecords, FirstClassWorkstreamsPanel, ShippedSummaryCard } = __HSW_MODULE_18
 
 // ── module 07c-overview-panels.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_18 = (() => {
+const __HSW_MODULE_19 = (() => {
 const CampaignTrajectoryStrip = memo(function CampaignTrajectoryStrip({
   t,
   ctx,
@@ -17832,10 +18114,10 @@ const Overview = memo(function Overview({
 
 return { Overview }
 })()
-const { Overview } = __HSW_MODULE_18
+const { Overview } = __HSW_MODULE_19
 
 // ── module 07d-capacity-strip.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_19 = (() => {
+const __HSW_MODULE_20 = (() => {
 // ── capacity strip (host-reported capacity, plan V25.8) ────────────────────
 //
 // The board payload carries a `capacity` object owned by the host: profile
@@ -17977,10 +18259,10 @@ function CapacityStrip({ t, capacity }) {
 }
 return { capacityModel, CapacityStrip }
 })()
-const { capacityModel, CapacityStrip } = __HSW_MODULE_19
+const { capacityModel, CapacityStrip } = __HSW_MODULE_20
 
 // ── module 07e-past-swarms.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_20 = (() => {
+const __HSW_MODULE_21 = (() => {
 // ── Past swarms: cross-session history drawer (Wave 2.1) ────────────────────
 //
 // One owner-only surface, two mount points: the "Past" tab in the cockpit panel and a floating
@@ -18638,10 +18920,10 @@ function SwarmPastAction({ ctx }) {
 }
 return { PastSwarmsPanel, PastSwarmsDrawer, SwarmPastAction }
 })()
-const { PastSwarmsPanel, PastSwarmsDrawer, SwarmPastAction } = __HSW_MODULE_20
+const { PastSwarmsPanel, PastSwarmsDrawer, SwarmPastAction } = __HSW_MODULE_21
 
 // ── module 07f-reversibility.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_21 = (() => {
+const __HSW_MODULE_22 = (() => {
 // ── Reversibility: paused-scope card, proof capsule and Undo merge (v26.0 Wave 3.3) ──────────
 //
 // Three small cockpit surfaces backed by the gateway's existing `/say` write route:
@@ -19793,10 +20075,10 @@ const ReversibilityStrip = memo(function ReversibilityStrip({ t, ctx, viewer, sc
 })
 return { PausedScopeCard, ReversibilityStrip }
 })()
-const { PausedScopeCard, ReversibilityStrip } = __HSW_MODULE_21
+const { PausedScopeCard, ReversibilityStrip } = __HSW_MODULE_22
 
 // ── module 07g-outbox.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_22 = (() => {
+const __HSW_MODULE_23 = (() => {
 // ── Wave 28.20: Visual Outbox Staging Tray (`.swarm/outbox/`) ───────────────────────────────
 //
 // Batch external MCP/API mutations and IaC `apply` plans as editable dry-run cards. Every card
@@ -20281,10 +20563,10 @@ const OutboxTray = memo(function OutboxTray({
 })
 return { outboxCardsFromData, outboxIsPending, OutboxTray }
 })()
-const { outboxCardsFromData, outboxIsPending, OutboxTray } = __HSW_MODULE_22
+const { outboxCardsFromData, outboxIsPending, OutboxTray } = __HSW_MODULE_23
 
 // ── module 08-board.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_23 = (() => {
+const __HSW_MODULE_24 = (() => {
 // ── board (replaces Inbox; zero native <select>, markdown, full names) ──────
 
 const KIND_FILTERS = [
@@ -21909,10 +22191,10 @@ const Board = memo(function Board({
 
 return { resolveInteractionMode, RoomComposer, resolveSenderLabel, resolveToLabel, BoardCard, Board }
 })()
-const { resolveInteractionMode, RoomComposer, resolveSenderLabel, resolveToLabel, BoardCard, Board } = __HSW_MODULE_23
+const { resolveInteractionMode, RoomComposer, resolveSenderLabel, resolveToLabel, BoardCard, Board } = __HSW_MODULE_24
 
 // ── module 09a-members-transcript.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_24 = (() => {
+const __HSW_MODULE_25 = (() => {
 // ── members & slide-over conversation drawer ──────────────────────────────
 
 class ProseBoundary extends Component {
@@ -23250,10 +23532,10 @@ function LaneSay({ t, ctx, viewer, scopeId, member, closed, offline = false, onM
 
 return { LaneCopyBtn, shortPath, ThinkingAccordion, ToolRunGroup, TurnSystemCard, TurnUserCard, TurnProseCard, TurnCommentaryCard, buildLiveTurnEntries, LaneSay }
 })()
-const { LaneCopyBtn, shortPath, ThinkingAccordion, ToolRunGroup, TurnSystemCard, TurnUserCard, TurnProseCard, TurnCommentaryCard, buildLiveTurnEntries, LaneSay } = __HSW_MODULE_24
+const { LaneCopyBtn, shortPath, ThinkingAccordion, ToolRunGroup, TurnSystemCard, TurnUserCard, TurnProseCard, TurnCommentaryCard, buildLiveTurnEntries, LaneSay } = __HSW_MODULE_25
 
 // ── module 09b-members-lane-detail.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_25 = (() => {
+const __HSW_MODULE_26 = (() => {
 function LaneDetail({
   t,
   ctx,
@@ -24316,10 +24598,10 @@ function LaneDetail({
 
 return { LaneDetail }
 })()
-const { LaneDetail } = __HSW_MODULE_25
+const { LaneDetail } = __HSW_MODULE_26
 
 // ── module 09c-members-grid.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_26 = (() => {
+const __HSW_MODULE_27 = (() => {
 const resolveMemberTriageTier = m => {
   const monitoring = isMonitoringMember(m)
   if (isOrphanedMember(m)) return 'attention'
@@ -25819,10 +26101,10 @@ const Members = memo(function Members({
 
 return { resolveMemberTriageTier, TRIAGE_ORDER, resolveMemberIsCancelled, resolveAdaptiveDensity, MemberMatrixCell, Members }
 })()
-const { resolveMemberTriageTier, TRIAGE_ORDER, resolveMemberIsCancelled, resolveAdaptiveDensity, MemberMatrixCell, Members } = __HSW_MODULE_26
+const { resolveMemberTriageTier, TRIAGE_ORDER, resolveMemberIsCancelled, resolveAdaptiveDensity, MemberMatrixCell, Members } = __HSW_MODULE_27
 
 // ── module 10a-graph-hive.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_27 = (() => {
+const __HSW_MODULE_28 = (() => {
 // ── GRAPH_TAB_START ───────────────────────────────────────────────────────
 const HEX_ANGLES = [0, 60, 120, 180, 240, 300]
 
@@ -27635,10 +27917,10 @@ const MentionsCanvas = memo(function MentionsCanvas({
 
 return { formatSpan, normalizeGraphData, eventTargets, useGraphStageWidth, GraphHoverInspector, HiveCanvas, MentionsCanvas }
 })()
-const { formatSpan, normalizeGraphData, eventTargets, useGraphStageWidth, GraphHoverInspector, HiveCanvas, MentionsCanvas } = __HSW_MODULE_27
+const { formatSpan, normalizeGraphData, eventTargets, useGraphStageWidth, GraphHoverInspector, HiveCanvas, MentionsCanvas } = __HSW_MODULE_28
 
 // ── module 10b-graph-timeline-flame.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_28 = (() => {
+const __HSW_MODULE_29 = (() => {
 function ScrubberTrack({ events, cursor, onScrub, t = null }) {
   const trackRef = useRef(null)
   const count = events.length
@@ -29642,10 +29924,10 @@ const GraphTab = memo(function GraphTab({
 
 return { GraphTab }
 })()
-const { GraphTab } = __HSW_MODULE_28
+const { GraphTab } = __HSW_MODULE_29
 
 // ── module 10z-keyboard.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_29 = (() => {
+const __HSW_MODULE_30 = (() => {
 // ── keyboard a11y, shortcuts & lazy tab hydration (28.21B) ────────────────
 //
 // Two contracts live here so the panel, the standalone shell and the verifier can share one set
@@ -29831,10 +30113,10 @@ function resetTabHydration() {
 }
 return { COCKPIT_SHORTCUT_KEYS, TAB_NUMBER_KEYS, LAZY_TAB_BOOT_BUDGET_BYTES, LAZY_TAB_KEYS, LAZY_TAB_HYDRATION, isEditableTarget, resolveCockpitShortcut, isImeComposing, trapDialogTabKey, cycleCockpitTab, resolveTablistNavigation, parentScopeOf, markTabHydrated, isTabHydrated, hydratedTabCount, hydratedTabKeys, subscribeTabHydration, resetTabHydration }
 })()
-const { COCKPIT_SHORTCUT_KEYS, TAB_NUMBER_KEYS, LAZY_TAB_BOOT_BUDGET_BYTES, LAZY_TAB_KEYS, LAZY_TAB_HYDRATION, isEditableTarget, resolveCockpitShortcut, isImeComposing, trapDialogTabKey, cycleCockpitTab, resolveTablistNavigation, parentScopeOf, markTabHydrated, isTabHydrated, hydratedTabCount, hydratedTabKeys, subscribeTabHydration, resetTabHydration } = __HSW_MODULE_29
+const { COCKPIT_SHORTCUT_KEYS, TAB_NUMBER_KEYS, LAZY_TAB_BOOT_BUDGET_BYTES, LAZY_TAB_KEYS, LAZY_TAB_HYDRATION, isEditableTarget, resolveCockpitShortcut, isImeComposing, trapDialogTabKey, cycleCockpitTab, resolveTablistNavigation, parentScopeOf, markTabHydrated, isTabHydrated, hydratedTabCount, hydratedTabKeys, subscribeTabHydration, resetTabHydration } = __HSW_MODULE_30
 
 // ── module 11-panel.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_30 = (() => {
+const __HSW_MODULE_31 = (() => {
 // ── files cockpit & command palette ──────────────────────────────────────
 
 // OBS-06: not every artifact is text. A binary payload has no readable diff, and a rename has two
@@ -31085,6 +31367,21 @@ const Panel = memo(function Panel({
   const [explorerOpen, setExplorerOpen] = useState(false)
   const [pastOpen, setPastOpen] = useState(false)
   const [announcement, setAnnouncement] = useState('')
+  const [controlBusy, setControlBusy] = useState(false)
+  const [controlError, setControlError] = useState('')
+  const handleControl = useCallback(async (action, extra = null) => {
+    if (!ctx || typeof ctx.rest !== 'function') return
+    setControlBusy(true)
+    setControlError('')
+    try {
+      const runId = data && data.run ? String(data.run.id || data.run.run_id || '') : ''
+      const res = await controlSwarmRun(ctx, action, { runId, sessionId: storedSession, extra })
+      if (!res || res.ok !== true) setControlError((res && res.error) || 'Control action failed')
+      if (typeof onRefresh === 'function') onRefresh()
+    } finally {
+      setControlBusy(false)
+    }
+  }, [ctx, data, storedSession, onRefresh])
   const [hydratedCount, setHydratedCount] = useState(() => (typeof hydratedTabCount === 'function' ? hydratedTabCount() : 1))
   const [graphLaunch, setGraphLaunch] = useState({ mode: 'hive', nonce: 0 })
   const [lastSyncMs, setLastSyncMs] = useState(0)
@@ -31604,6 +31901,25 @@ const Panel = memo(function Panel({
       ),
       jsx(Breadcrumbs, { t, data, onSelectScope }, 'crumbs'),
       jsx(
+        CircuitBreakerBanner,
+        {
+          circuitBreaker:
+            data && data.circuit_breaker
+              ? {
+                  tripped: Boolean(data.circuit_breaker.tripped),
+                  category: data.circuit_breaker.category || '',
+                  reason: data.circuit_breaker.reason || '',
+                  retryAfterS: Number(data.circuit_breaker.retry_after_s) || 0
+                }
+              : null,
+          onControl: handleControl,
+          busy: controlBusy,
+          controlError,
+          t
+        },
+        'breaker-banner'
+      ),
+      jsx(
         'div',
         {
           className: 'hsw-body',
@@ -31713,7 +32029,26 @@ const Panel = memo(function Panel({
             },
             'past'
           )
-        : null
+        : null,
+      jsx(
+        SwarmSection,
+        {
+          id: 'drawer:history',
+          label: t('panel.historyShow'),
+          resetKey: `${swarmShort}|history`,
+          t,
+          children: jsx(HistoryAndArtifactDrawer, {
+            t,
+            dir,
+            ctx,
+            sessionKey: storedSession,
+            state: data,
+            onControl: handleControl,
+            busy: controlBusy
+          })
+        },
+        'history-drawer'
+      )
     ]
   })
 })
@@ -31979,10 +32314,10 @@ function SwarmActionButton({ ctx }) {
 
 return { isBinaryArtifact, artifactRenameInfo, CapabilityExplorer, Panel, useRootSwarmNotifications, SwarmSurface, SwarmActionButton }
 })()
-const { isBinaryArtifact, artifactRenameInfo, CapabilityExplorer, Panel, useRootSwarmNotifications, SwarmSurface, SwarmActionButton } = __HSW_MODULE_30
+const { isBinaryArtifact, artifactRenameInfo, CapabilityExplorer, Panel, useRootSwarmNotifications, SwarmSurface, SwarmActionButton } = __HSW_MODULE_31
 
 // ── module 11b-resilience.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_31 = (() => {
+const __HSW_MODULE_32 = (() => {
 // ── React error boundaries (OBS-10) ───────────────────────────────────────
 //
 // A malformed gateway payload (a member that is a string, a `null` workstream, a diff that is
@@ -32091,10 +32426,10 @@ function SwarmSection({ id, label, t, resetKey, onReload, onError, children }) {
 }
 return { SwarmSectionFallback, SwarmSectionBoundary, SwarmSection }
 })()
-const { SwarmSectionFallback, SwarmSectionBoundary, SwarmSection } = __HSW_MODULE_31
+const { SwarmSectionFallback, SwarmSectionBoundary, SwarmSection } = __HSW_MODULE_32
 
 // ── module 12-styles.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_32 = (() => {
+const __HSW_MODULE_33 = (() => {
 // ── styles (Dark & Light semantic surfaces; zero --ui-bg-input / native <select>) ──
 
 const CSS = `
@@ -33863,10 +34198,10 @@ function ensureStyle(onDispose) {
 
 return { ensureStyle }
 })()
-const { ensureStyle } = __HSW_MODULE_32
+const { ensureStyle } = __HSW_MODULE_33
 
 // ── module 13-i18n.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_33 = (() => {
+const __HSW_MODULE_34 = (() => {
 // ── strings ───────────────────────────────────────────────────────────────
 
 const EN = {
@@ -36309,10 +36644,10 @@ function lookupSwarmCopy(locale, key, ...args) {
 }
 return { EN, AR, lookupSwarmCopy }
 })()
-const { EN, AR, lookupSwarmCopy } = __HSW_MODULE_33
+const { EN, AR, lookupSwarmCopy } = __HSW_MODULE_34
 
 // ── module 13a-placement.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_34 = (() => {
+const __HSW_MODULE_35 = (() => {
 // ── Pillar 5: User-Selectable Cockpit Placement (Sidecar · Composer · In-Chat) ──
 //
 // Three official Hermes Desktop placement targets, switchable live with zero reload
@@ -37431,10 +37766,10 @@ function createPlacementController({ ctx, getTitle = () => 'Swarm' }) {
 }
 return { getCurrentPlacement, hasChatOverlayArea, resolveEffectivePlacement, resolveStatusBarArea, resolveComposerTopArea, resolveKanbanBadgesArea, SwarmCompanionPill, SwarmComposerSurface, setPlacementViaController, SwarmSidecarSurface, SwarmChatOverlayInner, SwarmChatOverlaySurface, SwarmStatusBarControl, createPlacementController }
 })()
-const { getCurrentPlacement, hasChatOverlayArea, resolveEffectivePlacement, resolveStatusBarArea, resolveComposerTopArea, resolveKanbanBadgesArea, SwarmCompanionPill, SwarmComposerSurface, setPlacementViaController, SwarmSidecarSurface, SwarmChatOverlayInner, SwarmChatOverlaySurface, SwarmStatusBarControl, createPlacementController } = __HSW_MODULE_34
+const { getCurrentPlacement, hasChatOverlayArea, resolveEffectivePlacement, resolveStatusBarArea, resolveComposerTopArea, resolveKanbanBadgesArea, SwarmCompanionPill, SwarmComposerSurface, setPlacementViaController, SwarmSidecarSurface, SwarmChatOverlayInner, SwarmChatOverlaySurface, SwarmStatusBarControl, createPlacementController } = __HSW_MODULE_35
 
 // ── module 13b-settings.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_35 = (() => {
+const __HSW_MODULE_36 = (() => {
 // ── Settings ▸ Plugins page (Progressive 3-Tier IA) ───────────────────────
 
 /**
@@ -39225,10 +39560,10 @@ function SwarmSettingsPage({ ctx }) {
 }
 return { SWARM_QUICK_SETTING_KEYS, SWARM_HIDDEN_SETTING_KEYS, SWARM_TIER2_SETTING_KEYS, SWARM_RESERVED_SETTING_KEYS, SWARM_QUICK_SETTING_FALLBACK, DELEGATION_CONFIG_COMMAND, normalizeDelegationRoutes, normalizeSwarmSettingField, resolveSwarmSettingsFields, coerceSwarmSettingValue, SWARM_CONTROL_LIMIT_FALLBACK, saveSwarmSettingsValues, currentSwarmSettingsRevision, subscribeSwarmSettingsChanged, applySwarmSettingsChanged, SwarmSettingsPage }
 })()
-const { SWARM_QUICK_SETTING_KEYS, SWARM_HIDDEN_SETTING_KEYS, SWARM_TIER2_SETTING_KEYS, SWARM_RESERVED_SETTING_KEYS, SWARM_QUICK_SETTING_FALLBACK, DELEGATION_CONFIG_COMMAND, normalizeDelegationRoutes, normalizeSwarmSettingField, resolveSwarmSettingsFields, coerceSwarmSettingValue, SWARM_CONTROL_LIMIT_FALLBACK, saveSwarmSettingsValues, currentSwarmSettingsRevision, subscribeSwarmSettingsChanged, applySwarmSettingsChanged, SwarmSettingsPage } = __HSW_MODULE_35
+const { SWARM_QUICK_SETTING_KEYS, SWARM_HIDDEN_SETTING_KEYS, SWARM_TIER2_SETTING_KEYS, SWARM_RESERVED_SETTING_KEYS, SWARM_QUICK_SETTING_FALLBACK, DELEGATION_CONFIG_COMMAND, normalizeDelegationRoutes, normalizeSwarmSettingField, resolveSwarmSettingsFields, coerceSwarmSettingValue, SWARM_CONTROL_LIMIT_FALLBACK, saveSwarmSettingsValues, currentSwarmSettingsRevision, subscribeSwarmSettingsChanged, applySwarmSettingsChanged, SwarmSettingsPage } = __HSW_MODULE_36
 
 // ── module 14-index.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_36 = (() => {
+const __HSW_MODULE_37 = (() => {
 // ── registration ──────────────────────────────────────────────────────────
 
 const HermesSwarmPlugin = {
@@ -39600,8 +39935,8 @@ const HermesSwarmPlugin = {
 const __HSW_DEFAULT_EXPORT__ = HermesSwarmPlugin
 return { __HSW_DEFAULT_EXPORT__ }
 })()
-const { __HSW_DEFAULT_EXPORT__ } = __HSW_MODULE_36
+const { __HSW_DEFAULT_EXPORT__ } = __HSW_MODULE_37
 
 // ── exports ──────────────────────────────────────────────────────────────
-export { rootNotificationKey, deriveNotifySnapshot, deriveRootSwarmTransitions, observeRootSwarmState, flushRootSwarmNotifications, resetRootSwarmNotifications, isRtlLocale, resolveTextDir, normalizeTransport, resolveStateApiVersion, isNoRoomState, compareStatePatchOrder, mergeStatePatch, mergeTranscriptData, PX_SIZE, MASCOT_VIEWBOX, MASCOT_STATES, IDLE_VARIANTS, CORE_INK, WORKSTATION_SURFACE, SKIN_TONES, FACE_STYLES, HAIR_RAMPS, CODER_PERSONAS, MASCOT_ROLES, normalizeAvatarRole, getMemberPersona, getPersonaMeta, getAvatarPalette, resolveIdleVariant, resolveAvatarAnimState, createPixelGrid, createPixelGrid64, setPx, fillRect, drawSprite, compileGridToPaths, buildCharacterLayers, buildWorkstationLayers, createReactPixelMascot, createReactMascotGlyph, attachPixelMascotWaapi, collectMascotWaapiAnims, attachMascotWaapi, getMascotMicroDataUri, RoleAvatar, splitUnifiedDiff, windowDiffHunks, noteLiveEventSeen, acquireTransportLease, getTransportLeaseStats, ShippedSummaryCard, resolveInteractionMode, LaneDetail, GraphTab, COCKPIT_SHORTCUT_KEYS, TAB_NUMBER_KEYS, LAZY_TAB_BOOT_BUDGET_BYTES, LAZY_TAB_KEYS, LAZY_TAB_HYDRATION, isEditableTarget, resolveCockpitShortcut, isImeComposing, trapDialogTabKey, cycleCockpitTab, resolveTablistNavigation, parentScopeOf, markTabHydrated, isTabHydrated, hydratedTabCount, hydratedTabKeys, subscribeTabHydration, resetTabHydration, isBinaryArtifact, artifactRenameInfo, SwarmSectionFallback, SwarmSectionBoundary, SwarmSection, lookupSwarmCopy, hasChatOverlayArea, resolveEffectivePlacement, SwarmCompanionPill, SwarmComposerSurface, SwarmSidecarSurface, SwarmChatOverlaySurface, SwarmStatusBarControl, createPlacementController, SWARM_QUICK_SETTING_KEYS, SWARM_HIDDEN_SETTING_KEYS, SWARM_TIER2_SETTING_KEYS, SWARM_RESERVED_SETTING_KEYS, SWARM_QUICK_SETTING_FALLBACK, DELEGATION_CONFIG_COMMAND, normalizeDelegationRoutes, normalizeSwarmSettingField, resolveSwarmSettingsFields, coerceSwarmSettingValue, SWARM_CONTROL_LIMIT_FALLBACK, currentSwarmSettingsRevision, subscribeSwarmSettingsChanged, applySwarmSettingsChanged, SwarmSettingsPage }
+export { rootNotificationKey, deriveNotifySnapshot, deriveRootSwarmTransitions, observeRootSwarmState, flushRootSwarmNotifications, resetRootSwarmNotifications, isRtlLocale, resolveTextDir, normalizeTransport, resolveStateApiVersion, isNoRoomState, compareStatePatchOrder, mergeStatePatch, mergeTranscriptData, PX_SIZE, MASCOT_VIEWBOX, MASCOT_STATES, IDLE_VARIANTS, CORE_INK, WORKSTATION_SURFACE, SKIN_TONES, FACE_STYLES, HAIR_RAMPS, CODER_PERSONAS, MASCOT_ROLES, normalizeAvatarRole, getMemberPersona, getPersonaMeta, getAvatarPalette, resolveIdleVariant, resolveAvatarAnimState, createPixelGrid, createPixelGrid64, setPx, fillRect, drawSprite, compileGridToPaths, buildCharacterLayers, buildWorkstationLayers, createReactPixelMascot, createReactMascotGlyph, attachPixelMascotWaapi, collectMascotWaapiAnims, attachMascotWaapi, getMascotMicroDataUri, RoleAvatar, splitUnifiedDiff, windowDiffHunks, noteLiveEventSeen, acquireTransportLease, getTransportLeaseStats, controlSwarmRun, fetchSwarmRuns, fetchSwarmArtifact, ShippedSummaryCard, resolveInteractionMode, LaneDetail, GraphTab, COCKPIT_SHORTCUT_KEYS, TAB_NUMBER_KEYS, LAZY_TAB_BOOT_BUDGET_BYTES, LAZY_TAB_KEYS, LAZY_TAB_HYDRATION, isEditableTarget, resolveCockpitShortcut, isImeComposing, trapDialogTabKey, cycleCockpitTab, resolveTablistNavigation, parentScopeOf, markTabHydrated, isTabHydrated, hydratedTabCount, hydratedTabKeys, subscribeTabHydration, resetTabHydration, isBinaryArtifact, artifactRenameInfo, SwarmSectionFallback, SwarmSectionBoundary, SwarmSection, lookupSwarmCopy, hasChatOverlayArea, resolveEffectivePlacement, SwarmCompanionPill, SwarmComposerSurface, SwarmSidecarSurface, SwarmChatOverlaySurface, SwarmStatusBarControl, createPlacementController, SWARM_QUICK_SETTING_KEYS, SWARM_HIDDEN_SETTING_KEYS, SWARM_TIER2_SETTING_KEYS, SWARM_RESERVED_SETTING_KEYS, SWARM_QUICK_SETTING_FALLBACK, DELEGATION_CONFIG_COMMAND, normalizeDelegationRoutes, normalizeSwarmSettingField, resolveSwarmSettingsFields, coerceSwarmSettingValue, SWARM_CONTROL_LIMIT_FALLBACK, currentSwarmSettingsRevision, subscribeSwarmSettingsChanged, applySwarmSettingsChanged, SwarmSettingsPage }
 export default __HSW_DEFAULT_EXPORT__

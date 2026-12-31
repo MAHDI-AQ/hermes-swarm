@@ -1248,6 +1248,21 @@ const Panel = memo(function Panel({
   const [explorerOpen, setExplorerOpen] = useState(false)
   const [pastOpen, setPastOpen] = useState(false)
   const [announcement, setAnnouncement] = useState('')
+  const [controlBusy, setControlBusy] = useState(false)
+  const [controlError, setControlError] = useState('')
+  const handleControl = useCallback(async (action, extra = null) => {
+    if (!ctx || typeof ctx.rest !== 'function') return
+    setControlBusy(true)
+    setControlError('')
+    try {
+      const runId = data && data.run ? String(data.run.id || data.run.run_id || '') : ''
+      const res = await controlSwarmRun(ctx, action, { runId, sessionId: storedSession, extra })
+      if (!res || res.ok !== true) setControlError((res && res.error) || 'Control action failed')
+      if (typeof onRefresh === 'function') onRefresh()
+    } finally {
+      setControlBusy(false)
+    }
+  }, [ctx, data, storedSession, onRefresh])
   const [hydratedCount, setHydratedCount] = useState(() => (typeof hydratedTabCount === 'function' ? hydratedTabCount() : 1))
   const [graphLaunch, setGraphLaunch] = useState({ mode: 'hive', nonce: 0 })
   const [lastSyncMs, setLastSyncMs] = useState(0)
@@ -1767,6 +1782,25 @@ const Panel = memo(function Panel({
       ),
       jsx(Breadcrumbs, { t, data, onSelectScope }, 'crumbs'),
       jsx(
+        CircuitBreakerBanner,
+        {
+          circuitBreaker:
+            data && data.circuit_breaker
+              ? {
+                  tripped: Boolean(data.circuit_breaker.tripped),
+                  category: data.circuit_breaker.category || '',
+                  reason: data.circuit_breaker.reason || '',
+                  retryAfterS: Number(data.circuit_breaker.retry_after_s) || 0
+                }
+              : null,
+          onControl: handleControl,
+          busy: controlBusy,
+          controlError,
+          t
+        },
+        'breaker-banner'
+      ),
+      jsx(
         'div',
         {
           className: 'hsw-body',
@@ -1876,7 +1910,26 @@ const Panel = memo(function Panel({
             },
             'past'
           )
-        : null
+        : null,
+      jsx(
+        SwarmSection,
+        {
+          id: 'drawer:history',
+          label: t('panel.historyShow'),
+          resetKey: `${swarmShort}|history`,
+          t,
+          children: jsx(HistoryAndArtifactDrawer, {
+            t,
+            dir,
+            ctx,
+            sessionKey: storedSession,
+            state: data,
+            onControl: handleControl,
+            busy: controlBusy
+          })
+        },
+        'history-drawer'
+      )
     ]
   })
 })

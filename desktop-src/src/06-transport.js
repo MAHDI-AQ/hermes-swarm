@@ -405,3 +405,56 @@ function useLane(ctx, viewer, member, effectiveScopeId, tipSessionId, enabled, s
   return { query: effQuery, cacheKey, qKey, loadOlder, loadingOlder }
 }
 
+// ── v0.40.0 parity: swarm run history, artifact inspector & dashboard /control channel ──
+
+const _controlErrorMessage = res => {
+  if (!res) return 'Control action failed'
+  const d = res.detail || res.error || res.message
+  return typeof d === 'string' && d.trim() ? d.trim() : 'Control action failed'
+}
+
+export async function controlSwarmRun(ctx, action, { runId = '', sessionId = '', extra = null } = {}) {
+  if (!ctx || typeof ctx.rest !== 'function') {
+    return { ok: false, status: 0, error: 'Dashboard REST client unavailable' }
+  }
+  const payload = { action, run_id: runId || undefined, session_id: sessionId || undefined }
+  if (extra && typeof extra === 'object') {
+    if (Array.isArray(extra.itemIds) && extra.itemIds.length > 0) payload.item_ids = extra.itemIds
+    if (extra.note) payload.note = String(extra.note)
+  }
+  try {
+    const res = await ctx.rest('/control', { method: 'POST', body: payload })
+    const status = Number((res && (res.status || res.statusCode)) || 0)
+    if (status >= 400 || (res && res.ok === false)) {
+      return { ok: false, status: status || 400, error: _controlErrorMessage(res), data: res }
+    }
+    return { ok: true, status: status || 200, data: res }
+  } catch (err) {
+    return { ok: false, status: Number((err && (err.status || err.statusCode)) || 0), error: _controlErrorMessage(err) }
+  }
+}
+
+export async function fetchSwarmRuns(ctx, limit = 15, sessionId = '') {
+  if (!ctx || typeof ctx.rest !== 'function') return []
+  const qs = [`limit=${encodeURIComponent(String(limit))}`]
+  if (sessionId) qs.push(`session_id=${encodeURIComponent(sessionId)}`)
+  try {
+    const res = await ctx.rest(`/runs?${qs.join('&')}`)
+    return res && Array.isArray(res.runs) ? res.runs : []
+  } catch {
+    return []
+  }
+}
+
+export async function fetchSwarmArtifact(ctx, runId, kind = 'handover', workerId = '') {
+  if (!ctx || typeof ctx.rest !== 'function' || !runId) return null
+  const qs = [`run_id=${encodeURIComponent(runId)}`, `kind=${encodeURIComponent(kind)}`]
+  if (workerId) qs.push(`worker_id=${encodeURIComponent(workerId)}`)
+  try {
+    const res = await ctx.rest(`/artifact?${qs.join('&')}`)
+    return res && res.ok ? res : null
+  } catch {
+    return null
+  }
+}
+
