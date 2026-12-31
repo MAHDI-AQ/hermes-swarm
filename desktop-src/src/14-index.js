@@ -31,6 +31,19 @@ const HermesSwarmPlugin = {
     })
     ctx.onDispose(stopPersist)
 
+    const savedGamify = ctx.storage.get(GAMIFICATION_STORAGE_KEY, null)
+    if (savedGamify && typeof savedGamify === 'object') {
+      $gamification.set(normalizeGamificationProfile(savedGamify))
+    }
+    const stopGamifyPersist = $gamification.listen(next => {
+      try {
+        ctx.storage.set(GAMIFICATION_STORAGE_KEY, next)
+      } catch {
+        /* ignore plugin storage write errors */
+      }
+    })
+    ctx.onDispose(stopGamifyPersist)
+
     // Pillar 5 — hydrate $placement from ctx.storage using shared UI_PLACEMENT_KEY (default 'sidecar').
     const placementKey = typeof UI_PLACEMENT_KEY !== 'undefined' ? UI_PLACEMENT_KEY : 'hsw:uiPlacement'
     const savedPlacement = ctx.storage.get(placementKey, null)

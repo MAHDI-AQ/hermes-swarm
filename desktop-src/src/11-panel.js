@@ -1686,6 +1686,13 @@ const Panel = memo(function Panel({
               })
 
   const swarmShort = ((data.root_swarm || data.swarm || {}).short) || 'room'
+  const gamification = useValue($gamification)
+  const gamifyEval = useMemo(() => applySwarmSnapshotToGamification(gamification, data), [gamification, data])
+  useEffect(() => {
+    if (!gamifyEval.changed) return
+    $gamification.set(gamifyEval.nextProfile)
+  }, [gamifyEval])
+  const displayMode = normalizeDisplayMode(ui && ui.displayMode)
   const panelHeight = height ? `${Math.max(MIN_H, Number(height) || DEFAULT_H)}px` : `${DEFAULT_H}px`
 
   return jsxs('section', {
@@ -1784,6 +1791,15 @@ const Panel = memo(function Panel({
         'body'
       ),
       jsx(Foot, { t, data, telemetry, now: 0, lastSyncMs }, 'foot'),
+      jsx(
+        GamificationHud,
+        { state: data, profile: gamifyEval.nextProfile, displayMode, recentDeltas: gamifyEval.deltas, t },
+        'gamification'
+      ),
+      jsx(ScalingTopologyBadge, { scaling: data.scaling, t }, 'scaling-badge'),
+      jsx(WorkspaceModeBadge, { workspace: data.workspace, t }, 'workspace-badge'),
+      jsx(CacheEfficiencyIndicator, { telemetry: telemetry || data.telemetry, t }, 'cache-badge'),
+      jsx(WaveGanttChart, { workers: data.members || [], displayMode }, 'wave-gantt'),
       jsx(
         SwarmSection,
         { id: 'drawer:lightbox', label: '', resetKey: swarmShort, t, children: jsx(MediaLightbox, { t, ctx, viewer, fxMode }) },

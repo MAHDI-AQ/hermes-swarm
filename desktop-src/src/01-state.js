@@ -73,6 +73,51 @@ const SdkGlyphSpinner = SdkNs.GlyphSpinner || null
 const SdkDisclosureCaret = SdkNs.DisclosureCaret || null
 const SdkCopyButton = SdkNs.CopyButton || null
 
+const safeAtom = initial => {
+  if (SdkNs && typeof SdkNs.atom === 'function') return SdkNs.atom(initial)
+  let current = initial
+  const listeners = new Set()
+  return {
+    get: () => current,
+    set: next => {
+      current = next
+      for (const fn of listeners) fn(current)
+    },
+    listen: fn => {
+      listeners.add(fn)
+      return () => listeners.delete(fn)
+    }
+  }
+}
+
+const joinClasses = (...parts) => {
+  if (SdkNs && typeof SdkNs.cn === 'function') return SdkNs.cn(...parts)
+  return parts.filter(Boolean).join(' ')
+}
+
+const formatCompact = value => {
+  const n = Number(value)
+  if (!Number.isFinite(n) || n <= 0) return '0'
+  if (SdkNs && typeof SdkNs.compactNumber === 'function') return String(SdkNs.compactNumber(n))
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1).replace(/\.0$/, '')}k`
+  return String(Math.round(n))
+}
+
+const formatPercent = value => {
+  const n = Number(value)
+  if (!Number.isFinite(n) || n < 0) return '0%'
+  const clamped = Math.min(100, n)
+  return `${clamped.toFixed(clamped % 1 === 0 ? 0 : 1)}%`
+}
+
+const normalizeDisplayMode = raw => {
+  const s = String(raw || '').trim().toLowerCase()
+  if (s === 'compact') return 'Compact'
+  if (s === 'minimal') return 'Minimal'
+  return 'Full'
+}
+
 const prefersReducedMotion = () =>
   typeof window !== 'undefined' &&
   typeof window.matchMedia === 'function' &&
@@ -101,6 +146,7 @@ const STREAM_MAX_CHARS = 64000
 const STREAM_BASE_CAP = 256
 const PLUGIN_VERSION_FALLBACK = '__HERMES_SWARM_PLUGIN_VERSION__'
 const UI_KEY = 'ui.v3'
+const GAMIFICATION_STORAGE_KEY = 'hsw:gamification:v1'
 const UI_CAP = 40
 const MIN_H = 300
 const DEFAULT_H = 440
