@@ -1063,6 +1063,21 @@ class SwarmStore:
             ).fetchall()
         return [_outbox_row_to_dict(row) for row in rows]
 
+    def list_board_messages(self, run_id: str, *, limit: int = 5) -> list[dict[str, Any]]:
+        """Read-only board notes for a run; a missing lazy table is simply an empty board."""
+        if not run_id:
+            return []
+        conn = self._get_conn()
+        try:
+            rows = conn.execute(
+                "SELECT id, sender, kind, to_member, body, created_at FROM board_messages "
+                "WHERE run_id=? ORDER BY id ASC LIMIT ?",
+                (run_id, max(1, int(limit))),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return []
+        return [dict(row) for row in rows]
+
     @staticmethod
     def _outbox_scope_run_ids(conn: sqlite3.Connection, run_id: str) -> list[str]:
         """run_id plus every descendant run reachable through runs.parent_run_id.

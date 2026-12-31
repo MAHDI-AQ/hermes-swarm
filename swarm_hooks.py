@@ -347,7 +347,7 @@ def _emit_safe(
             if sid:
                 out["session_id"] = sid
         ctx.services.events.emit(event_name, out)
-    except (RuntimeError, ValueError, AttributeError):
+    except (RuntimeError, ValueError, AttributeError, TypeError):
         pass
 
 
@@ -581,6 +581,20 @@ def on_turn_before_start(ctx: HookContext, event: TurnInput) -> AddContext | Non
                     distinct_steps=steps,
                 )
             )
+        notes = store.list_board_messages(str(child["run_id"]), limit=5)
+        board_lines = []
+        for note in notes:
+            if str(note.get("to_member") or "") not in ("", wid):
+                continue
+            body = swarm_resilience.redact_secrets(
+                str(note.get("body") or ""), services=ctx.services
+            )
+            body = " ".join(body.split())[:240]
+            if body:
+                sender = str(note.get("sender") or "user")
+                board_lines.append(f"[board/{sender}] {body}")
+        if board_lines:
+            return AddContext(text="[Swarm board messages]\n" + "\n".join(board_lines))
         return None
 
     # 1. Check armed /swarm session goal (fall back to session.key for cold sessions).
@@ -878,6 +892,22 @@ def on_tool_before_call(ctx: HookContext, event: ToolProposed) -> ToolBlock | No
                     )
                 )
 
+    _rid = ""
+    _wid = ""
+    if child is not None and child.get("run_id"):
+        _rid = str(child["run_id"])
+        _wid = str(child.get("worker_id") or "")
+    else:
+        _run = store.get_latest_run(sid) if sid else None
+        if _run is not None:
+            _rid = str(_run["run_id"])
+    _tool_payload = {
+        "tool_name": str(event.tool_name),
+        "run_id": _rid,
+        "worker_id": _wid,
+    }
+    _emit_safe(ctx, "tool.generating", _tool_payload)
+    _emit_safe(ctx, "tool.start", dict(_tool_payload))
     return None
 
 
@@ -886,6 +916,26 @@ def on_tool_finished(ctx: HookContext, event: ToolFinished) -> None:
     """Capture spin/recitation counters for children and delegation telemetry for coordinators."""
     store = swarm_store.get_store(ctx.services)
     sid = str(event.session_id or ctx.session.session_id or "")
+    _child = store.get_child_session(sid) if sid else None
+    _rid = ""
+    _wid = ""
+    if _child is not None and _child.get("run_id"):
+        _rid = str(_child["run_id"])
+        _wid = str(_child.get("worker_id") or "")
+    else:
+        _run = store.get_latest_run(sid) if sid else None
+        if _run is not None:
+            _rid = str(_run["run_id"])
+    _emit_safe(
+        ctx,
+        "tool.complete",
+        {
+            "tool_name": str(event.tool_name),
+            "ok": _extract_error_snippet(event.result) is None,
+            "run_id": _rid,
+            "worker_id": _wid,
+        },
+    )
 
     # Update child worker spin detector atomically in a single BEGIN IMMEDIATE tx.
     if sid and event.tool_name != "delegate_task":
@@ -1153,6 +1203,17 @@ def on_subagent_started(ctx: HookContext, event: ChildRequested) -> None:
         {"run_id": rid, "child_session_id": child_sid},
         session_id=str((run.get("session_id") if run is not None else "") or parent_sid or ""),
     )
+    _emit_safe(
+        ctx,
+        "scope.opened",
+        {
+            "run_id": rid,
+            "worker_id": worker_id,
+            "scope_id": child_sid,
+            "root_swarm_id": rid,
+        },
+        session_id=str((run.get("session_id") if run is not None else "") or parent_sid or ""),
+    )
 
 
 @hooks_group.on(subagent.stopped)
@@ -1201,6 +1262,17 @@ def on_subagent_stopped(ctx: HookContext, event: ChildFinished) -> None:
         ctx,
         "worker.stopped",
         {"child_session_id": child_sid, "status": child_status},
+        session_id=parent_sid,
+    )
+    _emit_safe(
+        ctx,
+        "scope.closed",
+        {
+            "run_id": str(child.get("run_id") or "") if child else "",
+            "worker_id": str(child.get("worker_id") or "") if child else "",
+            "scope_id": child_sid,
+            "status": child_status,
+        },
         session_id=parent_sid,
     )
 
@@ -1345,5 +1417,16 @@ def on_turn_interrupted(ctx: HookContext, event: LoopStopped) -> None:
             ctx,
             "run.interrupted",
             {"run_id": str(run["run_id"]), "reason": event.reason},
+            session_id=str(run.get("session_id") or sid or ""),
+        )
+        _emit_safe(
+            ctx,
+            "activity.update",
+            {
+                "run_id": str(run["run_id"]),
+                "state": "paused",
+                "activity_kind": "run_state",
+                "activity_detail": "Swarm paused on user interruption",
+            },
             session_id=str(run.get("session_id") or sid or ""),
         )
