@@ -8,6 +8,29 @@ from . import swarm_config, swarm_delegation, swarm_store
 
 commands_group = Plugin()
 
+_GOAL_PREVIEW_LIMIT = 240
+
+
+def _try_inject_turn(ctx: CommandContext, text: str) -> bool:
+    """Queue *text* as the next user turn when the host session supports injection."""
+    try:
+        sess = ctx.session
+    except RuntimeError:
+        return False
+    inject_fn = getattr(sess, "inject", None)
+    if not callable(inject_fn):
+        return False
+    try:
+        return bool(inject_fn(text))
+    except Exception:
+        return False
+
+
+def _format_goal_preview(goal: str) -> str:
+    if len(goal) > _GOAL_PREVIEW_LIMIT:
+        return goal[:_GOAL_PREVIEW_LIMIT].rstrip() + "..."
+    return goal
+
 
 @commands_group.command(
     "swarm",
@@ -36,11 +59,20 @@ def cmd_swarm(ctx: CommandContext, raw_args: str) -> str:
 
     store = swarm_store.get_store(ctx.services)
     store.arm_session(ctx.session_id, goal)
-    return (
-        f"Swarm armed for goal: {goal}\n"
+    goal_preview = _format_goal_preview(goal)
+    header = (
+        f"Swarm armed for goal: {goal_preview}\n"
         f"Concurrency ceiling M={cfg.max_concurrent_children} ({cfg.concurrency_source}), "
-        f"workspace_mode={cfg.workspace_mode}, delegation_backend={backend.selected}. "
-        "Send your next message or ask the coordinator to execute."
+        f"workspace_mode={cfg.workspace_mode}, delegation_backend={backend.selected}.\n"
+    )
+    if _try_inject_turn(ctx, goal):
+        return header + "Coordinator turn queued automatically — execution is starting now."
+    return (
+        header
+        + "Reply `go` (or any message) to start execution now. "
+        "For one-shot `/swarm <goal>` auto-launch on Desktop/gateway, run: "
+        "`hermes config set plugins.entries.hermes-swarm.allow_gateway_injection true` "
+        "(or invoke `/hermes-swarm:swarm <goal>`)."
     )
 
 

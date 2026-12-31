@@ -2,6 +2,13 @@
 
 All notable changes to `hermes-swarm` are documented in this file. This project follows [Semantic Versioning](https://semver.org/).
 
+## [1.0.7] - 2026-12-31
+
+### Fixed
+
+- **One-Shot `/swarm <goal>` Turn Launch (`swarm_commands.py`):** After arming the session, `/swarm <goal>` now automatically queues the full goal as the next coordinator turn via the official `hermes_sdk` `ctx.session.inject(goal)` API so execution starts immediately without waiting for a second message. When the host denies or lacks turn injection, `/swarm` preserves the armed goal and prints clear fallback instructions (`reply 'go'`, `hermes config set plugins.entries.hermes-swarm.allow_gateway_injection true`, or `/hermes-swarm:swarm <goal>`).
+- **Long-Goal Status Banner Preview (`swarm_commands.py`):** Truncated only the echoed preview in the `/swarm` reply banner at 240 characters while still storing and injecting the complete goal verbatim.
+
 ## [1.0.6] - 2026-12-29
 
 CI, local-verification, repository-hygiene, and governance release with **zero** changes to the runtime plugin surface (6 tools, 5 slash commands, 7 `plugin.yaml` settings, 10 hooks, `swarm_*.py`, `dashboard/`, and Desktop UI behavior match `v1.0.5`).

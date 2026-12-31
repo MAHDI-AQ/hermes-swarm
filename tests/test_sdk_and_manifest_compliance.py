@@ -12,10 +12,10 @@ import pytest
 import yaml
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from hermes_sdk import Plugin
+from hermes_sdk import CommandContext, Plugin
 from hermes_sdk.testing import FakeServices, TestHost
 
-from hermes_swarm import plugin, swarm_config, swarm_store
+from hermes_swarm import plugin, swarm_commands, swarm_config, swarm_store
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SEMVER_LITERAL_RE = re.compile(r"^\d+\.\d+\.\d+$")
@@ -150,6 +150,55 @@ def test_five_slash_commands_end_to_end(tmp_path: Path) -> None:
 
         cannot_resume = host.run_command("swarm-resume", "")
         assert isinstance(cannot_resume, str) and "cannot be resumed" in cannot_resume
+
+
+def test_cmd_swarm_auto_injects_turn_when_host_accepts(tmp_path: Path) -> None:
+    services = FakeServices(session_id="sess-cmd-auto", cwd=tmp_path)
+    long_goal = "Build modular parser and tests " + ("x" * 260)
+    with TestHost(plugin, services=services) as host:
+        armed_msg = host.run_command("swarm", long_goal)
+        assert isinstance(armed_msg, str) and "Swarm armed for goal:" in armed_msg
+        assert "starting now" in armed_msg.lower()
+        assert "..." in armed_msg
+        assert services.session.injected == [long_goal]
+        store = swarm_store.get_store(services)
+        assert store.get_armed_goal("sess-cmd-auto") == long_goal
+
+
+def test_cmd_swarm_falls_back_cleanly_when_injection_denied(tmp_path: Path) -> None:
+    services = FakeServices(session_id="sess-cmd-deny", cwd=tmp_path)
+    goal = "Refactor parser pipeline"
+    try:
+        denied_ctx = CommandContext(
+            session_id="sess-cmd-deny",
+            session_key="agent:main:local:dm:sess-cmd-deny",
+            platform="local",
+            source="desktop",
+            _services=services,
+            _session=SimpleNamespace(inject=lambda _text: False),
+        )
+        reply_denied = swarm_commands.cmd_swarm(denied_ctx, goal)
+        assert "Swarm armed for goal:" in reply_denied
+        assert "go" in reply_denied.lower()
+        assert "plugins.entries.hermes-swarm.allow_gateway_injection true" in reply_denied
+        assert "/hermes-swarm:swarm <goal>" in reply_denied
+        store = swarm_store.get_store(services)
+        assert store.get_armed_goal("sess-cmd-deny") == goal
+
+        no_session_ctx = CommandContext(
+            session_id="sess-cmd-nosess",
+            session_key="",
+            platform="cli",
+            source="cli",
+            _services=services,
+            _session=None,
+        )
+        reply_nosess = swarm_commands.cmd_swarm(no_session_ctx, goal)
+        assert "Swarm armed for goal:" in reply_nosess
+        assert "allow_gateway_injection true" in reply_nosess
+        assert store.get_armed_goal("sess-cmd-nosess") == goal
+    finally:
+        swarm_store.release_store(services.data_dir)
 
 
 def test_dashboard_api_standalone_host_ready_and_rest_routes(tmp_path: Path) -> None:
