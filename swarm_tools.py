@@ -857,6 +857,10 @@ def swarm_dispatch(
         "deferred_packet_ids": deferred,
         "effective_concurrency": effective_concurrency,
         "packet_timeout_s": timeout_s,
+        "requested_timeout_s": requested_timeout_s,
+        "timeout_clamped": (
+            requested_timeout_s is not None and timeout_s != int(requested_timeout_s)
+        ),
         "prefix_invariant": prefix_ok,
         "prefix_check": prefix_msg,
         "delegation_backend": backend_state.to_dict(),
@@ -1187,6 +1191,7 @@ def swarm_integrate(
     refinery_packet_ids: list[str] = []
     integrated_files: list[str] = []
     cleanup_warnings: list[str] = []
+    skipped_verifiers: list[str] = []
     any_integrated = False
     non_git_backup_written = False
     keep_pre = ""
@@ -1204,6 +1209,23 @@ def swarm_integrate(
                 )
             )
 
+    def _is_unprovisionable_multi_builder_verifier(vpkt: dict[str, Any]) -> bool:
+        """A git_worktree verifier depending on >1 builder branch can never be dispatched
+        (swarm_dispatch refuses it with multi_builder_verifier_unsupported), so it is
+        DAG-blocked on the very packets being merged and must not block their merge."""
+        if str(vpkt.get("status") or "") != "queued" or effective_ws != "git_worktree":
+            return False
+        dep_keys = {str(d) for d in (vpkt.get("depends_on") or ())}
+        if not dep_keys:
+            return False
+        branch_count = sum(
+            1
+            for item in packets
+            if (item["packet_id"] in dep_keys or item["worker_id"] in dep_keys)
+            and item.get("branch_name")
+        )
+        return branch_count > 1
+
     def _gate_allows_merge(pkt_obj: dict[str, Any]) -> tuple[bool, str]:
         verdict = pkt_obj.get("verify_verdict")
         if isinstance(verdict, dict) and verdict.get("ok") is False:
@@ -1219,6 +1241,11 @@ def swarm_integrate(
             if vst in {"failed", "blocked", "partial"}:
                 return False, f"Verifier '{vpkt['worker_id']}' rejected packet (status={vst})"
             if apply and vst in {"queued", "dispatched", "running"}:
+                if _is_unprovisionable_multi_builder_verifier(vpkt):
+                    wid = str(vpkt["worker_id"])
+                    if wid not in skipped_verifiers:
+                        skipped_verifiers.append(wid)
+                    continue
                 return False, f"Verifier '{vpkt['worker_id']}' has not completed yet (status={vst})"
         return True, ""
 
@@ -1666,6 +1693,8 @@ def swarm_integrate(
         "proof_capsule_path": proof_capsule_path,
         "reports": reports,
     }
+    if skipped_verifiers:
+        out_payload["skipped_verifiers"] = skipped_verifiers
     if cleanup_warnings:
         out_payload["cleanup_warnings"] = cleanup_warnings
     return out_payload

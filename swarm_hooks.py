@@ -706,6 +706,17 @@ def on_tool_before_call(ctx: HookContext, event: ToolProposed) -> ToolBlock | No
             if pkt_key
             else None
         )
+        if run is not None and pkt is None:
+            # Untagged child correlated to a swarm run but not to a work packet: fail closed
+            # rather than letting writes escape the scope guard entirely.
+            return ToolBlock(
+                message=(
+                    f"Blocked {event.tool_name}: child session belongs to swarm run "
+                    f"'{child['run_id']}' but is not correlated to a work packet (no [pkt:<id>] "
+                    "tag and no unique goal match). Tag delegated children with "
+                    "[pkt:<packet_id>] in the delegate_task goal so write-scope can be enforced."
+                )
+            )
         if run is not None and pkt is not None:
             targets = _extract_target_paths(
                 event.args if isinstance(event.args, Mapping) else {}

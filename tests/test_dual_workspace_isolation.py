@@ -668,3 +668,47 @@ def test_glob_overlap_and_v4a_patch_scope_enforcement(tmp_path: Path) -> None:
                 {"session_id": "child-v4a-1", "tool_name": "patch", "args": {"patch": bad_patch}},
             )
             assert blocked[0]["action"] == "block", f"expected V4A patch blocked: {bad_patch!r}"
+
+
+def test_untagged_child_in_swarm_run_is_fail_closed_blocked_from_writing(tmp_path: Path) -> None:
+    """Security regression (#6): a child session correlated to a swarm run but NOT to a work
+    packet (no [pkt:<id>] tag and no unique goal match) must not escape the write-time scope
+    guard. Fail closed: block its file writes and tell the coordinator to tag it."""
+    proj = tmp_path / "untagged-proj"
+    proj.mkdir()
+    services = FakeServices(session_id="sess-untag", cwd=proj)
+    with TestHost(plugin, services=services) as host:
+        plan = host.call_tool(
+            "swarm_plan",
+            {
+                "goal": "Untagged child guard",
+                "workspace_root": str(proj),
+                "packets": [
+                    {"worker_id": "w1", "goal": "Edit src", "owned_paths": ["src/"]},
+                ],
+            },
+        )
+        rid = plan["run_id"]
+        host.call_tool("swarm_dispatch", {"run_id": rid})
+        # Untagged child: goal carries no [pkt:] tag and matches no dispatched packet goal.
+        host.fire_hook(
+            subagent.started,
+            {
+                "parent_session_id": "sess-untag",
+                "child_session_id": "child-untag-1",
+                "child_subagent_id": "sub-untag-1",
+                "child_role": "coder",
+                "child_goal": "completely unrelated goal with no packet match",
+            },
+        )
+        # Fail-closed: any file write from the untagged child is blocked.
+        blocked = host.fire_hook(
+            tool.before_call,
+            {
+                "session_id": "child-untag-1",
+                "tool_name": "write_file",
+                "args": {"path": str(proj / "src" / "a.py"), "content": "x = 1\n"},
+            },
+        )
+        assert blocked[0] is not None and blocked[0]["action"] == "block"
+        assert "pkt" in blocked[0].get("message", "").lower()

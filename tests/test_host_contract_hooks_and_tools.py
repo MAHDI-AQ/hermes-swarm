@@ -856,6 +856,75 @@ def test_integrate_blocks_empty_conflicting_files_and_multi_builder_verifier(tmp
         assert len(res["conflicts"]) == 2
 
 
+def test_integrate_skips_unprovisionable_multi_builder_verifier_and_merges_builders(
+    tmp_path: Path,
+) -> None:
+    """Deadlock regression: a queued multi-builder verifier in git_worktree mode can never be
+    dispatched (swarm_dispatch refuses it), so it must NOT block the builder merges it depends on.
+    The gate skips it, merges the builders cleanly, and surfaces the skipped verifier."""
+    repo = tmp_path / "gitrepo-dl"
+    _init_git_repo(repo)
+    svc = FakeServices(session_id="sess-dl", cwd=repo)
+    with TestHost(plugin, services=svc) as host:
+        plan = host.call_tool(
+            "swarm_plan",
+            {
+                "goal": "Deadlock repro",
+                "workspace_root": str(repo),
+                "workspace_mode": "git_worktree",
+                "packets": [
+                    {"worker_id": "b1", "goal": "Edit a", "owned_paths": ["src/a.py"]},
+                    {"worker_id": "b2", "goal": "Edit b", "owned_paths": ["src/b.py"]},
+                    {
+                        "worker_id": "v1",
+                        "role": "verifier",
+                        "packet_kind": "verifier",
+                        "goal": "Verify both",
+                        "depends_on": ["b1", "b2"],
+                    },
+                ],
+            },
+        )
+        rid = plan["run_id"]
+        d_b = host.call_tool("swarm_dispatch", {"run_id": rid, "provision_workspaces": True})
+        for ws in d_b["workspaces"]:
+            p = Path(ws["workspace_path"])
+            target = "a.py" if ws["worker_id"] == "b1" else "b.py"
+            (p / "src" / target).write_text("X = 9\n", encoding="utf-8")
+            subprocess.run(["git", "add", f"src/{target}"], cwd=p, check=True)
+            subprocess.run(["git", "commit", "-m", ws["worker_id"]], cwd=p, check=True, capture_output=True)
+            host.call_tool(
+                "swarm_submit",
+                {
+                    "run_id": rid,
+                    "worker_id": ws["worker_id"],
+                    "status": "completed",
+                    "summary": "done",
+                    "changed_files": [f"src/{target}"],
+                    "verification": {"passed": True, "commands": ["pytest"]},
+                },
+            )
+        # Precondition: the multi-builder verifier cannot be dispatched.
+        v_err = host.call_tool("swarm_dispatch", {"run_id": rid, "provision_workspaces": True})
+        assert isinstance(v_err, ToolError)
+        assert v_err.details["code"] == "multi_builder_verifier_unsupported"
+
+        # The deadlock: integrate must not be blocked forever by the un-dispatchable verifier.
+        integ = host.call_tool("swarm_integrate", {"run_id": rid, "apply": True})
+        assert isinstance(integ, dict)
+        # Builders merged cleanly despite the queued multi-builder verifier.
+        assert integ["clean"] is True
+        assert integ["conflicts"] == []
+        # The skipped verifier is surfaced so the coordinator knows verification did not run.
+        assert "v1" in (integ.get("skipped_verifiers") or [])
+        # Builder packets landed on master (a second integrate finds nothing left to merge).
+        again = host.call_tool("swarm_integrate", {"run_id": rid, "apply": True})
+        assert again["clean"] is True
+        assert again["reports"] == [] or all(
+            r.get("packet_kind") == "verifier" for r in again["reports"]
+        )
+
+
 def test_control_undo_claims_atomically_marks_branch_deleted_reverted_and_cleans_remote_artifacts(
     tmp_path: Path,
 ) -> None:
