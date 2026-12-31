@@ -469,6 +469,35 @@ const SdkGlyphSpinner = SdkNs.GlyphSpinner || null
 const SdkDisclosureCaret = SdkNs.DisclosureCaret || null
 const SdkCopyButton = SdkNs.CopyButton || null
 
+const safeAtom = initial => {
+  if (SdkNs && typeof SdkNs.atom === 'function') return SdkNs.atom(initial)
+  let current = initial
+  const listeners = new Set()
+  return {
+    get: () => current,
+    set: next => {
+      current = next
+      for (const fn of listeners) fn(current)
+    },
+    listen: fn => {
+      listeners.add(fn)
+      return () => listeners.delete(fn)
+    }
+  }
+}
+
+const joinClasses = (...parts) => {
+  if (SdkNs && typeof SdkNs.cn === 'function') return SdkNs.cn(...parts)
+  return parts.filter(Boolean).join(' ')
+}
+
+const normalizeDisplayMode = raw => {
+  const s = String(raw || '').trim().toLowerCase()
+  if (s === 'compact') return 'Compact'
+  if (s === 'minimal') return 'Minimal'
+  return 'Full'
+}
+
 const prefersReducedMotion = () =>
   typeof window !== 'undefined' &&
   typeof window.matchMedia === 'function' &&
@@ -497,6 +526,7 @@ const STREAM_MAX_CHARS = 64000
 const STREAM_BASE_CAP = 256
 const PLUGIN_VERSION_FALLBACK = '1.0.9'
 const UI_KEY = 'ui.v3'
+const GAMIFICATION_STORAGE_KEY = 'hsw:gamification:v1'
 const UI_CAP = 40
 const MIN_H = 300
 const DEFAULT_H = 440
@@ -2323,9 +2353,9 @@ const setScopeId = (key, scopeId) => patchUi(key, { scopeId: { ...($ui.get().sco
 const setPastSwarm = (key, swarmId) =>
   patchUi(key, { pastSwarm: { ...($ui.get().pastSwarm || {}), [key]: String(swarmId || '') } })
 
-return { useIsomorphicLayoutEffect, useSnapOnExpand, snapContainerBottom, handleStickySentinel, atom, PanelEmpty, PALETTE_AREA, KEYBINDS_AREA, SearchField, StatusDot, cn, host, useComposerSession, usePluginI18n, useQuery, useValue, SdkQueryClient, SdkMessageTextContent, SdkGlyphSpinner, SdkDisclosureCaret, SdkCopyButton, prefersReducedMotion, ID, STATE_ACTIVE_MS, STATE_MS, STATE_SLOW_MS, TELEMETRY_STREAM_MS, LANE_MS, LANE_LIVE_MS, FEED_LIMIT, MEMBERS_PAGE_CARDS, MEMBERS_PAGE_MATRIX, STATE_API_VERSION, MD_CACHE_MAX, PLUGIN_VERSION_FALLBACK, UI_KEY, MIN_H, DEFAULT_H, MAX_FRACTION, resolvePluginVersion, normalizeTransport, resolveStateApiVersion, stateVersionSkew, isSkeletalState, pluginVersionSkew, isNoRoomState, isNoRoomError, stateErrorMessage, TABS, $ui, $swarmStatus, $statusBarSummary, $transport, UI_PLACEMENTS, UI_PLACEMENT_KEY, normalizeUiPlacement, $placement, setUiPlacement, seedUiPlacement, useUiPlacement, $sidecarOpen, setSidecarOpen, useSidecarOpen, PaneContext, _mountedPanes, $lightbox, getLightboxFor, openLightbox, closeLightbox, $mascotInspector, getMascotInspectorFor, openMascotInspector, closeMascotInspector, $fxMode, setFxMode, useFxMode, setLocaleOverride, hydratePrefs, useLocaleOverride, txCacheByKey, addLaneSyncListener, removeLaneSyncListener, notifyLaneSync, boardFallbackListeners, mountedSessions, storedSessionQueryParam, getRootSwarmId, resolveStoredSessionForViewer, withStoredSessionBody, collectBindingScopeAndMembers, sessionKeyVariants, isScopeReopenEvent, isScopeLifecycleEvent, payloadMatchesBinding, isStreamEventForMountedSurface, pruneLiveStreamsToMounted, useSafeAtomValue, rememberStartedAt, reconcileStateData, compareStatePatchOrder, mergeStatePatch, applyOptimisticReopenState, syncLiveStreamsFromMembers, applyLiveStreamEvent, setLiveStreamSnapshot, mergeTranscriptData, useMemberLiveStream, applyLiveActivityEvent, useMemberLiveActivity, uiAt, getComposerDraft, setComposerDraft, clearComposerDraft, useModalFocusTrap, prune, setExpanded, setTab, setHeight, setScopeId, setPastSwarm }
+return { useIsomorphicLayoutEffect, useSnapOnExpand, snapContainerBottom, handleStickySentinel, atom, PanelEmpty, PALETTE_AREA, KEYBINDS_AREA, SearchField, StatusDot, cn, host, useComposerSession, usePluginI18n, useQuery, useValue, SdkQueryClient, SdkMessageTextContent, SdkGlyphSpinner, SdkDisclosureCaret, SdkCopyButton, safeAtom, joinClasses, normalizeDisplayMode, prefersReducedMotion, ID, STATE_ACTIVE_MS, STATE_MS, STATE_SLOW_MS, TELEMETRY_STREAM_MS, LANE_MS, LANE_LIVE_MS, FEED_LIMIT, MEMBERS_PAGE_CARDS, MEMBERS_PAGE_MATRIX, STATE_API_VERSION, MD_CACHE_MAX, PLUGIN_VERSION_FALLBACK, UI_KEY, MIN_H, DEFAULT_H, MAX_FRACTION, resolvePluginVersion, normalizeTransport, resolveStateApiVersion, stateVersionSkew, isSkeletalState, pluginVersionSkew, isNoRoomState, isNoRoomError, stateErrorMessage, TABS, $ui, $swarmStatus, $statusBarSummary, $transport, UI_PLACEMENTS, UI_PLACEMENT_KEY, normalizeUiPlacement, $placement, setUiPlacement, seedUiPlacement, useUiPlacement, $sidecarOpen, setSidecarOpen, useSidecarOpen, PaneContext, _mountedPanes, $lightbox, getLightboxFor, openLightbox, closeLightbox, $mascotInspector, getMascotInspectorFor, openMascotInspector, closeMascotInspector, $fxMode, setFxMode, useFxMode, setLocaleOverride, hydratePrefs, useLocaleOverride, txCacheByKey, addLaneSyncListener, removeLaneSyncListener, notifyLaneSync, boardFallbackListeners, mountedSessions, storedSessionQueryParam, getRootSwarmId, resolveStoredSessionForViewer, withStoredSessionBody, collectBindingScopeAndMembers, sessionKeyVariants, isScopeReopenEvent, isScopeLifecycleEvent, payloadMatchesBinding, isStreamEventForMountedSurface, pruneLiveStreamsToMounted, useSafeAtomValue, rememberStartedAt, reconcileStateData, compareStatePatchOrder, mergeStatePatch, applyOptimisticReopenState, syncLiveStreamsFromMembers, applyLiveStreamEvent, setLiveStreamSnapshot, mergeTranscriptData, useMemberLiveStream, applyLiveActivityEvent, useMemberLiveActivity, uiAt, getComposerDraft, setComposerDraft, clearComposerDraft, useModalFocusTrap, prune, setExpanded, setTab, setHeight, setScopeId, setPastSwarm }
 })()
-const { useIsomorphicLayoutEffect, useSnapOnExpand, snapContainerBottom, handleStickySentinel, atom, PanelEmpty, PALETTE_AREA, KEYBINDS_AREA, SearchField, StatusDot, cn, host, useComposerSession, usePluginI18n, useQuery, useValue, SdkQueryClient, SdkMessageTextContent, SdkGlyphSpinner, SdkDisclosureCaret, SdkCopyButton, prefersReducedMotion, ID, STATE_ACTIVE_MS, STATE_MS, STATE_SLOW_MS, TELEMETRY_STREAM_MS, LANE_MS, LANE_LIVE_MS, FEED_LIMIT, MEMBERS_PAGE_CARDS, MEMBERS_PAGE_MATRIX, STATE_API_VERSION, MD_CACHE_MAX, PLUGIN_VERSION_FALLBACK, UI_KEY, MIN_H, DEFAULT_H, MAX_FRACTION, resolvePluginVersion, normalizeTransport, resolveStateApiVersion, stateVersionSkew, isSkeletalState, pluginVersionSkew, isNoRoomState, isNoRoomError, stateErrorMessage, TABS, $ui, $swarmStatus, $statusBarSummary, $transport, UI_PLACEMENTS, UI_PLACEMENT_KEY, normalizeUiPlacement, $placement, setUiPlacement, seedUiPlacement, useUiPlacement, $sidecarOpen, setSidecarOpen, useSidecarOpen, PaneContext, _mountedPanes, $lightbox, getLightboxFor, openLightbox, closeLightbox, $mascotInspector, getMascotInspectorFor, openMascotInspector, closeMascotInspector, $fxMode, setFxMode, useFxMode, setLocaleOverride, hydratePrefs, useLocaleOverride, txCacheByKey, addLaneSyncListener, removeLaneSyncListener, notifyLaneSync, boardFallbackListeners, mountedSessions, storedSessionQueryParam, getRootSwarmId, resolveStoredSessionForViewer, withStoredSessionBody, collectBindingScopeAndMembers, sessionKeyVariants, isScopeReopenEvent, isScopeLifecycleEvent, payloadMatchesBinding, isStreamEventForMountedSurface, pruneLiveStreamsToMounted, useSafeAtomValue, rememberStartedAt, reconcileStateData, compareStatePatchOrder, mergeStatePatch, applyOptimisticReopenState, syncLiveStreamsFromMembers, applyLiveStreamEvent, setLiveStreamSnapshot, mergeTranscriptData, useMemberLiveStream, applyLiveActivityEvent, useMemberLiveActivity, uiAt, getComposerDraft, setComposerDraft, clearComposerDraft, useModalFocusTrap, prune, setExpanded, setTab, setHeight, setScopeId, setPastSwarm } = __HSW_MODULE_03
+const { useIsomorphicLayoutEffect, useSnapOnExpand, snapContainerBottom, handleStickySentinel, atom, PanelEmpty, PALETTE_AREA, KEYBINDS_AREA, SearchField, StatusDot, cn, host, useComposerSession, usePluginI18n, useQuery, useValue, SdkQueryClient, SdkMessageTextContent, SdkGlyphSpinner, SdkDisclosureCaret, SdkCopyButton, safeAtom, joinClasses, normalizeDisplayMode, prefersReducedMotion, ID, STATE_ACTIVE_MS, STATE_MS, STATE_SLOW_MS, TELEMETRY_STREAM_MS, LANE_MS, LANE_LIVE_MS, FEED_LIMIT, MEMBERS_PAGE_CARDS, MEMBERS_PAGE_MATRIX, STATE_API_VERSION, MD_CACHE_MAX, PLUGIN_VERSION_FALLBACK, UI_KEY, MIN_H, DEFAULT_H, MAX_FRACTION, resolvePluginVersion, normalizeTransport, resolveStateApiVersion, stateVersionSkew, isSkeletalState, pluginVersionSkew, isNoRoomState, isNoRoomError, stateErrorMessage, TABS, $ui, $swarmStatus, $statusBarSummary, $transport, UI_PLACEMENTS, UI_PLACEMENT_KEY, normalizeUiPlacement, $placement, setUiPlacement, seedUiPlacement, useUiPlacement, $sidecarOpen, setSidecarOpen, useSidecarOpen, PaneContext, _mountedPanes, $lightbox, getLightboxFor, openLightbox, closeLightbox, $mascotInspector, getMascotInspectorFor, openMascotInspector, closeMascotInspector, $fxMode, setFxMode, useFxMode, setLocaleOverride, hydratePrefs, useLocaleOverride, txCacheByKey, addLaneSyncListener, removeLaneSyncListener, notifyLaneSync, boardFallbackListeners, mountedSessions, storedSessionQueryParam, getRootSwarmId, resolveStoredSessionForViewer, withStoredSessionBody, collectBindingScopeAndMembers, sessionKeyVariants, isScopeReopenEvent, isScopeLifecycleEvent, payloadMatchesBinding, isStreamEventForMountedSurface, pruneLiveStreamsToMounted, useSafeAtomValue, rememberStartedAt, reconcileStateData, compareStatePatchOrder, mergeStatePatch, applyOptimisticReopenState, syncLiveStreamsFromMembers, applyLiveStreamEvent, setLiveStreamSnapshot, mergeTranscriptData, useMemberLiveStream, applyLiveActivityEvent, useMemberLiveActivity, uiAt, getComposerDraft, setComposerDraft, clearComposerDraft, useModalFocusTrap, prune, setExpanded, setTab, setHeight, setScopeId, setPastSwarm } = __HSW_MODULE_03
 
 // ── module 02-formatters.js ──────────────────────────────────────────────────────
 const __HSW_MODULE_04 = (() => {
@@ -6196,8 +6226,818 @@ return { createReactPixelMascot, createReactMascotGlyph, attachPixelMascotWaapi,
 })()
 const { createReactPixelMascot, createReactMascotGlyph, attachPixelMascotWaapi, isRetiredMember, isDormantMember, isSettledMember, splitGoalFallback, collectMascotWaapiAnims, attachMascotWaapi, disposeAvatarFx, getMascotMicroDataUri, RoleAvatar } = __HSW_MODULE_07
 
-// ── module 04-markdown.js ──────────────────────────────────────────────────────
+// ── module 03d-gamification.js ──────────────────────────────────────────────────────
 const __HSW_MODULE_08 = (() => {
+// ── Gamification Engine, Flying Delta Pop-ups, XP/Ranks/Streaks/Achievements & Studio Modal ──
+
+const RANK_TIERS = [
+  { level: 1, minXp: 0, title: 'Swarm Initiate' },
+  { level: 2, minXp: 150, title: 'Lane Operator' },
+  { level: 3, minXp: 400, title: 'Wave Tactician' },
+  { level: 4, minXp: 800, title: 'Cache Architect' },
+  { level: 5, minXp: 1400, title: 'Pod Commander' },
+  { level: 6, minXp: 2200, title: 'Pyramid Maestro' },
+  { level: 7, minXp: 3300, title: 'Swarm Overlord' },
+  { level: 8, minXp: 4800, title: 'Grand Orchestrator' }
+]
+
+const ACHIEVEMENT_DEFS = [
+  { id: 'first_wave', tone: 'good' },
+  { id: 'cache_master', tone: 'info' },
+  { id: 'yield_saver', tone: 'warn' },
+  { id: 'clean_sweep', tone: 'good' },
+  { id: 'pyramid_commander', tone: 'violet' },
+  { id: 'streak_flame', tone: 'warn' },
+  { id: 'conflict_resolver', tone: 'good' },
+  { id: 'resilient_recovery', tone: 'info' }
+]
+
+const createEmptyGamificationProfile = () => ({
+  version: 1,
+  totalXp: 0,
+  completedPackets: 0,
+  completedRuns: 0,
+  totalTokensSaved: 0,
+  currentStreak: 0,
+  bestStreak: 0,
+  maxWorkersSeen: 0,
+  bestCacheHitPct: 0,
+  unlockedBadges: [],
+  seenRuns: {}
+})
+
+const normalizeGamificationProfile = raw => {
+  const src = raw && typeof raw === 'object' ? raw : {}
+  const seenRaw = src.seenRuns && typeof src.seenRuns === 'object' ? src.seenRuns : {}
+  const seenRuns = {}
+  const keys = Object.keys(seenRaw).slice(-32)
+  for (const k of keys) {
+    const entry = seenRaw[k]
+    if (!entry || typeof entry !== 'object') continue
+    seenRuns[k] = {
+      completedPackets: Math.max(0, Number(entry.completedPackets || 0) || 0),
+      stepsCount: Math.max(0, Number(entry.stepsCount || 0) || 0),
+      tokensSaved: Math.max(0, Number(entry.tokensSaved || 0) || 0),
+      finished: Boolean(entry.finished),
+      breakerSeen: Boolean(entry.breakerSeen)
+    }
+  }
+  const unlockedBadges = Array.isArray(src.unlockedBadges)
+    ? [...new Set(src.unlockedBadges.map(v => String(v || '').trim()).filter(Boolean))]
+    : []
+  return {
+    version: 1,
+    totalXp: Math.max(0, Math.round(Number(src.totalXp || 0) || 0)),
+    completedPackets: Math.max(0, Math.round(Number(src.completedPackets || 0) || 0)),
+    completedRuns: Math.max(0, Math.round(Number(src.completedRuns || 0) || 0)),
+    totalTokensSaved: Math.max(0, Math.round(Number(src.totalTokensSaved || 0) || 0)),
+    currentStreak: Math.max(0, Math.round(Number(src.currentStreak || 0) || 0)),
+    bestStreak: Math.max(0, Math.round(Number(src.bestStreak || 0) || 0)),
+    maxWorkersSeen: Math.max(0, Math.round(Number(src.maxWorkersSeen || 0) || 0)),
+    bestCacheHitPct: Math.max(0, Math.min(100, Number(src.bestCacheHitPct || 0) || 0)),
+    unlockedBadges,
+    seenRuns
+  }
+}
+
+const $gamification = safeAtom(createEmptyGamificationProfile())
+
+const getRankForXp = xpRaw => {
+  const xp = Math.max(0, Math.round(Number(xpRaw) || 0))
+  const lastTier = RANK_TIERS[RANK_TIERS.length - 1]
+  if (xp >= lastTier.minXp) {
+    const extraLevels = Math.floor((xp - lastTier.minXp) / 1800)
+    const level = lastTier.level + extraLevels
+    const floorXp = lastTier.minXp + extraLevels * 1800
+    const nextXp = floorXp + 1800
+    const xpInLevel = xp - floorXp
+    return {
+      level,
+      title: lastTier.title,
+      xp,
+      xpInLevel,
+      xpForNextLevel: 1800,
+      progressPct: Math.min(100, Math.round((xpInLevel / 1800) * 100))
+    }
+  }
+  let tier = RANK_TIERS[0]
+  let nextTier = RANK_TIERS[1]
+  for (let i = 0; i < RANK_TIERS.length; i++) {
+    if (xp >= RANK_TIERS[i].minXp) {
+      tier = RANK_TIERS[i]
+      nextTier = RANK_TIERS[i + 1] || null
+    }
+  }
+  const span = Math.max(1, (nextTier ? nextTier.minXp : tier.minXp + 1800) - tier.minXp)
+  const xpInLevel = xp - tier.minXp
+  return {
+    level: tier.level,
+    title: tier.title,
+    xp,
+    xpInLevel,
+    xpForNextLevel: span,
+    progressPct: Math.min(100, Math.round((xpInLevel / span) * 100))
+  }
+}
+
+const isWaveCompletedState = state => {
+  if (!state || !state.hasRun || !state.run) return false
+  const st = String(state.run.status || '').toLowerCase()
+  if (st === 'completed' || st === 'done' || st === 'shipped' || st === 'integrated') return true
+  return state.run.totalPackets > 0 && state.run.completedPackets >= state.run.totalPackets && state.run.failedPackets === 0
+}
+
+const computeTelemetryDeltas = (prevState, nextState) => {
+  const prevSteps = prevState && prevState.telemetry ? Number(prevState.telemetry.stepsCount || 0) : 0
+  const nextSteps = nextState && nextState.telemetry ? Number(nextState.telemetry.stepsCount || 0) : 0
+  const prevSaved = prevState && prevState.telemetry ? Number(prevState.telemetry.yieldTokensSaved || 0) : 0
+  const nextSaved = nextState && nextState.telemetry ? Number(nextState.telemetry.yieldTokensSaved || 0) : 0
+  const prevCached = prevState && prevState.telemetry ? Number(prevState.telemetry.cachedTokens || 0) : 0
+  const nextCached = nextState && nextState.telemetry ? Number(nextState.telemetry.cachedTokens || 0) : 0
+  const stepsDelta = Math.max(0, nextSteps - prevSteps)
+  const yieldDelta = Math.max(0, nextSaved - prevSaved)
+  const cachedDelta = Math.max(0, nextCached - prevCached)
+  const tokensDelta = yieldDelta > 0 ? yieldDelta : cachedDelta
+  const popups = []
+  if (stepsDelta > 0) popups.push({ kind: 'steps', text: `+${stepsDelta} ${stepsDelta === 1 ? 'step' : 'steps'}`, value: stepsDelta })
+  if (tokensDelta > 0) popups.push({ kind: 'tokens', text: `+${formatCompact(tokensDelta)} tok`, value: tokensDelta })
+  return { stepsDelta, tokensDelta, yieldDelta, cachedDelta, popups }
+}
+
+const applySwarmSnapshotToGamification = (profileRaw, state) => {
+  const prev = normalizeGamificationProfile(profileRaw)
+  const emptyDeltas = {
+    stepsDelta: 0,
+    tokensDelta: 0,
+    xpDelta: 0,
+    levelUp: false,
+    newlyUnlockedBadges: [],
+    waveCompleted: false,
+    popups: []
+  }
+  if (!state || !state.hasRun || !state.run) {
+    return { nextProfile: prev, deltas: emptyDeltas, changed: false }
+  }
+
+  const runKey = state.run.id || `goal:${state.run.goal || 'active'}`
+  const prevRun = prev.seenRuns[runKey] || {
+    completedPackets: 0,
+    stepsCount: 0,
+    tokensSaved: 0,
+    finished: false,
+    breakerSeen: false
+  }
+  const curPackets = Math.max(0, Number(state.run.completedPackets || 0) || 0)
+  const curSteps = Math.max(curPackets, Number((state.telemetry && state.telemetry.stepsCount) || 0) || 0)
+  const curSaved = Math.max(
+    0,
+    Number((state.telemetry && state.telemetry.yieldTokensSaved) || 0) +
+      Number((state.telemetry && state.telemetry.cachedTokens) || 0)
+  )
+  const curCachePct = Math.max(0, Number((state.telemetry && state.telemetry.cacheHitPct) || 0) || 0)
+  const curWorkersCount = Math.max(
+    Array.isArray(state.workers) ? state.workers.length : 0,
+    Number((state.scaling && state.scaling.activeWorkers) || 0) || 0
+  )
+  const breakerTripped = Boolean(state.circuitBreaker && state.circuitBreaker.tripped)
+  const hasFailed = (state.run.failedPackets || 0) > 0
+  const hasConflicts = Boolean(state.workspace && state.workspace.conflicts > 0)
+  const waveDoneNow = isWaveCompletedState(state)
+
+  const packetsDelta = Math.max(0, curPackets - prevRun.completedPackets)
+  const stepsDelta = Math.max(0, curSteps - prevRun.stepsCount)
+  const tokensDelta = Math.max(0, curSaved - prevRun.tokensSaved)
+  const newlyFinished = waveDoneNow && !prevRun.finished
+  const breakerSeen = prevRun.breakerSeen || breakerTripped
+
+  let xpDelta = 0
+  xpDelta += packetsDelta * 25
+  const prevTokBuckets = Math.floor(prevRun.tokensSaved / 5000)
+  const nextTokBuckets = Math.floor(Math.max(prevRun.tokensSaved, curSaved) / 5000)
+  xpDelta += Math.max(0, nextTokBuckets - prevTokBuckets) * 10
+  if (newlyFinished) {
+    xpDelta += 100
+    if (curCachePct >= 75) xpDelta += 40
+    if (!hasFailed && !hasConflicts) xpDelta += 50
+    if (state.scaling && state.scaling.mode === 'pyramid' && curWorkersCount > 12) xpDelta += 30
+  }
+
+  let nextStreak = prev.currentStreak
+  if (breakerTripped || hasFailed) {
+    nextStreak = 0
+  } else if (packetsDelta > 0) {
+    nextStreak += packetsDelta
+  }
+  const nextBestStreak = Math.max(prev.bestStreak, nextStreak)
+  const nextCompletedPackets = prev.completedPackets + packetsDelta
+  const nextCompletedRuns = prev.completedRuns + (newlyFinished ? 1 : 0)
+  const nextTokensSaved = prev.totalTokensSaved + tokensDelta
+  const nextMaxWorkers = Math.max(prev.maxWorkersSeen, curWorkersCount)
+  const nextBestCache = Math.max(prev.bestCacheHitPct, curCachePct)
+  const nextTotalXp = prev.totalXp + xpDelta
+
+  const badgeSet = new Set(prev.unlockedBadges)
+  const newlyUnlockedBadges = []
+  const unlock = id => {
+    if (!badgeSet.has(id)) {
+      badgeSet.add(id)
+      newlyUnlockedBadges.push(id)
+    }
+  }
+  if (nextCompletedPackets >= 1) unlock('first_wave')
+  if (nextBestCache >= 80) unlock('cache_master')
+  if (nextTokensSaved >= 25000) unlock('yield_saver')
+  if (newlyFinished && !hasFailed && !hasConflicts) unlock('clean_sweep')
+  if ((state.scaling && state.scaling.mode === 'pyramid' && nextMaxWorkers > 12) || nextMaxWorkers > 12) unlock('pyramid_commander')
+  if (nextBestStreak >= 5) unlock('streak_flame')
+  if (newlyFinished && state.workspace && state.workspace.isGitWorktree && !hasConflicts) unlock('conflict_resolver')
+  if (breakerSeen && (curPackets >= 1 || newlyFinished)) unlock('resilient_recovery')
+
+  const nextSeenRuns = {
+    ...prev.seenRuns,
+    [runKey]: {
+      completedPackets: Math.max(prevRun.completedPackets, curPackets),
+      stepsCount: Math.max(prevRun.stepsCount, curSteps),
+      tokensSaved: Math.max(prevRun.tokensSaved, curSaved),
+      finished: prevRun.finished || newlyFinished,
+      breakerSeen
+    }
+  }
+  const prunedProfile = normalizeGamificationProfile({
+    version: 1,
+    totalXp: nextTotalXp,
+    completedPackets: nextCompletedPackets,
+    completedRuns: nextCompletedRuns,
+    totalTokensSaved: nextTokensSaved,
+    currentStreak: nextStreak,
+    bestStreak: nextBestStreak,
+    maxWorkersSeen: nextMaxWorkers,
+    bestCacheHitPct: nextBestCache,
+    unlockedBadges: [...badgeSet],
+    seenRuns: nextSeenRuns
+  })
+
+  const prevRank = getRankForXp(prev.totalXp)
+  const nextRank = getRankForXp(prunedProfile.totalXp)
+  const popups = []
+  if (stepsDelta > 0) popups.push({ kind: 'steps', text: `+${stepsDelta} ${stepsDelta === 1 ? 'step' : 'steps'}`, value: stepsDelta })
+  if (tokensDelta > 0) popups.push({ kind: 'tokens', text: `+${formatCompact(tokensDelta)} tok`, value: tokensDelta })
+  if (xpDelta > 0) popups.push({ kind: 'xp', text: `+${xpDelta} XP`, value: xpDelta })
+
+  const changed =
+    packetsDelta > 0 ||
+    stepsDelta > 0 ||
+    tokensDelta > 0 ||
+    xpDelta > 0 ||
+    newlyFinished ||
+    newlyUnlockedBadges.length > 0 ||
+    nextMaxWorkers !== prev.maxWorkersSeen ||
+    nextBestCache !== prev.bestCacheHitPct ||
+    nextStreak !== prev.currentStreak ||
+    breakerSeen !== prevRun.breakerSeen
+
+  return {
+    nextProfile: prunedProfile,
+    changed,
+    deltas: {
+      stepsDelta,
+      tokensDelta,
+      xpDelta,
+      levelUp: nextRank.level > prevRank.level,
+      newlyUnlockedBadges,
+      waveCompleted: newlyFinished,
+      popups
+    }
+  }
+}
+
+// ── Achievement Badge Icons, Mission Phase Stepper, Gamification HUD & Studio Modal ──
+
+const AchievementIcon = ({ id }) => {
+  const k = String(id || '').toLowerCase()
+  const p = {
+    viewBox: '0 0 12 12',
+    width: 11,
+    height: 11,
+    fill: 'none',
+    stroke: 'currentColor',
+    strokeWidth: '1.35',
+    strokeLinecap: 'round',
+    strokeLinejoin: 'round',
+    className: 'hsw-ach-ico',
+    'aria-hidden': 'true'
+  }
+  if (k === 'clean_sweep' || k === 'conflict_resolver') {
+    return jsxs('svg', { ...p, children: [jsx('circle', { cx: '6', cy: '6', r: '4.5' }, 'c'), jsx('path', { d: 'M4 6.1l1.4 1.4 2.7-2.9' }, 'p')] })
+  }
+  if (k === 'resilient_recovery') {
+    return jsxs('svg', { ...p, children: [jsx('path', { d: 'M6 1.5l3.8 1.6v3.2c0 2.1-1.6 3.7-3.8 4.2-2.2-.5-3.8-2.1-3.8-4.2V3.1L6 1.5z' }, 's'), jsx('path', { d: 'M4.4 6l1.1 1.1 2.2-2.2' }, 'k')] })
+  }
+  if (k === 'streak_flame') {
+    return jsx('svg', { ...p, children: jsx('path', { d: 'M6.8 1.4L2.9 6.5h2.9L5.2 10.6 9.1 5.5H6.2l.6-4.1z' }, 'z') })
+  }
+  if (k === 'pyramid_commander') {
+    return jsxs('svg', { ...p, children: [jsx('path', { d: 'M6 1.8L10.4 9.8H1.6L6 1.8z' }, 't'), jsx('path', { d: 'M3.8 6.8h4.4' }, 'm')] })
+  }
+  if (k === 'cache_master' || k === 'yield_saver') {
+    return jsxs('svg', { ...p, children: [jsx('path', { d: 'M6 1.6L10.2 4v4L6 10.4 1.8 8V4L6 1.6z' }, 'h'), jsx('path', { d: 'M6 6v4.4M6 6L10.2 4M6 6L1.8 4' }, 'm')] })
+  }
+  return jsx('svg', { ...p, children: jsx('path', { d: 'M6 1.6l1.3 2.7 3 .4-2.2 2.1.5 3-2.6-1.4-2.6 1.4.5-3-2.2-2.1 3-.4L6 1.6z' }, 'st') })
+}
+
+const AchievementBadgeRow = memo(function AchievementBadgeRow({ unlockedIds, t, max = 4 }) {
+  const ids = Array.isArray(unlockedIds) ? unlockedIds : []
+  if (!ids.length) return null
+  const defById = new Map(ACHIEVEMENT_DEFS.map(d => [d.id, d]))
+  const shown = max > 0 ? ids.slice(0, max) : ids
+  const overflow = max > 0 && ids.length > max ? ids.length - max : 0
+  return jsxs('div', {
+    className: 'hsw-ach-row',
+    'data-hsw-achievements': String(ids.length),
+    children: [
+      ...shown.map(id => {
+        const def = defById.get(id) || { id, tone: 'info' }
+        const label = t(`gamification.badges.${id}.label`)
+        const proof = t(`gamification.badges.${id}.proof`)
+        return jsxs(
+          'span',
+          {
+            className: joinClasses('hsw-ach-chip', `hsw-tone-${def.tone}`),
+            'data-hsw-ach-id': id,
+            title: `${label} — ${proof}`,
+            children: [jsx(AchievementIcon, { id }, 'i'), jsx('span', null, label)]
+          },
+          id
+        )
+      }),
+      overflow > 0
+        ? jsx('span', { className: 'hsw-pill hsw-tone-muted hsw-mono', children: `+${overflow}` }, 'more')
+        : null
+    ]
+  })
+})
+
+const GamificationHud = memo(function GamificationHud({
+  state,
+  profile,
+  displayMode,
+  recentDeltas = null,
+  t,
+  onInspectHero = null
+}) {
+  if (displayMode === 'Minimal') return null
+  const prof = normalizeGamificationProfile(profile)
+  const rank = getRankForXp(prof.totalXp)
+  const waveDone = isWaveCompletedState(state)
+  const cb = state && state.circuitBreaker
+  const heroReaction = cb && cb.tripped ? resolveMascotReaction({ breakerCategory: cb.category, state: cb.reason }) : ''
+  const heroState = heroReaction
+    ? 'blocked'
+    : waveDone
+      ? 'celebrating'
+      : state && state.run && state.run.status === 'paused'
+        ? 'waiting_tool'
+        : state && state.scaling && state.scaling.activeWorkers > 0
+          ? 'coordinating'
+          : 'thinking'
+  const isCompact = displayMode === 'Compact'
+  const runId = (state && state.run && state.run.id) || 'active'
+  const stepsCount = (state && state.telemetry && state.telemetry.stepsCount) || 0
+  const tokensSaved =
+    ((state && state.telemetry && state.telemetry.yieldTokensSaved) || 0) +
+    ((state && state.telemetry && state.telemetry.cachedTokens) || 0)
+  const stepsDeltaText = recentDeltas && recentDeltas.stepsDelta > 0 ? `+${recentDeltas.stepsDelta} ${recentDeltas.stepsDelta === 1 ? 'step' : 'steps'}` : ''
+  const tokDeltaText = recentDeltas && recentDeltas.tokensDelta > 0 ? `+${formatCompact(recentDeltas.tokensDelta)} tok` : ''
+  const xpDeltaText = recentDeltas && recentDeltas.xpDelta > 0 ? `+${recentDeltas.xpDelta} XP` : ''
+
+  return jsxs('section', {
+    className: joinClasses('hsw-gamify-hud', isCompact && 'hsw-gamify-compact', waveDone && 'hsw-gamify-celebrate'),
+    'data-hsw-gamification': displayMode,
+    'data-hsw-level': String(rank.level),
+    'aria-label': t('gamification.hudLabel'),
+    children: [
+      jsxs(
+        'div',
+        {
+          className: 'hsw-gamify-main',
+          children: [
+            jsx(
+              RoleAvatar,
+              {
+                role: state && state.scaling && state.scaling.mode === 'pyramid' ? 'coordinator' : 'lead',
+                memberName: 'coordinator',
+                seed: runId,
+                size: isCompact ? 34 : 52,
+                activityKind: heroState,
+                reaction: heroReaction,
+                animated: true,
+                onInspect: onInspectHero,
+                inspectLabel: t('mascot.inspect', 'coordinator')
+              },
+              'hero'
+            ),
+            jsxs(
+              'div',
+              {
+                className: 'hsw-gamify-meta',
+                children: [
+                  jsxs(
+                    'div',
+                    {
+                      className: 'hsw-gamify-top',
+                      children: [
+                        jsx('span', { className: 'hsw-pill hsw-tone-violet hsw-mono', 'data-hsw-rank-level': String(rank.level), children: t('gamification.levelShort', rank.level) }, 'lvl'),
+                        jsx('span', { className: 'hsw-rank-title', children: rank.title }, 'ttl'),
+                        prof.currentStreak > 0
+                          ? jsx('span', { className: 'hsw-pill hsw-tone-warn hsw-mono', 'data-hsw-streak': String(prof.currentStreak), children: `★ ${t('gamification.streak', prof.currentStreak)}` }, 'str')
+                          : null,
+                        jsx(MascotActivityBubble, { t, animState: heroState, detail: heroReaction ? t(`mascot.reaction.${heroReaction}`) : '', showOnStandby: true }, 'bub')
+                      ]
+                    },
+                    'top'
+                  ),
+                  jsxs(
+                    'div',
+                    {
+                      className: 'hsw-xp-wrap',
+                      children: [
+                        jsx(
+                          'div',
+                          {
+                            className: 'hsw-xp-track',
+                            role: 'progressbar',
+                            'aria-valuenow': rank.progressPct,
+                            'aria-valuemin': 0,
+                            'aria-valuemax': 100,
+                            'aria-label': t('gamification.xpProgress', rank.xpInLevel, rank.xpForNextLevel),
+                            children: jsx('div', { className: 'hsw-xp-fill', style: { width: `${rank.progressPct}%` } }, 'fill')
+                          },
+                          'bar'
+                        ),
+                        jsx(
+                          AbsorbMetric,
+                          {
+                            rawValue: prof.totalXp,
+                            format: v => `${v} XP`,
+                            deltaFormat: d => `${d} XP`,
+                            tone: 'xp',
+                            metricKey: `xp:${runId}`,
+                          },
+                          'xp'
+                        )
+                      ]
+                    },
+                    'xp-row'
+                  ),
+                  jsxs(
+                    'div',
+                    {
+                      className: 'hsw-gamify-counters',
+                      children: [
+                        jsx(
+                          AbsorbMetric,
+                          {
+                            rawValue: stepsCount,
+                            format: v => t('telemetry.steps', v),
+                            deltaFormat: d => `${d} ${d === 1 ? 'step' : 'steps'}`,
+                            tone: 'steps',
+                            metricKey: `steps:${runId}`,
+                            className: 'hsw-pill hsw-tone-info'
+                          },
+                          'steps'
+                        ),
+                        jsx(
+                          AbsorbMetric,
+                          {
+                            rawValue: tokensSaved,
+                            format: v => t('telemetry.tokensSaved', formatCompact(v)),
+                            deltaFormat: d => `${formatCompact(d)} tok`,
+                            tone: 'tokens',
+                            metricKey: `tokens:${runId}`,
+                            className: 'hsw-pill hsw-tone-warn'
+                          },
+                          'tok'
+                        )
+                      ]
+                    },
+                    'cnt'
+                  )
+                ]
+              },
+              'meta'
+            )
+          ]
+        },
+        'main'
+      ),
+      !isCompact ? jsx(MissionPhaseHud, { t, data: state }, 'phase') : null,
+      prof.unlockedBadges.length > 0
+        ? jsx(AchievementBadgeRow, { unlockedIds: [...prof.unlockedBadges].reverse(), t, max: isCompact ? 3 : 8 }, 'ach')
+        : null,
+      waveDone
+        ? jsxs(
+            'div',
+            {
+              className: 'hsw-wave-banner',
+              'data-hsw-wave-celebration': '1',
+              role: 'status',
+              children: [
+                jsx('span', { className: 'hsw-wave-title', children: `★ ${t('gamification.waveCompleteTitle')}` }, 'wt'),
+                jsx(
+                  'span',
+                  {
+                    className: 'hsw-wave-sub hsw-mono',
+                    children: t(
+                      'gamification.waveCompleteSub',
+                      state.run.completedPackets,
+                      Math.max(state.run.totalPackets, state.run.completedPackets),
+                      (recentDeltas && recentDeltas.xpDelta) || 100
+                    )
+                  },
+                  'ws'
+                )
+              ]
+            },
+            'wave'
+          )
+        : null
+    ]
+  })
+})
+return {  }
+})()
+
+// ── module 04-badges.js ──────────────────────────────────────────────────────
+const __HSW_MODULE_09 = (() => {
+// ── Track M6 core badges, circuit-breaker banner & display mode toggle ─────
+
+const renderStatusDot = tone => {
+  if (SdkNs && typeof SdkNs.StatusDot === 'function') {
+    return jsx(SdkNs.StatusDot, { tone, className: 'hsw-dot' })
+  }
+  return jsx('span', { className: joinClasses('hsw-dot', `hsw-dot-${tone}`), 'aria-hidden': 'true' })
+}
+
+const workerTone = status => {
+  if (status === 'failed' || status === 'error' || status === 'refused') return 'bad'
+  if (status === 'blocked' || status === 'paused') return 'warn'
+  if (
+    status === 'running' ||
+    status === 'active' ||
+    status === 'dispatched' ||
+    status === 'completed' ||
+    status === 'done' ||
+    status === 'integrated'
+  ) return 'good'
+  return 'muted'
+}
+
+// 1. Concurrency & Topology Badge (`Active / M` workers, `Flat` vs `Pyramid` vs `Elastic`)
+const ScalingTopologyBadge = ({ scaling, t }) => {
+  if (!scaling) return null
+  const modeLabel =
+    scaling.mode === 'pyramid'
+      ? t('scaling.pyramid')
+      : scaling.mode === 'elastic'
+        ? t('scaling.elastic')
+        : t('scaling.flat')
+  const countText = t('scaling.workers', scaling.activeWorkers, scaling.maxConcurrentChildren)
+  const modeTone = scaling.mode === 'pyramid' ? 'hsw-tone-violet' : 'hsw-tone-info'
+  return jsx(
+    'span',
+    {
+      className: 'hsw-badge hsw-badge-scaling',
+      'data-hsw-badge': 'scaling-topology',
+      role: 'status',
+      title: t('scaling.title'),
+      'aria-label': `Concurrency ${countText}, ${modeLabel} topology`
+    },
+    jsx('span', { className: 'hsw-badge-strong hsw-mono' }, countText),
+    jsx('span', { className: joinClasses('hsw-pill', modeTone) }, modeLabel)
+  )
+}
+
+// 2. Workspace Mode Badge (`Git Worktree` vs `Non-Git Workspace` + conflict/scope health)
+const WorkspaceModeBadge = ({ workspace, t }) => {
+  if (!workspace) return null
+  const modeLabel = workspace.isRemoteScoped
+    ? t('workspace.remoteScoped')
+    : workspace.isGitWorktree
+      ? t('workspace.gitWorktree')
+      : t('workspace.nonGit')
+  const modeClass = workspace.isGitWorktree ? 'hsw-tone-good' : workspace.isRemoteScoped ? 'hsw-tone-violet' : 'hsw-tone-info'
+  let healthText = t('workspace.healthy')
+  let healthClass = 'hsw-tone-good'
+  if (workspace.conflicts > 0) {
+    healthText = t('workspace.conflicts', workspace.conflicts)
+    healthClass = 'hsw-tone-bad'
+  } else if (!workspace.scopeHealthy) {
+    healthText = t('workspace.scopeWarn')
+    healthClass = 'hsw-tone-warn'
+  }
+  return jsx(
+    'span',
+    {
+      className: 'hsw-badge hsw-badge-workspace',
+      'data-hsw-badge': 'workspace-mode',
+      role: 'status',
+      title: `Workspace mode: ${workspace.mode}`,
+      'aria-label': `${modeLabel}, ${healthText}`
+    },
+    jsx('span', { className: joinClasses('hsw-pill', modeClass) }, modeLabel),
+    jsx('span', { className: joinClasses('hsw-pill', healthClass) }, healthText)
+  )
+}
+
+// 3. Active Route / Model Badge per worker (advanced-delegation route or standalone default)
+const WorkerRouteBadge = ({ worker, t }) => {
+  if (!worker) return null
+  const hasNamedRoute = Boolean(worker.route)
+  const routeLabel = hasNamedRoute ? worker.route : t('route.defaultLabel')
+  const modelText = worker.model || t('route.defaultLabel')
+  const routeTone = worker.routeRefused
+    ? 'hsw-tone-bad'
+    : worker.routeFallback
+      ? 'hsw-tone-warn'
+      : hasNamedRoute
+        ? 'hsw-tone-violet'
+        : 'hsw-tone-muted'
+  return jsx(
+    'span',
+    {
+      className: 'hsw-route-group',
+      'data-hsw-badge': 'worker-route',
+      'aria-label': `Route ${routeLabel}, model ${modelText}${worker.provider ? `, provider ${worker.provider}` : ''}`
+    },
+    jsx('span', { className: joinClasses('hsw-pill', routeTone) }, jsx('bdi', { dir: 'ltr' }, routeLabel)),
+    jsx('span', { className: 'hsw-model-chip hsw-mono' }, jsx('bdi', { dir: 'ltr' }, modelText)),
+    worker.provider
+      ? jsx('span', { className: 'hsw-provider-chip' }, jsx('bdi', { dir: 'ltr' }, worker.provider))
+      : null,
+    worker.routeRefused ? jsx('span', { className: 'hsw-pill hsw-tone-bad' }, t('route.refused')) : null,
+    worker.routeFallback ? jsx('span', { className: 'hsw-pill hsw-tone-warn' }, t('route.fallback')) : null
+  )
+}
+
+// 4a. Context & Cache Efficiency Indicator
+const CacheEfficiencyIndicator = ({ telemetry, t }) => {
+  if (!telemetry) return null
+  const pctText = formatPercent(telemetry.cacheHitPct)
+  const savedText = formatCompact(telemetry.yieldTokensSaved)
+  const cacheTone =
+    telemetry.cacheHitPct >= 75
+      ? 'hsw-tone-good'
+      : telemetry.cacheHitPct >= 40
+        ? 'hsw-tone-warn'
+        : 'hsw-tone-muted'
+  return jsx(
+    'span',
+    {
+      className: 'hsw-badge hsw-badge-cache',
+      'data-hsw-badge': 'cache-efficiency',
+      role: 'status',
+      'aria-label': `${t('telemetry.cacheHit', pctText)}, ${t('telemetry.yieldSaved', savedText)}`
+    },
+    jsx('span', { className: joinClasses('hsw-pill', cacheTone, 'hsw-mono') }, t('telemetry.cacheHit', pctText)),
+    jsx('span', { className: 'hsw-cache-saved hsw-mono' }, t('telemetry.yieldSaved', savedText))
+  )
+}
+
+// 4b. Circuit-Breaker Alert Banner (402 billing/quota, 429 rate limit, merge conflict)
+const isBillingOrAuthBreaker = category => {
+  const cat = String(category || '').trim().toLowerCase()
+  return (
+    cat === 'billing_or_auth' ||
+    cat.includes('402') ||
+    cat.includes('401') ||
+    cat.includes('403') ||
+    cat.includes('bill') ||
+    cat.includes('quota') ||
+    cat.includes('auth')
+  )
+}
+
+const classifyBreaker = (category, t) => {
+  const cat = String(category || '').toLowerCase()
+  if (isBillingOrAuthBreaker(cat)) {
+    return { title: t('breaker.billing'), toneClass: 'hsw-alert-danger', isBillingOrAuth: true }
+  }
+  if (cat.includes('429') || cat.includes('rate') || cat.includes('transient') || cat.includes('capacity') || cat.includes('529')) {
+    return { title: t('breaker.rateLimit'), toneClass: 'hsw-alert-warn', isBillingOrAuth: false }
+  }
+  if (cat.includes('merge') || cat.includes('conflict')) {
+    return { title: t('breaker.conflict'), toneClass: 'hsw-alert-danger', isBillingOrAuth: false }
+  }
+  return { title: t('breaker.generic'), toneClass: 'hsw-alert-danger', isBillingOrAuth: false }
+}
+
+const CircuitBreakerBanner = ({ circuitBreaker, onControl, busy, controlError, t }) => {
+  if (!circuitBreaker || !circuitBreaker.tripped) return null
+  const { title, toneClass, isBillingOrAuth } = classifyBreaker(circuitBreaker.category, t)
+  const primaryAction = isBillingOrAuth ? 'reset_breaker' : 'resume'
+  const primaryLabel = isBillingOrAuth ? t('panel.resetBreaker') : t('panel.resume')
+  return jsx(
+    'div',
+    {
+      className: joinClasses('hsw-alert', toneClass),
+      'data-hsw-badge': 'circuit-breaker',
+      role: 'alert',
+      'aria-live': 'assertive'
+    },
+    jsx(
+      'div',
+      { className: 'hsw-alert-head' },
+      jsx('span', { className: 'hsw-alert-title' }, title),
+      circuitBreaker.retryAfterS !== null && circuitBreaker.retryAfterS > 0
+        ? jsx('span', { className: 'hsw-pill hsw-tone-warn hsw-mono' }, t('breaker.retryIn', circuitBreaker.retryAfterS))
+        : null
+    ),
+    circuitBreaker.reason ? jsx('div', { className: 'hsw-alert-reason' }, circuitBreaker.reason) : null,
+    controlError ? jsx('div', { className: 'hsw-control-error', role: 'alert' }, controlError) : null,
+    typeof onControl === 'function'
+      ? jsx(
+          'div',
+          { className: 'hsw-alert-actions' },
+          jsx(
+            'button',
+            {
+              type: 'button',
+              className: 'hsw-btn',
+              'data-hsw-action': primaryAction,
+              disabled: busy,
+              onClick: () => onControl(primaryAction)
+            },
+            primaryLabel
+          ),
+          jsx(
+            'button',
+            {
+              type: 'button',
+              className: 'hsw-btn hsw-btn-danger',
+              'data-hsw-action': 'stop',
+              disabled: busy,
+              onClick: () => onControl('stop')
+            },
+            t('panel.stop')
+          )
+        )
+      : null
+  )
+}
+
+// 5. Accessible segmented toggle for Mascot & Gamification display mode (zero native <select>)
+const DisplayModeToggle = ({ mode, onChange, t, compact = false }) => {
+  const active = normalizeDisplayMode(mode)
+  if (SdkNs && typeof SdkNs.SegmentedControl === 'function') {
+    return jsx(
+      'div',
+      {
+        className: joinClasses('hsw-mode-toggle', compact && 'hsw-mode-toggle-compact'),
+        role: 'group',
+        'aria-label': t('gamification.displayLabel'),
+        'data-hsw-display-mode': active
+      },
+      jsx(SdkNs.SegmentedControl, {
+        options: DISPLAY_MODES.map(opt => ({
+          id: opt,
+          label: jsx('span', { 'data-hsw-mode-opt': opt }, opt)
+        })),
+        value: active,
+        onChange,
+        sizing: 'content'
+      })
+    )
+  }
+  return jsx(
+    'div',
+    {
+      className: joinClasses('hsw-mode-toggle', compact && 'hsw-mode-toggle-compact'),
+      role: 'radiogroup',
+      'aria-label': t('gamification.displayLabel'),
+      'data-hsw-display-mode': active
+    },
+    DISPLAY_MODES.map(opt =>
+      jsx(
+        'button',
+        {
+          key: opt,
+          type: 'button',
+          role: 'radio',
+          'aria-checked': active === opt,
+          className: joinClasses('hsw-mode-btn', active === opt && 'hsw-mode-btn-active'),
+          'data-hsw-mode-opt': opt,
+          onClick: () => onChange(opt)
+        },
+        opt
+      )
+    )
+  )
+}
+return {  }
+})()
+
+// ── module 04-markdown.js ──────────────────────────────────────────────────────
+const __HSW_MODULE_10 = (() => {
 // ── lightweight safe markdown renderer ────────────────────────────────────
 
 function renderInlineMd(text, keyPrefix = 'in') {
@@ -7644,10 +8484,115 @@ const MediaLightbox = memo(function MediaLightbox({ t, ctx, viewer = '', fxMode 
 
 return { InlineDiffBlock, MdText, isRasterImageAttachment, isDiffAttachment, splitUnifiedDiff, windowDiffHunks, formatBytesShort, resolveFallbackViewer, AttachmentThumb, FileChip, FilePreviewDrawer, AttachmentStrip, MediaLightbox }
 })()
-const { InlineDiffBlock, MdText, isRasterImageAttachment, isDiffAttachment, splitUnifiedDiff, windowDiffHunks, formatBytesShort, resolveFallbackViewer, AttachmentThumb, FileChip, FilePreviewDrawer, AttachmentStrip, MediaLightbox } = __HSW_MODULE_08
+const { InlineDiffBlock, MdText, isRasterImageAttachment, isDiffAttachment, splitUnifiedDiff, windowDiffHunks, formatBytesShort, resolveFallbackViewer, AttachmentThumb, FileChip, FilePreviewDrawer, AttachmentStrip, MediaLightbox } = __HSW_MODULE_10
+
+// ── module 04a-wave-gantt.js ──────────────────────────────────────────────────────
+const __HSW_MODULE_11 = (() => {
+// ── Lightweight inline SVG Wave Gantt timeline (pure REST timestamps) ──────
+
+const WaveGanttChart = memo(function WaveGanttChart({ workers, displayMode }) {
+  if (displayMode === 'Minimal' || !Array.isArray(workers) || !workers.length) return null
+  const maxWave = workers.reduce((m, w) => Math.max(m, Number(w.wave || 0)), 0)
+  const hasTiming = workers.some(
+    w => w.startedAt > 0 || w.finishedAt > 0 || w.durationMs > 0
+  )
+  if (maxWave === 0 && !hasTiming) return null
+
+  const sorted = [...workers].sort((a, b) => a.wave - b.wave || a.id.localeCompare(b.id)).slice(0, 40)
+  const nowSec = Date.now() / 1000
+  const minStart = sorted.reduce(
+    (m, w) => (w.startedAt > 0 && w.startedAt < m ? w.startedAt : m),
+    Infinity
+  )
+  const maxEnd = sorted.reduce((m, w) => {
+    const end =
+      w.finishedAt > 0
+        ? w.finishedAt
+        : w.startedAt > 0
+          ? Math.max(w.startedAt + Math.max(0.05, w.durationMs / 1000), w.status === 'running' ? nowSec : w.startedAt)
+          : 0
+    return end > m ? end : m
+  }, 0)
+  const hasWallClock = Number.isFinite(minStart) && maxEnd > minStart
+  const span = hasWallClock ? maxEnd - minStart : 1
+  const rowH = 18
+  const labelW = 104
+  const barAreaW = 240
+  const svgW = labelW + barAreaW + 16
+  const svgH = sorted.length * rowH + 10
+
+  const barColorVar = status => {
+    if (status === 'completed' || status === 'integrated') return 'var(--hsw-good-fg)'
+    if (status === 'failed' || status === 'blocked' || status === 'refused') return 'var(--hsw-bad-fg)'
+    if (status === 'running' || status === 'dispatched') return 'var(--hsw-accent)'
+    return 'var(--hsw-border)'
+  }
+
+  return jsx(
+    'div',
+    { className: 'hsw-gantt-wrap', 'data-hsw-wave-gantt': '1' },
+    jsx(
+      'div',
+      { className: 'hsw-section-head' },
+      jsx('span', { className: 'hsw-section-label' }, `Wave Timeline (${maxWave + 1} wave${maxWave > 0 ? 's' : ''})`)
+    ),
+    jsx(
+      'div',
+      { className: 'hsw-gantt-scroll' },
+      jsx(
+        'svg',
+        {
+          width: '100%',
+          height: svgH,
+          viewBox: `0 0 ${svgW} ${svgH}`,
+          preserveAspectRatio: 'xMinYMin meet',
+          role: 'img',
+          'aria-label': 'Swarm wave execution timeline'
+        },
+        sorted.map((w, idx) => {
+          const y = idx * rowH + 4
+          let xPct = 0.8 + (w.wave / Math.max(1, maxWave + 1)) * 0.16
+          let wPct = 0.16 / Math.max(1, maxWave + 1)
+          if (hasWallClock && w.startedAt > 0) {
+            const end =
+              w.finishedAt > 0
+                ? w.finishedAt
+                : w.status === 'running'
+                  ? Math.max(w.startedAt + 0.05, nowSec)
+                  : w.startedAt + Math.max(0.05, w.durationMs / 1000)
+            xPct = Math.max(0, Math.min(0.74, ((w.startedAt - minStart) / span) * 0.78))
+            wPct = Math.max(0.04, Math.min(0.78 - xPct, ((end - w.startedAt) / span) * 0.78))
+          } else if (!hasWallClock) {
+            xPct = (w.wave / Math.max(1, maxWave + 1)) * 0.9
+            wPct = 0.9 / Math.max(1, maxWave + 1)
+          }
+          return jsx(
+            'g',
+            { key: w.id },
+            jsx(
+              'text',
+              { x: 2, y: y + 11, fontSize: 10, fill: 'var(--hsw-fg-muted)' },
+              `W${w.wave} ${clipText(w.id, 12)}`
+            ),
+            jsx('rect', {
+              x: labelW + xPct * barAreaW,
+              y: y + 2,
+              width: Math.max(6, wPct * barAreaW),
+              height: 11,
+              rx: 3,
+              fill: barColorVar(w.status)
+            })
+          )
+        })
+      )
+    )
+  )
+})
+return {  }
+})()
 
 // ── module 05a-telemetry-hud.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_09 = (() => {
+const __HSW_MODULE_12 = (() => {
 // ── live activity & animated telemetry helpers ─────────────────────────────
 
 function ActivityIcon({ kind }) {
@@ -8691,10 +9636,10 @@ const SeatOverheadHud = memo(function SeatOverheadHud({ t, telemetry }) {
 })
 return { ActivityIcon, LiveElapsedTimer, filterEarnedBadges, BadgeRow, MascotActivityBubble, MissionPhaseHud, MascotStudioModal, useCelebrationWatcher, LiveActivityPill, SeatOverheadHud }
 })()
-const { ActivityIcon, LiveElapsedTimer, filterEarnedBadges, BadgeRow, MascotActivityBubble, MissionPhaseHud, MascotStudioModal, useCelebrationWatcher, LiveActivityPill, SeatOverheadHud } = __HSW_MODULE_09
+const { ActivityIcon, LiveElapsedTimer, filterEarnedBadges, BadgeRow, MascotActivityBubble, MissionPhaseHud, MascotStudioModal, useCelebrationWatcher, LiveActivityPill, SeatOverheadHud } = __HSW_MODULE_12
 
 // ── module 05b-telemetry-absorb.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_10 = (() => {
+const __HSW_MODULE_13 = (() => {
 // ── gamified flying delta chips, odometer count-up & impact glow (semantic Dark+Light AA tokens) ──
 
 const MAX_ABSORB_CHIPS = 4
@@ -9880,10 +10825,238 @@ const FootUpdated = memo(function FootUpdated({ t, lastSyncMs, initialNow = 0 })
 const FootMetric = AbsorbMetric
 return { _activeChips, TONE_PALETTE, getFxLayer, disposeFxLayer, retainFxLayer, trimFxLayer, scopeMetricKey, quantizeCents, useZeroOrigin, AbsorbMetric, DualAbsorbMetric, StatusPulse, fmtDurationShort, useLiveAgeSeconds, FootUpdated }
 })()
-const { _activeChips, TONE_PALETTE, getFxLayer, disposeFxLayer, retainFxLayer, trimFxLayer, scopeMetricKey, quantizeCents, useZeroOrigin, AbsorbMetric, DualAbsorbMetric, StatusPulse, fmtDurationShort, useLiveAgeSeconds, FootUpdated } = __HSW_MODULE_10
+const { _activeChips, TONE_PALETTE, getFxLayer, disposeFxLayer, retainFxLayer, trimFxLayer, scopeMetricKey, quantizeCents, useZeroOrigin, AbsorbMetric, DualAbsorbMetric, StatusPulse, fmtDurationShort, useLiveAgeSeconds, FootUpdated } = __HSW_MODULE_13
+
+// ── module 05c-history-drawer.js ──────────────────────────────────────────────────────
+const __HSW_MODULE_14 = (() => {
+// ── Past runs history drawer, artifact/report inspector, and outbox tray ───
+
+const HistoryAndArtifactDrawer = ({
+  ctx,
+  sessionKey = '',
+  state,
+  onControl,
+  busy,
+  inspectReq = null,
+  initialOpen = false,
+  initialArtifact = null
+}) => {
+  const t = useSwarmText()
+  const { dir } = useSwarmLocale()
+  const [open, setOpen] = useState(Boolean(initialOpen))
+  const [runs, setRuns] = useState([])
+  const [artifact, setArtifact] = useState(initialArtifact)
+  const [artifactErr, setArtifactErr] = useState('')
+
+  const runId = state && state.run ? state.run.id : ''
+  const outboxPending = state && Array.isArray(state.outboxPending) ? state.outboxPending : []
+  const outboxRecent = state && Array.isArray(state.outboxRecent) ? state.outboxRecent : []
+
+  const loadRuns = useCallback(async () => {
+    const list = await fetchSwarmRuns(ctx, 12, sessionKey)
+    setRuns(list)
+  }, [ctx, sessionKey])
+
+  const loadArtifact = useCallback(
+    async (targetRunId, kind, workerId = '') => {
+      setArtifactErr('')
+      const res = await fetchSwarmArtifact(ctx, targetRunId, kind, workerId)
+      if (res) {
+        setArtifact(res)
+      } else {
+        setArtifact(null)
+        setArtifactErr(t('panel.artifactMissing', kind, targetRunId))
+      }
+    },
+    [ctx, t]
+  )
+
+  useEffect(() => {
+    if (open) loadRuns()
+  }, [open, loadRuns])
+
+  useEffect(() => {
+    if (inspectReq && inspectReq.kind && runId) {
+      setOpen(true)
+      loadArtifact(runId, inspectReq.kind, inspectReq.workerId || '')
+    }
+  }, [inspectReq, runId, loadArtifact])
+
+  return jsx(
+    'div',
+    { className: 'hsw-history-wrap', dir, 'data-hsw-history-drawer': open ? 'open' : 'closed' },
+    jsx(
+      'div',
+      { className: 'hsw-section-head' },
+      jsx(
+        'button',
+        { type: 'button', className: 'hsw-btn', onClick: () => setOpen(v => !v) },
+        open ? t('panel.historyHide') : t('panel.historyShow')
+      ),
+      runId
+        ? jsx(
+            'button',
+            {
+              type: 'button',
+              className: 'hsw-btn',
+              onClick: () => {
+                setOpen(true)
+                loadArtifact(runId, 'handover')
+              }
+            },
+            t('panel.handover')
+          )
+        : null,
+      runId
+        ? jsx(
+            'button',
+            {
+              type: 'button',
+              className: 'hsw-btn',
+              onClick: () => {
+                setOpen(true)
+                loadArtifact(runId, 'proof')
+              }
+            },
+            t('panel.proofCapsule')
+          )
+        : null
+    ),
+    outboxPending.length > 0
+      ? jsx(
+          'div',
+          { className: 'hsw-settings-card', 'data-hsw-outbox-pending': String(outboxPending.length) },
+          jsx('strong', null, t('panel.outboxTitle', outboxPending.length)),
+          jsx(
+            'ul',
+            { className: 'hsw-worker-list' },
+            outboxPending.map(item =>
+              jsx(
+                'li',
+                { key: item.item_id, className: 'hsw-worker-row' },
+                jsx('span', { className: 'hsw-pill hsw-tone-muted hsw-mono' }, item.action_type),
+                jsx('span', { className: 'hsw-mono' }, jsx('bdi', { dir: 'ltr' }, item.worker_id || 'worker')),
+                jsx('span', null, item.summary),
+                item.payload && Object.keys(item.payload).length > 0
+                  ? jsx('code', { className: 'hsw-mono' }, jsx('bdi', { dir: 'ltr' }, clipText(JSON.stringify(item.payload), 60)))
+                  : null,
+                jsx(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'hsw-btn',
+                    disabled: busy,
+                    onClick: () => onControl('approve_outbox', { itemIds: [item.item_id] })
+                  },
+                  t('panel.approve')
+                ),
+                jsx(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'hsw-btn hsw-btn-danger',
+                    disabled: busy,
+                    onClick: () => onControl('dismiss_outbox', { itemIds: [item.item_id] })
+                  },
+                  t('panel.dismiss')
+                )
+              )
+            )
+          ),
+          jsx(
+            'div',
+            { className: 'hsw-header-actions' },
+            jsx(
+              'button',
+              { type: 'button', className: 'hsw-btn', disabled: busy, onClick: () => onControl('approve_outbox') },
+              t('panel.approveAll')
+            ),
+            jsx(
+              'button',
+              { type: 'button', className: 'hsw-btn hsw-btn-danger', disabled: busy, onClick: () => onControl('dismiss_outbox') },
+              t('panel.dismissAll')
+            )
+          )
+        )
+      : null,
+    open
+      ? jsx(
+          'div',
+          { className: 'hsw-settings-card' },
+          runs.length > 0
+            ? jsx(
+                'ul',
+                { className: 'hsw-worker-list' },
+                runs.map(r =>
+                  jsx(
+                    'li',
+                    { key: r.run_id, className: 'hsw-worker-row' },
+                    jsx('span', { className: 'hsw-mono' }, jsx('bdi', { dir: 'ltr' }, clipText(r.run_id, 18))),
+                    jsx('span', { className: 'hsw-pill hsw-tone-muted' }, r.status),
+                    jsx('span', null, clipText(r.goal || '', 38)),
+                    jsx(
+                      'button',
+                      { type: 'button', className: 'hsw-btn', onClick: () => loadArtifact(r.run_id, 'handover') },
+                      t('panel.handover')
+                    ),
+                    jsx(
+                      'button',
+                      { type: 'button', className: 'hsw-btn', onClick: () => loadArtifact(r.run_id, 'proof') },
+                      t('panel.proof')
+                    )
+                  )
+                )
+              )
+            : jsx('p', { className: 'hsw-settings-desc' }, t('panel.noPastRuns')),
+          outboxRecent.length > 0
+            ? jsx(
+                'p',
+                { className: 'hsw-settings-desc hsw-mono' },
+                t('panel.decidedOutbox', outboxRecent.map(x => `${x.action_type}:${x.status}`).join(', '))
+              )
+            : null,
+          artifactErr
+            ? jsx('p', { className: 'hsw-control-error', role: 'alert' }, artifactErr)
+            : null,
+          artifact
+            ? (() => {
+                const artifactText = String(artifact.content || '').slice(0, 6000)
+                const hasLogView = Boolean(SdkNs && typeof SdkNs.LogView === 'function')
+                const hasCopyButton = Boolean(SdkNs && typeof SdkNs.CopyButton === 'function')
+                return jsx(
+                  'div',
+                  { className: 'hsw-artifact-wrap', 'data-hsw-artifact-viewer': '1' },
+                  hasCopyButton || artifact.path
+                    ? jsx(
+                        'div',
+                        { className: 'hsw-artifact-head' },
+                        artifact.path
+                          ? jsx('span', { className: 'hsw-mono hsw-artifact-path' }, jsx('bdi', { dir: 'ltr' }, clipText(artifact.path, 56)))
+                          : jsx('span', null),
+                        hasCopyButton
+                          ? jsx(SdkNs.CopyButton, {
+                              text: artifactText,
+                              appearance: 'button',
+                              buttonSize: 'sm'
+                            })
+                          : null
+                      )
+                    : null,
+                  hasLogView
+                    ? jsx(SdkNs.LogView, { className: 'hsw-artifact-pre hsw-mono', dir: 'ltr' }, artifactText)
+                    : jsx('pre', { className: 'hsw-artifact-pre hsw-mono', dir: 'ltr' }, artifactText)
+                )
+              })()
+            : null
+        )
+      : null
+  )
+}
+return {  }
+})()
 
 // ── module 06-transport.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_11 = (() => {
+const __HSW_MODULE_15 = (() => {
 // ── data hooks & ref-counted transport lease (+250ms grace timer, REST polling + ctx.onEvent) ──
 
 const WS_LEASE_GRACE_MS = 250
@@ -10293,10 +11466,10 @@ function useLane(ctx, viewer, member, effectiveScopeId, tipSessionId, enabled, s
 
 return { WS_LEASE_GRACE_MS, noteLiveEventSeen, acquireTransportLease, retryTransportLease, getTransportLeaseStats, useSwarmEvents, stateQueryKey, telemetryQueryKey, useSwarm, useTelemetry, laneCacheKey, laneQueryKey, useLane }
 })()
-const { WS_LEASE_GRACE_MS, noteLiveEventSeen, acquireTransportLease, retryTransportLease, getTransportLeaseStats, useSwarmEvents, stateQueryKey, telemetryQueryKey, useSwarm, useTelemetry, laneCacheKey, laneQueryKey, useLane } = __HSW_MODULE_11
+const { WS_LEASE_GRACE_MS, noteLiveEventSeen, acquireTransportLease, retryTransportLease, getTransportLeaseStats, useSwarmEvents, stateQueryKey, telemetryQueryKey, useSwarm, useTelemetry, laneCacheKey, laneQueryKey, useLane } = __HSW_MODULE_15
 
 // ── module 06b-cockpit-session.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_12 = (() => {
+const __HSW_MODULE_16 = (() => {
 // ── Unified Cockpit Session Data & Panel Prop Builder ──
 //
 // Single canonical source of truth for all three cockpit placements:
@@ -10852,10 +12025,10 @@ function buildPanelProps(s, { t, ctx, viewer, storedSessionId = '', uiKey, heigh
 }
 return { deriveStatusBarPauseState, useCockpitSessionData, buildPanelProps }
 })()
-const { deriveStatusBarPauseState, useCockpitSessionData, buildPanelProps } = __HSW_MODULE_12
+const { deriveStatusBarPauseState, useCockpitSessionData, buildPanelProps } = __HSW_MODULE_16
 
 // ── module 07a-overview-chrome.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_13 = (() => {
+const __HSW_MODULE_17 = (() => {
 // ── Wave 28.9B: CriticalSteps speedup telemetry badge ──────────────────────
 
 function topologyTelemetry(data) {
@@ -12470,10 +13643,10 @@ const WorkstreamFilterBar = memo(function WorkstreamFilterBar({ t, wsIndex, valu
 
 return { swarmSurface, StatusPillBand, Band, SwarmBandStandby, Head, Breadcrumbs, Foot, deriveWorkstreamsFallback, resolveWorkstreamDisplay, buildWorkstreamFilterIndex, matchesWorkstreamFilter, WorkstreamFilterBar }
 })()
-const { swarmSurface, StatusPillBand, Band, SwarmBandStandby, Head, Breadcrumbs, Foot, deriveWorkstreamsFallback, resolveWorkstreamDisplay, buildWorkstreamFilterIndex, matchesWorkstreamFilter, WorkstreamFilterBar } = __HSW_MODULE_13
+const { swarmSurface, StatusPillBand, Band, SwarmBandStandby, Head, Breadcrumbs, Foot, deriveWorkstreamsFallback, resolveWorkstreamDisplay, buildWorkstreamFilterIndex, matchesWorkstreamFilter, WorkstreamFilterBar } = __HSW_MODULE_17
 
 // ── module 07b-overview-workstreams.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_14 = (() => {
+const __HSW_MODULE_18 = (() => {
 function WorkstreamDetail({
   t,
   ctx,
@@ -14815,10 +15988,10 @@ const ShippedSummaryCard = memo(function ShippedSummaryCard({
 })
 return { WorkstreamDetail, wsChipTone, WorkstreamCard, TeamCard, isWatchdogEscalation, isCheckFileEntry, isNoteFileEntry, normalizeFilesData, normalizeBlackboardData, exportSwarmBundle, BlackboardPanel, wsFirstClassRecords, FirstClassWorkstreamsPanel, ShippedSummaryCard }
 })()
-const { WorkstreamDetail, wsChipTone, WorkstreamCard, TeamCard, isWatchdogEscalation, isCheckFileEntry, isNoteFileEntry, normalizeFilesData, normalizeBlackboardData, exportSwarmBundle, BlackboardPanel, wsFirstClassRecords, FirstClassWorkstreamsPanel, ShippedSummaryCard } = __HSW_MODULE_14
+const { WorkstreamDetail, wsChipTone, WorkstreamCard, TeamCard, isWatchdogEscalation, isCheckFileEntry, isNoteFileEntry, normalizeFilesData, normalizeBlackboardData, exportSwarmBundle, BlackboardPanel, wsFirstClassRecords, FirstClassWorkstreamsPanel, ShippedSummaryCard } = __HSW_MODULE_18
 
 // ── module 07c-overview-panels.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_15 = (() => {
+const __HSW_MODULE_19 = (() => {
 const CampaignTrajectoryStrip = memo(function CampaignTrajectoryStrip({
   t,
   ctx,
@@ -16868,10 +18041,10 @@ const Overview = memo(function Overview({
 
 return { Overview }
 })()
-const { Overview } = __HSW_MODULE_15
+const { Overview } = __HSW_MODULE_19
 
 // ── module 07d-capacity-strip.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_16 = (() => {
+const __HSW_MODULE_20 = (() => {
 // ── capacity strip (host-reported capacity, plan V25.8) ────────────────────
 //
 // The board payload carries a `capacity` object owned by the host: profile
@@ -17013,10 +18186,10 @@ function CapacityStrip({ t, capacity }) {
 }
 return { capacityModel, CapacityStrip }
 })()
-const { capacityModel, CapacityStrip } = __HSW_MODULE_16
+const { capacityModel, CapacityStrip } = __HSW_MODULE_20
 
 // ── module 07e-past-swarms.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_17 = (() => {
+const __HSW_MODULE_21 = (() => {
 // ── Past swarms: cross-session history drawer (Wave 2.1) ────────────────────
 //
 // One owner-only surface, two mount points: the "Past" tab in the cockpit panel and a floating
@@ -17674,10 +18847,10 @@ function SwarmPastAction({ ctx }) {
 }
 return { PastSwarmsPanel, PastSwarmsDrawer, SwarmPastAction }
 })()
-const { PastSwarmsPanel, PastSwarmsDrawer, SwarmPastAction } = __HSW_MODULE_17
+const { PastSwarmsPanel, PastSwarmsDrawer, SwarmPastAction } = __HSW_MODULE_21
 
 // ── module 07f-reversibility.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_18 = (() => {
+const __HSW_MODULE_22 = (() => {
 // ── Reversibility: paused-scope card, proof capsule and Undo merge (v26.0 Wave 3.3) ──────────
 //
 // Three small cockpit surfaces backed by the gateway's existing `/say` write route:
@@ -18829,10 +20002,10 @@ const ReversibilityStrip = memo(function ReversibilityStrip({ t, ctx, viewer, sc
 })
 return { PausedScopeCard, ReversibilityStrip }
 })()
-const { PausedScopeCard, ReversibilityStrip } = __HSW_MODULE_18
+const { PausedScopeCard, ReversibilityStrip } = __HSW_MODULE_22
 
 // ── module 07g-outbox.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_19 = (() => {
+const __HSW_MODULE_23 = (() => {
 // ── Wave 28.20: Visual Outbox Staging Tray (`.swarm/outbox/`) ───────────────────────────────
 //
 // Batch external MCP/API mutations and IaC `apply` plans as editable dry-run cards. Every card
@@ -19317,10 +20490,10 @@ const OutboxTray = memo(function OutboxTray({
 })
 return { outboxCardsFromData, outboxIsPending, OutboxTray }
 })()
-const { outboxCardsFromData, outboxIsPending, OutboxTray } = __HSW_MODULE_19
+const { outboxCardsFromData, outboxIsPending, OutboxTray } = __HSW_MODULE_23
 
 // ── module 08-board.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_20 = (() => {
+const __HSW_MODULE_24 = (() => {
 // ── board (replaces Inbox; zero native <select>, markdown, full names) ──────
 
 const KIND_FILTERS = [
@@ -20945,10 +22118,10 @@ const Board = memo(function Board({
 
 return { resolveInteractionMode, RoomComposer, resolveSenderLabel, resolveToLabel, BoardCard, Board }
 })()
-const { resolveInteractionMode, RoomComposer, resolveSenderLabel, resolveToLabel, BoardCard, Board } = __HSW_MODULE_20
+const { resolveInteractionMode, RoomComposer, resolveSenderLabel, resolveToLabel, BoardCard, Board } = __HSW_MODULE_24
 
 // ── module 09a-members-transcript.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_21 = (() => {
+const __HSW_MODULE_25 = (() => {
 // ── members & slide-over conversation drawer ──────────────────────────────
 
 class ProseBoundary extends Component {
@@ -22286,10 +23459,10 @@ function LaneSay({ t, ctx, viewer, scopeId, member, closed, offline = false, onM
 
 return { LaneCopyBtn, shortPath, ThinkingAccordion, ToolRunGroup, TurnSystemCard, TurnUserCard, TurnProseCard, TurnCommentaryCard, buildLiveTurnEntries, LaneSay }
 })()
-const { LaneCopyBtn, shortPath, ThinkingAccordion, ToolRunGroup, TurnSystemCard, TurnUserCard, TurnProseCard, TurnCommentaryCard, buildLiveTurnEntries, LaneSay } = __HSW_MODULE_21
+const { LaneCopyBtn, shortPath, ThinkingAccordion, ToolRunGroup, TurnSystemCard, TurnUserCard, TurnProseCard, TurnCommentaryCard, buildLiveTurnEntries, LaneSay } = __HSW_MODULE_25
 
 // ── module 09b-members-lane-detail.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_22 = (() => {
+const __HSW_MODULE_26 = (() => {
 function LaneDetail({
   t,
   ctx,
@@ -23352,10 +24525,10 @@ function LaneDetail({
 
 return { LaneDetail }
 })()
-const { LaneDetail } = __HSW_MODULE_22
+const { LaneDetail } = __HSW_MODULE_26
 
 // ── module 09c-members-grid.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_23 = (() => {
+const __HSW_MODULE_27 = (() => {
 const resolveMemberTriageTier = m => {
   const monitoring = isMonitoringMember(m)
   if (isOrphanedMember(m)) return 'attention'
@@ -24855,10 +26028,10 @@ const Members = memo(function Members({
 
 return { resolveMemberTriageTier, TRIAGE_ORDER, resolveMemberIsCancelled, resolveAdaptiveDensity, MemberMatrixCell, Members }
 })()
-const { resolveMemberTriageTier, TRIAGE_ORDER, resolveMemberIsCancelled, resolveAdaptiveDensity, MemberMatrixCell, Members } = __HSW_MODULE_23
+const { resolveMemberTriageTier, TRIAGE_ORDER, resolveMemberIsCancelled, resolveAdaptiveDensity, MemberMatrixCell, Members } = __HSW_MODULE_27
 
 // ── module 10a-graph-hive.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_24 = (() => {
+const __HSW_MODULE_28 = (() => {
 // ── GRAPH_TAB_START ───────────────────────────────────────────────────────
 const HEX_ANGLES = [0, 60, 120, 180, 240, 300]
 
@@ -26671,10 +27844,10 @@ const MentionsCanvas = memo(function MentionsCanvas({
 
 return { formatSpan, normalizeGraphData, eventTargets, useGraphStageWidth, GraphHoverInspector, HiveCanvas, MentionsCanvas }
 })()
-const { formatSpan, normalizeGraphData, eventTargets, useGraphStageWidth, GraphHoverInspector, HiveCanvas, MentionsCanvas } = __HSW_MODULE_24
+const { formatSpan, normalizeGraphData, eventTargets, useGraphStageWidth, GraphHoverInspector, HiveCanvas, MentionsCanvas } = __HSW_MODULE_28
 
 // ── module 10b-graph-timeline-flame.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_25 = (() => {
+const __HSW_MODULE_29 = (() => {
 function ScrubberTrack({ events, cursor, onScrub, t = null }) {
   const trackRef = useRef(null)
   const count = events.length
@@ -28678,10 +29851,10 @@ const GraphTab = memo(function GraphTab({
 
 return { GraphTab }
 })()
-const { GraphTab } = __HSW_MODULE_25
+const { GraphTab } = __HSW_MODULE_29
 
 // ── module 10z-keyboard.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_26 = (() => {
+const __HSW_MODULE_30 = (() => {
 // ── keyboard a11y, shortcuts & lazy tab hydration (28.21B) ────────────────
 //
 // Two contracts live here so the panel, the standalone shell and the verifier can share one set
@@ -28867,10 +30040,10 @@ function resetTabHydration() {
 }
 return { COCKPIT_SHORTCUT_KEYS, TAB_NUMBER_KEYS, LAZY_TAB_BOOT_BUDGET_BYTES, LAZY_TAB_KEYS, LAZY_TAB_HYDRATION, isEditableTarget, resolveCockpitShortcut, isImeComposing, trapDialogTabKey, cycleCockpitTab, resolveTablistNavigation, parentScopeOf, markTabHydrated, isTabHydrated, hydratedTabCount, hydratedTabKeys, subscribeTabHydration, resetTabHydration }
 })()
-const { COCKPIT_SHORTCUT_KEYS, TAB_NUMBER_KEYS, LAZY_TAB_BOOT_BUDGET_BYTES, LAZY_TAB_KEYS, LAZY_TAB_HYDRATION, isEditableTarget, resolveCockpitShortcut, isImeComposing, trapDialogTabKey, cycleCockpitTab, resolveTablistNavigation, parentScopeOf, markTabHydrated, isTabHydrated, hydratedTabCount, hydratedTabKeys, subscribeTabHydration, resetTabHydration } = __HSW_MODULE_26
+const { COCKPIT_SHORTCUT_KEYS, TAB_NUMBER_KEYS, LAZY_TAB_BOOT_BUDGET_BYTES, LAZY_TAB_KEYS, LAZY_TAB_HYDRATION, isEditableTarget, resolveCockpitShortcut, isImeComposing, trapDialogTabKey, cycleCockpitTab, resolveTablistNavigation, parentScopeOf, markTabHydrated, isTabHydrated, hydratedTabCount, hydratedTabKeys, subscribeTabHydration, resetTabHydration } = __HSW_MODULE_30
 
 // ── module 11-panel.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_27 = (() => {
+const __HSW_MODULE_31 = (() => {
 // ── files cockpit & command palette ──────────────────────────────────────
 
 // OBS-06: not every artifact is text. A binary payload has no readable diff, and a rename has two
@@ -30999,10 +32172,10 @@ function SwarmActionButton({ ctx }) {
 
 return { isBinaryArtifact, artifactRenameInfo, CapabilityExplorer, Panel, useRootSwarmNotifications, SwarmSurface, SwarmActionButton }
 })()
-const { isBinaryArtifact, artifactRenameInfo, CapabilityExplorer, Panel, useRootSwarmNotifications, SwarmSurface, SwarmActionButton } = __HSW_MODULE_27
+const { isBinaryArtifact, artifactRenameInfo, CapabilityExplorer, Panel, useRootSwarmNotifications, SwarmSurface, SwarmActionButton } = __HSW_MODULE_31
 
 // ── module 11b-resilience.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_28 = (() => {
+const __HSW_MODULE_32 = (() => {
 // ── React error boundaries (OBS-10) ───────────────────────────────────────
 //
 // A malformed gateway payload (a member that is a string, a `null` workstream, a diff that is
@@ -31111,10 +32284,10 @@ function SwarmSection({ id, label, t, resetKey, onReload, onError, children }) {
 }
 return { SwarmSectionFallback, SwarmSectionBoundary, SwarmSection }
 })()
-const { SwarmSectionFallback, SwarmSectionBoundary, SwarmSection } = __HSW_MODULE_28
+const { SwarmSectionFallback, SwarmSectionBoundary, SwarmSection } = __HSW_MODULE_32
 
 // ── module 12-styles.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_29 = (() => {
+const __HSW_MODULE_33 = (() => {
 // ── styles (Dark & Light semantic surfaces; zero --ui-bg-input / native <select>) ──
 
 const CSS = `
@@ -32883,10 +34056,10 @@ function ensureStyle(onDispose) {
 
 return { ensureStyle }
 })()
-const { ensureStyle } = __HSW_MODULE_29
+const { ensureStyle } = __HSW_MODULE_33
 
 // ── module 13-i18n.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_30 = (() => {
+const __HSW_MODULE_34 = (() => {
 // ── strings ───────────────────────────────────────────────────────────────
 
 const EN = {
@@ -35177,10 +36350,10 @@ function lookupSwarmCopy(locale, key, ...args) {
 }
 return { EN, AR, lookupSwarmCopy }
 })()
-const { EN, AR, lookupSwarmCopy } = __HSW_MODULE_30
+const { EN, AR, lookupSwarmCopy } = __HSW_MODULE_34
 
 // ── module 13a-placement.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_31 = (() => {
+const __HSW_MODULE_35 = (() => {
 // ── Pillar 5: User-Selectable Cockpit Placement (Sidecar · Composer · In-Chat) ──
 //
 // Three official Hermes Desktop placement targets, switchable live with zero reload
@@ -36299,10 +37472,10 @@ function createPlacementController({ ctx, getTitle = () => 'Swarm' }) {
 }
 return { getCurrentPlacement, hasChatOverlayArea, resolveEffectivePlacement, resolveStatusBarArea, resolveComposerTopArea, resolveKanbanBadgesArea, SwarmCompanionPill, SwarmComposerSurface, setPlacementViaController, SwarmSidecarSurface, SwarmChatOverlayInner, SwarmChatOverlaySurface, SwarmStatusBarControl, createPlacementController }
 })()
-const { getCurrentPlacement, hasChatOverlayArea, resolveEffectivePlacement, resolveStatusBarArea, resolveComposerTopArea, resolveKanbanBadgesArea, SwarmCompanionPill, SwarmComposerSurface, setPlacementViaController, SwarmSidecarSurface, SwarmChatOverlayInner, SwarmChatOverlaySurface, SwarmStatusBarControl, createPlacementController } = __HSW_MODULE_31
+const { getCurrentPlacement, hasChatOverlayArea, resolveEffectivePlacement, resolveStatusBarArea, resolveComposerTopArea, resolveKanbanBadgesArea, SwarmCompanionPill, SwarmComposerSurface, setPlacementViaController, SwarmSidecarSurface, SwarmChatOverlayInner, SwarmChatOverlaySurface, SwarmStatusBarControl, createPlacementController } = __HSW_MODULE_35
 
 // ── module 13b-settings.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_32 = (() => {
+const __HSW_MODULE_36 = (() => {
 // ── Settings ▸ Plugins page (Progressive 3-Tier IA) ───────────────────────
 
 /**
@@ -38093,10 +39266,10 @@ function SwarmSettingsPage({ ctx }) {
 }
 return { SWARM_QUICK_SETTING_KEYS, SWARM_HIDDEN_SETTING_KEYS, SWARM_TIER2_SETTING_KEYS, SWARM_RESERVED_SETTING_KEYS, SWARM_QUICK_SETTING_FALLBACK, DELEGATION_CONFIG_COMMAND, normalizeDelegationRoutes, normalizeSwarmSettingField, resolveSwarmSettingsFields, coerceSwarmSettingValue, SWARM_CONTROL_LIMIT_FALLBACK, saveSwarmSettingsValues, currentSwarmSettingsRevision, subscribeSwarmSettingsChanged, applySwarmSettingsChanged, SwarmSettingsPage }
 })()
-const { SWARM_QUICK_SETTING_KEYS, SWARM_HIDDEN_SETTING_KEYS, SWARM_TIER2_SETTING_KEYS, SWARM_RESERVED_SETTING_KEYS, SWARM_QUICK_SETTING_FALLBACK, DELEGATION_CONFIG_COMMAND, normalizeDelegationRoutes, normalizeSwarmSettingField, resolveSwarmSettingsFields, coerceSwarmSettingValue, SWARM_CONTROL_LIMIT_FALLBACK, saveSwarmSettingsValues, currentSwarmSettingsRevision, subscribeSwarmSettingsChanged, applySwarmSettingsChanged, SwarmSettingsPage } = __HSW_MODULE_32
+const { SWARM_QUICK_SETTING_KEYS, SWARM_HIDDEN_SETTING_KEYS, SWARM_TIER2_SETTING_KEYS, SWARM_RESERVED_SETTING_KEYS, SWARM_QUICK_SETTING_FALLBACK, DELEGATION_CONFIG_COMMAND, normalizeDelegationRoutes, normalizeSwarmSettingField, resolveSwarmSettingsFields, coerceSwarmSettingValue, SWARM_CONTROL_LIMIT_FALLBACK, saveSwarmSettingsValues, currentSwarmSettingsRevision, subscribeSwarmSettingsChanged, applySwarmSettingsChanged, SwarmSettingsPage } = __HSW_MODULE_36
 
 // ── module 14-index.js ──────────────────────────────────────────────────────
-const __HSW_MODULE_33 = (() => {
+const __HSW_MODULE_37 = (() => {
 // ── registration ──────────────────────────────────────────────────────────
 
 const HermesSwarmPlugin = {
@@ -38455,7 +39628,7 @@ const HermesSwarmPlugin = {
 const __HSW_DEFAULT_EXPORT__ = HermesSwarmPlugin
 return { __HSW_DEFAULT_EXPORT__ }
 })()
-const { __HSW_DEFAULT_EXPORT__ } = __HSW_MODULE_33
+const { __HSW_DEFAULT_EXPORT__ } = __HSW_MODULE_37
 
 // ── exports ──────────────────────────────────────────────────────────────
 export { rootNotificationKey, deriveNotifySnapshot, deriveRootSwarmTransitions, observeRootSwarmState, flushRootSwarmNotifications, resetRootSwarmNotifications, isRtlLocale, resolveTextDir, normalizeTransport, resolveStateApiVersion, isNoRoomState, compareStatePatchOrder, mergeStatePatch, mergeTranscriptData, PX_SIZE, MASCOT_VIEWBOX, MASCOT_STATES, IDLE_VARIANTS, CORE_INK, WORKSTATION_SURFACE, SKIN_TONES, FACE_STYLES, HAIR_RAMPS, CODER_PERSONAS, MASCOT_ROLES, normalizeAvatarRole, getMemberPersona, getPersonaMeta, getAvatarPalette, resolveIdleVariant, resolveAvatarAnimState, createPixelGrid, createPixelGrid64, setPx, fillRect, drawSprite, compileGridToPaths, buildCharacterLayers, buildWorkstationLayers, createReactPixelMascot, createReactMascotGlyph, attachPixelMascotWaapi, collectMascotWaapiAnims, attachMascotWaapi, getMascotMicroDataUri, RoleAvatar, splitUnifiedDiff, windowDiffHunks, noteLiveEventSeen, acquireTransportLease, getTransportLeaseStats, ShippedSummaryCard, resolveInteractionMode, LaneDetail, GraphTab, COCKPIT_SHORTCUT_KEYS, TAB_NUMBER_KEYS, LAZY_TAB_BOOT_BUDGET_BYTES, LAZY_TAB_KEYS, LAZY_TAB_HYDRATION, isEditableTarget, resolveCockpitShortcut, isImeComposing, trapDialogTabKey, cycleCockpitTab, resolveTablistNavigation, parentScopeOf, markTabHydrated, isTabHydrated, hydratedTabCount, hydratedTabKeys, subscribeTabHydration, resetTabHydration, isBinaryArtifact, artifactRenameInfo, SwarmSectionFallback, SwarmSectionBoundary, SwarmSection, lookupSwarmCopy, hasChatOverlayArea, resolveEffectivePlacement, SwarmCompanionPill, SwarmComposerSurface, SwarmSidecarSurface, SwarmChatOverlaySurface, SwarmStatusBarControl, createPlacementController, SWARM_QUICK_SETTING_KEYS, SWARM_HIDDEN_SETTING_KEYS, SWARM_TIER2_SETTING_KEYS, SWARM_RESERVED_SETTING_KEYS, SWARM_QUICK_SETTING_FALLBACK, DELEGATION_CONFIG_COMMAND, normalizeDelegationRoutes, normalizeSwarmSettingField, resolveSwarmSettingsFields, coerceSwarmSettingValue, SWARM_CONTROL_LIMIT_FALLBACK, currentSwarmSettingsRevision, subscribeSwarmSettingsChanged, applySwarmSettingsChanged, SwarmSettingsPage }

@@ -73,6 +73,35 @@ const SdkGlyphSpinner = SdkNs.GlyphSpinner || null
 const SdkDisclosureCaret = SdkNs.DisclosureCaret || null
 const SdkCopyButton = SdkNs.CopyButton || null
 
+const safeAtom = initial => {
+  if (SdkNs && typeof SdkNs.atom === 'function') return SdkNs.atom(initial)
+  let current = initial
+  const listeners = new Set()
+  return {
+    get: () => current,
+    set: next => {
+      current = next
+      for (const fn of listeners) fn(current)
+    },
+    listen: fn => {
+      listeners.add(fn)
+      return () => listeners.delete(fn)
+    }
+  }
+}
+
+const joinClasses = (...parts) => {
+  if (SdkNs && typeof SdkNs.cn === 'function') return SdkNs.cn(...parts)
+  return parts.filter(Boolean).join(' ')
+}
+
+const normalizeDisplayMode = raw => {
+  const s = String(raw || '').trim().toLowerCase()
+  if (s === 'compact') return 'Compact'
+  if (s === 'minimal') return 'Minimal'
+  return 'Full'
+}
+
 const prefersReducedMotion = () =>
   typeof window !== 'undefined' &&
   typeof window.matchMedia === 'function' &&
@@ -101,6 +130,7 @@ const STREAM_MAX_CHARS = 64000
 const STREAM_BASE_CAP = 256
 const PLUGIN_VERSION_FALLBACK = '__HERMES_SWARM_PLUGIN_VERSION__'
 const UI_KEY = 'ui.v3'
+const GAMIFICATION_STORAGE_KEY = 'hsw:gamification:v1'
 const UI_CAP = 40
 const MIN_H = 300
 const DEFAULT_H = 440
