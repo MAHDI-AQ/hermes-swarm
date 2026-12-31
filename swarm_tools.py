@@ -341,6 +341,8 @@ def swarm_plan(
         max_total_packets_per_run=cfg.max_total_packets_per_run,
         packet_timeout_s=cfg.packet_timeout_s,
         force_pyramid=force_pyramid,
+        packet_kinds=[str(p.get("packet_kind") or "work") for p in normalized_packets],
+        plan_wave_count=wave_count,
     )
 
     prefix = swarm_prefix.assemble_static_prefix(

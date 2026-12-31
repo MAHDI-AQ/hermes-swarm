@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -100,6 +101,22 @@ def compute_packet_timeout(packet_timeout_s: int, requested_timeout_s: int | Non
     return min(requested, ceiling)
 
 
+def _plan_shape_text(packet_kinds: Sequence[str]) -> str:
+    """Render the actual plan composition (e.g. '5 work + 1 verifier') deterministically."""
+    counts: dict[str, int] = {}
+    for kind in packet_kinds:
+        normalized = str(kind or "").strip().lower() or "work"
+        counts[normalized] = counts.get(normalized, 0) + 1
+    known_order = ["work", "verifier", "refinery"]
+    parts = [f"{counts[k]} {k}" for k in known_order if counts.get(k)]
+    parts += [
+        f"{counts[k]} {k}"
+        for k in sorted(counts)
+        if k not in known_order and counts.get(k)
+    ]
+    return " + ".join(parts) if parts else "0 packet(s)"
+
+
 def build_coordinator_budget_directive(
     *,
     mode: TopologyMode,
@@ -115,21 +132,41 @@ def build_coordinator_budget_directive(
     max_swarm_depth: int,
     max_total_packets_per_run: int,
     packet_timeout_s: int,
+    packet_kinds: Sequence[str] | None = None,
+    plan_wave_count: int | None = None,
 ) -> str:
-    """Generate an explicit, compact coordinator budget directive for user-tail context."""
-    if mode == "pyramid":
+    """Generate an explicit, compact coordinator budget directive for user-tail context.
+
+    When ``packet_kinds`` is provided, the topology text is derived from the ACTUAL
+    normalized plan (composition + DAG wave count) and the M-derived shape is only
+    reported as a labeled capacity envelope, so the directive can never contradict
+    the plan the run actually builds.
+    """
+    envelope = ""
+    if packet_kinds is not None:
+        shape = f"{mode} plan: {_plan_shape_text(packet_kinds)}"
+        waves = max(1, int(plan_wave_count)) if plan_wave_count is not None else batch_waves
+        if mode == "pyramid":
+            envelope = (
+                f"; capacity envelope {lead_count} @lead(s) x up to "
+                f"{workers_per_lead} @worker(s)"
+            )
+    elif mode == "pyramid":
         shape = (
             f"pyramid (2-tier: @coordinator -> {lead_count} @lead(s) x up to "
             f"{workers_per_lead} @worker(s))"
         )
+        waves = batch_waves
     elif mode == "elastic":
         shape = f"elastic (1-tier direct dispatch scaled for {effective_packets} packet(s))"
+        waves = batch_waves
     else:
         shape = f"flat (1-tier parallel dispatch, wave_width={wave_width})"
+        waves = batch_waves
     return (
-        f"Swarm budget directive: topology={shape}; concurrency={effective_concurrency}/"
+        f"Swarm budget directive: topology={shape}{envelope}; concurrency={effective_concurrency}/"
         f"{max_concurrent_children} (M); packets={effective_packets}/{max_total_packets_per_run} "
-        f"across {batch_waves} wave(s); depth={current_depth}/{max_swarm_depth}; "
+        f"across {waves} wave(s); depth={current_depth}/{max_swarm_depth}; "
         f"packet_timeout={packet_timeout_s}s. Do not exceed M active children or max_swarm_depth."
     )
 
@@ -144,6 +181,8 @@ def compute_scaling_plan(
     packet_timeout_s: int = 600,
     adaptive_concurrency: int | None = None,
     force_pyramid: bool = False,
+    packet_kinds: Sequence[str] | None = None,
+    plan_wave_count: int | None = None,
 ) -> ScalingPlan:
     """Compute flat (M <= 12) vs proportional pyramid (M > 12) topology for a run."""
     m = max(1, int(max_concurrent_children))
@@ -210,6 +249,8 @@ def compute_scaling_plan(
         max_swarm_depth=max_depth,
         max_total_packets_per_run=ceiling,
         packet_timeout_s=timeout_s,
+        packet_kinds=packet_kinds,
+        plan_wave_count=plan_wave_count,
     )
     return ScalingPlan(
         mode=mode,
