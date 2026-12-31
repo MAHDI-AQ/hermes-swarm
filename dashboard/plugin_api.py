@@ -36,6 +36,12 @@ _MAX_ARTIFACT_BYTES = 65_536
 _MAX_MANIFEST_BYTES = 262_144
 _MAX_ITEM_IDS = 200
 _MAX_NOTE_CHARS = 500
+# Upper bound for the recursive parent_run_id walk used by the outbox decision
+# scope. Mirrors swarm_store._OUTBOX_SCOPE_MAX_DEPTH (standalone: no plugin
+# imports). Cycle-safe (UNION ALL + depth cap + dedupe) so malformed chains
+# cannot loop forever; generous relative to max_swarm_depth so real pyramids
+# are never truncated.
+_OUTBOX_SCOPE_MAX_DEPTH = 64
 _SAFE_SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _GIT_HEX_REF_RE = re.compile(r"[0-9a-fA-F]{7,64}")
 _BUSY_TIMEOUT_MS = 10_000
@@ -414,6 +420,41 @@ def _resolve_run_row(
     return conn.execute("SELECT * FROM runs ORDER BY updated_at DESC LIMIT 1").fetchone()
 
 
+def _outbox_scope_run_ids(conn: sqlite3.Connection, run_id: str) -> list[str]:
+    """run_id plus every descendant run reachable through runs.parent_run_id.
+
+    Standalone mirror of SwarmStore._outbox_scope_run_ids (no plugin imports):
+    nested pyramid workers stage outbox items under their SUB-run, so ancestor
+    runs aggregate decisions over this scope. The recursive walk is cycle-safe
+    and bounded by _OUTBOX_SCOPE_MAX_DEPTH; the requested run_id is always
+    included even when absent from runs (legacy/orphan item compatibility).
+    """
+    clean = str(run_id or "").strip()
+    if not clean:
+        return []
+    rows = conn.execute(
+        """
+        WITH RECURSIVE scope(run_id, depth) AS (
+            SELECT run_id, 0 FROM runs WHERE run_id = ?
+            UNION ALL
+            SELECT r.run_id, scope.depth + 1
+            FROM runs r JOIN scope ON r.parent_run_id = scope.run_id
+            WHERE scope.depth < ?
+        )
+        SELECT run_id FROM scope
+        """,
+        (clean, _OUTBOX_SCOPE_MAX_DEPTH),
+    ).fetchall()
+    ordered: list[str] = [clean]
+    seen: set[str] = {clean}
+    for row in rows:
+        rid = str(row[0])
+        if rid not in seen:
+            seen.add(rid)
+            ordered.append(rid)
+    return ordered
+
+
 def _read_state_from_db(
     db_path: Path,
     *,
@@ -476,11 +517,17 @@ def _read_state_from_db(
         ).fetchall()
         outbox_rows: list[sqlite3.Row] = []
         try:
+            # Aggregate over the run + descendant runs (parent_run_id chain) so
+            # nested pyramid workers' outbox actions surface at the parent,
+            # mirroring SwarmStore.build_state_payload (items keep their
+            # originating run_id).
+            scope_ids = _outbox_scope_run_ids(conn, rid)
+            scope_ph = ",".join("?" for _ in scope_ids)
             outbox_rows = conn.execute(
                 "SELECT item_id, run_id, worker_id, action_type, summary, payload_json, "
                 "status, decision_note, created_at, updated_at "
-                "FROM outbox_items WHERE run_id=? ORDER BY created_at ASC",
-                (rid,),
+                f"FROM outbox_items WHERE run_id IN ({scope_ph}) ORDER BY created_at ASC",
+                tuple(scope_ids),
             ).fetchall()
         except sqlite3.OperationalError as exc:
             if _is_lock_error(exc):
@@ -871,6 +918,29 @@ def _list_runs_from_db(
                 "FROM runs ORDER BY updated_at DESC LIMIT ?",
                 (cap,),
             ).fetchall()
+        # Additive nested-outbox projection: per-run pending counts aggregate
+        # over the run + descendant runs (parent_run_id chain), mirroring the
+        # store's build_state_payload outbox scope. Missing outbox_items table
+        # degrades to 0; lock errors propagate to the outer 503 handler.
+        runs_out: list[dict[str, Any]] = []
+        try:
+            for r in rows:
+                d = dict(r)
+                scope_ids = _outbox_scope_run_ids(conn, str(r["run_id"]))
+                scope_ph = ",".join("?" for _ in scope_ids)
+                cnt_row = conn.execute(
+                    "SELECT COUNT(*) FROM outbox_items WHERE run_id IN ("
+                    f"{scope_ph}) AND status='pending'",
+                    tuple(scope_ids),
+                ).fetchone()
+                d["outbox_pending_count"] = int(cnt_row[0]) if cnt_row is not None else 0
+                runs_out.append(d)
+        except sqlite3.OperationalError as exc:
+            if _is_lock_error(exc):
+                raise
+            runs_out = [{**dict(r), "outbox_pending_count": 0} for r in rows]
+        except sqlite3.Error:
+            runs_out = [{**dict(r), "outbox_pending_count": 0} for r in rows]
     except sqlite3.OperationalError as exc:
         if _is_lock_error(exc):
             raise HTTPException(
@@ -886,7 +956,7 @@ def _list_runs_from_db(
     finally:
         conn.close()
 
-    runs = [dict(r) for r in rows]
+    runs = runs_out
     return {"ok": True, "api_version": API_VERSION, "runs": runs, "count": len(runs)}
 
 
@@ -1202,18 +1272,23 @@ def _apply_control_action(
             decision = "approved" if action == "approve_outbox" else "dismissed"
             safe_note = _redact_text(note, limit=_MAX_NOTE_CHARS)
             clean_ids = [str(x).strip() for x in (item_ids or []) if str(x).strip()]
+            # Scope read stays inside the same BEGIN IMMEDIATE transaction (RMW
+            # invariant), mirroring SwarmStore.decide_outbox_items: decisions
+            # cover this run plus descendant runs (nested workers surface here).
+            scope_ids = _outbox_scope_run_ids(conn, rid)
+            scope_ph = ",".join("?" for _ in scope_ids)
             if clean_ids:
                 placeholders = ",".join("?" for _ in clean_ids)
                 conn.execute(
                     f"UPDATE outbox_items SET status=?, decision_note=?, updated_at=? "
-                    f"WHERE run_id=? AND item_id IN ({placeholders})",
-                    (decision, safe_note, now, rid, *clean_ids),
+                    f"WHERE run_id IN ({scope_ph}) AND item_id IN ({placeholders})",
+                    (decision, safe_note, now, *scope_ids, *clean_ids),
                 )
             else:
                 conn.execute(
-                    "UPDATE outbox_items SET status=?, decision_note=?, updated_at=? "
-                    "WHERE run_id=? AND status='pending'",
-                    (decision, safe_note, now, rid),
+                    f"UPDATE outbox_items SET status=?, decision_note=?, updated_at=? "
+                    f"WHERE run_id IN ({scope_ph}) AND status='pending'",
+                    (decision, safe_note, now, *scope_ids),
                 )
         conn.execute("COMMIT")
 
@@ -1263,9 +1338,16 @@ def _apply_control_action(
                     except (OSError, subprocess.SubprocessError):
                         pass
             conn.execute("BEGIN IMMEDIATE")
+            # Match swarm_tools.py undo semantics: undo rolls back the integration, so
+            # the run returns to 'running' and the coordinator can continue without a
+            # forced resume. 'paused' is reserved for deliberate operator pauses and
+            # breaker trips; a deliberately 'stopped' run is terminal (resume refuses
+            # it), so preserve it rather than resurrect.
+            pre_undo_status = str(undo_row["status"] or "") if "status" in row_keys else ""
+            post_undo_status = "stopped" if pre_undo_status == "stopped" else "running"
             conn.execute(
-                "UPDATE runs SET status='paused', undo_status='undone', updated_at=? WHERE run_id=?",
-                (done_ts, rid),
+                "UPDATE runs SET status=?, undo_status='undone', updated_at=? WHERE run_id=?",
+                (post_undo_status, done_ts, rid),
             )
             conn.execute(
                 "UPDATE packets SET status='completed', updated_at=? WHERE run_id=? AND status='integrated'",
@@ -2613,10 +2695,15 @@ def _outbox_view(db_path: Path, p: dict[str, Any]) -> dict[str, Any]:
         if run is None:
             return empty
         rid = str(run["run_id"])
+        # Scope-aware listing mirroring SwarmStore.list_outbox_items_in_scope:
+        # nested pyramid workers' items surface at ancestor runs and keep their
+        # originating run_id (identical to rid for non-nested runs).
+        scope_ids = _outbox_scope_run_ids(conn, rid)
+        scope_ph = ",".join("?" for _ in scope_ids)
         rows = conn.execute(
             "SELECT item_id, run_id, worker_id, action_type, summary, payload_json, status, decision_note, created_at, updated_at "
-            "FROM outbox_items WHERE run_id=? ORDER BY created_at ASC LIMIT 500",
-            (rid,),
+            f"FROM outbox_items WHERE run_id IN ({scope_ph}) ORDER BY created_at ASC LIMIT 500",
+            tuple(scope_ids),
         ).fetchall()
         pending: list[dict[str, Any]] = []
         resolved: list[dict[str, Any]] = []
@@ -2625,7 +2712,7 @@ def _outbox_view(db_path: Path, p: dict[str, Any]) -> dict[str, Any]:
                 "id": str(r["item_id"]),
                 "card_id": str(r["item_id"]),
                 "item_id": str(r["item_id"]),
-                "run_id": rid,
+                "run_id": str(r["run_id"]),
                 "worker_id": str(r["worker_id"]),
                 "action_type": str(r["action_type"]),
                 "kind": str(r["action_type"]),
