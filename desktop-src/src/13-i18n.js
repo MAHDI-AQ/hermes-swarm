@@ -104,7 +104,23 @@ const EN = {
     waitP95Title: '95th percentile queue wait',
     notReported: 'Not reported by the host',
     profile: 'profile',
-    profileTitle: profile => `Active engine profile: ${profile}`
+    profileTitle: profile => `Active engine profile: ${profile}`,
+    resume: 'Resume',
+    resetBreaker: 'Reset Breaker',
+    stop: 'Stop',
+    historyShow: 'History & Artifacts',
+    historyHide: 'Hide History & Artifacts',
+    handover: 'Handover',
+    proofCapsule: 'Proof Capsule',
+    proof: 'Proof',
+    outboxTitle: n => `Action Outbox (${n} pending)`,
+    approve: 'Approve',
+    dismiss: 'Dismiss',
+    approveAll: 'Approve All',
+    dismissAll: 'Dismiss All',
+    noPastRuns: 'No past runs recorded yet.',
+    decidedOutbox: list => `Decided outbox: ${list}`,
+    artifactMissing: (kind, id) => `Artifact (${kind}) not found for ${id}`,
   },
   tab: { overview: 'Overview', board: 'Board', members: 'Members', files: 'Files', graph: 'Graph', past: 'Past' },
   past: {
@@ -623,6 +639,66 @@ const EN = {
   resilience: {
     sectionFailed: 'This section could not render.',
     reloadSection: 'Reload Section'
+  },
+  telemetry: {
+    cacheHit: pct => `Cache ${pct}`,
+    yieldSaved: tok => `Yield saved ${tok} tok`,
+    steps: n => `${n} steps`,
+    tokensSaved: tok => `${tok} tok saved`
+  },
+  breaker: {
+    billing: 'Billing / Quota Halt (402)',
+    rateLimit: 'Rate Limit Backoff (429)',
+    conflict: 'Merge Conflict Halt',
+    generic: 'Circuit Breaker Tripped',
+    retryIn: s => `Retry in ${s}s`
+  },
+  gamification: {
+    hudLabel: 'Swarm progression and gamification',
+    displayLabel: 'Mascot & Gamification',
+    levelShort: lvl => `Lv.${lvl}`,
+    xpProgress: (cur, next) => `${cur} / ${next} XP`,
+    streak: n => `${n} streak`,
+    waveCompleteTitle: 'Wave Complete!',
+    waveCompleteSub: (done, total, xp) => `${done}/${total} packets integrated · +${xp} XP earned`,
+    phase: {
+      launch: 'Launch',
+      plan: 'Plan',
+      build: 'Build',
+      verify: 'Verify',
+      shipped: 'Shipped'
+    },
+    badges: {
+      first_wave: { label: 'First Wave', proof: 'Completed first swarm work packet' },
+      cache_master: { label: 'Cache Whisperer', proof: 'Reached >= 80% prompt-cache hit rate' },
+      yield_saver: { label: 'Token Alchemist', proof: 'Saved >= 25k tokens via compact yields' },
+      clean_sweep: { label: 'Clean Sweep', proof: 'Completed run with zero failures and zero conflicts' },
+      pyramid_commander: { label: 'Pyramid Commander', proof: 'Orchestrated a multi-tier Pyramid swarm (> 12 workers)' },
+      streak_flame: { label: 'Hot Streak', proof: 'Reached a 5+ clean completion streak' },
+      conflict_resolver: { label: 'Zero-Conflict Merge', proof: 'Landed Git Worktree run with zero conflicts' },
+      resilient_recovery: { label: 'Breaker Survivor', proof: 'Preserved completed work across a provider halt' }
+    }
+  },
+  scaling: {
+    flat: 'Flat',
+    pyramid: 'Pyramid',
+    elastic: 'Elastic',
+    workers: (active, cap) => (cap > 0 ? `${active} / ${cap} workers` : `${active} active`),
+    title: 'Concurrency ceiling inherited from Hermes delegation.max_concurrent_children'
+  },
+  workspace: {
+    gitWorktree: 'Git Worktree',
+    nonGit: 'Non-Git Workspace',
+    remoteScoped: 'Remote Scoped',
+    healthy: 'Healthy',
+    scopeWarn: 'Scope warning',
+    conflicts: n => (n === 1 ? '1 conflict' : `${n} conflicts`)
+  },
+  route: {
+    defaultLabel: 'Default',
+    fallback: 'Fallback',
+    refused: 'Refused',
+    saved: tok => `${tok} saved`
   },
   settings: {
     quickTitle: 'Quick settings',
@@ -1237,7 +1313,23 @@ const AR = {
     waitP95Title: 'الشريحة المئوية 95 لانتظار الطابور',
     notReported: 'غير مُبلّغ من المضيف',
     profile: 'الملف',
-    profileTitle: profile => `ملف المحرك النشط: ${profile}`
+    profileTitle: profile => `ملف المحرك النشط: ${profile}`,
+    resume: 'استئناف',
+    resetBreaker: 'إعادة ضبط القاطع',
+    stop: 'إيقاف',
+    historyShow: 'السجل والمخرجات',
+    historyHide: 'إخفاء السجل والمخرجات',
+    handover: 'التسليم',
+    proofCapsule: 'كبسولة الإثبات',
+    proof: 'إثبات',
+    outboxTitle: n => `صندوق الإجراءات (${n} معلّق)`,
+    approve: 'اعتماد',
+    dismiss: 'رفض',
+    approveAll: 'اعتماد الكل',
+    dismissAll: 'رفض الكل',
+    noPastRuns: 'لا توجد تشغيلات سابقة مسجلة بعد.',
+    decidedOutbox: list => `إجراءات محسومة: ${list}`,
+    artifactMissing: (kind, id) => `المخرج (${kind}) غير موجود للتشغيل ${id}`,
   },
   tab: { overview: 'نظرة عامة', board: 'اللوحة', members: 'الأعضاء', files: 'الملفات', graph: 'الرسم', past: 'السابقة' },
   past: {
@@ -1761,6 +1853,66 @@ const AR = {
   resilience: {
     sectionFailed: 'تعذّر عرض هذا القسم.',
     reloadSection: 'إعادة تحميل القسم'
+  },
+  telemetry: {
+    cacheHit: pct => `كاش ${pct}`,
+    yieldSaved: tok => `توفير المخرجات ${tok} توكن`,
+    steps: n => `${n} خطوات`,
+    tokensSaved: tok => `تم توفير ${tok} توكن`
+  },
+  breaker: {
+    billing: 'توقف بسبب الفوترة أو الرصيد (402)',
+    rateLimit: 'انتظار بسبب حد المعدّل (429)',
+    conflict: 'توقف بسبب تعارض دمج',
+    generic: 'تم تفعيل قاطع الحماية',
+    retryIn: s => `إعادة المحاولة خلال ${s}ث`
+  },
+  gamification: {
+    hudLabel: 'تقدّم السرب ونظام المكافآت',
+    displayLabel: 'الشخصيات والمكافآت',
+    levelShort: lvl => `مستوى ${lvl}`,
+    xpProgress: (cur, next) => `${cur} / ${next} XP`,
+    streak: n => `سلسلة ${n}`,
+    waveCompleteTitle: 'اكتملت الموجة!',
+    waveCompleteSub: (done, total, xp) => `تم دمج ${done}/${total} حزمة · +${xp} XP`,
+    phase: {
+      launch: 'إطلاق',
+      plan: 'تخطيط',
+      build: 'بناء',
+      verify: 'تحقق',
+      shipped: 'مكتمل'
+    },
+    badges: {
+      first_wave: { label: 'الموجة الأولى', proof: 'أكمل أول حزمة عمل في السرب' },
+      cache_master: { label: 'خبير الكاش', proof: 'وصل إلى نسبة إصابة كاش 80% أو أكثر' },
+      yield_saver: { label: 'موفّر التوكنات', proof: 'وفّر 25 ألف توكن أو أكثر عبر الملخصات المضغوطة' },
+      clean_sweep: { label: 'اجتياز نظيف', proof: 'أكمل التشغيل بدون أخطاء أو تعارضات' },
+      pyramid_commander: { label: 'قائد الهرم', proof: 'أدار سرباً هرمياً بأكثر من 12 عاملاً' },
+      streak_flame: { label: 'سلسلة مشتعلة', proof: 'وصل إلى 5 إكمالات متتالية نظيفة' },
+      conflict_resolver: { label: 'دمج بلا تعارض', proof: 'دمج تشغيل Git Worktree بدون أي تعارض' },
+      resilient_recovery: { label: 'ناجي القاطع', proof: 'حافظ على العمل المكتمل رغم توقف المزوّد' }
+    }
+  },
+  scaling: {
+    flat: 'مسطّح',
+    pyramid: 'هرمي',
+    elastic: 'مرن',
+    workers: (active, cap) => (cap > 0 ? `${active} / ${cap} عامل` : `${active} نشط`),
+    title: 'سقف التوازي موروث مباشرة من إعداد Hermes delegation.max_concurrent_children'
+  },
+  workspace: {
+    gitWorktree: 'فرع Git معزول',
+    nonGit: 'مجلد غير Git',
+    remoteScoped: 'نطاق عن بُعد',
+    healthy: 'سليم',
+    scopeWarn: 'تحذير نطاق',
+    conflicts: n => (n === 1 ? 'تعارض واحد' : `${n} تعارضات`)
+  },
+  route: {
+    defaultLabel: 'الافتراضي',
+    fallback: 'احتياطي',
+    refused: 'مرفوض',
+    saved: tok => `تم توفير ${tok}`
   },
   settings: {
     quickTitle: 'الإعدادات السريعة',

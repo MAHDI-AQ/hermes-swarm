@@ -491,6 +491,22 @@ const joinClasses = (...parts) => {
   return parts.filter(Boolean).join(' ')
 }
 
+const formatCompact = value => {
+  const n = Number(value)
+  if (!Number.isFinite(n) || n <= 0) return '0'
+  if (SdkNs && typeof SdkNs.compactNumber === 'function') return String(SdkNs.compactNumber(n))
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1).replace(/\.0$/, '')}k`
+  return String(Math.round(n))
+}
+
+const formatPercent = value => {
+  const n = Number(value)
+  if (!Number.isFinite(n) || n < 0) return '0%'
+  const clamped = Math.min(100, n)
+  return `${clamped.toFixed(clamped % 1 === 0 ? 0 : 1)}%`
+}
+
 const normalizeDisplayMode = raw => {
   const s = String(raw || '').trim().toLowerCase()
   if (s === 'compact') return 'Compact'
@@ -2353,9 +2369,9 @@ const setScopeId = (key, scopeId) => patchUi(key, { scopeId: { ...($ui.get().sco
 const setPastSwarm = (key, swarmId) =>
   patchUi(key, { pastSwarm: { ...($ui.get().pastSwarm || {}), [key]: String(swarmId || '') } })
 
-return { useIsomorphicLayoutEffect, useSnapOnExpand, snapContainerBottom, handleStickySentinel, atom, PanelEmpty, PALETTE_AREA, KEYBINDS_AREA, SearchField, StatusDot, cn, host, useComposerSession, usePluginI18n, useQuery, useValue, SdkQueryClient, SdkMessageTextContent, SdkGlyphSpinner, SdkDisclosureCaret, SdkCopyButton, safeAtom, joinClasses, normalizeDisplayMode, prefersReducedMotion, ID, STATE_ACTIVE_MS, STATE_MS, STATE_SLOW_MS, TELEMETRY_STREAM_MS, LANE_MS, LANE_LIVE_MS, FEED_LIMIT, MEMBERS_PAGE_CARDS, MEMBERS_PAGE_MATRIX, STATE_API_VERSION, MD_CACHE_MAX, PLUGIN_VERSION_FALLBACK, UI_KEY, MIN_H, DEFAULT_H, MAX_FRACTION, resolvePluginVersion, normalizeTransport, resolveStateApiVersion, stateVersionSkew, isSkeletalState, pluginVersionSkew, isNoRoomState, isNoRoomError, stateErrorMessage, TABS, $ui, $swarmStatus, $statusBarSummary, $transport, UI_PLACEMENTS, UI_PLACEMENT_KEY, normalizeUiPlacement, $placement, setUiPlacement, seedUiPlacement, useUiPlacement, $sidecarOpen, setSidecarOpen, useSidecarOpen, PaneContext, _mountedPanes, $lightbox, getLightboxFor, openLightbox, closeLightbox, $mascotInspector, getMascotInspectorFor, openMascotInspector, closeMascotInspector, $fxMode, setFxMode, useFxMode, setLocaleOverride, hydratePrefs, useLocaleOverride, txCacheByKey, addLaneSyncListener, removeLaneSyncListener, notifyLaneSync, boardFallbackListeners, mountedSessions, storedSessionQueryParam, getRootSwarmId, resolveStoredSessionForViewer, withStoredSessionBody, collectBindingScopeAndMembers, sessionKeyVariants, isScopeReopenEvent, isScopeLifecycleEvent, payloadMatchesBinding, isStreamEventForMountedSurface, pruneLiveStreamsToMounted, useSafeAtomValue, rememberStartedAt, reconcileStateData, compareStatePatchOrder, mergeStatePatch, applyOptimisticReopenState, syncLiveStreamsFromMembers, applyLiveStreamEvent, setLiveStreamSnapshot, mergeTranscriptData, useMemberLiveStream, applyLiveActivityEvent, useMemberLiveActivity, uiAt, getComposerDraft, setComposerDraft, clearComposerDraft, useModalFocusTrap, prune, setExpanded, setTab, setHeight, setScopeId, setPastSwarm }
+return { useIsomorphicLayoutEffect, useSnapOnExpand, snapContainerBottom, handleStickySentinel, atom, PanelEmpty, PALETTE_AREA, KEYBINDS_AREA, SearchField, StatusDot, cn, host, useComposerSession, usePluginI18n, useQuery, useValue, SdkQueryClient, SdkMessageTextContent, SdkGlyphSpinner, SdkDisclosureCaret, SdkCopyButton, safeAtom, joinClasses, formatCompact, formatPercent, normalizeDisplayMode, prefersReducedMotion, ID, STATE_ACTIVE_MS, STATE_MS, STATE_SLOW_MS, TELEMETRY_STREAM_MS, LANE_MS, LANE_LIVE_MS, FEED_LIMIT, MEMBERS_PAGE_CARDS, MEMBERS_PAGE_MATRIX, STATE_API_VERSION, MD_CACHE_MAX, PLUGIN_VERSION_FALLBACK, UI_KEY, GAMIFICATION_STORAGE_KEY, MIN_H, DEFAULT_H, MAX_FRACTION, resolvePluginVersion, normalizeTransport, resolveStateApiVersion, stateVersionSkew, isSkeletalState, pluginVersionSkew, isNoRoomState, isNoRoomError, stateErrorMessage, TABS, $ui, $swarmStatus, $statusBarSummary, $transport, UI_PLACEMENTS, UI_PLACEMENT_KEY, normalizeUiPlacement, $placement, setUiPlacement, seedUiPlacement, useUiPlacement, $sidecarOpen, setSidecarOpen, useSidecarOpen, PaneContext, _mountedPanes, $lightbox, getLightboxFor, openLightbox, closeLightbox, $mascotInspector, getMascotInspectorFor, openMascotInspector, closeMascotInspector, $fxMode, setFxMode, useFxMode, setLocaleOverride, hydratePrefs, useLocaleOverride, txCacheByKey, addLaneSyncListener, removeLaneSyncListener, notifyLaneSync, boardFallbackListeners, mountedSessions, storedSessionQueryParam, getRootSwarmId, resolveStoredSessionForViewer, withStoredSessionBody, collectBindingScopeAndMembers, sessionKeyVariants, isScopeReopenEvent, isScopeLifecycleEvent, payloadMatchesBinding, isStreamEventForMountedSurface, pruneLiveStreamsToMounted, useSafeAtomValue, rememberStartedAt, reconcileStateData, compareStatePatchOrder, mergeStatePatch, applyOptimisticReopenState, syncLiveStreamsFromMembers, applyLiveStreamEvent, setLiveStreamSnapshot, mergeTranscriptData, useMemberLiveStream, applyLiveActivityEvent, useMemberLiveActivity, uiAt, getComposerDraft, setComposerDraft, clearComposerDraft, useModalFocusTrap, prune, setExpanded, setTab, setHeight, setScopeId, setPastSwarm }
 })()
-const { useIsomorphicLayoutEffect, useSnapOnExpand, snapContainerBottom, handleStickySentinel, atom, PanelEmpty, PALETTE_AREA, KEYBINDS_AREA, SearchField, StatusDot, cn, host, useComposerSession, usePluginI18n, useQuery, useValue, SdkQueryClient, SdkMessageTextContent, SdkGlyphSpinner, SdkDisclosureCaret, SdkCopyButton, safeAtom, joinClasses, normalizeDisplayMode, prefersReducedMotion, ID, STATE_ACTIVE_MS, STATE_MS, STATE_SLOW_MS, TELEMETRY_STREAM_MS, LANE_MS, LANE_LIVE_MS, FEED_LIMIT, MEMBERS_PAGE_CARDS, MEMBERS_PAGE_MATRIX, STATE_API_VERSION, MD_CACHE_MAX, PLUGIN_VERSION_FALLBACK, UI_KEY, MIN_H, DEFAULT_H, MAX_FRACTION, resolvePluginVersion, normalizeTransport, resolveStateApiVersion, stateVersionSkew, isSkeletalState, pluginVersionSkew, isNoRoomState, isNoRoomError, stateErrorMessage, TABS, $ui, $swarmStatus, $statusBarSummary, $transport, UI_PLACEMENTS, UI_PLACEMENT_KEY, normalizeUiPlacement, $placement, setUiPlacement, seedUiPlacement, useUiPlacement, $sidecarOpen, setSidecarOpen, useSidecarOpen, PaneContext, _mountedPanes, $lightbox, getLightboxFor, openLightbox, closeLightbox, $mascotInspector, getMascotInspectorFor, openMascotInspector, closeMascotInspector, $fxMode, setFxMode, useFxMode, setLocaleOverride, hydratePrefs, useLocaleOverride, txCacheByKey, addLaneSyncListener, removeLaneSyncListener, notifyLaneSync, boardFallbackListeners, mountedSessions, storedSessionQueryParam, getRootSwarmId, resolveStoredSessionForViewer, withStoredSessionBody, collectBindingScopeAndMembers, sessionKeyVariants, isScopeReopenEvent, isScopeLifecycleEvent, payloadMatchesBinding, isStreamEventForMountedSurface, pruneLiveStreamsToMounted, useSafeAtomValue, rememberStartedAt, reconcileStateData, compareStatePatchOrder, mergeStatePatch, applyOptimisticReopenState, syncLiveStreamsFromMembers, applyLiveStreamEvent, setLiveStreamSnapshot, mergeTranscriptData, useMemberLiveStream, applyLiveActivityEvent, useMemberLiveActivity, uiAt, getComposerDraft, setComposerDraft, clearComposerDraft, useModalFocusTrap, prune, setExpanded, setTab, setHeight, setScopeId, setPastSwarm } = __HSW_MODULE_03
+const { useIsomorphicLayoutEffect, useSnapOnExpand, snapContainerBottom, handleStickySentinel, atom, PanelEmpty, PALETTE_AREA, KEYBINDS_AREA, SearchField, StatusDot, cn, host, useComposerSession, usePluginI18n, useQuery, useValue, SdkQueryClient, SdkMessageTextContent, SdkGlyphSpinner, SdkDisclosureCaret, SdkCopyButton, safeAtom, joinClasses, formatCompact, formatPercent, normalizeDisplayMode, prefersReducedMotion, ID, STATE_ACTIVE_MS, STATE_MS, STATE_SLOW_MS, TELEMETRY_STREAM_MS, LANE_MS, LANE_LIVE_MS, FEED_LIMIT, MEMBERS_PAGE_CARDS, MEMBERS_PAGE_MATRIX, STATE_API_VERSION, MD_CACHE_MAX, PLUGIN_VERSION_FALLBACK, UI_KEY, GAMIFICATION_STORAGE_KEY, MIN_H, DEFAULT_H, MAX_FRACTION, resolvePluginVersion, normalizeTransport, resolveStateApiVersion, stateVersionSkew, isSkeletalState, pluginVersionSkew, isNoRoomState, isNoRoomError, stateErrorMessage, TABS, $ui, $swarmStatus, $statusBarSummary, $transport, UI_PLACEMENTS, UI_PLACEMENT_KEY, normalizeUiPlacement, $placement, setUiPlacement, seedUiPlacement, useUiPlacement, $sidecarOpen, setSidecarOpen, useSidecarOpen, PaneContext, _mountedPanes, $lightbox, getLightboxFor, openLightbox, closeLightbox, $mascotInspector, getMascotInspectorFor, openMascotInspector, closeMascotInspector, $fxMode, setFxMode, useFxMode, setLocaleOverride, hydratePrefs, useLocaleOverride, txCacheByKey, addLaneSyncListener, removeLaneSyncListener, notifyLaneSync, boardFallbackListeners, mountedSessions, storedSessionQueryParam, getRootSwarmId, resolveStoredSessionForViewer, withStoredSessionBody, collectBindingScopeAndMembers, sessionKeyVariants, isScopeReopenEvent, isScopeLifecycleEvent, payloadMatchesBinding, isStreamEventForMountedSurface, pruneLiveStreamsToMounted, useSafeAtomValue, rememberStartedAt, reconcileStateData, compareStatePatchOrder, mergeStatePatch, applyOptimisticReopenState, syncLiveStreamsFromMembers, applyLiveStreamEvent, setLiveStreamSnapshot, mergeTranscriptData, useMemberLiveStream, applyLiveActivityEvent, useMemberLiveActivity, uiAt, getComposerDraft, setComposerDraft, clearComposerDraft, useModalFocusTrap, prune, setExpanded, setTab, setHeight, setScopeId, setPastSwarm } = __HSW_MODULE_03
 
 // ── module 02-formatters.js ──────────────────────────────────────────────────────
 const __HSW_MODULE_04 = (() => {
@@ -6764,8 +6780,9 @@ const GamificationHud = memo(function GamificationHud({
     ]
   })
 })
-return {  }
+return { normalizeGamificationProfile, $gamification, applySwarmSnapshotToGamification, GamificationHud }
 })()
+const { normalizeGamificationProfile, $gamification, applySwarmSnapshotToGamification, GamificationHud } = __HSW_MODULE_08
 
 // ── module 04-badges.js ──────────────────────────────────────────────────────
 const __HSW_MODULE_09 = (() => {
@@ -7033,8 +7050,9 @@ const DisplayModeToggle = ({ mode, onChange, t, compact = false }) => {
     )
   )
 }
-return {  }
+return { ScalingTopologyBadge, WorkspaceModeBadge, CacheEfficiencyIndicator }
 })()
+const { ScalingTopologyBadge, WorkspaceModeBadge, CacheEfficiencyIndicator } = __HSW_MODULE_09
 
 // ── module 04-markdown.js ──────────────────────────────────────────────────────
 const __HSW_MODULE_10 = (() => {
@@ -8588,8 +8606,9 @@ const WaveGanttChart = memo(function WaveGanttChart({ workers, displayMode }) {
     )
   )
 })
-return {  }
+return { WaveGanttChart }
 })()
+const { WaveGanttChart } = __HSW_MODULE_11
 
 // ── module 05a-telemetry-hud.js ──────────────────────────────────────────────────────
 const __HSW_MODULE_12 = (() => {
@@ -31732,6 +31751,13 @@ const Panel = memo(function Panel({
               })
 
   const swarmShort = ((data.root_swarm || data.swarm || {}).short) || 'room'
+  const gamification = useValue($gamification)
+  const gamifyEval = useMemo(() => applySwarmSnapshotToGamification(gamification, data), [gamification, data])
+  useEffect(() => {
+    if (!gamifyEval.changed) return
+    $gamification.set(gamifyEval.nextProfile)
+  }, [gamifyEval])
+  const displayMode = normalizeDisplayMode(ui && ui.displayMode)
   const panelHeight = height ? `${Math.max(MIN_H, Number(height) || DEFAULT_H)}px` : `${DEFAULT_H}px`
 
   return jsxs('section', {
@@ -31830,6 +31856,15 @@ const Panel = memo(function Panel({
         'body'
       ),
       jsx(Foot, { t, data, telemetry, now: 0, lastSyncMs }, 'foot'),
+      jsx(
+        GamificationHud,
+        { state: data, profile: gamifyEval.nextProfile, displayMode, recentDeltas: gamifyEval.deltas, t },
+        'gamification'
+      ),
+      jsx(ScalingTopologyBadge, { scaling: data.scaling, t }, 'scaling-badge'),
+      jsx(WorkspaceModeBadge, { workspace: data.workspace, t }, 'workspace-badge'),
+      jsx(CacheEfficiencyIndicator, { telemetry: telemetry || data.telemetry, t }, 'cache-badge'),
+      jsx(WaveGanttChart, { workers: data.members || [], displayMode }, 'wave-gantt'),
       jsx(
         SwarmSection,
         { id: 'drawer:lightbox', label: '', resetKey: swarmShort, t, children: jsx(MediaLightbox, { t, ctx, viewer, fxMode }) },
@@ -34166,7 +34201,23 @@ const EN = {
     waitP95Title: '95th percentile queue wait',
     notReported: 'Not reported by the host',
     profile: 'profile',
-    profileTitle: profile => `Active engine profile: ${profile}`
+    profileTitle: profile => `Active engine profile: ${profile}`,
+    resume: 'Resume',
+    resetBreaker: 'Reset Breaker',
+    stop: 'Stop',
+    historyShow: 'History & Artifacts',
+    historyHide: 'Hide History & Artifacts',
+    handover: 'Handover',
+    proofCapsule: 'Proof Capsule',
+    proof: 'Proof',
+    outboxTitle: n => `Action Outbox (${n} pending)`,
+    approve: 'Approve',
+    dismiss: 'Dismiss',
+    approveAll: 'Approve All',
+    dismissAll: 'Dismiss All',
+    noPastRuns: 'No past runs recorded yet.',
+    decidedOutbox: list => `Decided outbox: ${list}`,
+    artifactMissing: (kind, id) => `Artifact (${kind}) not found for ${id}`,
   },
   tab: { overview: 'Overview', board: 'Board', members: 'Members', files: 'Files', graph: 'Graph', past: 'Past' },
   past: {
@@ -34685,6 +34736,66 @@ const EN = {
   resilience: {
     sectionFailed: 'This section could not render.',
     reloadSection: 'Reload Section'
+  },
+  telemetry: {
+    cacheHit: pct => `Cache ${pct}`,
+    yieldSaved: tok => `Yield saved ${tok} tok`,
+    steps: n => `${n} steps`,
+    tokensSaved: tok => `${tok} tok saved`
+  },
+  breaker: {
+    billing: 'Billing / Quota Halt (402)',
+    rateLimit: 'Rate Limit Backoff (429)',
+    conflict: 'Merge Conflict Halt',
+    generic: 'Circuit Breaker Tripped',
+    retryIn: s => `Retry in ${s}s`
+  },
+  gamification: {
+    hudLabel: 'Swarm progression and gamification',
+    displayLabel: 'Mascot & Gamification',
+    levelShort: lvl => `Lv.${lvl}`,
+    xpProgress: (cur, next) => `${cur} / ${next} XP`,
+    streak: n => `${n} streak`,
+    waveCompleteTitle: 'Wave Complete!',
+    waveCompleteSub: (done, total, xp) => `${done}/${total} packets integrated · +${xp} XP earned`,
+    phase: {
+      launch: 'Launch',
+      plan: 'Plan',
+      build: 'Build',
+      verify: 'Verify',
+      shipped: 'Shipped'
+    },
+    badges: {
+      first_wave: { label: 'First Wave', proof: 'Completed first swarm work packet' },
+      cache_master: { label: 'Cache Whisperer', proof: 'Reached >= 80% prompt-cache hit rate' },
+      yield_saver: { label: 'Token Alchemist', proof: 'Saved >= 25k tokens via compact yields' },
+      clean_sweep: { label: 'Clean Sweep', proof: 'Completed run with zero failures and zero conflicts' },
+      pyramid_commander: { label: 'Pyramid Commander', proof: 'Orchestrated a multi-tier Pyramid swarm (> 12 workers)' },
+      streak_flame: { label: 'Hot Streak', proof: 'Reached a 5+ clean completion streak' },
+      conflict_resolver: { label: 'Zero-Conflict Merge', proof: 'Landed Git Worktree run with zero conflicts' },
+      resilient_recovery: { label: 'Breaker Survivor', proof: 'Preserved completed work across a provider halt' }
+    }
+  },
+  scaling: {
+    flat: 'Flat',
+    pyramid: 'Pyramid',
+    elastic: 'Elastic',
+    workers: (active, cap) => (cap > 0 ? `${active} / ${cap} workers` : `${active} active`),
+    title: 'Concurrency ceiling inherited from Hermes delegation.max_concurrent_children'
+  },
+  workspace: {
+    gitWorktree: 'Git Worktree',
+    nonGit: 'Non-Git Workspace',
+    remoteScoped: 'Remote Scoped',
+    healthy: 'Healthy',
+    scopeWarn: 'Scope warning',
+    conflicts: n => (n === 1 ? '1 conflict' : `${n} conflicts`)
+  },
+  route: {
+    defaultLabel: 'Default',
+    fallback: 'Fallback',
+    refused: 'Refused',
+    saved: tok => `${tok} saved`
   },
   settings: {
     quickTitle: 'Quick settings',
@@ -35299,7 +35410,23 @@ const AR = {
     waitP95Title: 'الشريحة المئوية 95 لانتظار الطابور',
     notReported: 'غير مُبلّغ من المضيف',
     profile: 'الملف',
-    profileTitle: profile => `ملف المحرك النشط: ${profile}`
+    profileTitle: profile => `ملف المحرك النشط: ${profile}`,
+    resume: 'استئناف',
+    resetBreaker: 'إعادة ضبط القاطع',
+    stop: 'إيقاف',
+    historyShow: 'السجل والمخرجات',
+    historyHide: 'إخفاء السجل والمخرجات',
+    handover: 'التسليم',
+    proofCapsule: 'كبسولة الإثبات',
+    proof: 'إثبات',
+    outboxTitle: n => `صندوق الإجراءات (${n} معلّق)`,
+    approve: 'اعتماد',
+    dismiss: 'رفض',
+    approveAll: 'اعتماد الكل',
+    dismissAll: 'رفض الكل',
+    noPastRuns: 'لا توجد تشغيلات سابقة مسجلة بعد.',
+    decidedOutbox: list => `إجراءات محسومة: ${list}`,
+    artifactMissing: (kind, id) => `المخرج (${kind}) غير موجود للتشغيل ${id}`,
   },
   tab: { overview: 'نظرة عامة', board: 'اللوحة', members: 'الأعضاء', files: 'الملفات', graph: 'الرسم', past: 'السابقة' },
   past: {
@@ -35823,6 +35950,66 @@ const AR = {
   resilience: {
     sectionFailed: 'تعذّر عرض هذا القسم.',
     reloadSection: 'إعادة تحميل القسم'
+  },
+  telemetry: {
+    cacheHit: pct => `كاش ${pct}`,
+    yieldSaved: tok => `توفير المخرجات ${tok} توكن`,
+    steps: n => `${n} خطوات`,
+    tokensSaved: tok => `تم توفير ${tok} توكن`
+  },
+  breaker: {
+    billing: 'توقف بسبب الفوترة أو الرصيد (402)',
+    rateLimit: 'انتظار بسبب حد المعدّل (429)',
+    conflict: 'توقف بسبب تعارض دمج',
+    generic: 'تم تفعيل قاطع الحماية',
+    retryIn: s => `إعادة المحاولة خلال ${s}ث`
+  },
+  gamification: {
+    hudLabel: 'تقدّم السرب ونظام المكافآت',
+    displayLabel: 'الشخصيات والمكافآت',
+    levelShort: lvl => `مستوى ${lvl}`,
+    xpProgress: (cur, next) => `${cur} / ${next} XP`,
+    streak: n => `سلسلة ${n}`,
+    waveCompleteTitle: 'اكتملت الموجة!',
+    waveCompleteSub: (done, total, xp) => `تم دمج ${done}/${total} حزمة · +${xp} XP`,
+    phase: {
+      launch: 'إطلاق',
+      plan: 'تخطيط',
+      build: 'بناء',
+      verify: 'تحقق',
+      shipped: 'مكتمل'
+    },
+    badges: {
+      first_wave: { label: 'الموجة الأولى', proof: 'أكمل أول حزمة عمل في السرب' },
+      cache_master: { label: 'خبير الكاش', proof: 'وصل إلى نسبة إصابة كاش 80% أو أكثر' },
+      yield_saver: { label: 'موفّر التوكنات', proof: 'وفّر 25 ألف توكن أو أكثر عبر الملخصات المضغوطة' },
+      clean_sweep: { label: 'اجتياز نظيف', proof: 'أكمل التشغيل بدون أخطاء أو تعارضات' },
+      pyramid_commander: { label: 'قائد الهرم', proof: 'أدار سرباً هرمياً بأكثر من 12 عاملاً' },
+      streak_flame: { label: 'سلسلة مشتعلة', proof: 'وصل إلى 5 إكمالات متتالية نظيفة' },
+      conflict_resolver: { label: 'دمج بلا تعارض', proof: 'دمج تشغيل Git Worktree بدون أي تعارض' },
+      resilient_recovery: { label: 'ناجي القاطع', proof: 'حافظ على العمل المكتمل رغم توقف المزوّد' }
+    }
+  },
+  scaling: {
+    flat: 'مسطّح',
+    pyramid: 'هرمي',
+    elastic: 'مرن',
+    workers: (active, cap) => (cap > 0 ? `${active} / ${cap} عامل` : `${active} نشط`),
+    title: 'سقف التوازي موروث مباشرة من إعداد Hermes delegation.max_concurrent_children'
+  },
+  workspace: {
+    gitWorktree: 'فرع Git معزول',
+    nonGit: 'مجلد غير Git',
+    remoteScoped: 'نطاق عن بُعد',
+    healthy: 'سليم',
+    scopeWarn: 'تحذير نطاق',
+    conflicts: n => (n === 1 ? 'تعارض واحد' : `${n} تعارضات`)
+  },
+  route: {
+    defaultLabel: 'الافتراضي',
+    fallback: 'احتياطي',
+    refused: 'مرفوض',
+    saved: tok => `تم توفير ${tok}`
   },
   settings: {
     quickTitle: 'الإعدادات السريعة',
@@ -39302,6 +39489,19 @@ const HermesSwarmPlugin = {
       }
     })
     ctx.onDispose(stopPersist)
+
+    const savedGamify = ctx.storage.get(GAMIFICATION_STORAGE_KEY, null)
+    if (savedGamify && typeof savedGamify === 'object') {
+      $gamification.set(normalizeGamificationProfile(savedGamify))
+    }
+    const stopGamifyPersist = $gamification.listen(next => {
+      try {
+        ctx.storage.set(GAMIFICATION_STORAGE_KEY, next)
+      } catch {
+        /* ignore plugin storage write errors */
+      }
+    })
+    ctx.onDispose(stopGamifyPersist)
 
     // Pillar 5 — hydrate $placement from ctx.storage using shared UI_PLACEMENT_KEY (default 'sidecar').
     const placementKey = typeof UI_PLACEMENT_KEY !== 'undefined' ? UI_PLACEMENT_KEY : 'hsw:uiPlacement'

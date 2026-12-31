@@ -95,6 +95,22 @@ const joinClasses = (...parts) => {
   return parts.filter(Boolean).join(' ')
 }
 
+const formatCompact = value => {
+  const n = Number(value)
+  if (!Number.isFinite(n) || n <= 0) return '0'
+  if (SdkNs && typeof SdkNs.compactNumber === 'function') return String(SdkNs.compactNumber(n))
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1).replace(/\.0$/, '')}k`
+  return String(Math.round(n))
+}
+
+const formatPercent = value => {
+  const n = Number(value)
+  if (!Number.isFinite(n) || n < 0) return '0%'
+  const clamped = Math.min(100, n)
+  return `${clamped.toFixed(clamped % 1 === 0 ? 0 : 1)}%`
+}
+
 const normalizeDisplayMode = raw => {
   const s = String(raw || '').trim().toLowerCase()
   if (s === 'compact') return 'Compact'
