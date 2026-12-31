@@ -1869,7 +1869,13 @@ def swarm_control(
         for pid in reverted_deleted_ids:
             store.update_packet(pid, status="reverted")
         store.update_run_integration(rid, undo_status="undone")
-        store.update_run_status(rid, "paused")
+        # Undo rolls back the integration, so the run is no longer 'completed'.
+        # Return it to 'running' so the coordinator can continue (re-dispatch /
+        # re-integrate) without a forced extra resume. 'paused' is reserved for
+        # deliberate operator pauses and breaker trips. A deliberately 'stopped'
+        # run is terminal (resume refuses it), so preserve it rather than resurrect.
+        post_undo_status = "stopped" if str(run.get("status") or "") == "stopped" else "running"
+        store.update_run_status(rid, post_undo_status)
         store.write_handover_markdown(rid, services=ctx.services)
         _emit_safe(
             ctx,

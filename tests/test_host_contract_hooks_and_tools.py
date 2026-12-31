@@ -1000,6 +1000,70 @@ def test_control_undo_claims_atomically_marks_branch_deleted_reverted_and_cleans
         assert not rem_art.exists()
 
 
+def _plan_dispatch_submit_integrate(host, svc, repo: Path, session: str) -> str:
+    """Plan -> dispatch -> submit -> integrate one packet so undo_status='available'."""
+    plan = host.call_tool(
+        "swarm_plan",
+        {
+            "goal": "Undo post-status",
+            "workspace_root": str(repo),
+            "workspace_mode": "git_worktree",
+            "packets": [{"worker_id": "w1", "goal": "Edit a", "owned_paths": ["src/a.py"]}],
+        },
+    )
+    rid = plan["run_id"]
+    disp = host.call_tool("swarm_dispatch", {"run_id": rid, "provision_workspaces": True})
+    wt = Path(disp["workspaces"][0]["workspace_path"])
+    (wt / "src" / "a.py").write_text("A = 42\n", encoding="utf-8")
+    subprocess.run(["git", "add", "src/a.py"], cwd=wt, check=True)
+    subprocess.run(["git", "commit", "-m", "w1"], cwd=wt, check=True, capture_output=True)
+    host.call_tool(
+        "swarm_submit",
+        {
+            "run_id": rid,
+            "worker_id": "w1",
+            "status": "completed",
+            "summary": "done",
+            "changed_files": ["src/a.py"],
+            "verification": {"passed": True, "commands": ["pytest"]},
+        },
+    )
+    host.call_tool("swarm_integrate", {"run_id": rid, "apply": True, "cleanup_workspaces": True})
+    return rid
+
+
+def test_control_undo_returns_run_to_running_so_coordinator_can_continue(tmp_path: Path) -> None:
+    """Red-before-green: undo rolls back the integration, so the run must return to
+    'running' (not 'paused') and let the coordinator continue without a forced extra
+    resume. 'paused' is reserved for deliberate operator pauses / breaker trips."""
+    repo = tmp_path / "gitrepo_undo_status"
+    _init_git_repo(repo)
+    svc = FakeServices(session_id="sess-undo-status", cwd=repo)
+    with TestHost(plugin, services=svc) as host:
+        rid = _plan_dispatch_submit_integrate(host, svc, repo, "sess-undo-status")
+        store = swarm_store.get_store(svc)
+        assert store.get_run(rid)["status"] == "completed"
+        undone = host.call_tool("swarm_control", {"action": "undo", "run_id": rid})
+        assert isinstance(undone, dict) and undone["ok"] is True
+        assert store.get_run(rid)["status"] == "running"
+
+
+def test_control_undo_preserves_stopped_run_status(tmp_path: Path) -> None:
+    """Undo must not resurrect a deliberately stopped run: 'stopped' is terminal
+    (resume refuses it), so a stopped+undone run stays 'stopped'."""
+    repo = tmp_path / "gitrepo_undo_stopped"
+    _init_git_repo(repo)
+    svc = FakeServices(session_id="sess-undo-stopped", cwd=repo)
+    with TestHost(plugin, services=svc) as host:
+        rid = _plan_dispatch_submit_integrate(host, svc, repo, "sess-undo-stopped")
+        store = swarm_store.get_store(svc)
+        host.call_tool("swarm_control", {"action": "stop", "run_id": rid})
+        assert store.get_run(rid)["status"] == "stopped"
+        undone = host.call_tool("swarm_control", {"action": "undo", "run_id": rid})
+        assert isinstance(undone, dict) and undone["ok"] is True
+        assert store.get_run(rid)["status"] == "stopped"
+
+
 def test_verifier_regressions_breaker_spin_cquoted_diff_and_services_forwarding(tmp_path: Path) -> None:
     import time
 
