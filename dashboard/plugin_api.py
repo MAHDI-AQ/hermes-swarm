@@ -20,6 +20,7 @@ import time
 import unicodedata
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Query
 from hermes_sdk.services import DashboardServices, configure_sqlite
@@ -1550,6 +1551,7 @@ def _read_artifact_from_db(
 
 _MAX_BOARD_LIMIT = 500
 _MAX_TRANSCRIPT_LIMIT = 500
+_MAX_TRANSCRIPT_BYTES = 512_000
 _MAX_BODY_BYTES = 65_536
 _MAX_COMMENTS = 50
 _MAX_EDIT_CHARS = 4_000
@@ -1578,6 +1580,27 @@ _PLUGIN_CONFIG_DEFAULTS: dict[str, str] = {
 _DISPLAY_MODES = frozenset({"Full", "Compact", "Minimal"})
 _AT_MENTION_RE = re.compile(r"(?<![A-Za-z0-9_])@([A-Za-z0-9][A-Za-z0-9._-]{0,63})")
 _CONFIG_VALUE_RE = re.compile(r"[A-Za-z0-9_. -]{1,32}")
+# The seven plugin.yaml runtime settings (host-owned at runtime). The standalone dashboard
+# cannot write host plugin settings; it persists validated dashboard-side overrides in
+# dashboard_kv (setting:<key>) and mirrors them on the run/plan surface (/state). The
+# monotonic `settings_revision` counter is the REST-visible settings.changed signal
+# (no event surface exists standalone); desktop/REST clients poll /state and compare.
+_RUN_SETTING_DEFAULTS: dict[str, str] = {
+    "workspace_mode": "auto",
+    "role_routes": "{}",
+    "fallback_to_default_route": "true",
+    "max_swarm_depth": "2",
+    "max_total_packets_per_run": "64",
+    "packet_timeout_s": "600",
+    "max_stored_runs": "25",
+}
+_RUN_WORKSPACE_MODES = frozenset({"auto", "git_worktree", "shared_scoped", "isolated_copy", "remote_scoped"})
+_RUN_SETTING_MIN: dict[str, int] = {
+    "max_swarm_depth": 1,
+    "max_total_packets_per_run": 1,
+    "packet_timeout_s": 10,
+    "max_stored_runs": 1,
+}
 _AUX_DDL: tuple[str, ...] = (
     "CREATE TABLE IF NOT EXISTS board_messages ("
     "id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL DEFAULT '', "
@@ -2461,7 +2484,7 @@ def _read_transcript(
     if pkt is not None:
         pkeys = set(pkt.keys())
         goal = _s(pkt["goal"], 2000)
-        raw_items.append({"ts": float(pkt["created_at"] or t0), "role": "user", "kind": "goal", "content": goal, "text": goal})
+        raw_items.append({"ts": float(pkt["created_at"] or t0), "role": "user", "kind": "goal", "source": "packet", "content": goal, "text": goal})
         if include_tools:
             for tr in data["tele"]:
                 raw_items.append(
@@ -2469,6 +2492,7 @@ def _read_transcript(
                         "ts": float(tr["created_at"] or 0.0),
                         "role": "tool",
                         "kind": "api_call",
+                        "source": "telemetry",
                         "tool_name": "api_call",
                         "content": _s(f"{tr['model']} prompt={tr['prompt_tokens']} cached={tr['cached_tokens']} completion={tr['completion_tokens']} cost=${float(tr['cost_usd']):.6f}", 300),
                         "ok": True,
@@ -2482,6 +2506,7 @@ def _read_transcript(
                     "ts": end_ts,
                     "role": "assistant",
                     "kind": "result",
+                    "source": "packet",
                     "content": _s(res.get("summary"), 2000),
                     "text": _s(res.get("summary"), 2000),
                     "changed_files": [_s(f, 200) for f in (res.get("changed_files") or [])[:50]],
@@ -2489,7 +2514,7 @@ def _read_transcript(
             )
         report = _read_spilled_report(str(run["project_root"] or ""), str(run["effective_workspace_mode"] or ""), db_path, rid, wid)
         if report:
-            raw_items.append({"ts": end_ts, "role": "assistant", "kind": "report", "content": report, "text": report})
+            raw_items.append({"ts": end_ts, "role": "assistant", "kind": "report", "source": "packet", "content": report, "text": report})
         verdict = _json_loads(str(pkt["verify_verdict_json"] or "{}"), {}) if "verify_verdict_json" in pkeys else {}
         if isinstance(verdict, dict) and verdict:
             raw_items.append(
@@ -2497,17 +2522,38 @@ def _read_transcript(
                     "ts": end_ts + 0.001,
                     "role": "tool",
                     "kind": "verification",
+                    "source": "packet",
                     "tool_name": "verify",
                     "ok": verdict.get("ok") is not False,
                     "content": _s(json.dumps(verdict, default=str), 800),
                 }
             )
         if str(pkt["error"] or ""):
-            raw_items.append({"ts": end_ts, "role": "assistant", "kind": "error", "error": True, "content": _s(pkt["error"], 800)})
+            raw_items.append({"ts": end_ts, "role": "assistant", "kind": "error", "source": "packet", "error": True, "content": _s(pkt["error"], 800)})
+    if include_tools and child is not None:
+        fps_rows = _json_loads(str(child["recent_fps_json"] or "[]"), [])
+        if isinstance(fps_rows, list):
+            child_ts = float(child["started_at"] or t0)
+            for entry in fps_rows[:50]:
+                if not isinstance(entry, dict):
+                    continue
+                tokens = entry.get("tokens")
+                token_count = len(tokens) if isinstance(tokens, list) else 0
+                raw_items.append(
+                    {
+                        "ts": child_ts,
+                        "role": "tool",
+                        "kind": "tool_stream",
+                        "source": "child_session",
+                        "tool_name": "tool_fp",
+                        "ok": True,
+                        "content": _s(f"tool fingerprint {_s(entry.get('fp'), 32)} tokens={token_count}", 200),
+                    }
+                )
     for br in data["board"]:
         if str(br["to_member"] or "") in {wid, member} or str(br["sender"] or "") in {wid, member}:
             raw_items.append(
-                {"ts": float(br["created_at"]), "role": "user" if str(br["sender"]) in {"user", "you"} else "assistant", "kind": str(br["kind"]), "content": _s(br["body"], 600)}
+                {"ts": float(br["created_at"]), "role": "user" if str(br["sender"]) in {"user", "you"} else "assistant", "kind": str(br["kind"]), "source": "board", "content": _s(br["body"], 600)}
             )
     raw_items.sort(key=lambda i: i["ts"])
     for idx, it in enumerate(raw_items, start=1):
@@ -2521,6 +2567,19 @@ def _read_transcript(
     cap = max(1, min(_MAX_TRANSCRIPT_LIMIT, limit))
     has_older = len(window) > cap and after <= 0
     window = window[-cap:]
+    used = 0
+    budget_items: list[dict[str, Any]] = []
+    truncated_by = ""
+    for it in window:
+        size = len(str(it.get("content", "")).encode("utf-8")) + len(str(it.get("text", "")).encode("utf-8"))
+        if budget_items and used + size > _MAX_TRANSCRIPT_BYTES:
+            truncated_by = "max_bytes"
+            break
+        used += size
+        budget_items.append(it)
+    model = str(child["model"] or "") if child is not None else (str(pkt["model"] or "") if pkt is not None else "")
+    state = str(child["status"] or "") if child is not None else (str(pkt["status"] or "") if pkt is not None else "")
+    goal_field = _s(pkt["goal"], 500) if pkt is not None else ""
     return {
         "ok": True,
         "v": BOARD_API_VERSION,
@@ -2528,11 +2587,25 @@ def _read_transcript(
         "run_id": rid,
         "member": member,
         "session": str(child["child_session_id"]) if child is not None else wid,
-        "items": window,
-        "count": len(window),
+        "items": budget_items,
+        "count": len(budget_items),
         "head": head,
-        "oldest_id": window[0]["id"] if window else 0,
+        "oldest_id": budget_items[0]["id"] if budget_items else 0,
         "has_more_older": has_older,
+        "total_count": len(raw_items),
+        "bytes": used,
+        "max_bytes": _MAX_TRANSCRIPT_BYTES,
+        "include_tools": include_tools,
+        "truncated": bool(truncated_by),
+        "truncated_by": truncated_by,
+        "live_stream": None,
+        "model": model,
+        "state": state,
+        "goal": goal_field,
+        "name": str(child["role"] or wid) if child is not None else wid,
+        "kind": "worker",
+        "swarm_id": rid,
+        "scope_id": rid,
     }
 
 
@@ -2769,10 +2842,35 @@ def _kv_read_config(db_path: Path) -> dict[str, str]:
     return _ro_query(db_path, _q, {})
 
 
+def _settings_view(db_path: Path) -> dict[str, Any]:
+    """Run/plan-surface view of the seven runtime settings: dashboard_kv overrides + defaults + revision.
+
+    The monotonic revision is the REST-visible settings.changed signal for standalone clients.
+    """
+
+    def _q(conn: sqlite3.Connection) -> dict[str, str] | None:
+        if not _table_exists(conn, "dashboard_kv"):
+            return None
+        rows = conn.execute(
+            "SELECT k, v FROM dashboard_kv WHERE k LIKE 'setting:%' OR k='settings_revision'"
+        ).fetchall()
+        return {str(r["k"]): str(r["v"]) for r in rows}
+
+    kv = _ro_query(db_path, _q, None) or {}
+    values = {k: kv.get(f"setting:{k}", d) for k, d in _RUN_SETTING_DEFAULTS.items()}
+    sources = {k: ("override" if f"setting:{k}" in kv else "default") for k in _RUN_SETTING_DEFAULTS}
+    try:
+        revision = int(kv.get("settings_revision") or 0)
+    except ValueError:
+        revision = 0
+    return {"values": values, "sources": sources, "revision": revision}
+
+
 def _config_response(db_path: Path) -> dict[str, Any]:
     overrides = _kv_read_config(db_path)
     values = {k: overrides.get(k, d) for k, d in _PLUGIN_CONFIG_DEFAULTS.items()}
     sources = {k: ("override" if k in overrides else "default") for k in _PLUGIN_CONFIG_DEFAULTS}
+    settings_view = _settings_view(db_path)
     manifest = Path(__file__).resolve().parents[1] / "plugin.yaml"
     schema_keys: list[str] = []
     try:
@@ -2790,6 +2888,8 @@ def _config_response(db_path: Path) -> dict[str, Any]:
         "sources": sources,
         "plugin": {"name": "hermes-swarm", "version": _read_plugin_version(), "read_only_settings": schema_keys},
         "settings_schema": schema_keys,
+        "runtime_settings": {"values": settings_view["values"], "sources": settings_view["sources"]},
+        "settings_revision": settings_view["revision"],
     }
 
 
@@ -2801,6 +2901,40 @@ def _validate_config_value(key: str, value: Any) -> str:
     elif not _CONFIG_VALUE_RE.fullmatch(text):
         raise HTTPException(status_code=400, detail=f"Invalid value for '{key}'")
     return text
+
+
+def _validate_run_setting(key: str, value: Any) -> str:
+    """Validate a plugin.yaml runtime-setting value; mirrors plugin.yaml config_schema rules."""
+    if key == "role_routes" and isinstance(value, dict):
+        value = json.dumps(value, sort_keys=True)
+    text = str(value if value is not None else "").strip()
+    if key == "workspace_mode":
+        if text.lower() not in _RUN_WORKSPACE_MODES:
+            raise HTTPException(status_code=400, detail=f"workspace_mode must be one of {sorted(_RUN_WORKSPACE_MODES)}")
+        return text.lower()
+    if key == "role_routes":
+        if len(text) > 4096:
+            raise HTTPException(status_code=400, detail="role_routes exceeds 4096 characters")
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="role_routes must be a JSON object")
+        if not isinstance(parsed, dict):
+            raise HTTPException(status_code=400, detail="role_routes must be a JSON object")
+        return json.dumps(parsed, sort_keys=True)
+    if key == "fallback_to_default_route":
+        low = text.lower()
+        if low in {"true", "1", "yes"}:
+            return "true"
+        if low in {"false", "0", "no"}:
+            return "false"
+        raise HTTPException(status_code=400, detail="fallback_to_default_route must be a boolean")
+    if not text.isdigit():
+        raise HTTPException(status_code=400, detail=f"{key} must be an integer >= {_RUN_SETTING_MIN[key]}")
+    number = int(text)
+    if number < _RUN_SETTING_MIN[key]:
+        raise HTTPException(status_code=400, detail=f"{key} must be >= {_RUN_SETTING_MIN[key]}")
+    return str(number)
 
 
 def _apply_config_change(db_path: Path, body: dict[str, Any]) -> dict[str, Any]:
@@ -2819,21 +2953,222 @@ def _apply_config_change(db_path: Path, body: dict[str, Any]) -> dict[str, Any]:
         pairs = [(key, body.get("value"))]
     changes: dict[str, str | None] = {}
     for k, v in pairs:
-        if k not in _PLUGIN_CONFIG_DEFAULTS:
+        if k in _PLUGIN_CONFIG_DEFAULTS:
+            changes[k] = None if op == "reset" else _validate_config_value(k, v)
+        elif k in _RUN_SETTING_DEFAULTS:
+            changes[k] = None if op == "reset" else _validate_run_setting(k, v)
+        else:
             raise HTTPException(status_code=400, detail=f"Unknown config key '{_s(k, 64)}'")
-        changes[k] = None if op == "reset" else _validate_config_value(k, v)
     with _write_tx(db_path, aux_tables=True) as conn:
         now = time.time()
         for k, v in changes.items():
+            namespace = "cfg" if k in _PLUGIN_CONFIG_DEFAULTS else "setting"
             if v is None:
-                conn.execute("DELETE FROM dashboard_kv WHERE k=?", (f"cfg:{k}",))
+                conn.execute("DELETE FROM dashboard_kv WHERE k=?", (f"{namespace}:{k}",))
             else:
                 conn.execute(
                     "INSERT INTO dashboard_kv(k, v, updated_at) VALUES(?,?,?) "
                     "ON CONFLICT(k) DO UPDATE SET v=excluded.v, updated_at=excluded.updated_at",
-                    (f"cfg:{k}", v, now),
+                    (f"{namespace}:{k}", v, now),
                 )
-    return _config_response(db_path)
+        rev_row = conn.execute("SELECT v FROM dashboard_kv WHERE k='settings_revision'").fetchone()
+        try:
+            revision = int(rev_row["v"]) if rev_row is not None else 0
+        except (sqlite3.Error, ValueError):
+            revision = 0
+        revision += 1
+        conn.execute(
+            "INSERT INTO dashboard_kv(k, v, updated_at) VALUES(?,?,?) "
+            "ON CONFLICT(k) DO UPDATE SET v=excluded.v, updated_at=excluded.updated_at",
+            ("settings_revision", str(revision), now),
+        )
+    return {**_config_response(db_path), "settings_changed": sorted(changes)}
+
+
+# --- fork / artifact inline-edit (v040 route semantics on the standalone schema) ----------------
+
+
+def _inline_edit_structured(status: int, error_code: str, detail: str, **extra: Any) -> dict[str, Any]:
+    """Structured domain error (desktop reads error_code/http_status from the body, not the HTTP layer)."""
+    return {
+        "ok": False,
+        "v": BOARD_API_VERSION,
+        "api_version": API_VERSION,
+        "error_code": error_code,
+        "http_status": status,
+        "detail": _s(detail, 240),
+        **extra,
+    }
+
+
+def _apply_fork(db_path: Path, p: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
+    """Counterfactual fork: a new planned run linked to the source via runs.parent_run_id (v040 fork semantics)."""
+    override_goal = body.get("override_goal")
+    goal_override = _s(override_goal, _MAX_NOTE_CHARS) if isinstance(override_goal, str) and override_goal.strip() else ""
+    steer_note = _s(body.get("steer_note"), _MAX_NOTE_CHARS) if body.get("steer_note") is not None else ""
+    raw_seq = body.get("at_seq")
+    if raw_seq is None or not str(raw_seq).strip():
+        at_seq = 0
+    else:
+        try:
+            at_seq = int(str(raw_seq).strip())
+        except ValueError:
+            raise HTTPException(status_code=400, detail="at_seq must be a non-negative integer")
+        if at_seq < 0:
+            at_seq = 0
+    with _write_tx(db_path, aux_tables=True) as conn:
+        src = _resolve_run_row(conn, **p)
+        if src is None:
+            raise HTTPException(status_code=404, detail="Target swarm run not found")
+        src_rid = str(src["run_id"])
+        new_rid = f"run-{uuid4().hex[:10]}"
+        now = time.time()
+        conn.execute(
+            "INSERT INTO runs (run_id, session_id, goal, status, workspace_mode, effective_workspace_mode,"
+            " configured_workspace_mode, project_root, is_git_repo, max_concurrent_children, concurrency_source,"
+            " scaling_mode, tier_count, lead_count, workers_per_lead, depth, max_swarm_depth, max_total_packets,"
+            " packet_timeout_s, prefix_sha256, budget_directive, posture, parent_run_id, created_at, updated_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                new_rid, "", goal_override or str(src["goal"] or ""), "planned",
+                str(src["workspace_mode"] or ""), str(src["effective_workspace_mode"] or ""),
+                str(src["configured_workspace_mode"] or ""), str(src["project_root"] or ""),
+                int(src["is_git_repo"] or 0), int(src["max_concurrent_children"] or 0),
+                str(src["concurrency_source"] or ""), str(src["scaling_mode"] or ""),
+                int(src["tier_count"] or 0), int(src["lead_count"] or 0), int(src["workers_per_lead"] or 0),
+                int(src["depth"] or 0), int(src["max_swarm_depth"] or 0), int(src["max_total_packets"] or 0),
+                int(src["packet_timeout_s"] or 0), str(src["prefix_sha256"] or ""),
+                str(src["budget_directive"] or ""), str(src["posture"] or "standard"), src_rid, now, now,
+            ),
+        )
+        meta = {
+            "source_run_id": src_rid,
+            "at_seq": at_seq,
+            "steer_note": steer_note,
+            "override_goal_applied": bool(goal_override),
+            "created_at": now,
+        }
+        conn.execute(
+            "INSERT INTO dashboard_kv(k, v, updated_at) VALUES(?,?,?) "
+            "ON CONFLICT(k) DO UPDATE SET v=excluded.v, updated_at=excluded.updated_at",
+            (f"fork_meta:{new_rid}", json.dumps(meta), now),
+        )
+    return {
+        "ok": True,
+        "v": BOARD_API_VERSION,
+        "api_version": API_VERSION,
+        "source_run_id": src_rid,
+        "at_seq": at_seq,
+        "forked_scope_id": new_rid,
+        "scope_id": new_rid,
+        "run_id": new_rid,
+        "steer_note_applied": bool(steer_note),
+    }
+
+
+def _apply_inline_edit(db_path: Path, p: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
+    """Apply a bounded line/text edit to a run-rooted artifact file (v040 inline-edit semantics).
+
+    Target base mirrors _read_artifact_from_db (remote_artifacts for remote_scoped, else project_root).
+    Path safety: _normalize_rel_path (device/UNC/ADS/trailing-dot-space/traversal) + .git segment ban,
+    then symlink-before-I/O containment via _assert_safe_contained_path. Atomic temp+os.replace write.
+    """
+    raw_path = body.get("path")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return _inline_edit_structured(400, "bad_path", "path is required")
+    try:
+        norm = _normalize_rel_path(raw_path)
+    except ValueError as exc:
+        return _inline_edit_structured(400, "bad_path", str(exc))
+    if any(seg == ".git" for seg in norm.split("/")):
+        return _inline_edit_structured(403, "forbidden", "editing .git paths is forbidden")
+
+    def _q(conn: sqlite3.Connection) -> dict[str, Any] | None:
+        row = _resolve_run_row(conn, **p)
+        if row is None:
+            return None
+        return {
+            "run_id": str(row["run_id"]),
+            "project_root": str(row["project_root"] or ""),
+            "eff_mode": str(row["effective_workspace_mode"] or ""),
+        }
+
+    info = _ro_query(db_path, _q, None)
+    if info is None:
+        return _inline_edit_structured(404, "not_found", "Target swarm run not found")
+    if info["eff_mode"] == "remote_scoped":
+        base = db_path.parent / "remote_artifacts"
+    else:
+        base = Path(info["project_root"])
+    if not base.is_dir():
+        return _inline_edit_structured(404, "not_found", "Artifact base directory unavailable")
+    try:
+        cur, _resolved_target = _assert_safe_contained_path(base, norm)
+    except ValueError as exc:
+        return _inline_edit_structured(403, "forbidden", str(exc))
+    if not cur.exists():
+        return _inline_edit_structured(404, "not_found", f"Artifact '{norm}' not found")
+    try:
+        with open(cur, "rb") as fh:
+            raw = fh.read(_MAX_ARTIFACT_BYTES + 1)
+    except OSError:
+        return _inline_edit_structured(404, "not_found", f"Artifact '{norm}' unavailable")
+    if len(raw) > _MAX_ARTIFACT_BYTES:
+        return _inline_edit_structured(413, "too_large", "Artifact exceeds the inline-edit size cap")
+    text = raw.decode("utf-8", errors="replace")
+    new_text = body.get("new_text")
+    old_text = body.get("old_text")
+    line_no = body.get("line")
+    applied = 0
+    if isinstance(new_text, str) and isinstance(line_no, int) and not isinstance(line_no, bool):
+        lines = text.splitlines(keepends=True)
+        if line_no < 1 or line_no > len(lines):
+            return _inline_edit_structured(409, "edit_conflict", "line is outside the file")
+        ending_match = re.search(r"\r\n|\n|\r", lines[line_no - 1])
+        ending = ending_match.group(0) if ending_match else "\n"
+        lines[line_no - 1] = new_text + ending
+        text = "".join(lines)
+        applied = 1
+    elif isinstance(old_text, str) and isinstance(new_text, str) and old_text:
+        if old_text not in text:
+            return _inline_edit_structured(409, "edit_conflict", "old_text not found; the file changed")
+        text = text.replace(old_text, new_text, 1)
+        applied = 1
+    elif isinstance(body.get("content"), str):
+        content = body["content"]
+        if len(content) > _MAX_EDIT_CHARS:
+            return _inline_edit_structured(400, "bad_request", f"content exceeds {_MAX_EDIT_CHARS} characters")
+        text = content
+        applied = 1
+    else:
+        return _inline_edit_structured(400, "bad_request", "provide line+new_text, old_text+new_text, or content")
+    new_bytes = text.encode("utf-8")
+    if len(new_bytes) > _MAX_ARTIFACT_BYTES:
+        return _inline_edit_structured(413, "too_large", "Edited artifact exceeds the size cap")
+    tmp = cur.with_name(f".{cur.name}.inline-{uuid4().hex[:8]}")
+    try:
+        tmp.write_bytes(new_bytes)
+        os.replace(tmp, cur)
+    except OSError:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        return _inline_edit_structured(500, "write_failed", "Atomic write failed")
+    return {
+        "ok": True,
+        "v": BOARD_API_VERSION,
+        "api_version": API_VERSION,
+        "action": "artifact_inline_edit",
+        "run_id": info["run_id"],
+        "path": norm,
+        "line": line_no if isinstance(line_no, int) and not isinstance(line_no, bool) else 0,
+        "applied": applied,
+        "landed": True,
+        "file_written": True,
+        "sha256": hashlib.sha256(new_bytes).hexdigest(),
+        "bytes": len(new_bytes),
+        "artifact_id": 0,
+        "previous_artifact_id": 0,
+    }
 
 
 # --- brief / audit / replay / flamegraph ---------------------------------------------------------------
@@ -3193,7 +3528,9 @@ class SwarmDashboardBackend:
         ) -> dict[str, Any]:
             p = _state_params(run_id, session_id, session, viewer, stored_session_id, stored_session, scope_id)
             db_path = self._resolve_db_path(services)
-            return _read_state_from_db(db_path, **p, board_limit=board_limit, board_before=board_before)
+            state = _read_state_from_db(db_path, **p, board_limit=board_limit, board_before=board_before)
+            state["settings"] = _settings_view(db_path)
+            return state
 
         @router.api_route("/runs", methods=["GET", "HEAD"])
         def get_runs(
@@ -3248,7 +3585,7 @@ class SwarmDashboardBackend:
 
             return _state_params(
                 g("run_id"), g("session_id"), g("session"), g("viewer"),
-                g("stored_session_id"), g("stored_session"), g("scope_id"),
+                g("stored_session_id"), g("stored_session"), g("scope_id", "swarm"),
             )
 
         @router.api_route("/telemetry", methods=["GET", "HEAD"])
@@ -3445,7 +3782,7 @@ class SwarmDashboardBackend:
             goal = body.get("override_goal")
             if isinstance(goal, str) and len(goal) > _MAX_NOTE_CHARS:
                 raise HTTPException(status_code=400, detail=f"override_goal exceeds maximum allowed length ({_MAX_NOTE_CHARS} characters)")
-            return _unsupported("fork", "Forking a swarm requires the live Hermes gateway; standalone REST is read/control only")
+            return _apply_fork(self._resolve_db_path(services), _body_params(body), body)
 
         @router.post("/artifact/inline-edit")
         def post_inline_edit(body: dict[str, Any]) -> dict[str, Any]:
@@ -3457,7 +3794,7 @@ class SwarmDashboardBackend:
             new_text = body.get("new_text")
             if new_text is not None and (not isinstance(new_text, str) or len(new_text) > _MAX_EDIT_CHARS):
                 raise HTTPException(status_code=400, detail=f"new_text must be a string up to {_MAX_EDIT_CHARS} characters")
-            return _unsupported("inline_edit", "Inline artifact edits are not applied by the standalone REST dashboard")
+            return _apply_inline_edit(self._resolve_db_path(services), _body_params(body), body)
 
         @router.api_route("/attachment/{item_id}", methods=["GET", "HEAD"])
         def get_attachment(

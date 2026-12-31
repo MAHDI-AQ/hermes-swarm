@@ -476,10 +476,10 @@ def test_fork_inline_edit_and_attachment_are_structured_never_500(tmp_path: Path
     dash = _load_dash()
     client = _client(dash, store.db_path)
     fork = client.post("/fork", json={"swarm": rid, "override_goal": "again"}).json()
-    assert fork["ok"] is False and fork["supported"] is False and fork["error_code"] == "unsupported_in_standalone"
+    assert fork["ok"] is True and fork["source_run_id"] == rid and fork["forked_scope_id"]
     assert client.post("/fork", json={"override_goal": "x" * 600}).status_code == 400
     edit = client.post("/artifact/inline-edit", json={"path": "src/a.py", "line": 1, "new_text": "x = 1"}).json()
-    assert edit["ok"] is False and edit["error_code"] == "unsupported_in_standalone" and edit["http_status"] == 501
+    assert edit["ok"] is False and edit["error_code"] == "not_found" and edit["http_status"] == 404
     for bad in ("../../etc/passwd", "\\\\?\\C:\\x", "a/b.py:ads", "a/b.py.", "/abs.py"):
         assert client.post("/artifact/inline-edit", json={"path": bad, "new_text": "x"}).status_code == 400, bad
     assert client.post("/artifact/inline-edit", json={"path": "a.py", "new_text": "x" * 5000}).status_code == 400
