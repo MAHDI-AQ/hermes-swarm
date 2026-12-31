@@ -2,7 +2,7 @@
 
 **Zero-config, SDK-pure multi-agent orchestration for Hermes Agent — elastic flat-to-pyramid scaling, byte-stable prompt-cache prefixes, dual Git/Non-Git workspace isolation, and a lightweight Desktop cockpit.**
 
-[![Version 1.0.7](https://img.shields.io/badge/version-1.0.7-blue.svg)](plugin.yaml)
+[![Version 1.0.8](https://img.shields.io/badge/version-1.0.8-blue.svg)](plugin.yaml)
 [![Hermes SDK](https://img.shields.io/badge/Hermes%20SDK-%3E%3D1.1.0-7c3aed.svg)](docs/reference/configuration-and-tools.md)
 [![Python 3.11+](https://img.shields.io/badge/python-%3E%3D3.11-3776ab.svg)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-16a34a.svg)](LICENSE)
@@ -25,7 +25,7 @@ flowchart LR
     ws --> yield["Compact WorkPacketResult (<= 600 tok) + .swarm/artifacts/"]
     yield --> integ["swarm_integrate & SQLite Store"]
     integ --> api["REST API (/api/plugins/hermes-swarm/state)"]
-    api --> ui["Hermes Desktop Cockpit (< 500 KB)"]
+    api --> ui["Hermes Desktop Cockpit (Sidecar)"]
 ```
 
 ## 60-Second Zero-Config Quickstart
@@ -114,7 +114,7 @@ When `delegation.backend: model_map` is active, `swarm_dispatch` populates per-t
 
 ## Desktop Cockpit
 
-When opened in Hermes Desktop, `desktop/plugin.js` (`< 500 KB`, importing strictly `@hermes/plugin-sdk` and `react`) mounts cleanly into `composer.top`, `statusBar.right`, `kanban.card.badges`, `palette`, `keybinds` (`mod+alt+s`), and Settings without ever auto-opening on idle chats. It surfaces:
+When opened in Hermes Desktop, `desktop/plugin.js` (importing strictly `@hermes/plugin-sdk` and `react`) defaults to automatic **Sidecar** placement (`host.openWorkspace` tool-panel) on active swarm runs — leaving the chat composer clear except for a compact reopen pill if you close the sidecar — and also supports live switching to `composer` or `chat` overlay placement plus `statusBar.right`, `palette`, `keybinds` (`mod+alt+s`), and Settings. It surfaces:
 
 - **Concurrency & Topology Badge:** Live `Active / M` workers and `Flat` vs `Pyramid` mode.
 - **Workspace Mode Badge:** `Git Worktree`, `Non-Git Workspace`, or `Remote Scoped` plus conflict and scope health status.
@@ -135,4 +135,4 @@ When opened in Hermes Desktop, `desktop/plugin.js` (`< 500 KB`, importing strict
 | [Marketplace Catalog Entry](docs/plugin-catalog-hermes-swarm.yaml) | Official `NousResearch/hermes-agent` `plugin-catalog` manifest template |
 | [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Privacy](PRIVACY.md) · [Changelog](CHANGELOG.md) | Contributor setup, security boundary, local-first privacy guarantees, and release notes |
 
-Canonical version in `plugin.yaml`: `1.0.7`. Licensed under the [MIT License](LICENSE).
+Canonical version in `plugin.yaml`: `1.0.8`. Licensed under the [MIT License](LICENSE).

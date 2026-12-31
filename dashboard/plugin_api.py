@@ -6,6 +6,8 @@ for full plugins.isolation: host compatibility.
 
 from __future__ import annotations
 
+import base64
+import contextlib
 import hashlib
 import json
 import os
@@ -23,6 +25,7 @@ from fastapi import APIRouter, HTTPException, Query
 from hermes_sdk.services import DashboardServices, configure_sqlite
 
 API_VERSION = 1
+BOARD_API_VERSION = 3
 DEFAULT_MAX_CONCURRENT_CHILDREN = 10
 _FALLBACK_VERSION = "0.0.0-unknown"
 _YAML_VERSION_RE = re.compile(r'^\s*version:\s*["\']?([^"\'\r\n#]+)["\']?', re.MULTILINE)
@@ -222,8 +225,56 @@ def _json_loads(text: str | None, default: Any) -> Any:
         return default
 
 
+def _v3_empty_fields() -> dict[str, Any]:
+    """Board API v3 keys for a state with no matching run (all containers present, never missing)."""
+    return {
+        "v": BOARD_API_VERSION,
+        "room": None,
+        "status": {
+            "members_active": 0,
+            "members_total": 0,
+            "members_pending": 0,
+            "run_status": "",
+            "head_seq": 0,
+            "board_head_seq": 0,
+            "message_count": 0,
+            "budget_frozen": False,
+            "suspended": False,
+            "closed": False,
+        },
+        "root_swarm_id": "",
+        "scope_id": "",
+        "scopes": [],
+        "counts": {"messages": 0, "members": 0, "active": 0, "pending": 0, "steps": 0, "artifacts": 0, "outbox_pending": 0},
+        "tree_counts": {"scopes": 0, "members": 0, "active": 0, "pending": 0, "messages": 0, "artifacts": 0},
+        "overview": {},
+        "members": [],
+        "board": [],
+        "messages": [],
+        "board_has_older": False,
+        "board_oldest_id": 0,
+        "board_total": 0,
+        "head_seq": 0,
+        "workstreams": [],
+        "graph": {"nodes": [], "edges": [], "dep_edges": [], "mode": "idle", "center_id": ""},
+        "reversibility": {"undo_status": "none", "can_undo": False, "pre_integrate_ref": "", "post_integrate_ref": ""},
+        "approvals": {"pending": [], "resolved": [], "pending_count": 0},
+        "outbox": {"pending": [], "recent": [], "pending_count": 0, "approved_count": 0},
+        "campaign": {},
+        "capacity": {},
+        "artifacts": [],
+        "budget": {},
+        "finops": {},
+        "resilience": {},
+        "audit": {"verified": True, "entries": 0, "anomalies": 0},
+    }
+
+
 def _empty_state() -> dict[str, Any]:
     return {
+        **_v3_empty_fields(),
+        "outbox_pending": [],
+        "outbox_recent": [],
         "ok": True,
         "api_version": API_VERSION,
         "plugin_version": _read_plugin_version(),
@@ -287,11 +338,51 @@ def _open_db(db_path: Path, *, read_only: bool = True) -> sqlite3.Connection | N
     return conn
 
 
+def _resolve_run_row(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str | None = None,
+    session_id: str | None = None,
+    viewer: str | None = None,
+    stored_session_id: str | None = None,
+    scope_id: str | None = None,
+) -> sqlite3.Row | None:
+    """Lookup priority: run_id -> session -> scope_id as run -> stored/viewer session -> latest (legacy, no params)."""
+    if run_id:
+        return conn.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
+    if session_id:
+        return conn.execute(
+            "SELECT * FROM runs WHERE session_id=? ORDER BY updated_at DESC LIMIT 1", (session_id,)
+        ).fetchone()
+    scope = (scope_id or "").strip()
+    if scope == "all":
+        scope = ""
+    if scope:
+        row = conn.execute("SELECT * FROM runs WHERE run_id=?", (scope,)).fetchone()
+        if row is not None:
+            return row
+    cands = [c for c in dict.fromkeys([(stored_session_id or "").strip(), (viewer or "").strip()]) if c]
+    for cand in cands:
+        row = conn.execute(
+            "SELECT * FROM runs WHERE session_id=? ORDER BY updated_at DESC LIMIT 1", (cand,)
+        ).fetchone()
+        if row is not None:
+            return row
+    if cands or scope:
+        return None
+    return conn.execute("SELECT * FROM runs ORDER BY updated_at DESC LIMIT 1").fetchone()
+
+
 def _read_state_from_db(
     db_path: Path,
     *,
     run_id: str | None = None,
     session_id: str | None = None,
+    viewer: str | None = None,
+    stored_session_id: str | None = None,
+    scope_id: str | None = None,
+    board_limit: int = 100,
+    board_before: int = 0,
 ) -> dict[str, Any]:
     try:
         conn = _open_db(db_path, read_only=True)
@@ -307,16 +398,14 @@ def _read_state_from_db(
         return _empty_state()
     child_rows: list[sqlite3.Row] = []
     try:
-        run_row: sqlite3.Row | None = None
-        if run_id:
-            run_row = conn.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
-        elif session_id:
-            run_row = conn.execute(
-                "SELECT * FROM runs WHERE session_id=? ORDER BY updated_at DESC LIMIT 1",
-                (session_id,),
-            ).fetchone()
-        else:
-            run_row = conn.execute("SELECT * FROM runs ORDER BY updated_at DESC LIMIT 1").fetchone()
+        run_row: sqlite3.Row | None = _resolve_run_row(
+            conn,
+            run_id=run_id,
+            session_id=session_id,
+            viewer=viewer,
+            stored_session_id=stored_session_id,
+            scope_id=scope_id,
+        )
         if run_row is None:
             return _empty_state()
 
@@ -327,7 +416,10 @@ def _read_state_from_db(
         }
         extra_pkt_cols = [
             col
-            for col in ("wave", "depends_on_json", "packet_kind", "started_at", "finished_at", "result_json")
+            for col in (
+                "wave", "depends_on_json", "packet_kind", "started_at", "finished_at", "result_json",
+                "goal", "verify_verdict_json", "error", "created_at", "updated_at",
+            )
             if col in pkt_cols
         ]
         sel_cols = (
@@ -353,6 +445,16 @@ def _read_state_from_db(
             if _is_lock_error(exc):
                 raise
             outbox_rows = []
+        child_all: list[sqlite3.Row] = []
+        try:
+            child_all = conn.execute(
+                "SELECT * FROM child_sessions WHERE run_id=? ORDER BY started_at ASC", (rid,)
+            ).fetchall()
+        except sqlite3.OperationalError as exc:
+            if _is_lock_error(exc):
+                raise
+            child_all = []
+        board_rows = _fetch_board_rows(conn, rid)
         cb_row = conn.execute("SELECT * FROM circuit_breaker WHERE run_id=?", (rid,)).fetchone()
         tele_row = conn.execute(
             """
@@ -544,7 +646,7 @@ def _read_state_from_db(
 
     cb_tripped = bool(cb_row["tripped"]) if cb_row else False
     cb_category = str(cb_row["category"] or "") if cb_row else ""
-    cb_reason = str(cb_row["reason"] or "") if cb_row else ""
+    cb_reason = _redact_text(str(cb_row["reason"] or ""), limit=2000) if cb_row else ""
     cb_retry_after_s = float(cb_row["retry_after_s"] or 0.0) if cb_row else 0.0
     cb_keys = set(cb_row.keys()) if cb_row else set()
     cb_retry_until = (
@@ -582,6 +684,12 @@ def _read_state_from_db(
     for ob in outbox_rows:
         item = dict(ob)
         item["payload"] = _json_loads(item.pop("payload_json", "{}"), {})
+        item["summary"] = _redact_text(str(item.get("summary") or ""), limit=0)
+        item["decision_note"] = _redact_text(str(item.get("decision_note") or ""), limit=0)
+        try:
+            item["payload"] = json.loads(_redact_text(json.dumps(item["payload"], default=str), limit=0))
+        except ValueError:
+            item["payload"] = {}
         st_ob = str(item.get("status") or "pending")
         if st_ob == "pending":
             outbox_pending.append(item)
@@ -599,7 +707,7 @@ def _read_state_from_db(
             "id": rid,
             "run_id": rid,
             "session_id": str(run_row["session_id"]),
-            "goal": str(run_row["goal"]),
+            "goal": _redact_text(str(run_row["goal"]), limit=0),
             "status": str(run_row["status"]),
             "created_at": float(run_row["created_at"]),
             "updated_at": float(run_row["updated_at"]),
@@ -666,6 +774,21 @@ def _read_state_from_db(
             "error",
         }:
             payload["refusal_resolution"] = refusal_resolution
+    payload.update(
+        _build_v3_projection(
+            payload,
+            run_row=run_row,
+            packet_rows=packet_rows,
+            child_all=child_all,
+            board_rows=board_rows,
+            outbox_rows=outbox_rows,
+            worker_tele_by_id=worker_tele_by_id,
+            conflicts=conflicts if isinstance(conflicts, list) else [],
+            viewer=viewer or stored_session_id or session_id or "",
+            board_limit=board_limit,
+            board_before=board_before,
+        )
+    )
     return payload
 
 
@@ -1289,6 +1412,1622 @@ def _read_artifact_from_db(
     }
 
 
+# ---------------------------------------------------------------------------
+# Board API v3 projection (read-only, derived from swarm.db) + additive routes
+# ---------------------------------------------------------------------------
+
+_MAX_BOARD_LIMIT = 500
+_MAX_TRANSCRIPT_LIMIT = 500
+_MAX_BODY_BYTES = 65_536
+_MAX_COMMENTS = 50
+_MAX_EDIT_CHARS = 4_000
+_ITEM_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+_STATUS_MAP: dict[str, str] = {
+    "running": "working",
+    "dispatched": "working",
+    "queued": "waiting",
+    "planned": "waiting",
+    "completed": "done",
+    "integrated": "done",
+    "reverted": "done",
+    "stopped": "done",
+    "failed": "error",
+    "refused": "error",
+    "blocked": "blocked",
+}
+_STATE_MAP: dict[str, str] = {"working": "active", "waiting": "waiting", "done": "done", "error": "error", "blocked": "error"}
+_DONE_RAW = frozenset({"completed", "integrated", "reverted"})
+_PLUGIN_CONFIG_DEFAULTS: dict[str, str] = {
+    "placement": "auto",
+    "locale": "auto",
+    "fx_mode": "auto",
+    "display_mode": "Full",
+}
+_DISPLAY_MODES = frozenset({"Full", "Compact", "Minimal"})
+_AT_MENTION_RE = re.compile(r"(?<![A-Za-z0-9_])@([A-Za-z0-9][A-Za-z0-9._-]{0,63})")
+_CONFIG_VALUE_RE = re.compile(r"[A-Za-z0-9_. -]{1,32}")
+_AUX_DDL: tuple[str, ...] = (
+    "CREATE TABLE IF NOT EXISTS board_messages ("
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL DEFAULT '', "
+    "sender TEXT NOT NULL DEFAULT 'user', kind TEXT NOT NULL DEFAULT 'note', "
+    "to_member TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '', "
+    "meta_json TEXT NOT NULL DEFAULT '{}', created_at REAL NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS idx_board_messages_run ON board_messages(run_id, id)",
+    "CREATE TABLE IF NOT EXISTS dashboard_kv ("
+    "k TEXT PRIMARY KEY, v TEXT NOT NULL DEFAULT '', updated_at REAL NOT NULL DEFAULT 0.0)",
+)
+
+
+def _db_http_error(exc: sqlite3.Error) -> HTTPException:
+    if isinstance(exc, sqlite3.OperationalError) and _is_lock_error(exc):
+        return HTTPException(
+            status_code=503,
+            detail="Swarm database is temporarily locked; retry shortly.",
+            headers={"Retry-After": "1"},
+        )
+    return HTTPException(status_code=500, detail="Internal database error")
+
+
+def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
+    row = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone()
+    return row is not None
+
+
+def _fetch_board_rows(conn: sqlite3.Connection, rid: str) -> list[sqlite3.Row]:
+    """Persisted board notes; a missing lazy table on a read-only DB is simply an empty board."""
+    try:
+        if not _table_exists(conn, "board_messages"):
+            return []
+        return conn.execute(
+            "SELECT id, run_id, sender, kind, to_member, body, meta_json, created_at "
+            "FROM board_messages WHERE run_id=? ORDER BY id ASC LIMIT 2000",
+            (rid,),
+        ).fetchall()
+    except sqlite3.OperationalError as exc:
+        if _is_lock_error(exc):
+            raise
+        return []
+
+
+def _ro_query(db_path: Path, fn: Any, default: Any) -> Any:
+    """Run fn(conn) on a read-only connection; lock -> HTTP 503, missing DB/table -> default."""
+    try:
+        conn = _open_db(db_path, read_only=True)
+    except sqlite3.OperationalError as exc:
+        raise _db_http_error(exc) from exc
+    if conn is None:
+        return default
+    try:
+        return fn(conn)
+    except sqlite3.OperationalError as exc:
+        if _is_lock_error(exc):
+            raise _db_http_error(exc) from exc
+        if "no such table" in str(exc).lower():
+            return default
+        raise HTTPException(status_code=500, detail="Internal database error") from exc
+    except sqlite3.Error as exc:
+        raise HTTPException(status_code=500, detail="Internal database error") from exc
+    finally:
+        conn.close()
+
+
+@contextlib.contextmanager
+def _write_tx(db_path: Path, *, aux_tables: bool = False):
+    """Single BEGIN IMMEDIATE write transaction; every failure path goes through _safe_rollback."""
+    try:
+        conn = _open_db(db_path, read_only=False)
+    except sqlite3.OperationalError as exc:
+        raise _db_http_error(exc) from exc
+    if conn is None:
+        raise HTTPException(status_code=404, detail="Swarm database has not been initialized yet")
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        if aux_tables:
+            for ddl in _AUX_DDL:
+                conn.execute(ddl)
+        yield conn
+        conn.execute("COMMIT")
+    except HTTPException:
+        _safe_rollback(conn)
+        raise
+    except sqlite3.Error as exc:
+        _safe_rollback(conn)
+        raise _db_http_error(exc) from exc
+    finally:
+        conn.close()
+
+
+def _cap_body(body: dict[str, Any]) -> None:
+    try:
+        size = len(json.dumps(body, default=str))
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="Request body is not serializable JSON") from exc
+    if size > _MAX_BODY_BYTES:
+        raise HTTPException(status_code=400, detail=f"Request body exceeds {_MAX_BODY_BYTES} bytes")
+
+
+def _s(value: Any, limit: int = 240) -> str:
+    """Redact-before-clamp text projection."""
+    return _redact_text(str(value if value is not None else ""), limit=limit)
+
+
+def _first_text(*vals: Any) -> str | None:
+    for v in vals:
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    return None
+
+
+def _wave_of(w: dict[str, Any]) -> int:
+    try:
+        return int(w.get("wave") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _build_members(
+    workers: list[dict[str, Any]],
+    extras: dict[str, dict[str, Any]],
+    rid: str,
+    id_alias: dict[str, str],
+    done_ids: set[str],
+) -> list[dict[str, Any]]:
+    members: list[dict[str, Any]] = []
+    for w in workers:
+        wid = str(w["id"])
+        ex = extras.get(wid, {})
+        raw = str(w.get("status") or "")
+        status = _STATUS_MAP.get(raw, "waiting")
+        prompt = int(w.get("prompt_tokens") or 0)
+        completion = int(w.get("completion_tokens") or 0)
+        cached = int(w.get("cached_tokens") or 0)
+        sess = str(ex.get("session_id") or wid)
+        deps = [id_alias.get(str(d), str(d)) for d in (w.get("depends_on") or [])]
+        waiting_on = [d for d in deps if d not in done_ids]
+        summary = str(ex.get("summary") or "")
+        error = str(ex.get("error") or "")
+        goal = str(ex.get("goal") or "")
+        if status == "working":
+            activity = _s(f"Working on: {goal}", 160) if goal else "Working"
+        elif status == "waiting":
+            activity = "Queued" if not waiting_on else _s("Waiting on " + ", ".join(waiting_on[:3]), 160)
+        elif status == "done":
+            activity = summary[:160] or "Done"
+        else:
+            activity = error[:160] or status.title()
+        cost = round(float(ex.get("cost_usd") or 0.0), 6)
+        started = float(w.get("started_at") or ex.get("started_at") or 0.0)
+        finished = float(w.get("finished_at") or ex.get("finished_at") or 0.0)
+        members.append(
+            {
+                "id": wid,
+                "member_id": wid,
+                "name": str(w.get("role") or wid),
+                "worker_id": wid,
+                "packet_id": str(w.get("packet_id") or ""),
+                "session": sess,
+                "session_id": sess,
+                "child": sess[:12],
+                "scope_id": rid,
+                "role": str(w.get("role") or "worker"),
+                "kind": str(w.get("role") or "worker"),
+                "role_profile": str(w.get("role") or "worker"),
+                "avatar_role": str(w.get("role") or "worker"),
+                "is_lead": False,
+                "status": status,
+                "status_raw": raw,
+                "state": _STATE_MAP.get(status, "waiting"),
+                "display_state": status,
+                "model": str(w.get("model") or ""),
+                "provider": str(w.get("provider") or ""),
+                "route": w.get("route") if isinstance(w.get("route"), dict) else {},
+                "route_label": str(w.get("route_label") or ""),
+                "steps": int(w.get("steps") or 0),
+                "prompt_tokens": prompt,
+                "cached_tokens": cached,
+                "completion_tokens": completion,
+                "tokens": prompt + completion,
+                "cost_usd": cost,
+                "cache_hit_pct": float(w.get("cache_hit_pct") or 0.0),
+                "wave": _wave_of(w),
+                "depends_on": deps,
+                "branch": str(w.get("branch") or ""),
+                "duration_ms": int(w.get("duration_ms") or 0),
+                "activity": activity,
+                "activity_kind": {"working": "tool", "waiting": "standby", "done": "done", "error": "error", "blocked": "blocked"}.get(status, "standby"),
+                "activity_detail": activity,
+                "summary": summary,
+                "goal": goal,
+                "objective": goal[:160],
+                "error": error,
+                "verify": ex.get("verdict") if isinstance(ex.get("verdict"), dict) else {},
+                "packet_kind": str(w.get("packet_kind") or "work"),
+                "started_ts": started or None,
+                "stopped_ts": finished or None,
+                "since_ts": started or float(ex.get("created_at") or 0.0) or None,
+                "waiting_on": waiting_on[0] if waiting_on else "",
+                "waiting_on_workers": waiting_on,
+                "tasks_done": 1 if status == "done" else 0,
+                "tasks_total": 1,
+                "telemetry": {
+                    "prompt_tokens": prompt,
+                    "cached_tokens": cached,
+                    "completion_tokens": completion,
+                    "tokens": prompt + completion,
+                    "cost_usd": cost,
+                    "steps": int(w.get("steps") or 0),
+                },
+                "badges": [],
+                "stalled": False,
+                "orphaned": False,
+                "unread": 0,
+                "live_activity": None,
+                "live_stream": None,
+                "has_report": bool(w.get("has_report")),
+            }
+        )
+    return members
+
+
+def _build_board_events(
+    *,
+    run_row: sqlite3.Row,
+    rid: str,
+    members: list[dict[str, Any]],
+    outbox_rows: list[sqlite3.Row],
+    board_rows: list[sqlite3.Row],
+    conflicts: list[Any],
+) -> list[dict[str, Any]]:
+    """Chronological board synthesized from persisted notes plus run/packet/verify/conflict/outbox events."""
+    events: list[dict[str, Any]] = []
+
+    def add(ts: float, kind: str, sender: str, role: str, body: str, to: str = "", **meta: Any) -> None:
+        events.append(
+            {
+                "ts": float(ts or 0.0),
+                "kind": kind,
+                "sender": sender,
+                "sender_session": sender,
+                "sender_label": sender,
+                "sender_role": role,
+                "body": _s(body, 600),
+                "to": to,
+                "to_label": to,
+                "channel": "main",
+                "scope_id": rid,
+                "scope_label": _s(run_row["goal"], 60),
+                **meta,
+            }
+        )
+
+    add(float(run_row["created_at"]), "system", "swarm", "coordinator", f"Swarm started: {_s(run_row['goal'], 200)}")
+    for m in members:
+        wid = m["id"]
+        role = m["role"]
+        created = float((m.get("since_ts") or 0.0) or float(run_row["created_at"]))
+        add(created, "dispatch", "swarm", "coordinator", f"Packet {wid} ({role}) queued", wid, worker_id=wid)
+        if m.get("started_ts"):
+            add(float(m["started_ts"]), "dispatch", wid, role, f"{wid} started: {m.get('goal', '')}", worker_id=wid)
+        verdict = m.get("verify") or {}
+        end_ts = float(m.get("stopped_ts") or 0.0)
+        if m["status"] == "done":
+            add(end_ts or created, "result", wid, role, f"{wid} finished: {m.get('summary') or 'done'}", worker_id=wid)
+        elif m["status"] in {"error", "blocked"}:
+            add(end_ts or created, "error", wid, role, f"{wid} {m['status_raw'] or 'failed'}: {m.get('error') or ''}", worker_id=wid)
+        if isinstance(verdict, dict) and verdict:
+            ok = verdict.get("ok")
+            add(
+                (end_ts or created) + 0.001,
+                "verdict",
+                "verifier",
+                "verifier",
+                f"Verification for {wid}: {'passed' if ok else 'failed' if ok is False else 'recorded'}",
+                wid,
+                worker_id=wid,
+                ok=ok,
+            )
+    for c in conflicts[:20]:
+        text = c if isinstance(c, str) else json.dumps(c, default=str)
+        add(float(run_row["updated_at"]), "conflict", "swarm", "integrator", f"Integration conflict: {text}")
+    for ob in outbox_rows:
+        add(
+            float(ob["created_at"]),
+            "approval",
+            str(ob["worker_id"] or "swarm"),
+            "worker",
+            f"Outbox {ob['status']}: {ob['summary']}",
+            item_id=str(ob["item_id"]),
+        )
+    for br in board_rows:
+        meta = _json_loads(str(br["meta_json"] or "{}"), {})
+        add(
+            float(br["created_at"]),
+            str(br["kind"] or "note"),
+            str(br["sender"] or "user"),
+            "human" if str(br["sender"] or "user") in {"user", "you"} else "worker",
+            str(br["body"] or ""),
+            str(br["to_member"] or ""),
+            db_id=int(br["id"]),
+            meta=meta if isinstance(meta, dict) else {},
+        )
+    events.sort(key=lambda e: e["ts"])
+    for idx, ev in enumerate(events, start=1):
+        ev["id"] = idx
+        ev["seq"] = idx
+        ev["board_seq"] = idx
+    return events
+
+
+def _build_graph(rid: str, run_row: sqlite3.Row, members: list[dict[str, Any]]) -> dict[str, Any]:
+    run_state = _STATE_MAP.get(_STATUS_MAP.get(str(run_row["status"]), "waiting"), "waiting")
+    nodes: list[dict[str, Any]] = [
+        {
+            "id": rid,
+            "session": str(run_row["session_id"] or rid),
+            "label": _s(run_row["goal"], 60) or "swarm",
+            "kind": "root",
+            "role_profile": "coordinator",
+            "avatar_role": "coordinator",
+            "cluster_id": "root",
+            "state": "active" if str(run_row["status"]) == "running" else run_state,
+            "display_state": str(run_row["status"]),
+            "badges": [],
+            "retired": str(run_row["status"]) in {"completed", "stopped"},
+        }
+    ]
+    edges: list[dict[str, Any]] = []
+    by_id = {m["id"]: m for m in members}
+    for m in members:
+        nodes.append(
+            {
+                "id": m["id"],
+                "session": m["session"],
+                "label": m["name"],
+                "kind": "worker",
+                "role_profile": m["role_profile"],
+                "avatar_role": m["avatar_role"],
+                "cluster_id": f"wave-{m['wave']}",
+                "wave": m["wave"],
+                "state": m["state"],
+                "display_state": m["display_state"],
+                "final_step_state": m["state"],
+                "activity_kind": m["activity_kind"],
+                "activity_detail": m["activity_detail"],
+                "waiting_on_workers": m["waiting_on_workers"],
+                "badges": [],
+                "retired": m["status"] == "done",
+                "tokens": m["tokens"],
+            }
+        )
+        deps = [d for d in m["depends_on"] if d in by_id]
+        if not deps:
+            edges.append({"from_id": rid, "to_id": m["id"], "kind": "hierarchy", "state": m["state"], "count": 1})
+        for d in deps:
+            edges.append(
+                {
+                    "from_id": d,
+                    "to_id": m["id"],
+                    "kind": "dependency",
+                    "state": "done" if by_id[d]["status"] == "done" else "pending",
+                    "count": 1,
+                }
+            )
+    dep_edges = [e for e in edges if e["kind"] == "dependency"]
+    return {
+        "nodes": nodes,
+        "edges": edges,
+        "dep_edges": dep_edges,
+        "mode": "swarm" if members else "idle",
+        "center_id": rid,
+        "total_steps": len(members),
+    }
+
+
+def _build_workstreams(members: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for m in members:
+        groups.setdefault(m["role"] or "general", []).append(m)
+    out: list[dict[str, Any]] = []
+    for role, items in groups.items():
+        done = sum(1 for i in items if i["status"] == "done")
+        errs = sum(1 for i in items if i["status"] in {"error", "blocked"})
+        active = sum(1 for i in items if i["status"] == "working")
+        state = "error" if errs else "done" if done == len(items) else "active" if active else "waiting"
+        waves = sorted({i["wave"] for i in items})
+        out.append(
+            {
+                "id": f"ws-{_safe_slug(role, 'general')}",
+                "workstream_id": f"ws-{_safe_slug(role, 'general')}",
+                "label": role.title(),
+                "role": role,
+                "state": state,
+                "waves": waves,
+                "wave": waves[0] if waves else 0,
+                "member_ids": [i["id"] for i in items],
+                "member_count": len(items),
+                "done": done,
+                "total": len(items),
+                "errors": errs,
+                "progress_pct": round(done * 100.0 / len(items), 1) if items else 0.0,
+                "tokens": sum(i["tokens"] for i in items),
+                "cost_usd": round(sum(i["cost_usd"] for i in items), 6),
+            }
+        )
+    out.sort(key=lambda g: (g["wave"], g["label"]))
+    return out
+
+
+def _build_v3_projection(
+    payload: dict[str, Any],
+    *,
+    run_row: sqlite3.Row,
+    packet_rows: list[sqlite3.Row],
+    child_all: list[sqlite3.Row],
+    board_rows: list[sqlite3.Row],
+    outbox_rows: list[sqlite3.Row],
+    worker_tele_by_id: dict[str, dict[str, Any]],
+    conflicts: list[Any],
+    viewer: str,
+    board_limit: int,
+    board_before: int,
+) -> dict[str, Any]:
+    rid = str(run_row["run_id"])
+    run_keys = set(run_row.keys())
+    workers: list[dict[str, Any]] = payload["workers"]
+    child_by_worker: dict[str, sqlite3.Row] = {}
+    for crow in child_all:
+        for key in (str(crow["worker_id"] or ""), str(crow["packet_id"] or "")):
+            if key and key not in child_by_worker:
+                child_by_worker[key] = crow
+    extras: dict[str, dict[str, Any]] = {}
+    id_alias: dict[str, str] = {}
+    for pkt in packet_rows:
+        keys = set(pkt.keys())
+        wid = str(pkt["worker_id"])
+        id_alias[str(pkt["packet_id"])] = wid
+        res = _json_loads(str(pkt["result_json"] or "{}"), {}) if "result_json" in keys else {}
+        verdict = _json_loads(str(pkt["verify_verdict_json"] or "{}"), {}) if "verify_verdict_json" in keys else {}
+        crow = child_by_worker.get(wid) or child_by_worker.get(str(pkt["packet_id"]))
+        extras[wid] = {
+            "goal": _s(pkt["goal"], 400) if "goal" in keys else "",
+            "summary": _s(res.get("summary"), 400) if isinstance(res, dict) else "",
+            "error": _s(pkt["error"], 400) if "error" in keys else "",
+            "verdict": verdict if isinstance(verdict, dict) else {},
+            "session_id": str(crow["child_session_id"]) if crow is not None else "",
+            "cost_usd": float((worker_tele_by_id.get(wid) or {}).get("cost_usd") or 0.0),
+            "created_at": float(pkt["created_at"] or 0.0) if "created_at" in keys else 0.0,
+        }
+    for crow in child_all:
+        wid = str(crow["worker_id"] or crow["child_subagent_id"] or crow["child_session_id"])
+        if wid not in extras:
+            extras[wid] = {
+                "session_id": str(crow["child_session_id"]),
+                "cost_usd": float(crow["cost_usd"] or 0.0),
+                "goal": "",
+                "summary": "",
+                "error": "",
+                "verdict": {},
+                "created_at": float(crow["started_at"] or 0.0),
+            }
+            if str(crow["packet_id"] or ""):
+                id_alias[str(crow["packet_id"])] = wid
+    done_ids = {str(w["id"]) for w in workers if str(w.get("status")) in _DONE_RAW}
+    members = _build_members(workers, extras, rid, id_alias, done_ids)
+
+    active = sum(1 for m in members if m["status"] == "working")
+    pending = sum(1 for m in members if m["status"] == "waiting")
+    done = sum(1 for m in members if m["status"] == "done")
+    errors = sum(1 for m in members if m["status"] in {"error", "blocked"})
+    total = len(members)
+
+    # --- board ---------------------------------------------------------------
+    events = _build_board_events(
+        run_row=run_row, rid=rid, members=members, outbox_rows=outbox_rows, board_rows=board_rows, conflicts=conflicts
+    )
+    total_events = len(events)
+    head = events[-1]["id"] if events else 0
+    cap = max(1, min(_MAX_BOARD_LIMIT, int(board_limit or 100)))
+    window = [e for e in events if e["id"] < board_before] if board_before and board_before > 0 else events
+    has_older = len(window) > cap
+    window = window[-cap:]
+
+    # --- outbox / approvals -----------------------------------------------------
+    pending_items = payload["outbox_pending"]
+    recent_items = payload["outbox_recent"]
+    approved_count = int(payload["run"]["outbox_approved_count"])
+    outbox = {
+        "pending": pending_items,
+        "recent": recent_items,
+        "pending_count": len(pending_items),
+        "approved_count": approved_count,
+        "total": len(pending_items) + len(recent_items),
+    }
+    approvals = {
+        "pending": [
+            {"id": i["item_id"], "item_id": i["item_id"], "kind": i.get("action_type"), "summary": _s(i.get("summary"), 200), "worker_id": i.get("worker_id"), "status": i.get("status")}
+            for i in pending_items
+        ],
+        "resolved": [
+            {"id": i["item_id"], "item_id": i["item_id"], "status": i.get("status"), "decision_note": i.get("decision_note")}
+            for i in recent_items
+        ],
+        "pending_count": len(pending_items),
+    }
+
+    # --- scaling / capacity / breaker ---------------------------------------------
+    scaling = payload["scaling"]
+    cb = payload["circuit_breaker"]
+    max_conc = int(scaling["max_concurrent_children"])
+    effective = max(0, min(max_conc, int(cb["adaptive_concurrency"])))
+    capacity = {
+        "max_concurrent_children": max_conc,
+        "adaptive_concurrency": int(cb["adaptive_concurrency"]),
+        "effective_concurrency": effective,
+        "active_workers": active,
+        "queued": pending,
+        "available_slots": max(0, effective - active),
+        "mode": scaling["mode"],
+        "tier_count": scaling["tier_count"],
+        "leads": scaling["leads"],
+        "workers_per_lead": scaling["workers_per_lead"],
+        "source": scaling["source"],
+        "breaker_tripped": bool(cb["tripped"]),
+        "throttled": bool(cb["tripped"]) or effective < max_conc,
+    }
+
+    # --- telemetry-derived ------------------------------------------------------------
+    tele = payload["telemetry"]
+    breaker_frozen = bool(cb["tripped"]) and str(cb["category"]) == "billing_or_auth"
+    budget = {
+        "state": "freeze_100" if breaker_frozen else "ok",
+        "pct": "",
+        "budget_frozen": breaker_frozen,
+        "freeze_reason": _s(cb["reason"], 200) if breaker_frozen else "",
+        "directive": _s(payload["run"]["budget_directive"], 200),
+        "total_cost_usd": tele["total_cost_usd"],
+        "total_tokens": tele["prompt_tokens"] + tele["completion_tokens"],
+    }
+    finops = {
+        "total_cost_usd": tele["total_cost_usd"],
+        "prompt_tokens": tele["prompt_tokens"],
+        "cached_tokens": tele["cached_tokens"],
+        "completion_tokens": tele["completion_tokens"],
+        "cache_hit_pct": tele["cache_hit_pct"],
+        "yield_tokens_saved": tele["yield_tokens_saved"],
+        "api_calls": tele["api_calls"],
+        "by_member": [
+            {"id": m["id"], "role": m["role"], "tokens": m["tokens"], "cost_usd": m["cost_usd"], "steps": m["steps"]}
+            for m in members
+        ],
+    }
+    resilience = {
+        "status": "tripped" if cb["tripped"] else "ok",
+        "breaker": dict(cb),
+        "tripped": cb["tripped"],
+        "category": cb["category"],
+        "reason": cb["reason"],
+        "retry_after_s": cb["retry_after_s"],
+        "adaptive_concurrency": cb["adaptive_concurrency"],
+        "fallback_workers": sum(1 for w in workers if w.get("fallback_activated")),
+        "refused_workers": sum(1 for w in workers if w.get("refused")),
+        "refusal_resolution": payload.get("refusal_resolution") or {},
+    }
+
+    # --- verification / audit ------------------------------------------------------------
+    anomalies: list[dict[str, Any]] = []
+    entries = 0
+    for m in members:
+        v = m.get("verify") or {}
+        if v:
+            entries += 1
+            if v.get("ok") is False:
+                anomalies.append({"worker_id": m["id"], "kind": "verification_failed", "detail": _s(v.get("reason") or v.get("summary") or "", 200)})
+    for c in conflicts[:20]:
+        anomalies.append({"worker_id": "", "kind": "conflict", "detail": _s(c if isinstance(c, str) else json.dumps(c, default=str), 200)})
+    audit = {"verified": not anomalies, "entries": entries, "anomalies": len(anomalies), "anomaly_items": anomalies}
+
+    # --- reversibility / artifacts / campaign ----------------------------------------------
+    undo_status = str(run_row["undo_status"] or "none") if "undo_status" in run_keys else "none"
+    reversibility = {
+        "undo_status": undo_status,
+        "can_undo": undo_status == "available",
+        "pre_integrate_ref": str(run_row["pre_integrate_ref"] or "") if "pre_integrate_ref" in run_keys else "",
+        "post_integrate_ref": str(run_row["post_integrate_ref"] or "") if "post_integrate_ref" in run_keys else "",
+        "workspace_mode": str(run_row["workspace_mode"]),
+        "effective_workspace_mode": str(run_row["effective_workspace_mode"]),
+        "integrated_count": sum(1 for w in workers if str(w.get("status")) == "integrated"),
+    }
+    artifacts = [
+        {
+            "id": f"{rid}:{m['id']}",
+            "type": "report",
+            "kind": "report",
+            "worker_id": m["id"],
+            "name": f"{m['id']}.md",
+            "path": f".swarm/artifacts/{_safe_slug(rid, '')}/{_safe_slug(m['id'], '')}.md",
+            "scope_id": rid,
+        }
+        for m in members
+        if m["has_report"]
+    ]
+    waves = sorted({m["wave"] for m in members})
+    epochs = []
+    for wv in waves:
+        wm = [m for m in members if m["wave"] == wv]
+        st = "done" if all(m["status"] == "done" for m in wm) else "active" if any(m["status"] == "working" for m in wm) else "pending"
+        epochs.append({"num": wv, "status": st, "state": st, "members": len(wm)})
+    run_status = str(run_row["status"])
+    campaign = {
+        "id": rid,
+        "campaign_id": rid,
+        "state": run_status,
+        "paused": run_status == "paused",
+        "converged": run_status == "completed",
+        "epoch": next((e["num"] for e in epochs if e["status"] != "done"), waves[-1] if waves else 0),
+        "max_epochs": len(waves),
+        "epochs": epochs,
+        "morning_digest_preview": "",
+    }
+    pct = round(done * 100.0 / total, 1) if total else 0.0
+    overview = {
+        "state": run_status,
+        "goal": _s(run_row["goal"], 400),
+        "progress": {"done": done, "total": total, "pct": pct},
+        "steps": [
+            {"id": m["id"], "name": m["name"], "state": m["status"], "role": m["role"], "wave": m["wave"], "depends_on": m["depends_on"]}
+            for m in members
+        ],
+        "threads": [],
+        "needs_you": len(pending_items),
+    }
+    scope_label = _s(run_row["goal"], 60)
+    scope = {
+        "scope_id": rid,
+        "id": rid,
+        "label": scope_label,
+        "goal": _s(run_row["goal"], 400),
+        "state": run_status,
+        "depth": 0,
+        "parent_scope_id": str(run_row["parent_run_id"] or "") if "parent_run_id" in run_keys else "",
+        "owner_session": str(run_row["session_id"] or ""),
+        "member_count": total,
+        "outbox_pending_count": len(pending_items),
+    }
+    room = {
+        "id": rid,
+        "room_id": rid,
+        "root_swarm_id": rid,
+        "session_id": str(run_row["session_id"] or ""),
+        "goal": _s(run_row["goal"], 400),
+        "status": run_status,
+        "created_at": float(run_row["created_at"]),
+        "updated_at": float(run_row["updated_at"]),
+    }
+    return {
+        "v": BOARD_API_VERSION,
+        "room": room,
+        "root_swarm_id": rid,
+        "root_swarm": scope,
+        "swarm": scope,
+        "active_scope": scope,
+        "scope_id": rid,
+        "scopes": [scope],
+        "scopes_tree": [scope],
+        "status": {
+            "members_active": active,
+            "members_total": total,
+            "members_pending": pending,
+            "members_done": done,
+            "members_error": errors,
+            "run_status": run_status,
+            "head_seq": head,
+            "board_head_seq": head,
+            "raw_head_seq": head,
+            "message_count": total_events,
+            "budget_frozen": breaker_frozen,
+            "freeze_reason": budget["freeze_reason"],
+            "suspended": run_status in {"paused", "stopped"},
+            "closed": run_status in {"completed", "stopped"},
+            "pause_reason": "paused by operator" if run_status == "paused" else "",
+        },
+        "viewer": {"session": viewer or str(run_row["session_id"] or ""), "role": "primary", "is_primary": True},
+        "counts": {
+            "messages": total_events,
+            "members": total,
+            "active": active,
+            "pending": pending,
+            "steps": total,
+            "claims": 0,
+            "verdicts": entries,
+            "artifacts": len(artifacts),
+            "artifacts_total": len(artifacts),
+            "threads": 0,
+            "outbox_pending": len(pending_items),
+        },
+        "tree_counts": {
+            "scopes": 1,
+            "members": total,
+            "active": active,
+            "pending": pending,
+            "done": done,
+            "error": errors,
+            "messages": total_events,
+            "artifacts": len(artifacts),
+        },
+        "overview": overview,
+        "members": members,
+        "board": window,
+        "messages": window,
+        "board_has_older": has_older,
+        "board_oldest_id": window[0]["id"] if window else 0,
+        "board_total": total_events,
+        "head_seq": head,
+        "board_head_seq": head,
+        "workstreams": _build_workstreams(members),
+        "graph": _build_graph(rid, run_row, members),
+        "reversibility": reversibility,
+        "approvals": approvals,
+        "pending_approvals": approvals["pending"],
+        "outbox": outbox,
+        "outbox_pending_count": len(pending_items),
+        "campaign": campaign,
+        "capacity": capacity,
+        "artifacts": artifacts,
+        "budget": budget,
+        "finops": finops,
+        "resilience": resilience,
+        "audit": audit,
+    }
+
+
+def _state_params(
+    run_id: str | None,
+    session_id: str | None,
+    session: str | None,
+    viewer: str | None,
+    stored_session_id: str | None,
+    stored_session: str | None,
+    scope_id: str | None,
+) -> dict[str, Any]:
+    return {
+        "run_id": _first_text(run_id),
+        "session_id": _first_text(session_id, session),
+        "viewer": _first_text(viewer),
+        "stored_session_id": _first_text(stored_session_id, stored_session),
+        "scope_id": _first_text(scope_id),
+    }
+
+
+def _resolve_run_id(db_path: Path, p: dict[str, Any]) -> str | None:
+    def _q(conn: sqlite3.Connection) -> str | None:
+        row = _resolve_run_row(conn, **p)
+        return str(row["run_id"]) if row is not None else None
+
+    return _ro_query(db_path, _q, None)
+
+
+def _require_run_id(db_path: Path, p: dict[str, Any]) -> str:
+    rid = _resolve_run_id(db_path, p)
+    if rid is None:
+        raise HTTPException(status_code=404, detail="Target swarm run not found")
+    return rid
+
+
+# --- telemetry -----------------------------------------------------------------------------
+
+def _telemetry_view(state: dict[str, Any]) -> dict[str, Any]:
+    members = state.get("members", [])
+    tele = state.get("telemetry", {})
+    return {
+        "ok": True,
+        "v": BOARD_API_VERSION,
+        "api_version": API_VERSION,
+        "run_id": (state.get("run") or {}).get("run_id", ""),
+        "aggregate": {
+            "prompt_tokens": tele.get("prompt_tokens", 0),
+            "cached_tokens": tele.get("cached_tokens", 0),
+            "completion_tokens": tele.get("completion_tokens", 0),
+            "total_tokens": tele.get("prompt_tokens", 0) + tele.get("completion_tokens", 0),
+            "cache_hit_pct": tele.get("cache_hit_pct", 0.0),
+            "total_cost_usd": tele.get("total_cost_usd", 0.0),
+            "api_calls": tele.get("api_calls", 0),
+            "steps": sum(int(m["steps"]) for m in members),
+            "yield_tokens_saved": tele.get("yield_tokens_saved", 0),
+        },
+        "totals": dict(tele),
+        "members": [
+            {
+                "id": m["id"],
+                "session": m["session"],
+                "role": m["role"],
+                "status": m["status"],
+                "steps": m["steps"],
+                "prompt_tokens": m["prompt_tokens"],
+                "cached_tokens": m["cached_tokens"],
+                "completion_tokens": m["completion_tokens"],
+                "tokens": m["tokens"],
+                "cost_usd": m["cost_usd"],
+                "cache_hit_pct": m["cache_hit_pct"],
+                "model": m["model"],
+                "provider": m["provider"],
+            }
+            for m in members
+        ],
+    }
+
+
+# --- transcript ----------------------------------------------------------------------------
+
+def _read_spilled_report(project_root: str, eff_mode: str, db_path: Path, rid: str, worker_id: str) -> str:
+    """Bounded, symlink-safe read of .swarm/artifacts/<run>/<worker>.md; empty string when unavailable."""
+    safe_run = _safe_slug(rid, "")
+    safe_worker = _safe_slug(worker_id, "")
+    if not safe_run or not safe_worker:
+        return ""
+    base = db_path.parent / "remote_artifacts" if eff_mode == "remote_scoped" else Path(project_root or "")
+    if not str(base) or str(base) == "." or not base.is_dir() or _is_reparse_or_symlink(base):
+        return ""
+    try:
+        _l, resolved = _assert_safe_contained_path(base, f".swarm/artifacts/{safe_run}/{safe_worker}.md")
+        if not resolved.is_file():
+            return ""
+        with open(resolved, "rb") as fh:
+            raw = fh.read(_MAX_ARTIFACT_BYTES + 1)
+    except (ValueError, OSError):
+        return ""
+    return _s(raw[:_MAX_ARTIFACT_BYTES].decode("utf-8", errors="replace"), _MAX_ARTIFACT_BYTES)
+
+
+def _read_transcript(
+    db_path: Path,
+    p: dict[str, Any],
+    *,
+    member: str,
+    limit: int,
+    after: int,
+    before: int,
+    include_tools: bool,
+) -> dict[str, Any]:
+    def _q(conn: sqlite3.Connection) -> dict[str, Any] | None:
+        run = _resolve_run_row(conn, **p)
+        if run is None:
+            return None
+        rid = str(run["run_id"])
+        member_key = member.strip()
+        pkt = conn.execute(
+            "SELECT * FROM packets WHERE run_id=? AND (worker_id=? OR packet_id=?) LIMIT 1",
+            (rid, member_key, member_key),
+        ).fetchone()
+        child = conn.execute(
+            "SELECT * FROM child_sessions WHERE run_id=? AND (child_session_id=? OR worker_id=? OR packet_id=?) "
+            "ORDER BY started_at ASC LIMIT 1",
+            (rid, member_key, member_key, member_key),
+        ).fetchone()
+        if pkt is None and child is not None and str(child["packet_id"] or ""):
+            pkt = conn.execute(
+                "SELECT * FROM packets WHERE run_id=? AND packet_id=? LIMIT 1", (rid, str(child["packet_id"]))
+            ).fetchone()
+        tele_rows: list[sqlite3.Row] = []
+        sess = str(child["child_session_id"]) if child is not None else ""
+        if include_tools and sess:
+            tele_rows = conn.execute(
+                "SELECT * FROM telemetry WHERE run_id=? AND session_id=? ORDER BY id ASC LIMIT 500", (rid, sess)
+            ).fetchall()
+        board = _fetch_board_rows(conn, rid)
+        return {"run": run, "pkt": pkt, "child": child, "tele": tele_rows, "board": board}
+
+    data = _ro_query(db_path, _q, None)
+    if data is None:
+        raise HTTPException(status_code=404, detail="Target swarm run not found")
+    run, pkt, child = data["run"], data["pkt"], data["child"]
+    if pkt is None and child is None:
+        raise HTTPException(status_code=404, detail=f"Member '{_s(member, 64)}' not found")
+    rid = str(run["run_id"])
+    wid = str(pkt["worker_id"]) if pkt is not None else str(child["worker_id"] or member)
+    raw_items: list[dict[str, Any]] = []
+    t0 = float(run["created_at"])
+    if pkt is not None:
+        pkeys = set(pkt.keys())
+        goal = _s(pkt["goal"], 2000)
+        raw_items.append({"ts": float(pkt["created_at"] or t0), "role": "user", "kind": "goal", "content": goal, "text": goal})
+        if include_tools:
+            for tr in data["tele"]:
+                raw_items.append(
+                    {
+                        "ts": float(tr["created_at"] or 0.0),
+                        "role": "tool",
+                        "kind": "api_call",
+                        "tool_name": "api_call",
+                        "content": _s(f"{tr['model']} prompt={tr['prompt_tokens']} cached={tr['cached_tokens']} completion={tr['completion_tokens']} cost=${float(tr['cost_usd']):.6f}", 300),
+                        "ok": True,
+                    }
+                )
+        res = _json_loads(str(pkt["result_json"] or "{}"), {}) if "result_json" in pkeys else {}
+        end_ts = float(pkt["finished_at"] or pkt["updated_at"] or 0.0)
+        if isinstance(res, dict) and res.get("summary"):
+            raw_items.append(
+                {
+                    "ts": end_ts,
+                    "role": "assistant",
+                    "kind": "result",
+                    "content": _s(res.get("summary"), 2000),
+                    "text": _s(res.get("summary"), 2000),
+                    "changed_files": [_s(f, 200) for f in (res.get("changed_files") or [])[:50]],
+                }
+            )
+        report = _read_spilled_report(str(run["project_root"] or ""), str(run["effective_workspace_mode"] or ""), db_path, rid, wid)
+        if report:
+            raw_items.append({"ts": end_ts, "role": "assistant", "kind": "report", "content": report, "text": report})
+        verdict = _json_loads(str(pkt["verify_verdict_json"] or "{}"), {}) if "verify_verdict_json" in pkeys else {}
+        if isinstance(verdict, dict) and verdict:
+            raw_items.append(
+                {
+                    "ts": end_ts + 0.001,
+                    "role": "tool",
+                    "kind": "verification",
+                    "tool_name": "verify",
+                    "ok": verdict.get("ok") is not False,
+                    "content": _s(json.dumps(verdict, default=str), 800),
+                }
+            )
+        if str(pkt["error"] or ""):
+            raw_items.append({"ts": end_ts, "role": "assistant", "kind": "error", "error": True, "content": _s(pkt["error"], 800)})
+    for br in data["board"]:
+        if str(br["to_member"] or "") in {wid, member} or str(br["sender"] or "") in {wid, member}:
+            raw_items.append(
+                {"ts": float(br["created_at"]), "role": "user" if str(br["sender"]) in {"user", "you"} else "assistant", "kind": str(br["kind"]), "content": _s(br["body"], 600)}
+            )
+    raw_items.sort(key=lambda i: i["ts"])
+    for idx, it in enumerate(raw_items, start=1):
+        it["id"] = idx
+    head = raw_items[-1]["id"] if raw_items else 0
+    window = raw_items
+    if after > 0:
+        window = [i for i in window if i["id"] > after]
+    if before > 0:
+        window = [i for i in window if i["id"] < before]
+    cap = max(1, min(_MAX_TRANSCRIPT_LIMIT, limit))
+    has_older = len(window) > cap and after <= 0
+    window = window[-cap:]
+    return {
+        "ok": True,
+        "v": BOARD_API_VERSION,
+        "api_version": API_VERSION,
+        "run_id": rid,
+        "member": member,
+        "session": str(child["child_session_id"]) if child is not None else wid,
+        "items": window,
+        "count": len(window),
+        "head": head,
+        "oldest_id": window[0]["id"] if window else 0,
+        "has_more_older": has_older,
+    }
+
+
+# --- past swarms -----------------------------------------------------------------------------
+
+def _read_pins(conn: sqlite3.Connection) -> set[str]:
+    if not _table_exists(conn, "dashboard_kv"):
+        return set()
+    rows = conn.execute("SELECT k, v FROM dashboard_kv WHERE k LIKE 'pin:%' AND v='1'").fetchall()
+    return {str(r["k"])[4:] for r in rows}
+
+
+def _swarm_row(r: sqlite3.Row, pins: set[str], mine: set[str]) -> dict[str, Any]:
+    status = str(r["status"])
+    root = str(r["project_root"] or "")
+    rid = str(r["run_id"])
+    total = int(r["steps_total"] or 0)
+    done = int(r["steps_done"] or 0)
+    return {
+        "swarm_id": rid,
+        "id": rid,
+        "root_swarm_id": rid,
+        "scope_id": rid,
+        "session_id": str(r["session_id"] or ""),
+        "goal": _s(r["goal"], 400),
+        "state": status,
+        "status": status,
+        "repo_label": Path(root.replace("\\", "/")).name if root else "",
+        "project_root": "",
+        "created_at": float(r["created_at"]),
+        "updated_at": float(r["updated_at"]),
+        "closed_at": float(r["updated_at"]) if status in {"completed", "stopped"} else None,
+        "head_seq": 0,
+        "integrate_branch": "",
+        "cost_usd": round(float(r["cost_usd"] or 0.0), 6),
+        "mine": str(r["session_id"] or "") in mine,
+        "steps_total": total,
+        "steps_done": done,
+        "git_base_sha": str(r["pre_integrate_ref"] or ""),
+        "git_landed_sha": str(r["post_integrate_ref"] or ""),
+        "undo_status": str(r["undo_status"] or "none"),
+        "verified": status == "completed" and total > 0 and done == total,
+        "pinned": rid in pins,
+        "available": True,
+    }
+
+
+_SWARM_SELECT = (
+    "SELECT r.run_id, r.session_id, r.goal, r.status, r.project_root, r.created_at, r.updated_at, "
+    "r.undo_status, r.pre_integrate_ref, r.post_integrate_ref, "
+    "(SELECT COUNT(*) FROM packets p WHERE p.run_id=r.run_id) AS steps_total, "
+    "(SELECT COUNT(*) FROM packets p WHERE p.run_id=r.run_id AND p.status IN ('completed','integrated')) AS steps_done, "
+    "(SELECT COALESCE(SUM(t.cost_usd),0.0) FROM telemetry t WHERE t.run_id=r.run_id) AS cost_usd "
+    "FROM runs r"
+)
+
+
+def _list_swarms(
+    db_path: Path, p: dict[str, Any], *, limit: int, q: str, mine: bool, pinned: bool, repo: str
+) -> dict[str, Any]:
+    mine_ids = {c for c in (p.get("viewer"), p.get("stored_session_id")) if c}
+    cap = max(1, min(100, limit))
+
+    def _q(conn: sqlite3.Connection) -> dict[str, Any]:
+        where: list[str] = []
+        args: list[Any] = []
+        if q:
+            esc = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            where.append("r.goal LIKE ? ESCAPE '\\'")
+            args.append(f"%{esc}%")
+        if repo != "all":
+            cur = _resolve_run_row(conn, **{**p, "run_id": None}) if mine_ids else conn.execute(
+                "SELECT * FROM runs ORDER BY updated_at DESC LIMIT 1"
+            ).fetchone()
+            if cur is not None and str(cur["project_root"] or ""):
+                where.append("r.project_root=?")
+                args.append(str(cur["project_root"]))
+        if mine and mine_ids:
+            where.append("r.session_id IN (" + ",".join("?" for _ in mine_ids) + ")")
+            args.extend(sorted(mine_ids))
+        sql = _SWARM_SELECT + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY r.updated_at DESC LIMIT ?"
+        rows = conn.execute(sql, (*args, 100 if pinned else cap)).fetchall()
+        pins = _read_pins(conn)
+        out = [_swarm_row(r, pins, mine_ids) for r in rows]
+        if pinned:
+            out = [r for r in out if r["pinned"]][:cap]
+        return {"ok": True, "v": BOARD_API_VERSION, "api_version": API_VERSION, "refused": False, "swarms": out, "items": out, "count": len(out), "repo": repo}
+
+    return _ro_query(
+        db_path,
+        _q,
+        {"ok": True, "v": BOARD_API_VERSION, "api_version": API_VERSION, "refused": False, "swarms": [], "items": [], "count": 0, "repo": repo},
+    )
+
+
+def _swarm_detail(db_path: Path, swarm_id: str, p: dict[str, Any]) -> dict[str, Any]:
+    rid = _safe_slug(swarm_id, "")
+    if not rid or rid != swarm_id.strip():
+        raise HTTPException(status_code=400, detail="Invalid swarm_id")
+
+    def _q(conn: sqlite3.Connection) -> dict[str, Any] | None:
+        r = conn.execute(_SWARM_SELECT + " WHERE r.run_id=?", (rid,)).fetchone()
+        if r is None:
+            return None
+        return _swarm_row(r, _read_pins(conn), {c for c in (p.get("viewer"), p.get("stored_session_id")) if c})
+
+    row = _ro_query(db_path, _q, None)
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"Swarm '{rid}' not found")
+    state = _read_state_from_db(db_path, run_id=rid)
+    members = state.get("members", [])
+    verdicts = [
+        {"worker_id": m["id"], "ok": (m.get("verify") or {}).get("ok"), "verdict": m.get("verify")}
+        for m in members
+        if m.get("verify")
+    ]
+    return {
+        "ok": True,
+        "v": BOARD_API_VERSION,
+        "api_version": API_VERSION,
+        "available": True,
+        "swarm": row,
+        "goal": row["goal"],
+        "head_seq": state.get("head_seq", 0),
+        "git_base_sha": row["git_base_sha"],
+        "git_landed_sha": row["git_landed_sha"],
+        "integrate_branch": "",
+        "steps": {"total": row["steps_total"], "done": row["steps_done"]},
+        "verdicts": verdicts,
+        "artifacts": state.get("artifacts", []),
+        "scopes": state.get("scopes", []),
+        "members": members,
+        "state": state,
+    }
+
+
+def _set_pin(db_path: Path, swarm_id: str, pinned: bool | None) -> dict[str, Any]:
+    rid = _safe_slug(swarm_id, "")
+    if not rid or rid != swarm_id.strip():
+        raise HTTPException(status_code=400, detail="Invalid swarm_id")
+    with _write_tx(db_path, aux_tables=True) as conn:
+        if conn.execute("SELECT 1 FROM runs WHERE run_id=?", (rid,)).fetchone() is None:
+            raise HTTPException(status_code=404, detail=f"Swarm '{rid}' not found")
+        cur = conn.execute("SELECT v FROM dashboard_kv WHERE k=?", (f"pin:{rid}",)).fetchone()
+        new_val = (not (cur is not None and str(cur["v"]) == "1")) if pinned is None else bool(pinned)
+        conn.execute(
+            "INSERT INTO dashboard_kv(k, v, updated_at) VALUES(?,?,?) "
+            "ON CONFLICT(k) DO UPDATE SET v=excluded.v, updated_at=excluded.updated_at",
+            (f"pin:{rid}", "1" if new_val else "0", time.time()),
+        )
+    return {"ok": True, "swarm_id": rid, "pinned": new_val}
+
+
+# --- outbox / say / config ---------------------------------------------------------------------------
+
+def _outbox_view(db_path: Path, p: dict[str, Any]) -> dict[str, Any]:
+    def _q(conn: sqlite3.Connection) -> dict[str, Any]:
+        run = _resolve_run_row(conn, **p)
+        empty = {"ok": True, "v": BOARD_API_VERSION, "api_version": API_VERSION, "run_id": "", "cards": [], "pending": [], "resolved": [], "pending_count": 0}
+        if run is None:
+            return empty
+        rid = str(run["run_id"])
+        rows = conn.execute(
+            "SELECT item_id, run_id, worker_id, action_type, summary, payload_json, status, decision_note, created_at, updated_at "
+            "FROM outbox_items WHERE run_id=? ORDER BY created_at ASC LIMIT 500",
+            (rid,),
+        ).fetchall()
+        pending: list[dict[str, Any]] = []
+        resolved: list[dict[str, Any]] = []
+        for r in rows:
+            card = {
+                "id": str(r["item_id"]),
+                "card_id": str(r["item_id"]),
+                "item_id": str(r["item_id"]),
+                "run_id": rid,
+                "worker_id": str(r["worker_id"]),
+                "action_type": str(r["action_type"]),
+                "kind": str(r["action_type"]),
+                "summary": _s(r["summary"], 400),
+                "payload": _json_loads(str(r["payload_json"] or "{}"), {}),
+                "status": str(r["status"]),
+                "decision_note": _s(r["decision_note"], _MAX_NOTE_CHARS),
+                "created_at": float(r["created_at"]),
+                "updated_at": float(r["updated_at"]),
+            }
+            (pending if card["status"] == "pending" else resolved).append(card)
+        return {**empty, "run_id": rid, "cards": pending, "pending": pending, "resolved": resolved[-50:], "pending_count": len(pending)}
+
+    return _ro_query(
+        db_path,
+        _q,
+        {"ok": True, "v": BOARD_API_VERSION, "api_version": API_VERSION, "run_id": "", "cards": [], "pending": [], "resolved": [], "pending_count": 0},
+    )
+
+
+def _persist_say(db_path: Path, p: dict[str, Any], *, kind: str, sender: str, to: str, text: str, meta: dict[str, Any]) -> dict[str, Any]:
+    clean = _redact_text(text, limit=_MAX_NOTE_CHARS)
+    meta_json = json.dumps(meta, default=str) if meta else "{}"
+    with _write_tx(db_path, aux_tables=True) as conn:
+        run = _resolve_run_row(conn, **p)
+        if run is None:
+            raise HTTPException(status_code=404, detail="Target swarm run not found")
+        rid = str(run["run_id"])
+        cur = conn.execute(
+            "INSERT INTO board_messages(run_id, sender, kind, to_member, body, meta_json, created_at) VALUES(?,?,?,?,?,?,?)",
+            (rid, sender, kind, to, clean, meta_json, time.time()),
+        )
+        msg_id = int(cur.lastrowid or 0)
+    return {
+        "ok": True,
+        "v": BOARD_API_VERSION,
+        "id": msg_id,
+        "seq": msg_id,
+        "run_id": rid,
+        "kind": kind,
+        "to": to,
+        "body": clean,
+        "label": f"[{kind}]",
+    }
+
+
+def _kv_read_config(db_path: Path) -> dict[str, str]:
+    def _q(conn: sqlite3.Connection) -> dict[str, str]:
+        if not _table_exists(conn, "dashboard_kv"):
+            return {}
+        rows = conn.execute("SELECT k, v FROM dashboard_kv WHERE k LIKE 'cfg:%'").fetchall()
+        return {str(r["k"])[4:]: str(r["v"]) for r in rows}
+
+    return _ro_query(db_path, _q, {})
+
+
+def _config_response(db_path: Path) -> dict[str, Any]:
+    overrides = _kv_read_config(db_path)
+    values = {k: overrides.get(k, d) for k, d in _PLUGIN_CONFIG_DEFAULTS.items()}
+    sources = {k: ("override" if k in overrides else "default") for k in _PLUGIN_CONFIG_DEFAULTS}
+    manifest = Path(__file__).resolve().parents[1] / "plugin.yaml"
+    schema_keys: list[str] = []
+    try:
+        with open(manifest, "rb") as fh:
+            text = fh.read(_MAX_MANIFEST_BYTES + 1)[:_MAX_MANIFEST_BYTES].decode("utf-8", errors="replace")
+        block = text.split("config_schema:", 1)[1] if "config_schema:" in text else ""
+        schema_keys = [m.group(1) for m in re.finditer(r"^  ([A-Za-z0-9_]{1,64}):\s*$", block, re.MULTILINE)]
+    except OSError:
+        schema_keys = []
+    return {
+        "ok": True,
+        "v": BOARD_API_VERSION,
+        "api_version": API_VERSION,
+        "values": values,
+        "sources": sources,
+        "plugin": {"name": "hermes-swarm", "version": _read_plugin_version(), "read_only_settings": schema_keys},
+        "settings_schema": schema_keys,
+    }
+
+
+def _validate_config_value(key: str, value: Any) -> str:
+    text = str(value if value is not None else "").strip()
+    if key == "display_mode":
+        if text not in _DISPLAY_MODES:
+            raise HTTPException(status_code=400, detail=f"display_mode must be one of {sorted(_DISPLAY_MODES)}")
+    elif not _CONFIG_VALUE_RE.fullmatch(text):
+        raise HTTPException(status_code=400, detail=f"Invalid value for '{key}'")
+    return text
+
+
+def _apply_config_change(db_path: Path, body: dict[str, Any]) -> dict[str, Any]:
+    _cap_body(body)
+    op = str(body.get("op") or "set").strip().lower()
+    if op not in {"set", "reset"}:
+        raise HTTPException(status_code=400, detail="op must be 'set' or 'reset'")
+    pairs: list[tuple[str, Any]] = []
+    raw_values = body.get("values")
+    if isinstance(raw_values, dict):
+        pairs = [(str(k), v) for k, v in raw_values.items()]
+    else:
+        key = str(body.get("key") or "").strip()
+        if not key:
+            raise HTTPException(status_code=400, detail="key is required")
+        pairs = [(key, body.get("value"))]
+    changes: dict[str, str | None] = {}
+    for k, v in pairs:
+        if k not in _PLUGIN_CONFIG_DEFAULTS:
+            raise HTTPException(status_code=400, detail=f"Unknown config key '{_s(k, 64)}'")
+        changes[k] = None if op == "reset" else _validate_config_value(k, v)
+    with _write_tx(db_path, aux_tables=True) as conn:
+        now = time.time()
+        for k, v in changes.items():
+            if v is None:
+                conn.execute("DELETE FROM dashboard_kv WHERE k=?", (f"cfg:{k}",))
+            else:
+                conn.execute(
+                    "INSERT INTO dashboard_kv(k, v, updated_at) VALUES(?,?,?) "
+                    "ON CONFLICT(k) DO UPDATE SET v=excluded.v, updated_at=excluded.updated_at",
+                    (f"cfg:{k}", v, now),
+                )
+    return _config_response(db_path)
+
+
+# --- brief / audit / replay / flamegraph ---------------------------------------------------------------
+
+def _try_artifact(db_path: Path, rid: str, kind: str) -> dict[str, Any] | None:
+    try:
+        art = _read_artifact_from_db(db_path, run_id=rid, kind=kind)
+    except HTTPException as exc:
+        if exc.status_code == 404:
+            return None
+        raise
+    return {**art, "content": _s(art["content"], _MAX_ARTIFACT_BYTES)}
+
+
+def _brief_view(db_path: Path, p: dict[str, Any]) -> dict[str, Any]:
+    state = _read_state_from_db(db_path, **p)
+    run = state.get("run")
+    if not run:
+        return {"ok": True, "v": BOARD_API_VERSION, "run_id": "", "brief": None, "handover": {"available": False, "content": "", "truncated": False}, "summary": "", "workstreams": []}
+    rid = run["run_id"]
+    handover = _try_artifact(db_path, rid, "handover")
+    extra = _ro_query(
+        db_path,
+        lambda c: c.execute("SELECT requirements_json, dead_ends_json FROM runs WHERE run_id=?", (rid,)).fetchone(),
+        None,
+    )
+    reqs = _json_loads(str(extra["requirements_json"] or "[]"), []) if extra is not None else []
+    dead = _json_loads(str(extra["dead_ends_json"] or "[]"), []) if extra is not None else []
+    prog = state["overview"]["progress"]
+    summary = f"{_s(run['goal'], 160)} - {prog['done']}/{prog['total']} packets done ({run['status']})"
+    return {
+        "ok": True,
+        "v": BOARD_API_VERSION,
+        "api_version": API_VERSION,
+        "run_id": rid,
+        "brief": {
+            "goal": _s(run["goal"], 400),
+            "status": run["status"],
+            "posture": run["posture"],
+            "budget_directive": run["budget_directive"],
+            "requirements": [_s(x, 200) for x in reqs[:50]] if isinstance(reqs, list) else [],
+            "dead_ends": [_s(x, 200) for x in dead[:50]] if isinstance(dead, list) else [],
+        },
+        "summary": summary,
+        "digest": summary,
+        "morning_digest": summary,
+        "handover": {
+            "available": handover is not None,
+            "content": handover["content"] if handover else "",
+            "truncated": bool(handover and handover.get("truncated")),
+        },
+        "progress": prog,
+        "workstreams": state["workstreams"],
+        "packets": {"total": prog["total"], "done": prog["done"], "active": state["status"]["members_active"], "pending": state["status"]["members_pending"]},
+    }
+
+
+def _audit_view(db_path: Path, p: dict[str, Any]) -> dict[str, Any]:
+    state = _read_state_from_db(db_path, **p)
+    run = state.get("run")
+    if not run:
+        return {"ok": True, "v": BOARD_API_VERSION, "run_id": "", "verified": True, "valid": True, "entries": 0, "count": 0, "anomalies": [], "scope_healthy": True, "proof_capsule": {"available": False}}
+    rid = run["run_id"]
+    anomalies = list(state["audit"]["anomaly_items"])
+    proof = _try_artifact(db_path, rid, "proof")
+    proof_info: dict[str, Any] = {"available": proof is not None}
+    if proof is not None:
+        raw = _redact_text(proof["content"], limit=0)
+        proof_info["sha256"] = hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()
+        proof_info["truncated"] = bool(proof.get("truncated"))
+        if not proof.get("truncated") and not isinstance(_json_loads(proof["content"], None), dict):
+            anomalies.append({"worker_id": "", "kind": "proof_capsule_invalid", "detail": "proof_capsule.json is not a JSON object"})
+    scope_healthy = bool(state["workspace"]["scope_healthy"])
+    if not scope_healthy:
+        anomalies.append({"worker_id": "", "kind": "scope_unhealthy", "detail": "workspace scope is not healthy"})
+    return {
+        "ok": True,
+        "v": BOARD_API_VERSION,
+        "api_version": API_VERSION,
+        "run_id": rid,
+        "verified": not anomalies,
+        "valid": not anomalies,
+        "entries": state["audit"]["entries"],
+        "count": state["audit"]["entries"],
+        "anomalies": anomalies,
+        "scope_healthy": scope_healthy,
+        "proof_capsule": proof_info,
+    }
+
+
+def _timeline_events(state: dict[str, Any]) -> list[dict[str, Any]]:
+    run = state["run"]
+    t0 = float(run["created_at"])
+    evs: list[dict[str, Any]] = [{"ts": t0, "kind": "run_started", "member": "", "state": run["status"]}]
+    for m in state["members"]:
+        evs.append({"ts": float(m["since_ts"] or t0), "kind": "queued", "member": m["id"], "state": "waiting"})
+        if m["started_ts"]:
+            evs.append({"ts": float(m["started_ts"]), "kind": "started", "member": m["id"], "state": "working"})
+        if m["stopped_ts"]:
+            evs.append({"ts": float(m["stopped_ts"]), "kind": "finished", "member": m["id"], "state": m["status"]})
+    for e in evs:
+        e["ts"] = max(t0, float(e["ts"]))
+    evs.sort(key=lambda e: e["ts"])
+    for i, e in enumerate(evs, start=1):
+        e["seq"] = i
+        e["id"] = i
+        e["ts_rel_ms"] = int(max(0.0, e["ts"] - t0) * 1000)
+    return evs
+
+
+def _replay_view(db_path: Path, p: dict[str, Any], seq: int) -> dict[str, Any]:
+    state = _read_state_from_db(db_path, **p)
+    if not state.get("run"):
+        return {"ok": True, "v": BOARD_API_VERSION, "run_id": "", "seq": 0, "head_seq": 0, "events": [], "members": []}
+    events = _timeline_events(state)
+    head = events[-1]["seq"] if events else 0
+    at = head if seq <= 0 else min(seq, head)
+    upto = events[:at]
+    member_state: dict[str, str] = {m["id"]: "pending" for m in state["members"]}
+    for e in upto:
+        if e["member"]:
+            member_state[e["member"]] = e["state"]
+    return {
+        "ok": True,
+        "v": BOARD_API_VERSION,
+        "api_version": API_VERSION,
+        "run_id": state["run"]["run_id"],
+        "seq": at,
+        "head_seq": head,
+        "events": events,
+        "members": [{"id": k, "state": v} for k, v in member_state.items()],
+        "counts": {"events": len(upto), "done": sum(1 for v in member_state.values() if v == "done")},
+    }
+
+
+def _flame_view(db_path: Path, p: dict[str, Any]) -> dict[str, Any]:
+    state = _read_state_from_db(db_path, **p)
+    if not state.get("run"):
+        return {"ok": True, "v": BOARD_API_VERSION, "run_id": "", "spans": [], "total_ms": 0}
+    run = state["run"]
+    t0 = float(run["created_at"])
+    by_id = {m["id"]: m for m in state["members"]}
+    depth_cache: dict[str, int] = {}
+
+    def depth(mid: str, seen: frozenset[str] = frozenset()) -> int:
+        if mid in depth_cache:
+            return depth_cache[mid]
+        if mid in seen or mid not in by_id:
+            return 0
+        deps = [d for d in by_id[mid]["depends_on"] if d in by_id]
+        val = 1 + max((depth(d, seen | {mid}) for d in deps), default=0)
+        depth_cache[mid] = val
+        return val
+
+    spans: list[dict[str, Any]] = []
+    end_ms = 0
+    for m in state["members"]:
+        start = m["started_ts"] or m["since_ts"] or t0
+        start_ms = int(max(0.0, float(start) - t0) * 1000)
+        dur = int(m["duration_ms"] or 0)
+        if not dur and m["started_ts"] and m["stopped_ts"]:
+            dur = int(max(0.0, float(m["stopped_ts"]) - float(m["started_ts"])) * 1000)
+        end_ms = max(end_ms, start_ms + dur)
+        spans.append(
+            {
+                "id": m["id"],
+                "spanId": m["id"],
+                "key": m["id"],
+                "label": m["name"],
+                "title": m["name"],
+                "session": m["session"],
+                "role": m["role"],
+                "wave": m["wave"],
+                "parent": (m["depends_on"] or [run["run_id"]])[0],
+                "depth": depth(m["id"]),
+                "startMs": start_ms,
+                "durMs": dur,
+                "tokens": m["tokens"],
+                "costUsd": m["cost_usd"],
+                "state": m["status"],
+                "critical": False,
+            }
+        )
+    if spans:
+        crit = max(spans, key=lambda s: s["startMs"] + s["durMs"])
+        cur: str | None = crit["id"]
+        guard = 0
+        while cur in by_id and guard < 1000:
+            guard += 1
+            for s in spans:
+                if s["id"] == cur:
+                    s["critical"] = True
+            deps = [d for d in by_id[cur]["depends_on"] if d in by_id]
+            cur = max(deps, key=lambda d: next(s["startMs"] + s["durMs"] for s in spans if s["id"] == d)) if deps else None
+    return {
+        "ok": True,
+        "v": BOARD_API_VERSION,
+        "api_version": API_VERSION,
+        "run_id": run["run_id"],
+        "root": {"id": run["run_id"], "label": _s(run["goal"], 60)},
+        "spans": spans,
+        "total_ms": end_ms,
+    }
+
+
+# --- attachments / unsupported surfaces -----------------------------------------------------------------
+
+def _unsupported(feature: str, detail: str) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "v": BOARD_API_VERSION,
+        "supported": False,
+        "error_code": "unsupported_in_standalone",
+        "http_status": 501,
+        "feature": feature,
+        "error": detail,
+    }
+
+
+def _read_attachment(db_path: Path, p: dict[str, Any], item_id: str) -> dict[str, Any]:
+    if not _ITEM_ID_RE.fullmatch(item_id) or ".." in item_id:
+        raise HTTPException(status_code=400, detail="Invalid attachment id")
+    rid = _require_run_id(db_path, p)
+    run = _ro_query(db_path, lambda c: c.execute("SELECT project_root, effective_workspace_mode FROM runs WHERE run_id=?", (rid,)).fetchone(), None)
+    if run is None or str(run["effective_workspace_mode"] or "") == "remote_scoped":
+        raise HTTPException(status_code=404, detail="Attachment unavailable")
+    root = Path(str(run["project_root"] or ""))
+    safe_run = _safe_slug(rid, "")
+    if not safe_run or not root.is_dir() or _is_reparse_or_symlink(root):
+        raise HTTPException(status_code=404, detail="Attachment unavailable")
+    try:
+        _l, target = _assert_safe_contained_path(root, f".swarm/attachments/{safe_run}/{item_id}")
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail="Attachment not found")
+        with open(target, "rb") as fh:
+            raw = fh.read(_MAX_ARTIFACT_BYTES + 1)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="Attachment unavailable") from exc
+    except OSError as exc:
+        raise HTTPException(status_code=404, detail="Attachment unavailable") from exc
+    truncated = len(raw) > _MAX_ARTIFACT_BYTES
+    data = raw[:_MAX_ARTIFACT_BYTES]
+    return {
+        "ok": True,
+        "v": BOARD_API_VERSION,
+        "item_id": item_id,
+        "run_id": rid,
+        "name": item_id,
+        "size": len(data),
+        "truncated": truncated,
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "content_base64": base64.b64encode(data).decode("ascii"),
+    }
+
+
+_CONTROL_ALIASES = {
+    "approve": "approve_outbox",
+    "approved": "approve_outbox",
+    "accept": "approve_outbox",
+    "reject": "dismiss_outbox",
+    "rejected": "dismiss_outbox",
+    "deny": "dismiss_outbox",
+    "dismiss": "dismiss_outbox",
+    "reset": "reset_breaker",
+    "halt": "stop",
+    "undo_scope": "undo",
+}
+
+
+def _canon_action(raw: Any) -> str:
+    a = str(raw or "").strip().lower()
+    return _CONTROL_ALIASES.get(a, a)
+
+
+def _say_dispatch(db_path: Path, body: dict[str, Any], p: dict[str, Any]) -> dict[str, Any]:
+    _cap_body(body)
+    action = _canon_action(body.get("action"))
+    run_id, session_id = p.get("run_id"), p.get("session_id")
+    if action in {"pause", "resume", "stop", "reset_breaker", "undo"}:
+        rid = _require_run_id(db_path, p)
+        return _apply_control_action(db_path, action=action, run_id=rid)
+    if action == "outbox_list":
+        return _outbox_view(db_path, p)
+    if action in {"outbox_batch_approve", "outbox_batch_reject"}:
+        ids = body.get("card_ids")
+        if not isinstance(ids, list):
+            raise HTTPException(status_code=400, detail="card_ids must be a list")
+        if len(ids) > _MAX_ITEM_IDS:
+            raise HTTPException(status_code=400, detail=f"card_ids exceeds maximum allowed count ({_MAX_ITEM_IDS})")
+        clean = [str(x).strip() for x in ids if str(x).strip()]
+        if not clean:
+            raise HTTPException(status_code=400, detail="card_ids must not be empty")
+        note = str(body.get("reason") or body.get("note") or "")
+        rid = _require_run_id(db_path, p)
+        _apply_control_action(db_path, action="approve_outbox" if action.endswith("approve") else "dismiss_outbox", run_id=rid, item_ids=clean, note=note)
+        key = "approved" if action.endswith("approve") else "rejected"
+        return {"ok": True, "v": BOARD_API_VERSION, "count": len(clean), key: clean, "dry_run": False, "run_id": rid}
+    if action == "request_changes":
+        comments = body.get("comments")
+        if not isinstance(comments, list):
+            raise HTTPException(status_code=400, detail="comments must be a list")
+        if len(comments) > _MAX_COMMENTS:
+            raise HTTPException(status_code=400, detail=f"comments exceeds maximum allowed count ({_MAX_COMMENTS})")
+        lines = []
+        for c in comments:
+            if isinstance(c, dict):
+                lines.append(f"{_s(c.get('path'), 80)}:{int(c.get('line') or 0)} {_s(c.get('body'), 120)}")
+        text = f"Request changes ({len(lines)} comments) " + " | ".join(lines)
+        out = _persist_say(db_path, p, kind="request_changes", sender=_safe_slug(str(body.get("viewer") or "user"), "user"), to="", text=text, meta={"path": _s(body.get("path"), 200), "artifact_id": int(body.get("artifact_id") or 0)})
+        out["label"] = f"[Request Changes ({len(lines)} comments)]"
+        return out
+    if action in {"", "say", "note", "post", "mention", "message"}:
+        text = _first_text(body.get("text"), body.get("body"), body.get("message"), body.get("note"), body.get("content")) or ""
+        if not text:
+            raise HTTPException(status_code=400, detail="text is required")
+        if len(text) > _MAX_NOTE_CHARS:
+            raise HTTPException(status_code=400, detail=f"text exceeds maximum allowed length ({_MAX_NOTE_CHARS} characters)")
+        to = _safe_slug(str(body.get("to") or body.get("member") or ""), "")
+        mentions = body.get("mentions")
+        if isinstance(mentions, list) and len(mentions) > _MAX_ITEM_IDS:
+            raise HTTPException(status_code=400, detail=f"mentions exceeds maximum allowed count ({_MAX_ITEM_IDS})")
+        if not to and isinstance(mentions, list) and mentions:
+            to = _safe_slug(str(mentions[0]), "")
+        if not to:
+            at = _AT_MENTION_RE.search(text)
+            to = _safe_slug(at.group(1), "") if at else ""
+        kind = "mention" if to or "@" in text else "note"
+        return _persist_say(db_path, p, kind=kind, sender=_safe_slug(str(body.get("viewer") or "user"), "user"), to=to, text=text, meta={"run": bool(run_id or session_id)})
+    return _unsupported(action, f"Board action '{_s(action, 64)}' is not available in standalone REST mode")
+
+
 class SwarmDashboardBackend:
     """Official DashboardBackend implementation serving buffered REST JSON routes."""
 
@@ -1308,14 +3047,16 @@ class SwarmDashboardBackend:
             run_id: str | None = Query(default=None),
             session_id: str | None = Query(default=None),
             session: str | None = Query(default=None),
+            viewer: str | None = Query(default=None),
+            stored_session_id: str | None = Query(default=None),
+            stored_session: str | None = Query(default=None),
+            scope_id: str | None = Query(default=None),
+            board_limit: int = Query(default=100, ge=1, le=_MAX_BOARD_LIMIT),
+            board_before: int = Query(default=0, ge=0),
         ) -> dict[str, Any]:
-            effective_session = (
-                session_id.strip()
-                if isinstance(session_id, str) and session_id.strip()
-                else (session.strip() if isinstance(session, str) and session.strip() else None)
-            )
+            p = _state_params(run_id, session_id, session, viewer, stored_session_id, stored_session, scope_id)
             db_path = self._resolve_db_path(services)
-            return _read_state_from_db(db_path, run_id=run_id, session_id=effective_session)
+            return _read_state_from_db(db_path, **p, board_limit=board_limit, board_before=board_before)
 
         @router.api_route("/runs", methods=["GET", "HEAD"])
         def get_runs(
@@ -1363,6 +3104,237 @@ class SwarmDashboardBackend:
                 item_ids=item_ids,
                 note=note,
             )
+
+        def _body_params(body: dict[str, Any]) -> dict[str, Any]:
+            def g(*keys: str) -> str | None:
+                return _first_text(*(body.get(k) if isinstance(body.get(k), str) else None for k in keys))
+
+            return _state_params(
+                g("run_id"), g("session_id"), g("session"), g("viewer"),
+                g("stored_session_id"), g("stored_session"), g("scope_id"),
+            )
+
+        @router.api_route("/telemetry", methods=["GET", "HEAD"])
+        def get_telemetry(
+            run_id: str | None = Query(default=None),
+            session_id: str | None = Query(default=None),
+            session: str | None = Query(default=None),
+            viewer: str | None = Query(default=None),
+            stored_session_id: str | None = Query(default=None),
+            stored_session: str | None = Query(default=None),
+            scope_id: str | None = Query(default=None),
+        ) -> dict[str, Any]:
+            p = _state_params(run_id, session_id, session, viewer, stored_session_id, stored_session, scope_id)
+            return _telemetry_view(_read_state_from_db(self._resolve_db_path(services), **p))
+
+        @router.api_route("/transcript", methods=["GET", "HEAD"])
+        def get_transcript(
+            member: str = Query(..., min_length=1, max_length=256),
+            run_id: str | None = Query(default=None),
+            session_id: str | None = Query(default=None),
+            session: str | None = Query(default=None),
+            viewer: str | None = Query(default=None),
+            stored_session_id: str | None = Query(default=None),
+            stored_session: str | None = Query(default=None),
+            scope_id: str | None = Query(default=None),
+            limit: int = Query(default=100, ge=1, le=_MAX_TRANSCRIPT_LIMIT),
+            after: int = Query(default=0, ge=0),
+            before: int = Query(default=0, ge=0),
+            include_tools: bool = Query(default=False),
+        ) -> dict[str, Any]:
+            p = _state_params(run_id, session_id, session, viewer, stored_session_id, stored_session, scope_id)
+            return _read_transcript(
+                self._resolve_db_path(services), p,
+                member=member, limit=limit, after=after, before=before, include_tools=include_tools,
+            )
+
+        @router.api_route("/swarms", methods=["GET", "HEAD"])
+        def get_swarms(
+            viewer: str | None = Query(default=None),
+            stored_session_id: str | None = Query(default=None),
+            stored_session: str | None = Query(default=None),
+            repo: str = Query(default="current"),
+            limit: int = Query(default=50, ge=1, le=100),
+            q: str = Query(default="", max_length=200),
+            mine: bool = Query(default=False),
+            pinned: bool = Query(default=False),
+        ) -> dict[str, Any]:
+            p = _state_params(None, None, None, viewer, stored_session_id, stored_session, None)
+            return _list_swarms(
+                self._resolve_db_path(services), p,
+                limit=limit, q=q.strip(), mine=mine, pinned=pinned, repo="all" if repo == "all" else "current",
+            )
+
+        @router.api_route("/swarms/detail", methods=["GET", "HEAD"])
+        def get_swarm_detail(
+            swarm_id: str | None = Query(default=None),
+            run_id: str | None = Query(default=None),
+            swarm: str | None = Query(default=None),
+            viewer: str | None = Query(default=None),
+            stored_session_id: str | None = Query(default=None),
+            stored_session: str | None = Query(default=None),
+        ) -> dict[str, Any]:
+            sid = _first_text(swarm_id, run_id, swarm)
+            if not sid:
+                raise HTTPException(status_code=400, detail="swarm_id is required")
+            p = _state_params(None, None, None, viewer, stored_session_id, stored_session, None)
+            return _swarm_detail(self._resolve_db_path(services), sid, p)
+
+        @router.post("/swarms/pin")
+        def post_swarm_pin(body: dict[str, Any]) -> dict[str, Any]:
+            _cap_body(body)
+            sid = _first_text(body.get("swarm_id") if isinstance(body.get("swarm_id"), str) else None,
+                              body.get("run_id") if isinstance(body.get("run_id"), str) else None)
+            if not sid:
+                raise HTTPException(status_code=400, detail="swarm_id is required")
+            pinned = body.get("pinned")
+            if pinned is not None and not isinstance(pinned, bool):
+                raise HTTPException(status_code=400, detail="pinned must be a boolean")
+            return _set_pin(self._resolve_db_path(services), sid, pinned)
+
+        @router.api_route("/outbox", methods=["GET", "HEAD"])
+        def get_outbox(
+            run_id: str | None = Query(default=None),
+            session_id: str | None = Query(default=None),
+            session: str | None = Query(default=None),
+            viewer: str | None = Query(default=None),
+            stored_session_id: str | None = Query(default=None),
+            stored_session: str | None = Query(default=None),
+            scope_id: str | None = Query(default=None),
+        ) -> dict[str, Any]:
+            p = _state_params(run_id, session_id, session, viewer, stored_session_id, stored_session, scope_id)
+            return _outbox_view(self._resolve_db_path(services), p)
+
+        @router.post("/approvals/resolve")
+        def post_approvals_resolve(body: dict[str, Any]) -> dict[str, Any]:
+            _cap_body(body)
+            action = _canon_action(body.get("action"))
+            if action not in {"approve_outbox", "dismiss_outbox"}:
+                raise HTTPException(status_code=400, detail="action must be approve or reject")
+            raw_ids = body.get("item_ids")
+            if raw_ids is None and body.get("id") is not None:
+                raw_ids = [body.get("id")]
+            if not isinstance(raw_ids, list) or not raw_ids:
+                raise HTTPException(status_code=400, detail="id or item_ids is required")
+            if len(raw_ids) > _MAX_ITEM_IDS:
+                raise HTTPException(status_code=400, detail=f"item_ids exceeds maximum allowed count ({_MAX_ITEM_IDS})")
+            db_path = self._resolve_db_path(services)
+            rid = _require_run_id(db_path, _body_params(body))
+            ids = [str(x) for x in raw_ids]
+            state = _apply_control_action(
+                db_path, action=action, run_id=rid, item_ids=ids, note=str(body.get("note") or body.get("reason") or "")
+            )
+            return {**state, "resolved_ids": ids, "decision": "approved" if action == "approve_outbox" else "dismissed"}
+
+        @router.post("/campaign/control")
+        def post_campaign_control(body: dict[str, Any]) -> dict[str, Any]:
+            _cap_body(body)
+            action = _canon_action(body.get("action"))
+            if action not in {"pause", "resume", "stop", "reset_breaker", "undo"}:
+                raise HTTPException(status_code=400, detail="Unsupported campaign action")
+            db_path = self._resolve_db_path(services)
+            rid = _require_run_id(db_path, _body_params(body))
+            return _apply_control_action(db_path, action=action, run_id=rid, note=str(body.get("note") or body.get("reason") or ""))
+
+        @router.post("/say")
+        def post_say(body: dict[str, Any]) -> dict[str, Any]:
+            return _say_dispatch(self._resolve_db_path(services), body, _body_params(body))
+
+        @router.api_route("/brief", methods=["GET", "HEAD"])
+        def get_brief(
+            run_id: str | None = Query(default=None),
+            session_id: str | None = Query(default=None),
+            session: str | None = Query(default=None),
+            viewer: str | None = Query(default=None),
+            stored_session_id: str | None = Query(default=None),
+            stored_session: str | None = Query(default=None),
+            scope_id: str | None = Query(default=None),
+            campaign_id: str | None = Query(default=None),
+        ) -> dict[str, Any]:
+            p = _state_params(run_id, session_id, session, viewer, stored_session_id, stored_session, scope_id)
+            return _brief_view(self._resolve_db_path(services), p)
+
+        @router.api_route("/audit/verify", methods=["GET", "HEAD"])
+        def get_audit_verify(
+            run_id: str | None = Query(default=None),
+            session_id: str | None = Query(default=None),
+            session: str | None = Query(default=None),
+            viewer: str | None = Query(default=None),
+            stored_session_id: str | None = Query(default=None),
+            stored_session: str | None = Query(default=None),
+            scope_id: str | None = Query(default=None),
+        ) -> dict[str, Any]:
+            p = _state_params(run_id, session_id, session, viewer, stored_session_id, stored_session, scope_id)
+            return _audit_view(self._resolve_db_path(services), p)
+
+        @router.api_route("/replay", methods=["GET", "HEAD"])
+        def get_replay(
+            run_id: str | None = Query(default=None),
+            session_id: str | None = Query(default=None),
+            session: str | None = Query(default=None),
+            viewer: str | None = Query(default=None),
+            stored_session_id: str | None = Query(default=None),
+            stored_session: str | None = Query(default=None),
+            scope_id: str | None = Query(default=None),
+            seq: int = Query(default=0, ge=0),
+        ) -> dict[str, Any]:
+            p = _state_params(run_id, session_id, session, viewer, stored_session_id, stored_session, scope_id)
+            return _replay_view(self._resolve_db_path(services), p, seq)
+
+        @router.api_route("/flamegraph", methods=["GET", "HEAD"])
+        def get_flamegraph(
+            run_id: str | None = Query(default=None),
+            session_id: str | None = Query(default=None),
+            session: str | None = Query(default=None),
+            viewer: str | None = Query(default=None),
+            stored_session_id: str | None = Query(default=None),
+            stored_session: str | None = Query(default=None),
+            scope_id: str | None = Query(default=None),
+        ) -> dict[str, Any]:
+            p = _state_params(run_id, session_id, session, viewer, stored_session_id, stored_session, scope_id)
+            return _flame_view(self._resolve_db_path(services), p)
+
+        @router.api_route("/plugin-config", methods=["GET", "HEAD"])
+        def get_plugin_config() -> dict[str, Any]:
+            return _config_response(self._resolve_db_path(services))
+
+        @router.post("/plugin-config")
+        def post_plugin_config(body: dict[str, Any]) -> dict[str, Any]:
+            return _apply_config_change(self._resolve_db_path(services), body)
+
+        @router.post("/fork")
+        def post_fork(body: dict[str, Any]) -> dict[str, Any]:
+            _cap_body(body)
+            goal = body.get("override_goal")
+            if isinstance(goal, str) and len(goal) > _MAX_NOTE_CHARS:
+                raise HTTPException(status_code=400, detail=f"override_goal exceeds maximum allowed length ({_MAX_NOTE_CHARS} characters)")
+            return _unsupported("fork", "Forking a swarm requires the live Hermes gateway; standalone REST is read/control only")
+
+        @router.post("/artifact/inline-edit")
+        def post_inline_edit(body: dict[str, Any]) -> dict[str, Any]:
+            _cap_body(body)
+            try:
+                _normalize_rel_path(str(body.get("path") or ""))
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=_redact_text(str(exc))) from exc
+            new_text = body.get("new_text")
+            if new_text is not None and (not isinstance(new_text, str) or len(new_text) > _MAX_EDIT_CHARS):
+                raise HTTPException(status_code=400, detail=f"new_text must be a string up to {_MAX_EDIT_CHARS} characters")
+            return _unsupported("inline_edit", "Inline artifact edits are not applied by the standalone REST dashboard")
+
+        @router.api_route("/attachment/{item_id}", methods=["GET", "HEAD"])
+        def get_attachment(
+            item_id: str,
+            run_id: str | None = Query(default=None),
+            session_id: str | None = Query(default=None),
+            session: str | None = Query(default=None),
+            viewer: str | None = Query(default=None),
+            stored_session_id: str | None = Query(default=None),
+            stored_session: str | None = Query(default=None),
+            scope_id: str | None = Query(default=None),
+        ) -> dict[str, Any]:
+            p = _state_params(run_id, session_id, session, viewer, stored_session_id, stored_session, scope_id)
+            return _read_attachment(self._resolve_db_path(services), p, item_id)
 
         return router
 

@@ -1,11 +1,20 @@
-// ── 64x64 HD Pixel-Art Living Mascot System: Palettes, Personas & Sprites ───
-// Pure integer pixel art (viewBox="0 0 64 64", shapeRendering="crispEdges").
-// Zero Bezier curves, zero #hex literals (100% rgb()/rgba()).
+// ── True 64x64 HD Pixel-Art Living Mascot System (crispEdges, 8x Studio) ───
+/**
+ * hermes-swarm — True 64x64 HD Pixel-Art Character System (pixel_mascot.mjs)
+ *
+ * Pure integer pixel art (viewBox="0 0 64 64", shapeRendering="crispEdges", exact 8x -> 512x512).
+ * Zero Bezier curves, zero #hex literals (100% rgb()/rgba()), zero forbidden words,
+ * zero plugin_validate_desktop hazards, browser/Electron/SSR ESM safe.
+ *
+ * Implements the full Palette Bible (6 hue-shifted skin tones, 4 face/eye archetypes with
+ * freckles & beauty marks, 14 hue-shifted hair ramps with selective outlines, 10 pixel hairstyles,
+ * 10 pixel wardrobes, 26 unique role personas + 8 non-repetitive individual coder personas).
+ */
 
-const PX_SIZE = 64
-const MASCOT_VIEWBOX = '0 0 64 64'
+export const PX_SIZE = 64
+export const MASCOT_VIEWBOX = '0 0 64 64'
 
-const MASCOT_STATES = [
+export const MASCOT_STATES = [
   'thinking',
   'writing',
   'reading',
@@ -16,22 +25,25 @@ const MASCOT_STATES = [
   'reviewing',
   'standby',
   'done',
-  'celebrating',
   'blocked'
 ]
 
-const IDLE_VARIANTS = ['coffee', 'phone', 'music']
+export const IDLE_VARIANTS = ['coffee', 'phone', 'music']
 
-const clampByte = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v)
+// ── Pure rgb()/rgba() color math (zero #hex literals anywhere) ──────────────
+
+const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v)
 const rgb = (c, a) =>
   a != null
-    ? `rgba(${clampByte(Math.round(c[0]), 0, 255)},${clampByte(Math.round(c[1]), 0, 255)},${clampByte(Math.round(c[2]), 0, 255)},${a})`
-    : `rgb(${clampByte(Math.round(c[0]), 0, 255)},${clampByte(Math.round(c[1]), 0, 255)},${clampByte(Math.round(c[2]), 0, 255)})`
+    ? `rgba(${clamp(Math.round(c[0]), 0, 255)},${clamp(Math.round(c[1]), 0, 255)},${clamp(Math.round(c[2]), 0, 255)},${a})`
+    : `rgb(${clamp(Math.round(c[0]), 0, 255)},${clamp(Math.round(c[1]), 0, 255)},${clamp(Math.round(c[2]), 0, 255)})`
 const mix = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
 const hi = (c, t, a) => rgb(mix(c, [255, 252, 240], t), a)
 const lo = (c, t, a) => rgb(mix(c, [28, 17, 44], t), a)
 
-const CORE_INK = {
+// ── Core Ink, Selective Outlines & Workstation Palette (from palette_bible.json) ──
+
+export const CORE_INK = {
   masterInk: 'rgb(28,17,44)',
   softLineInk: 'rgba(50,32,74,0.62)',
   pupilInk: 'rgb(24,16,44)',
@@ -44,10 +56,408 @@ const CORE_INK = {
   mouthTongue: 'rgb(246,142,164)'
 }
 
-// Unified deduplicated workstation & surface palette (zero duplicate WS table)
+export const WORKSTATION_SURFACE = {
+  deskTop: 'rgb(22,25,40)',
+  deskRim: 'rgb(42,48,74)',
+  deskEdge: 'rgb(13,15,26)',
+  deskMat: 'rgb(30,35,56)',
+  bezelDark: 'rgb(30,36,56)',
+  bezelMid: 'rgb(54,63,94)',
+  bezelRim: 'rgb(122,138,178)',
+  keyChassis: 'rgb(34,40,62)',
+  keyCap: 'rgb(78,90,126)',
+  keyCapHi: 'rgb(118,132,174)',
+  keyCapShade: 'rgb(48,56,84)',
+  mouseBody: 'rgb(60,70,102)',
+  mouseHi: 'rgb(106,120,164)',
+  shirtWhite: 'rgb(246,248,255)',
+  shirtShade: 'rgb(210,218,240)',
+  goldBright: 'rgb(255,218,104)',
+  goldMid: 'rgb(242,182,66)',
+  goldShade: 'rgb(192,132,42)',
+  emerald: 'rgb(64,226,156)',
+  emeraldDark: 'rgb(34,154,108)',
+  amber: 'rgb(250,176,56)',
+  coral: 'rgb(246,88,108)',
+  cyanSoft: 'rgb(114,230,255)',
+  ceramicMug: 'rgb(246,246,252)',
+  ceramicShade: 'rgb(198,204,228)',
+  coffeeRich: 'rgb(104,60,44)',
+  steamWisp: 'rgba(232,244,255,0.78)',
+  phoneShell: 'rgb(44,48,74)',
+  phoneScreen: 'rgb(216,238,255)',
+  phoneGlowFace: 'rgba(182,226,255,0.34)',
+  cardDarkHalo: 'rgb(16,18,28)',
+  cardLightHalo: 'rgb(30,32,48)'
+}
+
+// ── 6 Natural Hue-Shifted Skin Tone Ramps (100% Opaque Pre-Blended Blush & Freckles!) ──
+
+export const SKIN_TONES = {
+  porcelain: {
+    label: 'Porcelain Ivory',
+    highlight: 'rgb(255,248,243)',
+    base: 'rgb(255,236,226)',
+    softShade: 'rgb(240,200,192)',
+    deepContour: 'rgb(214,156,158)',
+    blush: 'rgb(253,196,202)',
+    blushWarm: 'rgb(251,164,180)',
+    selOut: 'rgb(68,38,62)',
+    freckle: 'rgb(220,174,172)'
+  },
+  warm_peach: {
+    label: 'Warm Studio Peach',
+    highlight: 'rgb(255,244,232)',
+    base: 'rgb(252,224,204)',
+    softShade: 'rgb(236,184,162)',
+    deepContour: 'rgb(206,136,124)',
+    blush: 'rgb(250,184,178)',
+    blushWarm: 'rgb(246,152,158)',
+    selOut: 'rgb(76,38,52)',
+    freckle: 'rgb(214,156,142)'
+  },
+  golden_honey: {
+    label: 'Golden Sunlit Honey',
+    highlight: 'rgb(252,232,202)',
+    base: 'rgb(242,202,158)',
+    softShade: 'rgb(220,162,118)',
+    deepContour: 'rgb(184,116,84)',
+    blush: 'rgb(243,170,142)',
+    blushWarm: 'rgb(239,140,124)',
+    selOut: 'rgb(78,38,44)',
+    freckle: 'rgb(192,134,104)'
+  },
+  olive_tan: {
+    label: 'Warm Olive Tan',
+    highlight: 'rgb(242,218,188)',
+    base: 'rgb(222,186,144)',
+    softShade: 'rgb(192,146,110)',
+    deepContour: 'rgb(154,102,78)',
+    blush: 'rgb(223,154,132)',
+    blushWarm: 'rgb(219,128,118)',
+    selOut: 'rgb(72,38,44)',
+    freckle: 'rgb(168,122,94)'
+  },
+  caramel_bronze: {
+    label: 'Warm Caramel Bronze',
+    highlight: 'rgb(224,180,144)',
+    base: 'rgb(196,142,102)',
+    softShade: 'rgb(162,102,74)',
+    deepContour: 'rgb(122,66,54)',
+    blush: 'rgb(204,122,108)',
+    blushWarm: 'rgb(202,102,102)',
+    selOut: 'rgb(62,28,38)',
+    freckle: 'rgb(138,84,66)'
+  },
+  deep_espresso: {
+    label: 'Luminous Deep Espresso',
+    highlight: 'rgb(168,118,90)',
+    base: 'rgb(128,80,58)',
+    softShade: 'rgb(96,52,44)',
+    deepContour: 'rgb(64,32,36)',
+    blush: 'rgb(154,78,80)',
+    blushWarm: 'rgb(172,72,86)',
+    selOut: 'rgb(40,18,28)',
+    freckle: 'rgb(96,54,48)'
+  }
+}
+
+export const FACE_STYLES = ['bright_anime', 'cool_sharp', 'cozy_gentle', 'lively_wink']
+
+// ── 14 Curated Hue-Shifted Pixel Hair Ramps ─────────────────────────────────
+
+export const HAIR_RAMPS = {
+  midnight_indigo: { shineBand: 'rgb(142,162,244)', highlight: 'rgb(92,102,178)', base: 'rgb(56,58,116)', shadow: 'rgb(38,34,78)', deepShadow: 'rgb(26,20,54)', selOut: 'rgb(18,12,38)' },
+  royal_gold: { shineBand: 'rgb(255,246,188)', highlight: 'rgb(255,222,126)', base: 'rgb(242,188,82)', shadow: 'rgb(202,134,54)', deepShadow: 'rgb(146,84,44)', selOut: 'rgb(92,46,34)' },
+  orchid_violet: { shineBand: 'rgb(242,228,255)', highlight: 'rgb(218,194,252)', base: 'rgb(178,136,238)', shadow: 'rgb(126,84,196)', deepShadow: 'rgb(82,48,144)', selOut: 'rgb(48,26,92)' },
+  electric_cyan: { shineBand: 'rgb(214,252,255)', highlight: 'rgb(142,234,255)', base: 'rgb(74,196,238)', shadow: 'rgb(44,136,194)', deepShadow: 'rgb(28,88,146)', selOut: 'rgb(18,52,98)' },
+  sakura_rose: { shineBand: 'rgb(255,228,242)', highlight: 'rgb(254,182,216)', base: 'rgb(242,134,186)', shadow: 'rgb(198,84,148)', deepShadow: 'rgb(142,48,106)', selOut: 'rgb(86,26,68)' },
+  mint_emerald: { shineBand: 'rgb(220,255,240)', highlight: 'rgb(144,242,198)', base: 'rgb(82,214,162)', shadow: 'rgb(44,154,118)', deepShadow: 'rgb(28,104,88)', selOut: 'rgb(18,62,56)' },
+  cobalt_blue: { shineBand: 'rgb(208,234,255)', highlight: 'rgb(146,192,250)', base: 'rgb(96,144,234)', shadow: 'rgb(58,92,184)', deepShadow: 'rgb(38,58,132)', selOut: 'rgb(24,36,86)' },
+  copper_ginger: { shineBand: 'rgb(255,234,198)', highlight: 'rgb(254,194,136)', base: 'rgb(236,138,82)', shadow: 'rgb(184,86,56)', deepShadow: 'rgb(132,52,44)', selOut: 'rgb(78,28,32)' },
+  crimson_berry: { shineBand: 'rgb(255,214,224)', highlight: 'rgb(250,136,158)', base: 'rgb(224,78,108)', shadow: 'rgb(168,44,82)', deepShadow: 'rgb(112,26,62)', selOut: 'rgb(68,16,42)' },
+  warm_chestnut: { shineBand: 'rgb(236,198,170)', highlight: 'rgb(194,136,104)', base: 'rgb(144,88,66)', shadow: 'rgb(104,54,48)', deepShadow: 'rgb(72,32,38)', selOut: 'rgb(44,18,28)' },
+  silver_frost: { shineBand: 'rgb(252,254,255)', highlight: 'rgb(226,232,248)', base: 'rgb(182,192,222)', shadow: 'rgb(124,132,174)', deepShadow: 'rgb(82,86,132)', selOut: 'rgb(48,48,84)' },
+  sunlit_amber: { shineBand: 'rgb(255,250,206)', highlight: 'rgb(254,228,128)', base: 'rgb(244,192,72)', shadow: 'rgb(196,132,44)', deepShadow: 'rgb(142,84,36)', selOut: 'rgb(88,46,26)' },
+  teal_lagoon: { shineBand: 'rgb(214,254,250)', highlight: 'rgb(138,240,230)', base: 'rgb(74,202,196)', shadow: 'rgb(42,142,146)', deepShadow: 'rgb(26,92,106)', selOut: 'rgb(16,54,68)' },
+  plum_ebony: { shineBand: 'rgb(154,126,184)', highlight: 'rgb(104,76,136)', base: 'rgb(66,44,94)', shadow: 'rgb(44,28,68)', deepShadow: 'rgb(30,18,50)', selOut: 'rgb(20,10,36)' }
+}
+
+// ── All 26 Role Personas + 8 Non-Repetitive Individual Coder Personas ───────
+
+const ROLE_PERSONAS = {
+  coordinator: { hairstyle: 'hime_cut', hairRamp: 'midnight_indigo', wardrobe: 'coord_blazer', outfitRgb: [182, 114, 42], accentRgb: [255, 194, 66], jewelRgb: [244, 78, 118], accessory: 'crown', skinTone: 'porcelain', faceStyle: 'bright_anime', alias: 'orchestrator' },
+  primary: { hairstyle: 'half_up_ribbon', hairRamp: 'orchid_violet', wardrobe: 'coord_blazer', outfitRgb: [116, 78, 196], accentRgb: [186, 128, 255], jewelRgb: [116, 236, 255], accessory: 'star_halo', skinTone: 'warm_peach', faceStyle: 'bright_anime', alias: 'owner|authority' },
+  lead: { hairstyle: 'high_ponytail', hairRamp: 'cobalt_blue', wardrobe: 'rolled_vest_shirt', outfitRgb: [52, 118, 196], accentRgb: [88, 194, 255], jewelRgb: [255, 220, 98], accessory: 'captain_star', skinTone: 'golden_honey', faceStyle: 'lively_wink', alias: 'supervisor|sub coordinator' },
+  architect: { hairstyle: 'shoulder_waves', hairRamp: 'cobalt_blue', wardrobe: 'rolled_vest_shirt', outfitRgb: [58, 86, 178], accentRgb: [104, 164, 255], jewelRgb: [255, 212, 108], accessory: 'thin_glasses', skinTone: 'olive_tan', faceStyle: 'cool_sharp', alias: '(?<!release )manager' },
+  strategist: { hairstyle: 'side_braid', hairRamp: 'orchid_violet', wardrobe: 'tactical_trench', outfitRgb: [92, 62, 168], accentRgb: [164, 120, 252], jewelRgb: [252, 206, 94], accessory: 'chess_pin', skinTone: 'caramel_bronze', faceStyle: 'cool_sharp', alias: 'strategy' },
+  planner: { hairstyle: 'wavy_bob', hairRamp: 'copper_ginger', wardrobe: 'cozy_cardigan', outfitRgb: [212, 108, 68], accentRgb: [255, 152, 92], jewelRgb: [255, 238, 142], accessory: 'dual_clips', skinTone: 'warm_peach', faceStyle: 'cozy_gentle', alias: 'plan|roadmap|pm' },
+  coder: { hairstyle: 'twin_tails', hairRamp: 'electric_cyan', wardrobe: 'cyber_hoodie', outfitRgb: [38, 134, 192], accentRgb: [52, 214, 255], jewelRgb: [164, 255, 250], accessory: 'code_clip', skinTone: 'porcelain', faceStyle: 'lively_wink', alias: '' },
+  designer: { hairstyle: 'studio_bun', hairRamp: 'sakura_rose', wardrobe: 'knit_beret_sweater', outfitRgb: [206, 74, 142], accentRgb: [255, 118, 196], jewelRgb: [255, 226, 132], accessory: 'beret_stylus', skinTone: 'golden_honey', faceStyle: 'bright_anime', alias: 'design\\w*|ui|ux(?! critic)|pixel|artist' },
+  documenter: { hairstyle: 'side_braid', hairRamp: 'silver_frost', wardrobe: 'cozy_cardigan', outfitRgb: [122, 92, 182], accentRgb: [182, 146, 252], jewelRgb: [248, 234, 196], accessory: 'quill_pin', skinTone: 'deep_espresso', faceStyle: 'cozy_gentle', alias: 'docs?|readme|writer' },
+  verifier: { hairstyle: 'wavy_bob', hairRamp: 'mint_emerald', wardrobe: 'rolled_vest_shirt', outfitRgb: [42, 150, 112], accentRgb: [68, 228, 156], jewelRgb: [244, 255, 206], accessory: 'check_glasses', skinTone: 'warm_peach', faceStyle: 'cool_sharp', alias: 'verify|tester|qa|review|fact checker' },
+  auditor: { hairstyle: 'wavy_bob', hairRamp: 'silver_frost', wardrobe: 'tactical_trench', outfitRgb: [74, 84, 148], accentRgb: [134, 150, 252], jewelRgb: [252, 196, 94], accessory: 'rect_glasses', skinTone: 'olive_tan', faceStyle: 'cool_sharp', alias: 'audit|forensics|inspector|skeptic|a11y' },
+  breaker: { hairstyle: 'wolf_cut', hairRamp: 'crimson_berry', wardrobe: 'street_bomber', outfitRgb: [184, 42, 68], accentRgb: [255, 76, 98], jewelRgb: [255, 196, 86], accessory: 'cyber_horns', skinTone: 'caramel_bronze', faceStyle: 'lively_wink', alias: 'fuzzer|red team|adversarial' },
+  debugger: { hairstyle: 'pixie_ahoge', hairRamp: 'mint_emerald', wardrobe: 'ops_tech_vest', outfitRgb: [92, 152, 44], accentRgb: [148, 236, 74], jewelRgb: [255, 204, 82], accessory: 'loupe_clip', skinTone: 'porcelain', faceStyle: 'cool_sharp', alias: 'debug\\w*|triage|bisect|bug' },
+  security: { hairstyle: 'wolf_cut', hairRamp: 'plum_ebony', wardrobe: 'tactical_trench', outfitRgb: [48, 96, 122], accentRgb: [82, 196, 220], jewelRgb: [238, 78, 104], accessory: 'visor_shield', skinTone: 'deep_espresso', faceStyle: 'cool_sharp', alias: 'sec|infosec|appsec|secops|guard' },
+  perf: { hairstyle: 'pixie_ahoge', hairRamp: 'sunlit_amber', wardrobe: 'street_bomber', outfitRgb: [196, 142, 28], accentRgb: [255, 220, 62], jewelRgb: [116, 246, 255], accessory: 'bolt_pins', skinTone: 'golden_honey', faceStyle: 'lively_wink', alias: 'performance|bench\\w*|profil\\w*|optim\\w*' },
+  devops: { hairstyle: 'studio_bun', hairRamp: 'teal_lagoon', wardrobe: 'ops_tech_vest', outfitRgb: [42, 114, 134], accentRgb: [68, 192, 212], jewelRgb: [248, 146, 62], accessory: 'aviator_goggles', skinTone: 'olive_tan', faceStyle: 'bright_anime', alias: 'sre|infra|ci|cd|deploy\\w*|release' },
+  researcher: { hairstyle: 'half_up_ribbon', hairRamp: 'teal_lagoon', wardrobe: 'lab_turtleneck', outfitRgb: [44, 144, 138], accentRgb: [76, 230, 220], jewelRgb: [255, 226, 128], accessory: 'scholar_glasses', skinTone: 'porcelain', faceStyle: 'cozy_gentle', alias: 'research|investigator|scout|explorer' },
+  librarian: { hairstyle: 'studio_bun', hairRamp: 'warm_chestnut', wardrobe: 'cozy_cardigan', outfitRgb: [142, 78, 134], accentRgb: [218, 134, 202], jewelRgb: [244, 214, 132], accessory: 'round_glasses', skinTone: 'caramel_bronze', faceStyle: 'cozy_gentle', alias: 'curator|archivist' },
+  briefer: { hairstyle: 'wavy_bob', hairRamp: 'electric_cyan', wardrobe: 'coord_blazer', outfitRgb: [58, 126, 188], accentRgb: [104, 204, 255], jewelRgb: [255, 220, 124], accessory: 'comms_ear', skinTone: 'warm_peach', faceStyle: 'bright_anime', alias: 'brief' },
+  analyst: { hairstyle: 'shoulder_waves', hairRamp: 'midnight_indigo', wardrobe: 'lab_turtleneck', outfitRgb: [46, 122, 176], accentRgb: [86, 204, 255], jewelRgb: [255, 218, 96], accessory: 'hud_glasses', skinTone: 'deep_espresso', faceStyle: 'cool_sharp', alias: 'analytics|data|metrics' },
+  secretary: { hairstyle: 'half_up_ribbon', hairRamp: 'sakura_rose', wardrobe: 'cozy_cardigan', outfitRgb: [192, 82, 138], accentRgb: [248, 138, 196], jewelRgb: [255, 236, 188], accessory: 'satin_bow', skinTone: 'porcelain', faceStyle: 'cozy_gentle', alias: 'scribe|minutes' },
+  chore: { hairstyle: 'pixie_ahoge', hairRamp: 'warm_chestnut', wardrobe: 'studio_tee_phones', outfitRgb: [62, 152, 102], accentRgb: [106, 228, 148], jewelRgb: [255, 242, 138], accessory: 'leaf_pin', skinTone: 'golden_honey', faceStyle: 'cozy_gentle', alias: 'janitor|hygiene|cleanup|steward' },
+  editor: { hairstyle: 'shoulder_waves', hairRamp: 'crimson_berry', wardrobe: 'knit_beret_sweater', outfitRgb: [156, 56, 98], accentRgb: [232, 106, 152], jewelRgb: [255, 206, 94], accessory: 'pen_accent', skinTone: 'olive_tan', faceStyle: 'cool_sharp', alias: 'edit\\w*|copywriter|copy|proofread\\w*' },
+  critic: { hairstyle: 'hime_cut', hairRamp: 'plum_ebony', wardrobe: 'tactical_trench', outfitRgb: [178, 52, 74], accentRgb: [248, 104, 124], jewelRgb: [236, 244, 255], accessory: 'cat_glasses', skinTone: 'warm_peach', faceStyle: 'cool_sharp', alias: 'critique|ux critic' },
+  synthesizer: { hairstyle: 'twin_tails', hairRamp: 'orchid_violet', wardrobe: 'studio_tee_phones', outfitRgb: [138, 74, 194], accentRgb: [196, 118, 255], jewelRgb: [108, 238, 242], accessory: 'prism_rings', skinTone: 'deep_espresso', faceStyle: 'bright_anime', alias: 'synth\\w*|distill\\w*|summar\\w*' },
+  refinery: { hairstyle: 'high_ponytail', hairRamp: 'copper_ginger', wardrobe: 'ops_tech_vest', outfitRgb: [192, 98, 44], accentRgb: [255, 148, 62], jewelRgb: [116, 238, 255], accessory: 'foundry_goggles', skinTone: 'caramel_bronze', faceStyle: 'lively_wink', alias: 'merge|integrat\\w*' }
+}
+
+export const CODER_PERSONAS = [
+  { id: 'coder_0_cyan_twin', hairstyle: 'twin_tails', hairRamp: 'electric_cyan', wardrobe: 'cyber_hoodie', outfitRgb: [38, 134, 192], accentRgb: [52, 214, 255], jewelRgb: [164, 255, 250], accessory: 'code_clip', skinTone: 'porcelain', faceStyle: 'lively_wink' },
+  { id: 'coder_1_chestnut_ponytail', hairstyle: 'high_ponytail', hairRamp: 'warm_chestnut', wardrobe: 'street_bomber', outfitRgb: [68, 118, 176], accentRgb: [96, 204, 255], jewelRgb: [255, 210, 96], accessory: 'dual_clips', skinTone: 'caramel_bronze', faceStyle: 'bright_anime' },
+  { id: 'coder_2_indigo_wolf', hairstyle: 'wolf_cut', hairRamp: 'midnight_indigo', wardrobe: 'ops_tech_vest', outfitRgb: [52, 92, 158], accentRgb: [78, 224, 218], jewelRgb: [255, 176, 92], accessory: 'thin_glasses', skinTone: 'olive_tan', faceStyle: 'cool_sharp' },
+  { id: 'coder_3_ginger_pixie', hairstyle: 'pixie_ahoge', hairRamp: 'copper_ginger', wardrobe: 'studio_tee_phones', outfitRgb: [48, 144, 132], accentRgb: [116, 240, 186], jewelRgb: [255, 222, 108], accessory: 'comms_ear', skinTone: 'warm_peach', faceStyle: 'cozy_gentle' },
+  { id: 'coder_4_ebony_bun', hairstyle: 'studio_bun', hairRamp: 'plum_ebony', wardrobe: 'rolled_vest_shirt', outfitRgb: [72, 94, 174], accentRgb: [132, 188, 255], jewelRgb: [255, 204, 116], accessory: 'hud_glasses', skinTone: 'deep_espresso', faceStyle: 'cool_sharp' },
+  { id: 'coder_5_silver_bob', hairstyle: 'wavy_bob', hairRamp: 'silver_frost', wardrobe: 'cozy_cardigan', outfitRgb: [56, 128, 162], accentRgb: [108, 226, 255], jewelRgb: [248, 144, 196], accessory: 'round_glasses', skinTone: 'golden_honey', faceStyle: 'cozy_gentle' },
+  { id: 'coder_6_teal_waves', hairstyle: 'shoulder_waves', hairRamp: 'teal_lagoon', wardrobe: 'tactical_trench', outfitRgb: [42, 108, 148], accentRgb: [84, 234, 214], jewelRgb: [255, 214, 96], accessory: 'visor_shield', skinTone: 'warm_peach', faceStyle: 'bright_anime' },
+  { id: 'coder_7_violet_braid', hairstyle: 'side_braid', hairRamp: 'orchid_violet', wardrobe: 'knit_beret_sweater', outfitRgb: [86, 74, 172], accentRgb: [174, 142, 255], jewelRgb: [114, 236, 255], accessory: 'bolt_pins', skinTone: 'deep_espresso', faceStyle: 'lively_wink' }
+]
+
+// Curated zero-collision slots for common coder teammate handles
+const CODER_SLOT_HINTS = {
+  backend: 1,
+  engine: 2,
+  'frontend-core': 0,
+  'frontend-panels': 3,
+  bootstrap: 4,
+  cli: 5,
+  api: 6,
+  ui: 7
+}
+
+export const MASCOT_ROLES = Object.keys(ROLE_PERSONAS)
+
+const ROLE_MATCHERS = MASCOT_ROLES.filter(r => ROLE_PERSONAS[r].alias).map(r => [
+  r,
+  new RegExp(`\\b(${r === 'coordinator' ? '(?<!sub )coordinator' : r}|${ROLE_PERSONAS[r].alias})\\b`)
+])
+
+const hashSeed = str => {
+  const s = String(str || 'hermes')
+  let h = 2166136261
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i)
+    h = Math.imul(h, 16777619)
+  }
+  return h >>> 0
+}
+
+export function normalizeAvatarRole(explicit, roleProfile, name) {
+  const r = String(explicit || '')
+    .toLowerCase()
+    .trim()
+    .replace(/[_-]+/g, ' ')
+  if (ROLE_PERSONAS[r]) return r
+  const combined = `${roleProfile || ''} ${name || ''}`.toLowerCase().replace(/[_-]+/g, ' ')
+  for (const [k, re] of ROLE_MATCHERS) {
+    if (re.test(combined)) return k
+  }
+  return 'coder'
+}
+
+const _PERSONA_INPUT_CACHE_CAP = 512
+const _PAL_CACHE_CAP = 256
+const _personaByVariant = new Map()
+const _personaByInput = new Map()
+
+const _lruGet = (map, key) => {
+  if (!map.has(key)) return undefined
+  const val = map.get(key)
+  map.delete(key)
+  map.set(key, val)
+  return val
+}
+
+const _lruSet = (map, key, val, cap) => {
+  if (map.has(key)) map.delete(key)
+  else if (map.size >= cap) {
+    const oldest = map.keys().next().value
+    if (oldest !== undefined) map.delete(oldest)
+  }
+  map.set(key, val)
+  return val
+}
+
+export function getMemberPersona(role = 'coder', memberName = '', sessionId = '') {
+  const inputKey = `${role == null ? '' : String(role)}\u0000${memberName == null ? '' : String(memberName)}\u0000${sessionId == null ? '' : String(sessionId)}`
+  const cachedInput = _lruGet(_personaByInput, inputKey)
+  if (cachedInput) return cachedInput
+
+  const norm = normalizeAvatarRole(role)
+  const cleanName = String(memberName || '').toLowerCase().replace(/^@+/, '').trim()
+  const seedKey = cleanName || String(sessionId || '').trim()
+  let spec = ROLE_PERSONAS[norm] || ROLE_PERSONAS.coder
+  let variantId = norm
+
+  if (norm === 'coder' && seedKey && seedKey !== 'coder') {
+    const hinted = CODER_SLOT_HINTS[cleanName]
+    const idx = hinted !== undefined ? hinted : hashSeed(seedKey) % CODER_PERSONAS.length
+    spec = CODER_PERSONAS[idx]
+    variantId = spec.id
+  }
+
+  let persona = _personaByVariant.get(variantId)
+  if (!persona) {
+    const skin = SKIN_TONES[spec.skinTone] || SKIN_TONES.porcelain
+    const hair = HAIR_RAMPS[spec.hairRamp] || HAIR_RAMPS.electric_cyan
+    const wardrobe = spec.wardrobe
+    const outfit = rgb(spec.outfitRgb)
+    const outfitHi = hi(spec.outfitRgb, 0.30)
+    const outfitLo = lo(spec.outfitRgb, 0.34)
+    const outfitDeep = lo(spec.outfitRgb, 0.54)
+    const sleeve =
+      wardrobe === 'lab_turtleneck' || wardrobe === 'rolled_vest_shirt'
+        ? WORKSTATION_SURFACE.shirtWhite
+        : wardrobe === 'ops_tech_vest'
+        ? rgb(spec.accentRgb)
+        : wardrobe === 'street_bomber'
+        ? outfitDeep
+        : outfit
+    const cuff =
+      wardrobe === 'lab_turtleneck' || wardrobe === 'rolled_vest_shirt'
+        ? WORKSTATION_SURFACE.shirtShade
+        : wardrobe === 'ops_tech_vest'
+        ? hi(spec.accentRgb, 0.35)
+        : outfitHi
+
+    persona = Object.freeze({
+      role: norm,
+      variantId,
+      hairstyle: spec.hairstyle,
+      hairRamp: spec.hairRamp,
+      wardrobe,
+      accessory: spec.accessory,
+      skinTone: spec.skinTone,
+      faceStyle: spec.faceStyle,
+      skin,
+      hair,
+      wardrobeRamp: Object.freeze({ base: outfit, hi: outfitHi, lo: outfitLo, deep: outfitDeep, sleeve, cuff }),
+      outfitRgb: spec.outfitRgb,
+      accentRgb: spec.accentRgb,
+      jewelRgb: spec.jewelRgb
+    })
+    _personaByVariant.set(variantId, persona)
+  }
+
+  return _lruSet(_personaByInput, inputKey, persona, _PERSONA_INPUT_CACHE_CAP)
+}
+
+export function getPersonaMeta(role = 'coder', memberName = '', sessionId = '') {
+  const p = getMemberPersona(role, memberName, sessionId)
+  return {
+    role: p.role,
+    variantId: p.variantId,
+    hairstyle: p.hairstyle,
+    hairRamp: p.hairRamp,
+    wardrobe: p.wardrobe,
+    accessory: p.accessory,
+    skinTone: p.skinTone,
+    faceStyle: p.faceStyle
+  }
+}
+
+const _palCache = new Map()
+
+export function getAvatarPalette(role = 'coder', memberNameOrPersona = '', sessionId = '') {
+  const persona =
+    memberNameOrPersona && typeof memberNameOrPersona === 'object' && memberNameOrPersona.skin && memberNameOrPersona.hair
+      ? memberNameOrPersona
+      : getMemberPersona(role, typeof memberNameOrPersona === 'string' ? memberNameOrPersona : '', sessionId)
+  const variantKey = persona.variantId || persona.role || 'coder'
+  const isCanonical = _personaByVariant.get(variantKey) === persona
+  const key = isCanonical
+    ? variantKey
+    : `${variantKey}|${(persona.outfitRgb || []).join(',')}|${(persona.accentRgb || []).join(',')}|${(persona.jewelRgb || []).join(',')}|${persona.skin && persona.skin.base}|${persona.hair && persona.hair.base}`
+  const cached = _lruGet(_palCache, key)
+  if (cached) return cached
+  const { outfitRgb, accentRgb, jewelRgb, skin, hair, wardrobeRamp } = persona
+  const pal = Object.freeze({
+    bg: rgb(accentRgb, 0.15),
+    bd: rgb(accentRgb, 0.42),
+    aura: rgb(accentRgb, 0.30),
+    fg: rgb(accentRgb),
+    skin,
+    hair,
+    wardrobe: wardrobeRamp,
+    outfit: wardrobeRamp.base,
+    outfitHi: wardrobeRamp.hi,
+    outfitLo: wardrobeRamp.lo,
+    outfitDeep: wardrobeRamp.deep,
+    sleeve: wardrobeRamp.sleeve,
+    cuff: wardrobeRamp.cuff,
+    accent: rgb(accentRgb),
+    accentHi: hi(accentRgb, 0.48),
+    accentSoft: rgb(accentRgb, 0.22),
+    accentGlow: rgb(accentRgb, 0.44),
+    accentLo: lo(accentRgb, 0.34),
+    eyeTop: lo(accentRgb, 0.50),
+    eyeMid: rgb(accentRgb),
+    eyeBot: hi(accentRgb, 0.64),
+    eyeRim: lo(accentRgb, 0.68),
+    jewel: rgb(jewelRgb),
+    jewelHi: hi(jewelRgb, 0.56),
+    jewelLo: lo(jewelRgb, 0.36),
+    scrBg: rgb(mix([13, 17, 32], accentRgb, 0.16)),
+    scrBg2: rgb(mix([20, 26, 48], accentRgb, 0.28)),
+    tileTop: rgb(mix([20, 22, 36], accentRgb, 0.15)),
+    tileBot: rgb(mix([11, 13, 24], outfitRgb, 0.16)),
+    surface: WORKSTATION_SURFACE,
+    ink: CORE_INK
+  })
+  return _lruSet(_palCache, key, pal, _PAL_CACHE_CAP)
+}
+
+export function resolveIdleVariant(seed = '', role = 'coder', explicit = '') {
+  const ex = String(explicit || '').toLowerCase().trim()
+  if (IDLE_VARIANTS.includes(ex)) return ex
+  return IDLE_VARIANTS[hashSeed(`${role}:${seed}`) % IDLE_VARIANTS.length]
+}
+
+export function resolveAvatarAnimState({ state = '', phase = '', activityKind = '', retired = false } = {}) {
+  if (retired) return 'done'
+  const st = String(state || '').toLowerCase().trim()
+  const ph = String(phase || '').toLowerCase().trim()
+  const ak = String(activityKind || '').toLowerCase().trim()
+  if (['done', 'dormant', 'completed', 'retired', 'departed', 'closed', 'shipped'].includes(st) || ak === 'done') return 'done'
+  if (['blocked', 'failed', 'error', 'waiting_escalation', 'attention'].includes(st) || ak === 'blocked') return 'blocked'
+  if (MASCOT_STATES.includes(ak)) return ak
+  if (ak === 'think' || ph === 'thinking' || ph === 'reasoning') return 'thinking'
+  if (ak === 'edit' || ak === 'write' || ph === 'streaming') return 'writing'
+  if (ak === 'read') return 'reading'
+  if (ak === 'search') return 'searching'
+  if (ak === 'run' || ak === 'tool' || ph === 'tool_running') return 'running'
+  if (ak === 'coord' || ak === 'coordinate') return 'coordinating'
+  if (ak === 'review' || st === 'review') return 'reviewing'
+  if (ak === 'wait' || ph === 'awaiting_tool') return 'waiting_tool'
+  if (['active', 'working'].includes(st)) return 'writing'
+  if (['idle', 'waiting', 'parked', 'standby', 'queued', 'pending'].includes(st)) return 'standby'
+  return 'standby'
+}
+
+function parseRgbTuple(str, fallback = [96, 196, 255]) {
+  if (Array.isArray(str) && str.length >= 3) return [str[0] | 0, str[1] | 0, str[2] | 0]
+  const m = String(str || '').match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i)
+  if (!m) return fallback
+  return [+m[1], +m[2], +m[3]]
+}
+
+// ── Hue-shifted workstation & surface color constants (from palette_bible.json) ─
+
 const WS = {
-  ink: CORE_INK.masterInk,
-  softInk: CORE_INK.softLineInk,
+  ink: 'rgb(28,17,44)',
+  softInk: 'rgba(50,32,74,0.62)',
   deskTop: 'rgb(22,25,40)',
   deskRim: 'rgb(42,48,74)',
   deskEdge: 'rgb(13,15,26)',
@@ -67,8 +477,6 @@ const WS = {
   mouseBody: 'rgb(60,70,102)',
   mouseShade: 'rgb(38,44,68)',
   mouseHi: 'rgb(112,126,170)',
-  shirtWhite: 'rgb(246,248,255)',
-  shirtShade: 'rgb(210,218,240)',
   goldBright: 'rgb(255,218,104)',
   goldMid: 'rgb(242,182,66)',
   goldShade: 'rgb(192,132,42)',
@@ -105,353 +513,14 @@ const WS = {
   sweatDeep: 'rgb(56,128,214)',
   loupeRim: 'rgb(172,188,218)',
   loupeShade: 'rgb(88,100,136)',
+  loupeGlass: 'rgba(142,236,255,0.44)',
   loupeWood: 'rgb(122,74,56)',
   cardBgTop: 'rgb(22,20,38)',
   cardBgMid: 'rgb(17,19,33)',
   wallShelf: 'rgb(34,36,58)'
 }
 
-const mkSkin = (label, a, b, c, d, e, f, g, k) => ({
-  label,
-  highlight: `rgb(${a})`,
-  base: `rgb(${b})`,
-  softShade: `rgb(${c})`,
-  deepContour: `rgb(${d})`,
-  blush: `rgb(${e})`,
-  blushWarm: `rgb(${f})`,
-  selOut: `rgb(${g})`,
-  freckle: `rgb(${k})`
-})
-
-const SKIN_TONES = {
-  porcelain: mkSkin('Porcelain Ivory', '255,248,243', '255,236,226', '240,200,192', '214,156,158', '253,196,202', '251,164,180', '68,38,62', '220,174,172'),
-  warm_peach: mkSkin('Warm Studio Peach', '255,244,232', '252,224,204', '236,184,162', '206,136,124', '250,184,178', '246,152,158', '76,38,52', '214,156,142'),
-  golden_honey: mkSkin('Golden Sunlit Honey', '252,232,202', '242,202,158', '220,162,118', '184,116,84', '243,170,142', '239,140,124', '78,38,44', '192,134,104'),
-  olive_tan: mkSkin('Warm Olive Tan', '242,218,188', '222,186,144', '192,146,110', '154,102,78', '223,154,132', '219,128,118', '72,38,44', '168,122,94'),
-  caramel_bronze: mkSkin('Warm Caramel Bronze', '224,180,144', '196,142,102', '162,102,74', '122,66,54', '204,122,108', '202,102,102', '62,28,38', '138,84,66'),
-  deep_espresso: mkSkin('Luminous Deep Espresso', '168,118,90', '128,80,58', '96,52,44', '64,32,36', '154,78,80', '172,72,86', '40,18,28', '96,54,48')
-}
-
-const mkHair = (s, hiC, b, sh, ds, so) => ({
-  shineBand: `rgb(${s})`,
-  highlight: `rgb(${hiC})`,
-  base: `rgb(${b})`,
-  shadow: `rgb(${sh})`,
-  deepShadow: `rgb(${ds})`,
-  selOut: `rgb(${so})`
-})
-
-const HAIR_RAMPS = {
-  midnight_indigo: mkHair('142,162,244', '92,102,178', '56,58,116', '38,34,78', '26,20,54', '18,12,38'),
-  royal_gold: mkHair('255,246,188', '255,222,126', '242,188,82', '202,134,54', '146,84,44', '92,46,34'),
-  orchid_violet: mkHair('242,228,255', '218,194,252', '178,136,238', '126,84,196', '82,48,144', '48,26,92'),
-  electric_cyan: mkHair('214,252,255', '142,234,255', '74,196,238', '44,136,194', '28,88,146', '18,52,98'),
-  sakura_rose: mkHair('255,228,242', '254,182,216', '242,134,186', '198,84,148', '142,48,106', '86,26,68'),
-  mint_emerald: mkHair('220,255,240', '144,242,198', '82,214,162', '44,154,118', '28,104,88', '18,62,56'),
-  cobalt_blue: mkHair('208,234,255', '146,192,250', '96,144,234', '58,92,184', '38,58,132', '24,36,86'),
-  copper_ginger: mkHair('255,234,198', '254,194,136', '236,138,82', '184,86,56', '132,52,44', '78,28,32'),
-  crimson_berry: mkHair('255,214,224', '250,136,158', '224,78,108', '168,44,82', '112,26,62', '68,16,42'),
-  warm_chestnut: mkHair('236,198,170', '194,136,104', '144,88,66', '104,54,48', '72,32,38', '44,18,28'),
-  silver_frost: mkHair('252,254,255', '226,232,248', '182,192,222', '124,132,174', '82,86,132', '48,48,84'),
-  sunlit_amber: mkHair('255,250,206', '254,228,128', '244,192,72', '196,132,44', '142,84,36', '88,46,26'),
-  teal_lagoon: mkHair('214,254,250', '138,240,230', '74,202,196', '42,142,146', '26,92,106', '16,54,68'),
-  plum_ebony: mkHair('154,126,184', '104,76,136', '66,44,94', '44,28,68', '30,18,50', '20,10,36')
-}
-
-const mkRole = (hairstyle, hairRamp, wardrobe, outfitRgb, accentRgb, jewelRgb, accessory, skinTone, faceStyle, alias = '') => ({
-  hairstyle,
-  hairRamp,
-  wardrobe,
-  outfitRgb,
-  accentRgb,
-  jewelRgb,
-  accessory,
-  skinTone,
-  faceStyle,
-  alias
-})
-
-const ROLE_PERSONAS = {
-  coordinator: mkRole('hime_cut', 'midnight_indigo', 'coord_blazer', [182, 114, 42], [255, 194, 66], [244, 78, 118], 'crown', 'porcelain', 'bright_anime', 'orchestrator'),
-  primary: mkRole('half_up_ribbon', 'orchid_violet', 'coord_blazer', [116, 78, 196], [186, 128, 255], [116, 236, 255], 'star_halo', 'warm_peach', 'bright_anime', 'owner|authority'),
-  lead: mkRole('high_ponytail', 'cobalt_blue', 'rolled_vest_shirt', [52, 118, 196], [88, 194, 255], [255, 220, 98], 'captain_star', 'golden_honey', 'lively_wink', 'supervisor|sub coordinator|pod lead'),
-  architect: mkRole('shoulder_waves', 'cobalt_blue', 'rolled_vest_shirt', [58, 86, 178], [104, 164, 255], [255, 212, 108], 'thin_glasses', 'olive_tan', 'cool_sharp', '(?<!release )manager'),
-  strategist: mkRole('side_braid', 'orchid_violet', 'tactical_trench', [92, 62, 168], [164, 120, 252], [252, 206, 94], 'chess_pin', 'caramel_bronze', 'cool_sharp', 'strategy'),
-  planner: mkRole('wavy_bob', 'copper_ginger', 'cozy_cardigan', [212, 108, 68], [255, 152, 92], [255, 238, 142], 'dual_clips', 'warm_peach', 'cozy_gentle', 'plan|roadmap|pm'),
-  coder: mkRole('twin_tails', 'electric_cyan', 'cyber_hoodie', [38, 134, 192], [52, 214, 255], [164, 255, 250], 'code_clip', 'porcelain', 'lively_wink', 'builder|developer|engineer|worker'),
-  designer: mkRole('studio_bun', 'sakura_rose', 'knit_beret_sweater', [206, 74, 142], [255, 118, 196], [255, 226, 132], 'beret_stylus', 'golden_honey', 'bright_anime', 'design\\w*|ui|ux(?! critic)|pixel|artist'),
-  documenter: mkRole('side_braid', 'silver_frost', 'cozy_cardigan', [122, 92, 182], [182, 146, 252], [248, 234, 196], 'quill_pin', 'deep_espresso', 'cozy_gentle', 'docs?|readme|writer'),
-  verifier: mkRole('wavy_bob', 'mint_emerald', 'rolled_vest_shirt', [42, 150, 112], [68, 228, 156], [244, 255, 206], 'check_glasses', 'warm_peach', 'cool_sharp', 'verify|tester|qa|review\\w*|fact checker'),
-  auditor: mkRole('wavy_bob', 'silver_frost', 'tactical_trench', [74, 84, 148], [134, 150, 252], [252, 196, 94], 'rect_glasses', 'olive_tan', 'cool_sharp', 'audit|forensics|inspector|skeptic|a11y'),
-  breaker: mkRole('wolf_cut', 'crimson_berry', 'street_bomber', [184, 42, 68], [255, 76, 98], [255, 196, 86], 'cyber_horns', 'caramel_bronze', 'lively_wink', 'fuzzer|red team|adversarial'),
-  debugger: mkRole('pixie_ahoge', 'mint_emerald', 'ops_tech_vest', [92, 152, 44], [148, 236, 74], [255, 204, 82], 'loupe_clip', 'porcelain', 'cool_sharp', 'debug\\w*|triage|bisect|bug'),
-  security: mkRole('wolf_cut', 'plum_ebony', 'tactical_trench', [48, 96, 122], [82, 196, 220], [238, 78, 104], 'visor_shield', 'deep_espresso', 'cool_sharp', 'sec|infosec|appsec|secops|guard'),
-  perf: mkRole('pixie_ahoge', 'sunlit_amber', 'street_bomber', [196, 142, 28], [255, 220, 62], [116, 246, 255], 'bolt_pins', 'golden_honey', 'lively_wink', 'performance|bench\\w*|profil\\w*|optim\\w*'),
-  devops: mkRole('studio_bun', 'teal_lagoon', 'ops_tech_vest', [42, 114, 134], [68, 192, 212], [248, 146, 62], 'aviator_goggles', 'olive_tan', 'bright_anime', 'sre|infra|ci|cd|deploy\\w*|release'),
-  researcher: mkRole('half_up_ribbon', 'teal_lagoon', 'lab_turtleneck', [44, 144, 138], [76, 230, 220], [255, 226, 128], 'scholar_glasses', 'porcelain', 'cozy_gentle', 'research\\w*|investigator|scout|explorer'),
-  librarian: mkRole('studio_bun', 'warm_chestnut', 'cozy_cardigan', [142, 78, 134], [218, 134, 202], [244, 214, 132], 'round_glasses', 'caramel_bronze', 'cozy_gentle', 'curator|archivist'),
-  briefer: mkRole('wavy_bob', 'electric_cyan', 'coord_blazer', [58, 126, 188], [104, 204, 255], [255, 220, 124], 'comms_ear', 'warm_peach', 'bright_anime', 'brief'),
-  analyst: mkRole('shoulder_waves', 'midnight_indigo', 'lab_turtleneck', [46, 122, 176], [86, 204, 255], [255, 218, 96], 'hud_glasses', 'deep_espresso', 'cool_sharp', 'analytics|data|metrics'),
-  secretary: mkRole('half_up_ribbon', 'sakura_rose', 'cozy_cardigan', [192, 82, 138], [248, 138, 196], [255, 236, 188], 'satin_bow', 'porcelain', 'cozy_gentle', 'scribe|minutes'),
-  chore: mkRole('pixie_ahoge', 'warm_chestnut', 'studio_tee_phones', [62, 152, 102], [106, 228, 148], [255, 242, 138], 'leaf_pin', 'golden_honey', 'cozy_gentle', 'janitor|hygiene|cleanup|steward'),
-  editor: mkRole('shoulder_waves', 'crimson_berry', 'knit_beret_sweater', [156, 56, 98], [232, 106, 152], [255, 206, 94], 'pen_accent', 'olive_tan', 'cool_sharp', 'edit\\w*|copywriter|copy|proofread\\w*'),
-  critic: mkRole('hime_cut', 'plum_ebony', 'tactical_trench', [178, 52, 74], [248, 104, 124], [236, 244, 255], 'cat_glasses', 'warm_peach', 'cool_sharp', 'critique|ux critic'),
-  synthesizer: mkRole('twin_tails', 'orchid_violet', 'studio_tee_phones', [138, 74, 194], [196, 118, 255], [108, 238, 242], 'prism_rings', 'deep_espresso', 'bright_anime', 'synth\\w*|distill\\w*|summar\\w*'),
-  refinery: mkRole('high_ponytail', 'copper_ginger', 'ops_tech_vest', [192, 98, 44], [255, 148, 62], [116, 238, 255], 'foundry_goggles', 'caramel_bronze', 'lively_wink', 'merge|integrat\\w*')
-}
-
-const CODER_PERSONAS = [
-  { id: 'coder_0_cyan_twin', ...mkRole('twin_tails', 'electric_cyan', 'cyber_hoodie', [38, 134, 192], [52, 214, 255], [164, 255, 250], 'code_clip', 'porcelain', 'lively_wink') },
-  { id: 'coder_1_chestnut_ponytail', ...mkRole('high_ponytail', 'warm_chestnut', 'street_bomber', [68, 118, 176], [96, 204, 255], [255, 210, 96], 'dual_clips', 'caramel_bronze', 'bright_anime') },
-  { id: 'coder_2_indigo_wolf', ...mkRole('wolf_cut', 'midnight_indigo', 'ops_tech_vest', [52, 92, 158], [78, 224, 218], [255, 176, 92], 'thin_glasses', 'olive_tan', 'cool_sharp') },
-  { id: 'coder_3_ginger_pixie', ...mkRole('pixie_ahoge', 'copper_ginger', 'studio_tee_phones', [48, 144, 132], [116, 240, 186], [255, 222, 108], 'comms_ear', 'warm_peach', 'cozy_gentle') },
-  { id: 'coder_4_ebony_bun', ...mkRole('studio_bun', 'plum_ebony', 'rolled_vest_shirt', [72, 94, 174], [132, 188, 255], [255, 204, 116], 'hud_glasses', 'deep_espresso', 'cool_sharp') },
-  { id: 'coder_5_silver_bob', ...mkRole('wavy_bob', 'silver_frost', 'cozy_cardigan', [56, 128, 162], [108, 226, 255], [248, 144, 196], 'round_glasses', 'golden_honey', 'cozy_gentle') },
-  { id: 'coder_6_teal_waves', ...mkRole('shoulder_waves', 'teal_lagoon', 'tactical_trench', [42, 108, 148], [84, 234, 214], [255, 214, 96], 'visor_shield', 'warm_peach', 'bright_anime') },
-  { id: 'coder_7_violet_braid', ...mkRole('side_braid', 'orchid_violet', 'knit_beret_sweater', [86, 74, 172], [174, 142, 255], [114, 236, 255], 'bolt_pins', 'deep_espresso', 'lively_wink') }
-]
-
-const CODER_SLOT_HINTS = {
-  backend: 1,
-  engine: 2,
-  'frontend-core': 0,
-  'frontend-panels': 3,
-  bootstrap: 4,
-  cli: 5,
-  api: 6,
-  ui: 7
-}
-
-const MASCOT_ROLES = Object.keys(ROLE_PERSONAS)
-
-const ROLE_MATCHERS = MASCOT_ROLES.filter(r => ROLE_PERSONAS[r].alias).map(r => [
-  r,
-  new RegExp(`\\b(${r === 'coordinator' ? '(?<!sub )coordinator' : r}|${ROLE_PERSONAS[r].alias})\\b`)
-])
-
-const hashSeed = str => {
-  const s = String(str || 'hermes')
-  let hv = 2166136261
-  for (let i = 0; i < s.length; i++) {
-    hv ^= s.charCodeAt(i)
-    hv = Math.imul(hv, 16777619)
-  }
-  return hv >>> 0
-}
-
-const normalizeAvatarRole = (explicit, roleProfile, name) => {
-  const r = String(explicit || '')
-    .toLowerCase()
-    .trim()
-    .replace(/[_-]+/g, ' ')
-  if (ROLE_PERSONAS[r]) return r
-  const combined = `${r} ${roleProfile || ''} ${name || ''}`.toLowerCase().replace(/[_-]+/g, ' ')
-  for (const [k, re] of ROLE_MATCHERS) {
-    if (re.test(combined)) return k
-  }
-  return 'coder'
-}
-
-const _PERSONA_INPUT_CACHE_CAP = 512
-const _PAL_CACHE_CAP = 256
-const _personaByVariant = new Map()
-const _personaByInput = new Map()
-const _palCache = new Map()
-
-const _lruGet = (map, key) => {
-  if (!map.has(key)) return undefined
-  const val = map.get(key)
-  map.delete(key)
-  map.set(key, val)
-  return val
-}
-
-const _lruSet = (map, key, val, cap) => {
-  if (map.has(key)) map.delete(key)
-  else if (map.size >= cap) {
-    const oldest = map.keys().next().value
-    if (oldest !== undefined) map.delete(oldest)
-  }
-  map.set(key, val)
-  return val
-}
-
-const getMemberPersona = (role = 'coder', memberName = '', sessionId = '') => {
-  const inputKey = `${role == null ? '' : String(role)}\u0000${memberName == null ? '' : String(memberName)}\u0000${sessionId == null ? '' : String(sessionId)}`
-  const cachedInput = _lruGet(_personaByInput, inputKey)
-  if (cachedInput) return cachedInput
-
-  const norm = normalizeAvatarRole(role, '', memberName)
-  const cleanName = String(memberName || '').toLowerCase().replace(/^@+/, '').trim()
-  const seedKey = cleanName || String(sessionId || '').trim()
-  let spec = ROLE_PERSONAS[norm] || ROLE_PERSONAS.coder
-  let variantId = norm
-
-  if (norm === 'coder' && seedKey && seedKey !== 'coder') {
-    const hinted = CODER_SLOT_HINTS[cleanName]
-    const idx = hinted !== undefined ? hinted : hashSeed(seedKey) % CODER_PERSONAS.length
-    spec = CODER_PERSONAS[idx]
-    variantId = spec.id
-  }
-
-  let persona = _personaByVariant.get(variantId)
-  if (!persona) {
-    const skin = SKIN_TONES[spec.skinTone] || SKIN_TONES.porcelain
-    const hair = HAIR_RAMPS[spec.hairRamp] || HAIR_RAMPS.electric_cyan
-    const wardrobe = spec.wardrobe
-    const outfit = rgb(spec.outfitRgb)
-    const outfitHi = hi(spec.outfitRgb, 0.3)
-    const outfitLo = lo(spec.outfitRgb, 0.34)
-    const outfitDeep = lo(spec.outfitRgb, 0.54)
-    const sleeve =
-      wardrobe === 'lab_turtleneck' || wardrobe === 'rolled_vest_shirt'
-        ? WS.shirtWhite
-        : wardrobe === 'ops_tech_vest'
-          ? rgb(spec.accentRgb)
-          : wardrobe === 'street_bomber'
-            ? outfitDeep
-            : outfit
-    const cuff =
-      wardrobe === 'lab_turtleneck' || wardrobe === 'rolled_vest_shirt'
-        ? WS.shirtShade
-        : wardrobe === 'ops_tech_vest'
-          ? hi(spec.accentRgb, 0.35)
-          : outfitHi
-
-    persona = Object.freeze({
-      role: norm,
-      variantId,
-      hairstyle: spec.hairstyle,
-      hairRamp: spec.hairRamp,
-      wardrobe,
-      accessory: spec.accessory,
-      skinTone: spec.skinTone,
-      faceStyle: spec.faceStyle,
-      skin,
-      hair,
-      wardrobeRamp: Object.freeze({ base: outfit, hi: outfitHi, lo: outfitLo, deep: outfitDeep, sleeve, cuff }),
-      outfitRgb: spec.outfitRgb,
-      accentRgb: spec.accentRgb,
-      jewelRgb: spec.jewelRgb
-    })
-    _personaByVariant.set(variantId, persona)
-  }
-
-  return _lruSet(_personaByInput, inputKey, persona, _PERSONA_INPUT_CACHE_CAP)
-}
-
-const getAvatarPalette = (role = 'coder', memberNameOrPersona = '', sessionId = '') => {
-  const persona =
-    memberNameOrPersona && typeof memberNameOrPersona === 'object' && memberNameOrPersona.skin && memberNameOrPersona.hair
-      ? memberNameOrPersona
-      : getMemberPersona(role, typeof memberNameOrPersona === 'string' ? memberNameOrPersona : '', sessionId)
-  const variantKey = persona.variantId || persona.role || 'coder'
-  const cached = _lruGet(_palCache, variantKey)
-  if (cached && _personaByVariant.get(variantKey) === persona) return cached
-  const { outfitRgb, accentRgb, jewelRgb, skin, hair, wardrobeRamp } = persona
-  const pal = Object.freeze({
-    bg: rgb(accentRgb, 0.15),
-    bd: rgb(accentRgb, 0.42),
-    aura: rgb(accentRgb, 0.3),
-    fg: rgb(accentRgb),
-    skin,
-    hair,
-    wardrobe: wardrobeRamp,
-    outfit: wardrobeRamp.base,
-    outfitHi: wardrobeRamp.hi,
-    outfitLo: wardrobeRamp.lo,
-    outfitDeep: wardrobeRamp.deep,
-    sleeve: wardrobeRamp.sleeve,
-    cuff: wardrobeRamp.cuff,
-    accent: rgb(accentRgb),
-    accentHi: hi(accentRgb, 0.48),
-    accentSoft: rgb(accentRgb, 0.22),
-    accentGlow: rgb(accentRgb, 0.44),
-    accentLo: lo(accentRgb, 0.34),
-    eyeTop: lo(accentRgb, 0.5),
-    eyeMid: rgb(accentRgb),
-    eyeBot: hi(accentRgb, 0.64),
-    eyeRim: lo(accentRgb, 0.68),
-    jewel: rgb(jewelRgb),
-    jewelHi: hi(jewelRgb, 0.56),
-    jewelLo: lo(jewelRgb, 0.36)
-  })
-  return _lruSet(_palCache, variantKey, pal, _PAL_CACHE_CAP)
-}
-
-const resolveIdleVariant = (seed = '', role = 'coder', explicit = '') => {
-  const ex = String(explicit || '').toLowerCase().trim()
-  if (IDLE_VARIANTS.includes(ex)) return ex
-  return IDLE_VARIANTS[hashSeed(`${role}:${seed}`) % IDLE_VARIANTS.length]
-}
-
-const resolveMascotReaction = ({ reaction = '', state = '', activityKind = '', breakerCategory = '' } = {}) => {
-  const combined = `${reaction} ${breakerCategory} ${state} ${activityKind}`.toLowerCase()
-  if (
-    combined.includes('402') ||
-    combined.includes('401') ||
-    combined.includes('403') ||
-    combined.includes('billing') ||
-    combined.includes('quota')
-  ) {
-    return '402'
-  }
-  if (
-    combined.includes('429') ||
-    combined.includes('529') ||
-    combined.includes('rate') ||
-    combined.includes('transient') ||
-    combined.includes('capacity')
-  ) {
-    return '429'
-  }
-  if (combined.includes('conflict') || combined.includes('merge')) {
-    return 'conflict'
-  }
-  if (combined.includes('error') || combined.includes('failed') || combined.includes('refused')) {
-    return 'error'
-  }
-  return ''
-}
-
-const resolveAvatarAnimState = ({ state = '', phase = '', activityKind = '', role = '', retired = false, reaction = '' } = {}) => {
-  if (retired) return 'done'
-  const st = String(state || '').toLowerCase().trim()
-  const ph = String(phase || '').toLowerCase().trim()
-  const ak = String(activityKind || '').toLowerCase().trim()
-  if (ak === 'celebrating' || st === 'celebrating' || ph === 'celebrating') return 'celebrating'
-  if (resolveMascotReaction({ reaction, state: st, activityKind: ak })) return 'blocked'
-  if (['done', 'dormant', 'completed', 'integrated', 'retired', 'departed', 'closed', 'shipped'].includes(st) || ak === 'done') return 'done'
-  if (['blocked', 'failed', 'error', 'refused', 'waiting_escalation', 'attention'].includes(st) || ak === 'blocked') return 'blocked'
-  if (MASCOT_STATES.includes(ak)) return ak
-  if (MASCOT_STATES.includes(st)) return st
-  if (ak === 'think' || ph === 'thinking' || ph === 'reasoning') return 'thinking'
-  if (ak === 'edit' || ak === 'write' || ph === 'streaming') return 'writing'
-  if (ak === 'read') return 'reading'
-  if (ak === 'search') return 'searching'
-  if (ak === 'run' || ak === 'tool' || ph === 'tool_running') return 'running'
-  if (ak === 'coord' || ak === 'coordinate') return 'coordinating'
-  if (ak === 'review' || st === 'review') return 'reviewing'
-  if (ak === 'wait' || ph === 'awaiting_tool' || st === 'paused') return 'waiting_tool'
-  if (['active', 'working', 'running', 'dispatched'].includes(st)) {
-    const r = normalizeAvatarRole(role)
-    if (r === 'coordinator' || r === 'lead' || r === 'primary') return 'coordinating'
-    if (r === 'verifier' || r === 'auditor' || r === 'critic') return 'reviewing'
-    if (r === 'researcher' || r === 'analyst' || r === 'librarian') return 'searching'
-    if (r === 'planner' || r === 'architect' || r === 'strategist') return 'thinking'
-    if (r === 'debugger' || r === 'devops' || r === 'perf') return 'running'
-    return 'writing'
-  }
-  if (['idle', 'waiting', 'parked', 'standby', 'queued', 'pending', 'stopped'].includes(st)) return 'standby'
-  return 'standby'
-}
-
-const parseRgbTuple = (str, fallback = [96, 196, 255]) => {
-  if (Array.isArray(str) && str.length >= 3) return [str[0] | 0, str[1] | 0, str[2] | 0]
-  const m = String(str || '').match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i)
-  if (!m) return fallback
-  return [+m[1], +m[2], +m[3]]
-}
+// ── State -> Expression / Gaze / Mouth / Blush Table ────────────────────────
 
 const STATE_EXPR = {
   thinking: { eyes: 'open', gaze: [1, 0], brow: 'curious', mouth: 'curious', blush: 'soft' },
@@ -464,10 +533,12 @@ const STATE_EXPR = {
   reviewing: { eyes: 'squint', gaze: [-1, 0], brow: 'skeptical', mouth: 'reviewing', blush: 'soft' },
   standby: { eyes: 'open', gaze: [0, 0], brow: 'cheerful', mouth: 'cheerful', blush: 'soft' },
   done: { eyes: 'happy', gaze: [0, 0], brow: 'triumphant', mouth: 'triumphant', blush: 'warm' },
-  celebrating: { eyes: 'happy', gaze: [0, 0], brow: 'triumphant', mouth: 'triumphant', blush: 'warm' },
   blocked: { eyes: 'wide', gaze: [0, 0], brow: 'alert', mouth: 'surprised', blush: 'soft' }
 }
 
+// ── 1. Pixel Head, Face, Neck, Ear & Cheek Archetypes (x: 27..49, y: 16..39) ─
+
+// ── Hoisted Pure Static 64x64 Pixel Sprite Tables ───────────────────────────
 const MASCOT_SPRITES = {
   ch_01: ['oddddo', 'osddso', 'osppso', 'opppso', 'opppso', '.pppp.'],
   ch_02: ['soo.', 'pdpo', 'pspo', 'pdpo', 'soo.'],
@@ -520,6 +591,8 @@ const MASCOT_SPRITES = {
   ch_49: ['.ffffff.', 'fw.....f', 'f......f', 'f......f', 'f......f', '.ffffff.'],
   ch_50: ['fffffff', 'fw....f', 'f.....f', 'f.....f', '.fffff.'],
   ch_51: ['ffffffff', 'fw.....f', 'f......f', 'f......f', '.ffffff.'],
+  ch_52: ['fffffff', 'fw....f', 'f.....f', 'f.....f', '.fffff.'],
+  ch_53: ['ffffffff', 'fw.....f', 'f......f', 'f......f', '.ffffff.'],
   ch_54: ['.....O.....', '.O..OgO..O.', 'OgO.OgO.OgO', 'OggOgggOggO', 'OggGgjgGggO', 'OGGGGGGGGGO', '.OOOOOOOOO.'],
   ch_55: ['...O...', '..OjO..', '.OjJjO.', 'OjjJjjO', '.OjJjO.', '..OjO..', '...O...'],
   ch_56: ['..O..', '.OjO.', 'OjjjO', '.OjO.', 'O...O'],
@@ -587,12 +660,12 @@ const MASCOT_SPRITES = {
   sp_04: ['.aOOOOO.', 'OSSSSSOO', 'OWWWWWWO', '.WWWWWW.', '.WWWWW..', '..aaa...'],
   sp_05: ['.aOOOOa.', 'OSSSSSSO', 'OWWWWWWO', 'WWWWWWWO', '.SWWWWS.', '..aaa...'],
   sp_06: ['.aOOOOa.', 'OSSSSSOO', 'OWWWWWWO', 'WWWWWWWW', 'SWWWWWWS', '.SSSSS..', '..aaa...'],
-  sp_07: ['RTTR', 'T1PT', 'TMPM', 'MBB2', '.BB.'],
-  sp_08: ['RTTR', 'T1PT', 'MPM2', '.BB.'],
-  sp_09: ['.RTTR.', 'T11PTT', 'MMPMMM', '.BBB2.'],
-  sp_10: ['.RTTR.', 'T11PTT', 'T11PMM', 'M3BB2M', '.BBBB.'],
-  sp_11: ['.RTTR.', 'T11PTT', 'T11PMM', 'MMBB2M', '.BBBB.'],
-  sp_12: ['.RTTR.', 'T11PTT', 'M11PMM', '.BBB2.'],
+  sp_07: ['R T T R', 'T 1 P T', 'T M P M', 'M B B 2', '. B B .'],
+  sp_08: ['R T T R', 'T 1 P T', 'M P M 2', '. B B .'],
+  sp_09: ['. R T T R .', 'T 1 1 P T T', 'M M P M M M', '. B B B 2 .'],
+  sp_10: ['. R T T R .', 'T 1 1 P T T', 'T 1 1 P M M', 'M 3 B B 2 M', '. B B B B .'],
+  sp_11: ['. R T T R .', 'T 1 1 P T T', 'T 1 1 P M M', 'M M B B 2 M', '. B B B B .'],
+  sp_12: ['. R T T R .', 'T 1 1 P T T', 'M 1 1 P M M', '. B B B 2 .'],
   sp_13: ['......ooooooooooooooo......', '....oohhhhhhhhhhhhhhhoo....', '...ohhhbbbbbbbbbbbbbhhho...', '..ohbbSSShhSSSSShhSSSbbho..', '..obbhbbbSSbbbbbSSbbbhhbo..', '.obbbbbbbbbbbbbbbbbbbbbbbo.', '.obbbbbbbbbbbbbbbbbbbbbbbo.', '.odbbbbbbbbbbbbbbbbbbbbddo.'],
-  sp_14: ['O.OwwwwwwwO.O', 'OUUwOaaaOwUUO', 'OUUOwOaOwOUUO', '.OUwOaaaOwUO.', '..OUOaaaOUO..', '...OOaaaOO...', '....OaaaO....', '....OaaaO....', '.....OaO.....']
+  sp_14: ['O.OwwwwwwwO.O', 'OUIwOaaaOwIUO', 'OUUOwOaOwOUUO', '.OUwOaaaOwUO.', '..OUOaaaOUO..', '...OOaaaOO...', '....OaaaO....', '....OaaaO....', '.....OaO.....']
 }

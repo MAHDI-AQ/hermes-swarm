@@ -2,6 +2,20 @@
 
 All notable changes to `hermes-swarm` are documented in this file. This project follows [Semantic Versioning](https://semver.org/).
 
+## [1.0.8] - 2026-12-31
+
+### Added
+
+- **Restored Full Pre-1.0 Desktop Cockpit UI (`desktop-src/src/00..14`, `desktop/plugin.js`):** Migrated all 33 `v0.40.0` Desktop UI modules (Overview, Workstreams, Capacity Strip, Board, Members/Transcripts/Lane Detail/Grid, Hive Graph, Timeline/Flamegraph, Reversibility, Outbox, Past Swarms, Keyboard shortcuts, Settings, Mascots/WAAPI, Telemetry HUD/Absorb, and EN/AR RTL i18n) wired strictly to `@hermes/plugin-sdk` and `react` with zero `eval`, `localStorage`, `EventSource`, or app DOM reach.
+- **Pure-REST Board API v3 Bridge (`dashboard/plugin_api.py`, `tests/test_dashboard_api_v3_bridge.py`):** Extended the standalone pure-JSON REST backend (zero `swarm_*.py` imports, zero SSE/WebSocket, full `plugins.isolation: host` compatibility) to serve a backward-compatible `v1.0.x` + Board API v3 superset on `/state` along with `/telemetry`, `/transcript`, `/swarms`, `/swarms/detail`, `/swarms/pin`, `/outbox`, `/approvals/resolve`, `/campaign/control`, `/say`, `/brief`, `/audit/verify`, `/replay`, `/flamegraph`, `/plugin-config`, `/fork`, `/artifact/inline-edit`, and `/attachment/{item_id}`.
+
+### Changed
+
+- **Sidecar-First Placement & Zero Composer Takeover (`desktop-src/src/13a-placement.js`, `desktop-src/src/14-index.js`):** Default placement is now `sidecar` (`host.openWorkspace` tool-panel beside Overview, with `PANES_AREA` fallback), auto-opening on live swarm runs and returning empty in the chat composer while the sidecar is open (showing only a compact reopen pill if dismissed during an active run).
+- **Pure REST + `ctx.onEvent` Live Transport (`desktop-src/src/06-transport.js`):** Replaced WebSocket/SSE/`EventSource` connections with `ctx.onEvent` live invalidation and `document.hidden`-aware REST polling (`1500ms` active, `3500ms` expanded, `10000ms` collapsed).
+- **Light-Mode Selector & Unicode Hygiene (`desktop-src/src/01-state.js`, `desktop-src/src/12-styles.js`, `desktop-src/src/13-i18n.js`):** Fixed light-mode selectors to `[data-hermes-mode="light"]` / `:root:not(.dark)`, stripped a stray UTF-8 BOM in `01-state.js`, and escaped two literal LRM characters in `13-i18n.js` as `\u200e` so `hermes plugins validate` reports zero security cautions.
+- **Build & Surface Test Harness (`desktop-src/build.mjs`, `desktop-src/surface.test.mjs`):** Updated the bundler sanity cap to `2.5 MB` (~360 KB gzip) and replaced the surface contract test suite to cover all 33 restored modules, Sidecar auto-open, pure REST, and Board API v3 SSR rendering (68 checks).
+
 ## [1.0.7] - 2026-12-31
 
 ### Fixed

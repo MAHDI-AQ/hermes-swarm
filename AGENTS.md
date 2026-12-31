@@ -11,8 +11,8 @@
    - Never monkey-patch or override Hermes core modules (`no core override` gate).
 2. **Host-Isolation Ready Dashboard API:**
    - `dashboard/plugin_api.py` stays standalone (no other plugin `.py` imports it) serving pure JSON REST (`/api/plugins/hermes-swarm/state`, `/runs`, `/control`) with zero SSE/WebSocket streams (`host_ready: true` under `plugins.isolation: host`).
-3. **SDK-Pure Desktop Cockpit (`< 500 KB`):**
-   - Modular ES sources in `desktop-src/src/*.js` bundle via `node desktop-src/build.mjs` into `desktop/plugin.js` (`<= 450 KB` target, `< 500 KB` hard cap, under 1 MB Marketplace single-file cap).
+3. **SDK-Pure Desktop Cockpit (`< 2.5 MB` sanity cap):**
+   - Modular ES sources in `desktop-src/src/*.js` (33 modules `00..14`) bundle via `node desktop-src/build.mjs` into `desktop/plugin.js` (`< 2.5 MB` sanity cap; ~360 KB gzip).
    - `desktop/plugin.js` imports ONLY `@hermes/plugin-sdk` and `react`. Ban `eval`, `new Function`, dynamic `import()`, `window.localStorage`, `EventSource`, `window.hermesDesktop`, `<script>`, native `<select>`, `--ui-bg-input`, and app `[data-slot|tour|sidebar|testid]` selectors.
    - Persist UI prefs (`displayMode: "Full" | "Compact" | "Minimal"`) and gamification solely via `ctx.storage`; keep Dark & Light WCAG CSS variables; throttle WAAPI animations to `<= 12` spotlight workers; honor `prefers-reduced-motion: reduce` and `document.hidden`; never auto-open the Sidecar on idle chats.
 4. **Single-Source Concurrency & `advanced-delegation` Interop:**
@@ -79,7 +79,7 @@ Establish this 6-point contract before coding non-trivial changes:
 | Decision Rule | Enforcement Standard |
 |---|---|
 | **No Vanity SLOC/File Caps** | Never golf code, drop edge-case guards, or merge unrelated domains to hit an invented quota. Entropy is coupling and duplicate state ownership, not volume. |
-| **Physical Protocol Budgets** | `AGENTS.md <= 20,000` B (`<= 19,500` target), `desktop/plugin.js < 500 KB` (`<= 450 KB` target), `WorkPacketResult <= 600` tokens, `STATIC_SWARM_SYSTEM_SECTION <= 2400` chars, `<= 12` WAAPI spotlight cards. |
+| **Physical Protocol Budgets** | `AGENTS.md <= 20,000` B (`<= 19,500` target), `desktop/plugin.js < 2.5 MB`, `WorkPacketResult <= 600` tokens, `STATIC_SWARM_SYSTEM_SECTION <= 2400` chars, `<= 12` WAAPI spotlight cards. |
 | **Extend Existing `swarm_*.py`** | Default when within a primitive's domain and keeping import DAG acyclic (`config/scaling/resilience -> prefix/workspace/delegation/dag/store -> hooks/tools/commands -> __init__`). |
 | **Split/Add `swarm_*.py`** | Only when a primitive exceeds one coherent responsibility or needs a pure-stdlib sub-module for acyclicity — never to add a parallel store or shadow subsystem. |
 | **When to Say No** | Reject pass-through wrappers, dead feature flags, speculative plugin registries, unexercised config knobs, and shadow tables duplicating `swarm_store.py`. |

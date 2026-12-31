@@ -83,7 +83,7 @@ Hermes Swarm is engineered to pass `hermes plugins validate . --require-sdk --in
 | Coordination Store (`swarm_store.py`) | Local SQLite database (`SCHEMA_VERSION = 3`, `API_VERSION = 1`) configured via `hermes_sdk.services.configure_sqlite()` under `$HERMES_HOME/plugin-data/hermes-swarm/`, projecting read-only `HANDOVER.md` snapshots |
 | Delegation Routing (`swarm_delegation.py`) | Inspects active backends via `services.backends.list("delegation")`; never registers a competing `DelegationProvider` so `advanced-delegation` stays authoritative |
 | Dashboard REST API (`dashboard/plugin_api.py`) | Standalone pure JSON REST endpoints (`/state`, `/runs`, `/artifact`, `/control`) with zero SSE/WebSocket streams, ensuring `host_ready: true` under host isolation |
-| Desktop Cockpit (`desktop-src/` -> `desktop/plugin.js`) | Zero-dependency ESM bundle (`< 500 KB`) importing strictly `@hermes/plugin-sdk` and `react`; includes `WaveGanttChart`, `HistoryAndArtifactDrawer`, One-Click Undo, per-worker Report inspection, and Action Outbox approval with zero `eval`, `localStorage`, `EventSource`, or app DOM queries |
+| Desktop Cockpit (`desktop-src/` -> `desktop/plugin.js`) | Zero-dependency 33-module ESM bundle importing strictly `@hermes/plugin-sdk` and `react`; full pre-1.0 cockpit (Overview, Workstreams, Capacity Strip, Board, Members/Transcripts, Hive Graph, Timeline/Flamegraph, Reversibility, Outbox, Past Swarms, Mascots, EN/AR RTL i18n) defaulting to automatic Sidecar placement over pure REST + `ctx.onEvent` with zero `eval`, `localStorage`, `EventSource`, or app DOM queries |
 
 ## 8. Desktop Living Mascots, WAAPI Animations & Gamification
 
