@@ -12,10 +12,11 @@ import pytest
 import yaml
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from hermes_sdk import CommandContext, Plugin
+from hermes_sdk import CommandContext, HookContext, Plugin
+from hermes_sdk.hooks import TurnInput
 from hermes_sdk.testing import FakeServices, TestHost
 
-from hermes_swarm import plugin, swarm_commands, swarm_config, swarm_store
+from hermes_swarm import plugin, swarm_commands, swarm_config, swarm_hooks, swarm_store
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SEMVER_LITERAL_RE = re.compile(r"^\d+\.\d+\.\d+$")
@@ -197,6 +198,71 @@ def test_cmd_swarm_falls_back_cleanly_when_injection_denied(tmp_path: Path) -> N
         assert "Swarm armed for goal:" in reply_nosess
         assert "allow_gateway_injection true" in reply_nosess
         assert store.get_armed_goal("sess-cmd-nosess") == goal
+    finally:
+        swarm_store.release_store(services.data_dir)
+
+
+def test_swarm_dispatch_emits_absolute_write_and_tool_call_guidance(tmp_path: Path) -> None:
+    services = FakeServices(session_id="sess-dispatch-guidance", cwd=tmp_path)
+    with TestHost(plugin, services=services) as host:
+        plan = host.call_tool(
+            "swarm_plan",
+            {
+                "goal": "Implement parser module",
+                "workspace_root": str(tmp_path),
+                "workspace_mode": "isolated_copy",
+                "packets": [
+                    {
+                        "worker_id": "w1",
+                        "role": "coder",
+                        "goal": "Write parser.py",
+                        "owned_paths": ["parser.py"],
+                    }
+                ],
+            },
+        )
+        assert plan["ok"] is True
+        disp = host.call_tool("swarm_dispatch", {"run_id": plan["run_id"]})
+        assert disp["ok"] is True
+        ctx_text = disp["delegate_task_payload"]["tasks"][0]["context"]
+        assert "Write Policy: Always pass absolute paths inside" in ctx_text
+        assert "tool_describe(['swarm_submit'])" in ctx_text
+
+
+def test_armed_turn_injects_tool_describe_guidance_and_session_key_fallback(tmp_path: Path) -> None:
+    services = FakeServices(session_id="sess-key-fallback", cwd=tmp_path)
+    try:
+        store = swarm_store.get_store(services)
+        store.arm_session("agent:main:local:dm:cold-chat", "Build CLI tool")
+        hctx = HookContext(
+            plugin_id="hermes-swarm",
+            _services=services,
+            _session=SimpleNamespace(session_id="", key="agent:main:local:dm:cold-chat"),
+        )
+        event = TurnInput(
+            session_id="",
+            user_message="go",
+            conversation_history=[],
+            is_first_turn=True,
+        )
+        added = swarm_hooks.on_turn_before_start(hctx, event)
+        assert added is not None
+        assert "Build CLI tool" in added.text
+        assert "tool_describe" in added.text
+        assert "tool_call" in added.text
+
+        # Also confirm cmd_swarm uses session_key when session_id is empty.
+        cctx = CommandContext(
+            session_id="",
+            session_key="agent:main:local:dm:cold-cmd",
+            platform="local",
+            source="desktop",
+            _services=services,
+            _session=SimpleNamespace(inject=lambda _text: True, key="agent:main:local:dm:cold-cmd"),
+        )
+        swarm_commands.cmd_swarm(cctx, "Build second tool")
+        assert store.get_armed_goal("agent:main:local:dm:cold-cmd") == "Build second tool"
+        assert store.get_armed_goal("") is None
     finally:
         swarm_store.release_store(services.data_dir)
 

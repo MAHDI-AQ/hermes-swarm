@@ -26,6 +26,10 @@ def _try_inject_turn(ctx: CommandContext, text: str) -> bool:
         return False
 
 
+def _resolve_command_session_id(ctx: CommandContext) -> str:
+    return (ctx.session_id or ctx.session_key or "").strip()
+
+
 def _format_goal_preview(goal: str) -> str:
     if len(goal) > _GOAL_PREVIEW_LIMIT:
         return goal[:_GOAL_PREVIEW_LIMIT].rstrip() + "..."
@@ -58,7 +62,7 @@ def cmd_swarm(ctx: CommandContext, raw_args: str) -> str:
         )
 
     store = swarm_store.get_store(ctx.services)
-    store.arm_session(ctx.session_id, goal)
+    store.arm_session(_resolve_command_session_id(ctx), goal)
     goal_preview = _format_goal_preview(goal)
     header = (
         f"Swarm armed for goal: {goal_preview}\n"
@@ -86,7 +90,9 @@ def cmd_swarm_status(ctx: CommandContext, raw_args: str) -> str:
     """Render a concise text summary of the current or specified swarm run."""
     store = swarm_store.get_store(ctx.services)
     target_run = (raw_args or "").strip() or None
-    state = store.build_state_payload(run_id=target_run, session_id=ctx.session_id)
+    state = store.build_state_payload(
+        run_id=target_run, session_id=_resolve_command_session_id(ctx)
+    )
     run = state.get("run")
     if not run:
         return "No swarm runs recorded yet. Start one with `/swarm <goal>`."
@@ -130,7 +136,7 @@ def cmd_swarm_status(ctx: CommandContext, raw_args: str) -> str:
 def cmd_swarm_pause(ctx: CommandContext, raw_args: str) -> str:
     """Pause the session's active swarm run."""
     store = swarm_store.get_store(ctx.services)
-    run = store.get_latest_run(ctx.session_id)
+    run = store.get_latest_run(_resolve_command_session_id(ctx))
     if run is None:
         return "No swarm run found for this session."
     rid = str(run["run_id"])
@@ -150,7 +156,7 @@ def cmd_swarm_resume(ctx: CommandContext, raw_args: str) -> str:
     """Resume a paused swarm run if not blocked by a terminal billing/auth breaker."""
     store = swarm_store.get_store(ctx.services)
     target = (raw_args or "").strip() or None
-    run = store.get_run(target) if target else store.get_latest_run(ctx.session_id)
+    run = store.get_run(target) if target else store.get_latest_run(_resolve_command_session_id(ctx))
     if run is None:
         return "No swarm run found to resume."
     rid = str(run["run_id"])
@@ -175,12 +181,13 @@ def cmd_swarm_resume(ctx: CommandContext, raw_args: str) -> str:
 def cmd_swarm_stop(ctx: CommandContext, raw_args: str) -> str:
     """Stop the session's active swarm run cleanly, preserving completed packet artifacts."""
     store = swarm_store.get_store(ctx.services)
-    run = store.get_latest_run(ctx.session_id)
+    sid = _resolve_command_session_id(ctx)
+    run = store.get_latest_run(sid)
     if run is None:
         return "No swarm run found to stop."
     rid = str(run["run_id"])
     store.update_run_status(rid, "stopped")
-    store.clear_armed_session(ctx.session_id)
+    store.clear_armed_session(sid)
     completed = sum(
         1 for p in store.list_packets(rid) if p["status"] in {"completed", "integrated"}
     )

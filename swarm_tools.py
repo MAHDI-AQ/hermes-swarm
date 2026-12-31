@@ -361,6 +361,12 @@ def swarm_plan(
     )
     packet_ids = store.add_packets(run_id, normalized_packets)
     store.clear_armed_session(ctx.session_id)
+    try:
+        sess_key = str(getattr(ctx.session, "key", "") or "").strip()
+    except RuntimeError:
+        sess_key = ""
+    if sess_key and sess_key != ctx.session_id:
+        store.clear_armed_session(sess_key)
     store.prune_old_runs(cfg.max_stored_runs)
     _emit_safe(ctx, "run.planned", {"run_id": run_id, "packets": len(packet_ids)})
 
@@ -721,6 +727,11 @@ def swarm_dispatch(
                     f"Stage and commit your edits inside {ws_path} before calling swarm_submit "
                     "so swarm_integrate can merge them cleanly."
                 )
+            if effective_ws in {"git_worktree", "isolated_copy"} and ws_path:
+                context_lines.append(
+                    f"Write Policy: Always pass absolute paths inside {ws_path} to file-write/patch "
+                    "tools (relative write paths are blocked in isolated workspaces)."
+                )
             landmines = (
                 swarm_retro.read_landmines_context(project_root, services=ctx.services)
                 if effective_ws != "remote_scoped"
@@ -754,7 +765,9 @@ def swarm_dispatch(
                     context_lines.append(upstream_digest)
             context_lines.append(
                 "When finished, call swarm_submit with status, summary, changed_files, "
-                "produced_artifacts, verification, and risks_or_blockers."
+                "produced_artifacts, verification, and risks_or_blockers. "
+                "If swarm_submit is deferred by tool_search, call tool_describe(['swarm_submit']) "
+                "and invoke it via tool_call."
             )
             raw_task = {
                 "role": pkt["role"],

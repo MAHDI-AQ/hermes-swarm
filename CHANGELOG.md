@@ -8,6 +8,9 @@ All notable changes to `hermes-swarm` are documented in this file. This project 
 
 - **One-Shot `/swarm <goal>` Turn Launch (`swarm_commands.py`):** After arming the session, `/swarm <goal>` now automatically queues the full goal as the next coordinator turn via the official `hermes_sdk` `ctx.session.inject(goal)` API so execution starts immediately without waiting for a second message. When the host denies or lacks turn injection, `/swarm` preserves the armed goal and prints clear fallback instructions (`reply 'go'`, `hermes config set plugins.entries.hermes-swarm.allow_gateway_injection true`, or `/hermes-swarm:swarm <goal>`).
 - **Long-Goal Status Banner Preview (`swarm_commands.py`):** Truncated only the echoed preview in the `/swarm` reply banner at 240 characters while still storing and injecting the complete goal verbatim.
+- **Isolated Workspace Write-Path Guidance (`swarm_tools.py`):** Instructed `git_worktree` and `isolated_copy` workers to pass absolute paths inside their assigned workspace root so they do not waste Turn 1 on the fail-closed relative-write block.
+- **Deferred Tool Guidance (`swarm_hooks.py`, `swarm_tools.py`):** Added explicit `tool_search` / `tool_describe` / `tool_call` instructions for coordinator `swarm_*` calls in `[Swarm Mode Armed]` and worker `swarm_submit` calls in `swarm_dispatch`.
+- **`session_id` -> `session_key` Fallback (`swarm_commands.py`, `swarm_hooks.py`, `swarm_tools.py`):** Fell back to `ctx.session_key` / `ctx.session.key` when `session_id` is empty on cold sessions, and cleared both keys in `swarm_plan`.
 
 ## [1.0.6] - 2026-12-29
 

@@ -567,8 +567,15 @@ def on_turn_before_start(ctx: HookContext, event: TurnInput) -> AddContext | Non
             )
         return None
 
-    # 1. Check armed /swarm session goal
+    # 1. Check armed /swarm session goal (fall back to session.key for cold sessions).
     armed_goal = store.get_armed_goal(sid)
+    if not armed_goal:
+        try:
+            sess_key = str(getattr(ctx.session, "key", "") or "").strip()
+        except RuntimeError:
+            sess_key = ""
+        if sess_key and sess_key != sid:
+            armed_goal = store.get_armed_goal(sess_key)
     if armed_goal:
         cfg = swarm_config.load_config(ctx.services)
         backend = swarm_delegation.inspect_delegation_backend(ctx.services)
@@ -580,7 +587,9 @@ def on_turn_before_start(ctx: HookContext, event: TurnInput) -> AddContext | Non
             f"max_total_packets={cfg.max_total_packets_per_run} "
             f"delegation_backend={backend.selected}\n"
             "Call swarm_plan first to size the topology and isolate workspaces, "
-            "then swarm_dispatch and delegate_task."
+            "then swarm_dispatch and delegate_task. "
+            "If swarm_* tools are deferred by tool_search, load their schemas with "
+            "tool_describe and invoke them via tool_call."
         )
         return AddContext(text=note)
 
