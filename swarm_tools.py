@@ -669,24 +669,35 @@ def swarm_dispatch(
                             if up.get("branch_name")
                         ]
                         if len(up_branches) > 1:
-                            _rollback_provisioned_workspaces(project_root, effective_ws, provisioned_leases)
-                            return ToolError(
-                                f"Verifier packet '{pkt['worker_id']}' depends on {len(up_branches)} builder branches "
-                                f"({', '.join(up_branches)}). In git_worktree mode a verifier inspects a single branch; "
-                                "integrate upstream branches first or split into one verifier per builder packet.",
-                                details={
-                                    "code": "multi_builder_verifier_unsupported",
-                                    "upstream_branches": up_branches,
-                                },
+                            # A multi-builder verifier is dispatchable once EVERY upstream
+                            # builder is 'integrated': swarm_integrate then lands all branches
+                            # in the project tree, so provision the verifier against the merged
+                            # tree at HEAD instead of refusing it forever.
+                            up_integrated = all(
+                                str(u.get("status") or "") == "integrated"
+                                for u in upstream_pkts
                             )
-                        for up in upstream_pkts:
-                            up_ws = str(up.get("workspace_path") or "")
-                            if up_ws and Path(up_ws).is_dir():
-                                swarm_workspace.ensure_worktree_committed(
-                                    Path(up_ws), worker_id=str(up["worker_id"])
+                            if not up_integrated:
+                                _rollback_provisioned_workspaces(project_root, effective_ws, provisioned_leases)
+                                return ToolError(
+                                    f"Verifier packet '{pkt['worker_id']}' depends on {len(up_branches)} builder branches "
+                                    f"({', '.join(up_branches)}). In git_worktree mode a verifier inspects a single branch; "
+                                    "integrate upstream branches first or split into one verifier per builder packet.",
+                                    details={
+                                        "code": "multi_builder_verifier_unsupported",
+                                        "upstream_branches": up_branches,
+                                    },
                                 )
-                        if up_branches:
-                            wt_base_ref = up_branches[0]
+                            # wt_base_ref stays "HEAD": verify the merged project tree.
+                        else:
+                            for up in upstream_pkts:
+                                up_ws = str(up.get("workspace_path") or "")
+                                if up_ws and Path(up_ws).is_dir():
+                                    swarm_workspace.ensure_worktree_committed(
+                                        Path(up_ws), worker_id=str(up["worker_id"])
+                                    )
+                            if up_branches:
+                                wt_base_ref = up_branches[0]
                     lease = swarm_workspace.provision_git_worktree(
                         project_root,
                         run_id,
@@ -1192,6 +1203,7 @@ def swarm_integrate(
     integrated_files: list[str] = []
     cleanup_warnings: list[str] = []
     skipped_verifiers: list[str] = []
+    blocked_by: list[str] = []
     any_integrated = False
     non_git_backup_written = False
     keep_pre = ""
@@ -1210,9 +1222,10 @@ def swarm_integrate(
             )
 
     def _is_unprovisionable_multi_builder_verifier(vpkt: dict[str, Any]) -> bool:
-        """A git_worktree verifier depending on >1 builder branch can never be dispatched
-        (swarm_dispatch refuses it with multi_builder_verifier_unsupported), so it is
-        DAG-blocked on the very packets being merged and must not block their merge."""
+        """A git_worktree verifier depending on >1 builder branch is only dispatchable once
+        every upstream builder is 'integrated' (then swarm_dispatch provisions it against the
+        merged tree at HEAD). While its builders are still mid-merge it is DAG-blocked on the
+        very packets being merged and must not block their merge."""
         if str(vpkt.get("status") or "") != "queued" or effective_ws != "git_worktree":
             return False
         dep_keys = {str(d) for d in (vpkt.get("depends_on") or ())}
@@ -1291,6 +1304,7 @@ def swarm_integrate(
             if effective_ws == "remote_scoped":
                 gate_ok, gate_msg = _gate_allows_merge(pkt)
                 if not gate_ok:
+                    blocked_by.append(gate_msg)
                     conflicts.append(
                         {"worker_id": pkt["worker_id"], "verification_failed": True, "summary": gate_msg}
                     )
@@ -1370,6 +1384,7 @@ def swarm_integrate(
 
                 gate_ok, gate_msg = _gate_allows_merge(pkt)
                 if not gate_ok:
+                    blocked_by.append(gate_msg)
                     conflicts.append(
                         {
                             "worker_id": pkt["worker_id"],
@@ -1543,6 +1558,7 @@ def swarm_integrate(
                     )
                 elif not gate_ok:
                     res = {**res_dry, "clean": False, "applied": [], "verification_failed": True, "summary": gate_msg}
+                    blocked_by.append(gate_msg)
                     conflicts.append(
                         {"worker_id": pkt["worker_id"], "verification_failed": True, "summary": gate_msg}
                     )
@@ -1695,6 +1711,11 @@ def swarm_integrate(
     }
     if skipped_verifiers:
         out_payload["skipped_verifiers"] = skipped_verifiers
+    if blocked_by:
+        # Literal machine-readable block reasons (redacted, same strings as
+        # conflicts[].summary) so consumers need not parse prose. Strictly
+        # additive: absent on clean responses.
+        out_payload["blocked_by"] = swarm_resilience.redact_value(blocked_by, services=ctx.services)
     if cleanup_warnings:
         out_payload["cleanup_warnings"] = cleanup_warnings
     return out_payload

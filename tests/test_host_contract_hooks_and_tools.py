@@ -925,6 +925,201 @@ def test_integrate_skips_unprovisionable_multi_builder_verifier_and_merges_build
         )
 
 
+def test_dispatch_after_integrate_provisions_multi_builder_verifier_against_merged_tree(
+    tmp_path: Path,
+) -> None:
+    """A multi-builder verifier is refused while its builders are un-integrated, but once
+    swarm_integrate merges every builder the verifier must dispatch against the merged tree
+    (base HEAD) instead of being rejected forever."""
+    repo = tmp_path / "gitrepo-mb-postint"
+    _init_git_repo(repo)
+    svc = FakeServices(session_id="sess-mbpost", cwd=repo)
+    with TestHost(plugin, services=svc) as host:
+        plan = host.call_tool(
+            "swarm_plan",
+            {
+                "goal": "Post-integrate multi-builder verification",
+                "workspace_root": str(repo),
+                "workspace_mode": "git_worktree",
+                "packets": [
+                    {"worker_id": "b1", "goal": "Edit a", "owned_paths": ["src/a.py"]},
+                    {"worker_id": "b2", "goal": "Edit b", "owned_paths": ["src/b.py"]},
+                    {
+                        "worker_id": "v1",
+                        "role": "verifier",
+                        "packet_kind": "verifier",
+                        "goal": "Verify both",
+                        "depends_on": ["b1", "b2"],
+                    },
+                ],
+            },
+        )
+        rid = plan["run_id"]
+        d_b = host.call_tool("swarm_dispatch", {"run_id": rid, "provision_workspaces": True})
+        for ws in d_b["workspaces"]:
+            p = Path(ws["workspace_path"])
+            target = "a.py" if ws["worker_id"] == "b1" else "b.py"
+            (p / "src" / target).write_text("X = 9\n", encoding="utf-8")
+            subprocess.run(["git", "add", f"src/{target}"], cwd=p, check=True)
+            subprocess.run(["git", "commit", "-m", ws["worker_id"]], cwd=p, check=True, capture_output=True)
+            host.call_tool(
+                "swarm_submit",
+                {
+                    "run_id": rid,
+                    "worker_id": ws["worker_id"],
+                    "status": "completed",
+                    "summary": "done",
+                    "changed_files": [f"src/{target}"],
+                    "verification": {"passed": True, "commands": ["pytest"]},
+                },
+            )
+        # Precondition: while builders are only 'completed', the multi-builder verifier is refused.
+        v_err = host.call_tool("swarm_dispatch", {"run_id": rid, "provision_workspaces": True})
+        assert isinstance(v_err, ToolError)
+        assert v_err.details["code"] == "multi_builder_verifier_unsupported"
+
+        integ = host.call_tool("swarm_integrate", {"run_id": rid, "apply": True})
+        assert isinstance(integ, dict)
+        assert integ["clean"] is True
+        assert "v1" in (integ.get("skipped_verifiers") or [])
+        # Clean responses stay strictly additive: no blocked_by key.
+        assert "blocked_by" not in integ
+
+        # All builders are now integrated: the verifier must dispatch against the merged tree.
+        d_v = host.call_tool("swarm_dispatch", {"run_id": rid, "provision_workspaces": True})
+        assert isinstance(d_v, dict)
+        assert [w["worker_id"] for w in d_v["workspaces"]] == ["v1"]
+        v_ws = Path(d_v["workspaces"][0]["workspace_path"])
+        assert v_ws.is_dir()
+        assert (v_ws / "src" / "a.py").read_text(encoding="utf-8") == "X = 9\n"
+        assert (v_ws / "src" / "b.py").read_text(encoding="utf-8") == "X = 9\n"
+
+
+def test_verifier_dispatch_after_integrate_uses_integrated_tree_scope_in_isolated_copy(
+    tmp_path: Path,
+) -> None:
+    """Non-Git modes have no multi-branch refusal: provisioning always snapshots the run's
+    current tree, so a verifier dispatched after integration verifies the merged project root."""
+    proj = tmp_path / "copy-mb-postint"
+    (proj / "src").mkdir(parents=True)
+    (proj / "src" / "a.py").write_text("A = 1\n", encoding="utf-8")
+    (proj / "src" / "b.py").write_text("B = 1\n", encoding="utf-8")
+    svc = FakeServices(session_id="sess-mbng", cwd=proj)
+    with TestHost(plugin, services=svc) as host:
+        plan = host.call_tool(
+            "swarm_plan",
+            {
+                "goal": "Non-git post-integrate verification scope",
+                "workspace_root": str(proj),
+                "workspace_mode": "isolated_copy",
+                "packets": [
+                    {"worker_id": "b1", "goal": "Edit a", "owned_paths": ["src/a.py"]},
+                    {"worker_id": "b2", "goal": "Edit b", "owned_paths": ["src/b.py"]},
+                    {
+                        "worker_id": "v1",
+                        "role": "verifier",
+                        "packet_kind": "verifier",
+                        "goal": "Verify both",
+                        "depends_on": ["b1", "b2"],
+                    },
+                ],
+            },
+        )
+        rid = plan["run_id"]
+        d_b = host.call_tool("swarm_dispatch", {"run_id": rid, "provision_workspaces": True})
+        for ws in d_b["workspaces"]:
+            p = Path(ws["workspace_path"])
+            target = "a.py" if ws["worker_id"] == "b1" else "b.py"
+            (p / "src" / target).write_text("X = 9\n", encoding="utf-8")
+            host.call_tool(
+                "swarm_submit",
+                {
+                    "run_id": rid,
+                    "worker_id": ws["worker_id"],
+                    "status": "completed",
+                    "summary": "done",
+                    "changed_files": [f"src/{target}"],
+                    "verification": {"passed": True, "commands": ["pytest"]},
+                },
+            )
+        # The non-Git integrate gate keeps builders unmerged while a verifier is queued; a
+        # refused verifier is re-dispatchable, so park it to let the builders integrate first.
+        store = swarm_store.get_store(svc)
+        v_pid = next(
+            p["packet_id"]
+            for p in store.list_packets(rid, include_manifests=False)
+            if p["worker_id"] == "v1"
+        )
+        store.update_packet(v_pid, status="refused")
+        integ = host.call_tool("swarm_integrate", {"run_id": rid, "apply": True})
+        assert isinstance(integ, dict)
+        assert integ["clean"] is True
+        assert (proj / "src" / "a.py").read_text(encoding="utf-8") == "X = 9\n"
+        assert (proj / "src" / "b.py").read_text(encoding="utf-8") == "X = 9\n"
+
+        d_v = host.call_tool(
+            "swarm_dispatch", {"run_id": rid, "provision_workspaces": True, "packet_ids": [v_pid]}
+        )
+        assert isinstance(d_v, dict)
+        v_ws = Path(d_v["workspaces"][0]["workspace_path"])
+        assert (v_ws / "src" / "a.py").read_text(encoding="utf-8") == "X = 9\n"
+        assert (v_ws / "src" / "b.py").read_text(encoding="utf-8") == "X = 9\n"
+
+
+def test_integrate_blocked_response_exposes_literal_blocked_by_reasons(tmp_path: Path) -> None:
+    """A blocked integrate must carry a literal 'blocked_by' key with the gate reason so
+    consumers do not have to parse conflicts[].summary prose."""
+    repo = tmp_path / "gitrepo-blockedby"
+    _init_git_repo(repo)
+    svc = FakeServices(session_id="sess-bby", cwd=repo)
+    with TestHost(plugin, services=svc) as host:
+        plan = host.call_tool(
+            "swarm_plan",
+            {
+                "goal": "blocked_by surfacing",
+                "workspace_root": str(repo),
+                "workspace_mode": "git_worktree",
+                "packets": [
+                    {"worker_id": "b1", "goal": "Edit a", "owned_paths": ["src/a.py"]},
+                    {
+                        "worker_id": "v1",
+                        "role": "verifier",
+                        "packet_kind": "verifier",
+                        "goal": "Verify",
+                        "depends_on": ["b1"],
+                    },
+                ],
+            },
+        )
+        rid = plan["run_id"]
+        d_b = host.call_tool("swarm_dispatch", {"run_id": rid, "provision_workspaces": True})
+        ws = d_b["workspaces"][0]
+        p = Path(ws["workspace_path"])
+        (p / "src" / "a.py").write_text("X = 9\n", encoding="utf-8")
+        subprocess.run(["git", "add", "src/a.py"], cwd=p, check=True)
+        subprocess.run(["git", "commit", "-m", "b1"], cwd=p, check=True, capture_output=True)
+        host.call_tool(
+            "swarm_submit",
+            {
+                "run_id": rid,
+                "worker_id": "b1",
+                "status": "completed",
+                "summary": "done",
+                "changed_files": ["src/a.py"],
+                "verification": {"passed": True, "commands": ["pytest"]},
+            },
+        )
+        # v1 is queued (dispatchable single-builder verifier) -> gate blocks b1's merge.
+        res = host.call_tool("swarm_integrate", {"run_id": rid, "apply": True})
+        assert isinstance(res, dict)
+        assert res["clean"] is False
+        assert isinstance(res.get("blocked_by"), list) and res["blocked_by"]
+        assert any("v1" in reason for reason in res["blocked_by"])
+        # Existing shape unchanged: conflicts still carry the same reason in summary.
+        assert res["conflicts"][0]["verification_failed"] is True
+        assert res["blocked_by"][0] == res["conflicts"][0]["summary"]
+
+
 def test_control_undo_claims_atomically_marks_branch_deleted_reverted_and_cleans_remote_artifacts(
     tmp_path: Path,
 ) -> None:
