@@ -23,6 +23,12 @@ from . import swarm_config, swarm_finops, swarm_resilience
 API_VERSION = 1
 SCHEMA_VERSION = 4
 
+# Upper bound for the recursive parent_run_id walk used by the outbox decision
+# scope. Cycle-safe (UNION ALL + depth cap + dedupe) so malformed chains cannot
+# loop forever; generous relative to max_swarm_depth so real pyramids are never
+# truncated.
+_OUTBOX_SCOPE_MAX_DEPTH = 64
+
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS runs (
     run_id TEXT PRIMARY KEY,
@@ -279,6 +285,12 @@ def _json_loads(text: str, default: Any) -> Any:
         return json.loads(text)
     except (json.JSONDecodeError, TypeError):
         return default
+
+
+def _outbox_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+    item = dict(row)
+    item["payload"] = _json_loads(item.pop("payload_json", "{}"), {})
+    return item
 
 
 class SwarmStore:
@@ -1049,12 +1061,70 @@ class SwarmStore:
                 "SELECT * FROM outbox_items WHERE run_id=? ORDER BY created_at ASC",
                 (run_id,),
             ).fetchall()
-        out: list[dict[str, Any]] = []
+        return [_outbox_row_to_dict(row) for row in rows]
+
+    @staticmethod
+    def _outbox_scope_run_ids(conn: sqlite3.Connection, run_id: str) -> list[str]:
+        """run_id plus every descendant run reachable through runs.parent_run_id.
+
+        Nested pyramid workers stage outbox items under their SUB-run, so ancestor
+        runs aggregate decisions over this scope. The recursive walk is cycle-safe
+        and bounded by _OUTBOX_SCOPE_MAX_DEPTH; the requested run_id is always
+        included even when absent from runs (legacy/orphan item compatibility).
+        """
+        clean = str(run_id or "").strip()
+        if not clean:
+            return []
+        rows = conn.execute(
+            """
+            WITH RECURSIVE scope(run_id, depth) AS (
+                SELECT run_id, 0 FROM runs WHERE run_id = ?
+                UNION ALL
+                SELECT r.run_id, scope.depth + 1
+                FROM runs r JOIN scope ON r.parent_run_id = scope.run_id
+                WHERE scope.depth < ?
+            )
+            SELECT run_id FROM scope
+            """,
+            (clean, _OUTBOX_SCOPE_MAX_DEPTH),
+        ).fetchall()
+        ordered: list[str] = [clean]
+        seen: set[str] = {clean}
         for row in rows:
-            item = dict(row)
-            item["payload"] = _json_loads(item.pop("payload_json", "{}"), {})
-            out.append(item)
-        return out
+            rid = str(row[0])
+            if rid not in seen:
+                seen.add(rid)
+                ordered.append(rid)
+        return ordered
+
+    def outbox_scope_run_ids(self, run_id: str) -> list[str]:
+        """Public view of the outbox decision scope for run_id (self + descendants)."""
+        return self._outbox_scope_run_ids(self._get_conn(), run_id)
+
+    def list_outbox_items_in_scope(
+        self,
+        run_id: str,
+        *,
+        status: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Outbox items owned by run_id or any descendant run (nested workers surface here)."""
+        scope = self.outbox_scope_run_ids(run_id)
+        if not scope:
+            return []
+        conn = self._get_conn()
+        placeholders = ",".join("?" for _ in scope)
+        if status:
+            rows = conn.execute(
+                f"SELECT * FROM outbox_items WHERE run_id IN ({placeholders}) AND status=? "
+                "ORDER BY created_at ASC",
+                (*scope, status),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                f"SELECT * FROM outbox_items WHERE run_id IN ({placeholders}) ORDER BY created_at ASC",
+                tuple(scope),
+            ).fetchall()
+        return [_outbox_row_to_dict(row) for row in rows]
 
     def decide_outbox_items(
         self,
@@ -1070,18 +1140,21 @@ class SwarmStore:
         now = time.time()
         safe_note = swarm_resilience.redact_secrets(note, services=services)
         with self._write_tx() as conn:
+            # Scope read stays inside the same BEGIN IMMEDIATE transaction (RMW invariant).
+            scope = self._outbox_scope_run_ids(conn, run_id)
+            scope_placeholders = ",".join("?" for _ in scope)
             if item_ids:
-                placeholders = ",".join("?" for _ in item_ids)
+                id_placeholders = ",".join("?" for _ in item_ids)
                 cur = conn.execute(
                     f"UPDATE outbox_items SET status=?, decision_note=?, updated_at=? "
-                    f"WHERE run_id=? AND item_id IN ({placeholders})",
-                    (decision, safe_note, now, run_id, *item_ids),
+                    f"WHERE run_id IN ({scope_placeholders}) AND item_id IN ({id_placeholders})",
+                    (decision, safe_note, now, *scope, *item_ids),
                 )
             else:
                 cur = conn.execute(
                     "UPDATE outbox_items SET status=?, decision_note=?, updated_at=? "
-                    "WHERE run_id=? AND status='pending'",
-                    (decision, safe_note, now, run_id),
+                    f"WHERE run_id IN ({scope_placeholders}) AND status='pending'",
+                    (decision, safe_note, now, *scope),
                 )
             return cur.rowcount
 
@@ -1880,8 +1953,10 @@ class SwarmStore:
         conflicts = _json_loads(str(run.get("conflicts_json") or "[]"), [])
         conflict_count = len(conflicts) if isinstance(conflicts, list) else int(conflicts or 0)
         refusal_resolution = _json_loads(str(run.get("refusal_resolution_json") or "{}"), {})
-        outbox_pending = self.list_outbox_items(rid, status="pending")
-        outbox_all = self.list_outbox_items(rid)
+        # Aggregate over the run + descendant runs so nested pyramid workers'
+        # outbox actions surface at the parent (items stay owned by their sub-run).
+        outbox_pending = self.list_outbox_items_in_scope(rid, status="pending")
+        outbox_all = self.list_outbox_items_in_scope(rid)
         outbox_recent = [x for x in outbox_all if x.get("status") != "pending"][-20:]
         outbox_approved_count = sum(1 for x in outbox_all if x.get("status") == "approved")
         payload: dict[str, Any] = {
