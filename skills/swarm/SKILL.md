@@ -22,6 +22,10 @@ Use Hermes Swarm to coordinate parallel specialist workers on multi-part softwar
 - Never mutate `reasoning_content` or `<think>` blocks in conversation history.
 - Terminal billing or authentication failures (`401`, `402`, `403`, quota exhaustion) immediately trip the circuit breaker while preserving all completed packets. Transient capacity limits (`429`, `502`, `503`, `504`, `529`) respect `Retry-After` / `x-ratelimit-reset-*` headers and step concurrency down adaptively.
 
+## FinOps & Refusal Telemetry
+
+`swarm_status` worker entries carry two delegation-admission flags: `refused` (the delegation backend refused the task, e.g. route/billing admission) and `fallback_activated` (the packet was retried on the host default delegation route after a refusal). Per-worker token/cost telemetry comes from host `ApiReceived` events: `cost_usd` reflects the host-reported `UsageCost.amount_usd` and stays `0.0` when the host reports no price (unknown or subscription-included routes) — costs are never fabricated. FinOps aggregates (`include_finops=true`) sum these per-call values.
+
 ## Declarative Blueprints
 
 Consult these pure Markdown templates under `skills/swarm/blueprints/` when structuring recurring workflows:

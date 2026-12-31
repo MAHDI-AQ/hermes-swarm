@@ -428,7 +428,12 @@ def merge_api_received_telemetry(
     worker_record: Mapping[str, Any],
     api_event: Any,
 ) -> dict[str, Any]:
-    """Enrich worker telemetry with model/provider/usage from hooks.model.request.finished (ApiReceived)."""
+    """Enrich worker telemetry with model/provider/usage from hooks.model.request.finished (ApiReceived).
+
+    Cost provenance: Hermes hosts price calls via ``UsageCost.amount_usd`` (``None`` when the
+    price is unknown or the route is subscription-included); legacy ``total_usd``/``usd`` shapes
+    are still accepted. ``cost_usd`` stays 0.0 when the host reports no price — never fabricated.
+    """
     updated = dict(worker_record)
     model = getattr(api_event, "response_model", None) or getattr(api_event, "model", None)
     provider = getattr(api_event, "provider", None)
@@ -454,7 +459,9 @@ def merge_api_received_telemetry(
 
     cost = getattr(api_event, "cost", None)
     if cost is not None:
-        total_cost = getattr(cost, "total_usd", None)
+        total_cost = getattr(cost, "amount_usd", None)
+        if total_cost is None and isinstance(cost, Mapping):
+            total_cost = cost.get("amount_usd")
         if total_cost is None and isinstance(cost, Mapping):
             total_cost = cost.get("total_usd") or cost.get("usd")
         if total_cost is not None:

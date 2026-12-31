@@ -1147,7 +1147,13 @@ def swarm_status(
     run_id: str | None = None,
     include_finops: bool = False,
 ) -> dict[str, Any]:
-    """Return the structured state snapshot for a swarm run or the current session's latest run."""
+    """Return the structured state snapshot for a swarm run or the current session's latest run.
+
+    Worker entries include `refused` (delegation backend refused the task) and
+    `fallback_activated` (retried on the host default delegation route) admission flags.
+    Cost telemetry is host-sourced (`UsageCost.amount_usd`); `cost_usd` stays 0.0 when the
+    host reports no price — never fabricated.
+    """
     store = swarm_store.get_store(ctx.services)
     state = store.build_state_payload(run_id=run_id, session_id=ctx.session_id)
     if include_finops and isinstance(state.get("run"), dict) and state["run"].get("run_id"):
