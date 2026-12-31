@@ -328,9 +328,25 @@ def _extract_pkt_tag(text: str) -> str:
     return match.group(1) if match else ""
 
 
-def _emit_safe(ctx: HookContext, event_name: str, payload: dict[str, Any]) -> None:
+def _emit_safe(
+    ctx: HookContext,
+    event_name: str,
+    payload: dict[str, Any],
+    *,
+    session_id: str | None = None,
+) -> None:
     try:
-        ctx.services.events.emit(event_name, payload)
+        out = dict(payload)
+        if not out.get("session_id"):
+            sid = str(session_id or "").strip()
+            if not sid:
+                try:
+                    sid = str(getattr(ctx.session, "session_id", "") or "").strip()
+                except (RuntimeError, AttributeError):
+                    sid = ""
+            if sid:
+                out["session_id"] = sid
+        ctx.services.events.emit(event_name, out)
     except (RuntimeError, ValueError, AttributeError):
         pass
 
@@ -1064,7 +1080,12 @@ def on_tool_finished(ctx: HookContext, event: ToolFinished) -> None:
         event_payload["refusal_message"] = swarm_resilience.redact_secrets(
             resolution.message, services=ctx.services
         )
-    _emit_safe(ctx, "delegation.observed", event_payload)
+    _emit_safe(
+        ctx,
+        "delegation.observed",
+        event_payload,
+        session_id=str(run.get("session_id") or sid or ""),
+    )
 
 
 @hooks_group.on(subagent.started)
@@ -1115,7 +1136,12 @@ def on_subagent_started(ctx: HookContext, event: ChildRequested) -> None:
         worker_id=worker_id,
         packet_id=packet_id,
     )
-    _emit_safe(ctx, "worker.started", {"run_id": rid, "child_session_id": child_sid})
+    _emit_safe(
+        ctx,
+        "worker.started",
+        {"run_id": rid, "child_session_id": child_sid},
+        session_id=str((run.get("session_id") if run is not None else "") or parent_sid or ""),
+    )
 
 
 @hooks_group.on(subagent.stopped)
@@ -1153,7 +1179,19 @@ def on_subagent_stopped(ctx: HookContext, event: ChildFinished) -> None:
                 )
             if updates:
                 store.update_packet(pkt["packet_id"], services=ctx.services, **updates)
-    _emit_safe(ctx, "worker.stopped", {"child_session_id": child_sid, "status": child_status})
+    parent_sid = ""
+    if child and child.get("run_id"):
+        parent_run = store.get_run(str(child["run_id"]))
+        if parent_run is not None:
+            parent_sid = str(parent_run.get("session_id") or "")
+    if not parent_sid and child and child.get("parent_session_id"):
+        parent_sid = str(child["parent_session_id"])
+    _emit_safe(
+        ctx,
+        "worker.stopped",
+        {"child_session_id": child_sid, "status": child_status},
+        session_id=parent_sid,
+    )
 
 
 @hooks_group.on(model.request.finished)
@@ -1257,6 +1295,7 @@ def on_model_request_failed(ctx: HookContext, event: ApiFailed) -> None:
         ctx,
         "circuit_breaker.updated",
         {"run_id": rid, "tripped": updated_cb["tripped"], "category": updated_cb["category"]},
+        session_id=str(run.get("session_id") or ""),
     )
 
 
@@ -1291,4 +1330,9 @@ def on_turn_interrupted(ctx: HookContext, event: LoopStopped) -> None:
     run = store.get_latest_run(sid)
     if run is not None and run["status"] == "running":
         store.update_run_status(str(run["run_id"]), "paused")
-        _emit_safe(ctx, "run.interrupted", {"run_id": str(run["run_id"]), "reason": event.reason})
+        _emit_safe(
+            ctx,
+            "run.interrupted",
+            {"run_id": str(run["run_id"]), "reason": event.reason},
+            session_id=str(run.get("session_id") or sid or ""),
+        )

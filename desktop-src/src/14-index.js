@@ -102,6 +102,8 @@ const HermesSwarmPlugin = {
         if (
           evtName === 'scope.opened' ||
           evtName === 'scope_opened' ||
+          evtName === 'run.planned' ||
+          evtName === 'run.dispatched' ||
           (typeof isScopeReopenEvent === 'function' && isScopeReopenEvent(evtName))
         ) {
           // RACE-09: only auto-open the Sidecar when the opened/reopened scope belongs to the
@@ -115,7 +117,10 @@ const HermesSwarmPlugin = {
             typeof host !== 'undefined' && host && host.state && host.state.focusedStoredSessionId
               ? String(host.state.focusedStoredSessionId.get() || '')
               : ''
-          const activeKeys = new Set([focusedSid, focusedStored].filter(Boolean))
+          const activeKeys = new Set([
+            ...(typeof sessionKeyVariants === 'function' ? sessionKeyVariants(focusedSid) : focusedSid ? [focusedSid] : []),
+            ...(typeof sessionKeyVariants === 'function' ? sessionKeyVariants(focusedStored) : focusedStored ? [focusedStored] : [])
+          ])
           const evKeys = [
             payload.session_id,
             payload.owner_session,
@@ -125,7 +130,7 @@ const HermesSwarmPlugin = {
             payload.viewer_session_id,
             payload.session
           ]
-            .map(v => String(v || '').trim())
+            .flatMap(v => (typeof sessionKeyVariants === 'function' ? sessionKeyVariants(v) : String(v || '').trim() ? [String(v || '').trim()] : []))
             .filter(Boolean)
           if (activeKeys.size > 0 && evKeys.some(k => activeKeys.has(k))) {
             placementController.notifyRoomAvailable()
@@ -137,8 +142,22 @@ const HermesSwarmPlugin = {
           evtName.startsWith('scope.') ||
           evtName.startsWith('scope_') ||
           evtName.startsWith('step.') ||
-          evtName.startsWith('telemetry.')
+          evtName.startsWith('telemetry.') ||
+          evtName.startsWith('run.') ||
+          evtName.startsWith('worker.') ||
+          evtName.startsWith('packet.') ||
+          evtName.startsWith('control.') ||
+          evtName.startsWith('circuit_breaker.') ||
+          evtName.startsWith('delegation.') ||
+          evtName.startsWith('budget.')
         ) {
+          if (SdkQueryClient && typeof SdkQueryClient.invalidateQueries === 'function') {
+            try {
+              SdkQueryClient.invalidateQueries({ queryKey: [ID, 'state'] })
+            } catch {
+              /* query client invalidation is best-effort */
+            }
+          }
           for (const fn of boardFallbackListeners) {
             try {
               fn(evtName, payload)

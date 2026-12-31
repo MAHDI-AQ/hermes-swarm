@@ -186,10 +186,10 @@ export function SwarmCompanionPill({ ctx, controller = null }) {
   const locale = localeState.locale || 'en'
   const t = makeCockpitTranslator(hostT, locale, localeState.override)
   const composerSess = (typeof useComposerSession === 'function' ? useComposerSession() : null) || {}
-  const viewer = composerSess.sessionId || ''
-  const storedSid = composerSess.storedSessionId || ''
   const focusedSid = useSafeAtomValue(host && host.state ? host.state.focusedSessionId : null)
   const focusedStored = useSafeAtomValue(host && host.state ? host.state.focusedStoredSessionId : null)
+  const viewer = composerSess.sessionId || composerSess.storedSessionId || focusedSid || focusedStored || ''
+  const storedSid = composerSess.storedSessionId || focusedStored || ''
   const isFocusedPane = Boolean(
     (storedSid && focusedStored && storedSid === focusedStored) ||
       (viewer && focusedSid && viewer === focusedSid) ||
@@ -209,9 +209,9 @@ export function SwarmCompanionPill({ ctx, controller = null }) {
     queryFn: () => ctx.rest(`/state?viewer=${encodeURIComponent(viewer)}&scope_id=all${storedParam}&board_limit=100`),
     enabled: Boolean(viewer && ctx && typeof ctx.rest === 'function' && !knownSummary && !knownStatus),
     // Collapsed REST probe: wakes the pill (and the Sidecar) once a live run appears in this chat.
-    refetchInterval: () => (typeof document !== 'undefined' && document.hidden ? false : STATE_SLOW_MS),
+    refetchInterval: () => (typeof document !== 'undefined' && document.hidden ? false : 3000),
     refetchOnWindowFocus: false,
-    staleTime: 5000,
+    staleTime: 1500,
     retry: 0
   })
   refetchProbeRef.current = probe && typeof probe.refetch === 'function' ? probe.refetch : null
@@ -318,6 +318,54 @@ export function SwarmCompanionPill({ ctx, controller = null }) {
   // INV-B4: auto-open the Sidecar only for a LIVE run in the focused chat (never for an empty chat,
   // a closed/cancelled room, or after the user closed it explicitly).
   const isLiveRoom = hasRoom && !isClosedRoom && !isCancelledRoom
+  useEffect(() => {
+    if (!pData || !hasRoom) return
+    const closed = Boolean((pData.status || {}).closed)
+    const open = !closed && !isCancelledRoom
+    const { paused, runStatus } =
+      typeof deriveStatusBarPauseState === 'function'
+        ? deriveStatusBarPauseState(pData, open)
+        : { paused: !open, runStatus: String(((pData.status || {}).run_status) || '').toLowerCase() }
+    const ov = pData.overview || {}
+    const rawCache = ov.cache_hit_pct !== undefined && ov.cache_hit_pct !== null ? Number(ov.cache_hit_pct) : 0
+    const cachePct = Number.isFinite(rawCache) ? Math.round(rawCache) : 0
+    const camp = pData.campaign && typeof pData.campaign === 'object' ? pData.campaign : null
+    const nextEntry = {
+      open,
+      hasRoom: true,
+      closed,
+      active: Number(pCounts.active) || 0,
+      total: Number(pCounts.members) || 0,
+      epoch: camp ? Number(camp.current_epoch) || 0 : 0,
+      cachePct,
+      paused,
+      runStatus
+    }
+    const cur = $statusBarSummary.get() || {}
+    const keys = [viewer, storedSid].filter(Boolean)
+    let changed = false
+    const next = { ...cur }
+    for (const k of keys) {
+      const prev = cur[k]
+      if (
+        !prev ||
+        prev.open !== nextEntry.open ||
+        prev.hasRoom !== nextEntry.hasRoom ||
+        prev.closed !== nextEntry.closed ||
+        prev.active !== nextEntry.active ||
+        prev.total !== nextEntry.total ||
+        prev.epoch !== nextEntry.epoch ||
+        prev.cachePct !== nextEntry.cachePct ||
+        prev.paused !== nextEntry.paused ||
+        prev.runStatus !== nextEntry.runStatus
+      ) {
+        next[k] = nextEntry
+        changed = true
+      }
+    }
+    if (changed) $statusBarSummary.set(next)
+  }, [pData, hasRoom, isCancelledRoom, pCounts.active, pCounts.members, viewer, storedSid])
+
   useEffect(() => {
     if (!isLiveRoom || !isFocusedPane || !controller) return
     if (typeof controller.notifyRoomAvailable === 'function') controller.notifyRoomAvailable()
@@ -759,10 +807,71 @@ export function SwarmStatusBarControl({ ctx, controller = null }) {
   const focusedSid = useSafeAtomValue(host && host.state ? host.state.focusedSessionId : null)
   const focusedStored = useSafeAtomValue(host && host.state ? host.state.focusedStoredSessionId : null)
   const summaries = useSyncExternalStore($statusBarSummary.subscribe, $statusBarSummary.get, $statusBarSummary.get)
-  const entry =
+  const knownEntry =
     (focusedStored && summaries && summaries[focusedStored]) ||
     (focusedSid && summaries && summaries[focusedSid]) ||
     null
+  const probeViewer = focusedSid || focusedStored || ''
+  const probeStored = focusedStored || ''
+  const probeStoredParam = storedSessionQueryParam(probeViewer, probeStored)
+  const fallbackProbe = useQuery({
+    queryKey: stateQueryKey(probeViewer, 'all', probeStored),
+    queryFn: () => ctx.rest(`/state?viewer=${encodeURIComponent(probeViewer)}&scope_id=all${probeStoredParam}&board_limit=100`),
+    enabled: Boolean(probeViewer && ctx && typeof ctx.rest === 'function' && !knownEntry),
+    refetchInterval: () => (typeof document !== 'undefined' && document.hidden ? false : 4000),
+    refetchOnWindowFocus: false,
+    staleTime: 2000,
+    retry: 0
+  })
+  const probeData = fallbackProbe && fallbackProbe.data && fallbackProbe.data.ok === true && !isNoRoomState(fallbackProbe.data) ? fallbackProbe.data : null
+  const derivedEntry = useMemo(() => {
+    if (!probeData) return null
+    const counts = probeData.tree_counts || probeData.counts || {}
+    const camp = probeData.campaign && typeof probeData.campaign === 'object' ? probeData.campaign : null
+    const ov = probeData.overview || {}
+    const rawCache = ov.cache_hit_pct !== undefined && ov.cache_hit_pct !== null ? Number(ov.cache_hit_pct) : 0
+    const cachePct = Number.isFinite(rawCache) ? Math.round(rawCache) : 0
+    const closed = Boolean((probeData.status || {}).closed)
+    const open = !closed && !isSwarmCancelled(probeData)
+    const { paused, runStatus } =
+      typeof deriveStatusBarPauseState === 'function'
+        ? deriveStatusBarPauseState(probeData, open)
+        : { paused: !open, runStatus: String(((probeData.status || {}).run_status) || '').toLowerCase() }
+    return {
+      open,
+      hasRoom: true,
+      closed,
+      active: Number(counts.active) || 0,
+      total: Number(counts.members) || 0,
+      epoch: camp ? Number(camp.current_epoch) || 0 : 0,
+      cachePct,
+      paused,
+      runStatus
+    }
+  }, [probeData])
+  const entry = knownEntry || derivedEntry
+  useEffect(() => {
+    if (!derivedEntry || knownEntry) return
+    const cur = $statusBarSummary.get() || {}
+    const keys = [probeViewer, probeStored].filter(Boolean)
+    let changed = false
+    const next = { ...cur }
+    for (const k of keys) {
+      if (!cur[k]) {
+        next[k] = derivedEntry
+        changed = true
+      }
+    }
+    if (changed) $statusBarSummary.set(next)
+  }, [derivedEntry, knownEntry, probeViewer, probeStored])
+  useEffect(() => {
+    if (!entry || !entry.open || entry.closed) return
+    const rs = String(entry.runStatus || '').toLowerCase()
+    if (rs === 'cancelled' || rs === 'canceled' || rs === 'completed' || rs === 'stopped') return
+    if (controller && typeof controller.notifyRoomAvailable === 'function') {
+      controller.notifyRoomAvailable()
+    }
+  }, [entry, controller])
   if (!entry || (!entry.open && !entry.hasRoom)) return null
   const key = focusedStored || focusedSid
   const entryRunStatus = String(entry.runStatus || '').toLowerCase()

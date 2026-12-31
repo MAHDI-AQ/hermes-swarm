@@ -495,7 +495,7 @@ const STATE_API_VERSION = 3
 const MD_CACHE_MAX = 600
 const STREAM_MAX_CHARS = 64000
 const STREAM_BASE_CAP = 256
-const PLUGIN_VERSION_FALLBACK = '1.0.8'
+const PLUGIN_VERSION_FALLBACK = '1.0.9'
 const UI_KEY = 'ui.v3'
 const UI_CAP = 40
 const MIN_H = 300
@@ -892,6 +892,27 @@ const collectBindingScopeAndMembers = data => {
   return { scopeIds, memberSessions }
 }
 
+const normalizeSessionKey = raw => String(raw || '').trim()
+
+const sessionKeyVariants = raw => {
+  const s = normalizeSessionKey(raw)
+  if (!s) return []
+  const out = [s]
+  const lower = s.toLowerCase()
+  const dmIdx = lower.lastIndexOf(':dm:')
+  if (dmIdx !== -1) {
+    const tail = s.slice(dmIdx + 4).trim()
+    if (tail && tail !== s) out.push(tail)
+    return out
+  }
+  const parts = s.split(':')
+  if (parts.length >= 3) {
+    const tail = parts[parts.length - 1].trim()
+    if (tail && tail !== s) out.push(tail)
+  }
+  return out
+}
+
 const isScopeReopenEvent = evtName => {
   const e = String(evtName || '').trim().toLowerCase()
   return (
@@ -900,13 +921,26 @@ const isScopeReopenEvent = evtName => {
     e === 'scope.reopen' ||
     e === 'scope_reopen' ||
     e === 'lifecycle.scope_reopened' ||
-    e === 'lifecycle.scope.reopened'
+    e === 'lifecycle.scope.reopened' ||
+    e === 'run.planned' ||
+    e === 'run.dispatched'
   )
 }
 
 const isScopeLifecycleEvent = evtName => {
   const e = String(evtName || '').trim().toLowerCase()
-  return e === 'scope.opened' || e === 'scope_opened' || isScopeReopenEvent(e)
+  return (
+    e === 'scope.opened' ||
+    e === 'scope_opened' ||
+    e.startsWith('run.') ||
+    e.startsWith('worker.') ||
+    e.startsWith('packet.') ||
+    e.startsWith('control.') ||
+    e.startsWith('circuit_breaker.') ||
+    e.startsWith('delegation.') ||
+    e.startsWith('budget.') ||
+    isScopeReopenEvent(e)
+  )
 }
 
 const payloadMatchesBinding = (binding, evtName, payload, { isStream = false } = {}) => {
@@ -916,10 +950,15 @@ const payloadMatchesBinding = (binding, evtName, payload, { isStream = false } =
   const evRoot = String(p.root_swarm_id || p.root_id || '').trim()
   const evScope = String(p.scope_id || '').trim()
   const evSess = String(p.session_id || p.tip_session_id || p.member_session || '').trim()
-  const myOwners = new Set([binding.viewer, binding.storedSessionId].filter(Boolean))
+  const myOwners = new Set([
+    ...sessionKeyVariants(binding.viewer),
+    ...sessionKeyVariants(binding.storedSessionId)
+  ])
+  const ownerVariants = sessionKeyVariants(evOwner)
+  const sessVariants = sessionKeyVariants(evSess)
 
   if (evOwner) {
-    if (!myOwners.has(evOwner)) return false
+    if (!ownerVariants.some(k => myOwners.has(k))) return false
     if (evRoot && binding.rootSwarmId && evRoot !== binding.rootSwarmId && !isScopeLifecycleEvent(evtName)) {
       return false
     }
@@ -927,15 +966,15 @@ const payloadMatchesBinding = (binding, evtName, payload, { isStream = false } =
   }
   if (evRoot) {
     if (binding.rootSwarmId) return evRoot === binding.rootSwarmId
-    return Boolean(evSess && myOwners.has(evSess))
+    return Boolean(sessVariants.some(k => myOwners.has(k)))
   }
   if (evScope && binding.scopeIds && binding.scopeIds.size > 0) {
     if (binding.scopeIds.has(evScope)) return true
     if (binding.rootSwarmId) return false
   }
   if (evSess) {
-    if (myOwners.has(evSess)) return true
-    if (binding.memberSessions && binding.memberSessions.has(evSess)) return true
+    if (sessVariants.some(k => myOwners.has(k))) return true
+    if (binding.memberSessions && sessVariants.some(k => binding.memberSessions.has(k))) return true
     return false
   }
   return Boolean(binding.rootSwarmId && !isStream)
@@ -2284,9 +2323,9 @@ const setScopeId = (key, scopeId) => patchUi(key, { scopeId: { ...($ui.get().sco
 const setPastSwarm = (key, swarmId) =>
   patchUi(key, { pastSwarm: { ...($ui.get().pastSwarm || {}), [key]: String(swarmId || '') } })
 
-return { useIsomorphicLayoutEffect, useSnapOnExpand, snapContainerBottom, handleStickySentinel, atom, PanelEmpty, PALETTE_AREA, KEYBINDS_AREA, SearchField, StatusDot, cn, host, useComposerSession, usePluginI18n, useQuery, useValue, SdkQueryClient, SdkMessageTextContent, SdkGlyphSpinner, SdkDisclosureCaret, SdkCopyButton, prefersReducedMotion, ID, STATE_ACTIVE_MS, STATE_MS, STATE_SLOW_MS, TELEMETRY_STREAM_MS, LANE_MS, LANE_LIVE_MS, FEED_LIMIT, MEMBERS_PAGE_CARDS, MEMBERS_PAGE_MATRIX, STATE_API_VERSION, MD_CACHE_MAX, PLUGIN_VERSION_FALLBACK, UI_KEY, MIN_H, DEFAULT_H, MAX_FRACTION, resolvePluginVersion, normalizeTransport, resolveStateApiVersion, stateVersionSkew, isSkeletalState, pluginVersionSkew, isNoRoomState, isNoRoomError, stateErrorMessage, TABS, $ui, $swarmStatus, $statusBarSummary, $transport, UI_PLACEMENTS, UI_PLACEMENT_KEY, normalizeUiPlacement, $placement, setUiPlacement, seedUiPlacement, useUiPlacement, $sidecarOpen, setSidecarOpen, useSidecarOpen, PaneContext, _mountedPanes, $lightbox, getLightboxFor, openLightbox, closeLightbox, $mascotInspector, getMascotInspectorFor, openMascotInspector, closeMascotInspector, $fxMode, setFxMode, useFxMode, setLocaleOverride, hydratePrefs, useLocaleOverride, txCacheByKey, addLaneSyncListener, removeLaneSyncListener, notifyLaneSync, boardFallbackListeners, mountedSessions, storedSessionQueryParam, getRootSwarmId, resolveStoredSessionForViewer, withStoredSessionBody, collectBindingScopeAndMembers, isScopeReopenEvent, isScopeLifecycleEvent, payloadMatchesBinding, isStreamEventForMountedSurface, pruneLiveStreamsToMounted, useSafeAtomValue, rememberStartedAt, reconcileStateData, compareStatePatchOrder, mergeStatePatch, applyOptimisticReopenState, syncLiveStreamsFromMembers, applyLiveStreamEvent, setLiveStreamSnapshot, mergeTranscriptData, useMemberLiveStream, applyLiveActivityEvent, useMemberLiveActivity, uiAt, getComposerDraft, setComposerDraft, clearComposerDraft, useModalFocusTrap, prune, setExpanded, setTab, setHeight, setScopeId, setPastSwarm }
+return { useIsomorphicLayoutEffect, useSnapOnExpand, snapContainerBottom, handleStickySentinel, atom, PanelEmpty, PALETTE_AREA, KEYBINDS_AREA, SearchField, StatusDot, cn, host, useComposerSession, usePluginI18n, useQuery, useValue, SdkQueryClient, SdkMessageTextContent, SdkGlyphSpinner, SdkDisclosureCaret, SdkCopyButton, prefersReducedMotion, ID, STATE_ACTIVE_MS, STATE_MS, STATE_SLOW_MS, TELEMETRY_STREAM_MS, LANE_MS, LANE_LIVE_MS, FEED_LIMIT, MEMBERS_PAGE_CARDS, MEMBERS_PAGE_MATRIX, STATE_API_VERSION, MD_CACHE_MAX, PLUGIN_VERSION_FALLBACK, UI_KEY, MIN_H, DEFAULT_H, MAX_FRACTION, resolvePluginVersion, normalizeTransport, resolveStateApiVersion, stateVersionSkew, isSkeletalState, pluginVersionSkew, isNoRoomState, isNoRoomError, stateErrorMessage, TABS, $ui, $swarmStatus, $statusBarSummary, $transport, UI_PLACEMENTS, UI_PLACEMENT_KEY, normalizeUiPlacement, $placement, setUiPlacement, seedUiPlacement, useUiPlacement, $sidecarOpen, setSidecarOpen, useSidecarOpen, PaneContext, _mountedPanes, $lightbox, getLightboxFor, openLightbox, closeLightbox, $mascotInspector, getMascotInspectorFor, openMascotInspector, closeMascotInspector, $fxMode, setFxMode, useFxMode, setLocaleOverride, hydratePrefs, useLocaleOverride, txCacheByKey, addLaneSyncListener, removeLaneSyncListener, notifyLaneSync, boardFallbackListeners, mountedSessions, storedSessionQueryParam, getRootSwarmId, resolveStoredSessionForViewer, withStoredSessionBody, collectBindingScopeAndMembers, sessionKeyVariants, isScopeReopenEvent, isScopeLifecycleEvent, payloadMatchesBinding, isStreamEventForMountedSurface, pruneLiveStreamsToMounted, useSafeAtomValue, rememberStartedAt, reconcileStateData, compareStatePatchOrder, mergeStatePatch, applyOptimisticReopenState, syncLiveStreamsFromMembers, applyLiveStreamEvent, setLiveStreamSnapshot, mergeTranscriptData, useMemberLiveStream, applyLiveActivityEvent, useMemberLiveActivity, uiAt, getComposerDraft, setComposerDraft, clearComposerDraft, useModalFocusTrap, prune, setExpanded, setTab, setHeight, setScopeId, setPastSwarm }
 })()
-const { useIsomorphicLayoutEffect, useSnapOnExpand, snapContainerBottom, handleStickySentinel, atom, PanelEmpty, PALETTE_AREA, KEYBINDS_AREA, SearchField, StatusDot, cn, host, useComposerSession, usePluginI18n, useQuery, useValue, SdkQueryClient, SdkMessageTextContent, SdkGlyphSpinner, SdkDisclosureCaret, SdkCopyButton, prefersReducedMotion, ID, STATE_ACTIVE_MS, STATE_MS, STATE_SLOW_MS, TELEMETRY_STREAM_MS, LANE_MS, LANE_LIVE_MS, FEED_LIMIT, MEMBERS_PAGE_CARDS, MEMBERS_PAGE_MATRIX, STATE_API_VERSION, MD_CACHE_MAX, PLUGIN_VERSION_FALLBACK, UI_KEY, MIN_H, DEFAULT_H, MAX_FRACTION, resolvePluginVersion, normalizeTransport, resolveStateApiVersion, stateVersionSkew, isSkeletalState, pluginVersionSkew, isNoRoomState, isNoRoomError, stateErrorMessage, TABS, $ui, $swarmStatus, $statusBarSummary, $transport, UI_PLACEMENTS, UI_PLACEMENT_KEY, normalizeUiPlacement, $placement, setUiPlacement, seedUiPlacement, useUiPlacement, $sidecarOpen, setSidecarOpen, useSidecarOpen, PaneContext, _mountedPanes, $lightbox, getLightboxFor, openLightbox, closeLightbox, $mascotInspector, getMascotInspectorFor, openMascotInspector, closeMascotInspector, $fxMode, setFxMode, useFxMode, setLocaleOverride, hydratePrefs, useLocaleOverride, txCacheByKey, addLaneSyncListener, removeLaneSyncListener, notifyLaneSync, boardFallbackListeners, mountedSessions, storedSessionQueryParam, getRootSwarmId, resolveStoredSessionForViewer, withStoredSessionBody, collectBindingScopeAndMembers, isScopeReopenEvent, isScopeLifecycleEvent, payloadMatchesBinding, isStreamEventForMountedSurface, pruneLiveStreamsToMounted, useSafeAtomValue, rememberStartedAt, reconcileStateData, compareStatePatchOrder, mergeStatePatch, applyOptimisticReopenState, syncLiveStreamsFromMembers, applyLiveStreamEvent, setLiveStreamSnapshot, mergeTranscriptData, useMemberLiveStream, applyLiveActivityEvent, useMemberLiveActivity, uiAt, getComposerDraft, setComposerDraft, clearComposerDraft, useModalFocusTrap, prune, setExpanded, setTab, setHeight, setScopeId, setPastSwarm } = __HSW_MODULE_03
+const { useIsomorphicLayoutEffect, useSnapOnExpand, snapContainerBottom, handleStickySentinel, atom, PanelEmpty, PALETTE_AREA, KEYBINDS_AREA, SearchField, StatusDot, cn, host, useComposerSession, usePluginI18n, useQuery, useValue, SdkQueryClient, SdkMessageTextContent, SdkGlyphSpinner, SdkDisclosureCaret, SdkCopyButton, prefersReducedMotion, ID, STATE_ACTIVE_MS, STATE_MS, STATE_SLOW_MS, TELEMETRY_STREAM_MS, LANE_MS, LANE_LIVE_MS, FEED_LIMIT, MEMBERS_PAGE_CARDS, MEMBERS_PAGE_MATRIX, STATE_API_VERSION, MD_CACHE_MAX, PLUGIN_VERSION_FALLBACK, UI_KEY, MIN_H, DEFAULT_H, MAX_FRACTION, resolvePluginVersion, normalizeTransport, resolveStateApiVersion, stateVersionSkew, isSkeletalState, pluginVersionSkew, isNoRoomState, isNoRoomError, stateErrorMessage, TABS, $ui, $swarmStatus, $statusBarSummary, $transport, UI_PLACEMENTS, UI_PLACEMENT_KEY, normalizeUiPlacement, $placement, setUiPlacement, seedUiPlacement, useUiPlacement, $sidecarOpen, setSidecarOpen, useSidecarOpen, PaneContext, _mountedPanes, $lightbox, getLightboxFor, openLightbox, closeLightbox, $mascotInspector, getMascotInspectorFor, openMascotInspector, closeMascotInspector, $fxMode, setFxMode, useFxMode, setLocaleOverride, hydratePrefs, useLocaleOverride, txCacheByKey, addLaneSyncListener, removeLaneSyncListener, notifyLaneSync, boardFallbackListeners, mountedSessions, storedSessionQueryParam, getRootSwarmId, resolveStoredSessionForViewer, withStoredSessionBody, collectBindingScopeAndMembers, sessionKeyVariants, isScopeReopenEvent, isScopeLifecycleEvent, payloadMatchesBinding, isStreamEventForMountedSurface, pruneLiveStreamsToMounted, useSafeAtomValue, rememberStartedAt, reconcileStateData, compareStatePatchOrder, mergeStatePatch, applyOptimisticReopenState, syncLiveStreamsFromMembers, applyLiveStreamEvent, setLiveStreamSnapshot, mergeTranscriptData, useMemberLiveStream, applyLiveActivityEvent, useMemberLiveActivity, uiAt, getComposerDraft, setComposerDraft, clearComposerDraft, useModalFocusTrap, prune, setExpanded, setTab, setHeight, setScopeId, setPastSwarm } = __HSW_MODULE_03
 
 // ── module 02-formatters.js ──────────────────────────────────────────────────────
 const __HSW_MODULE_04 = (() => {
@@ -10811,9 +10850,9 @@ function buildPanelProps(s, { t, ctx, viewer, storedSessionId = '', uiKey, heigh
     }
   }
 }
-return { useCockpitSessionData, buildPanelProps }
+return { deriveStatusBarPauseState, useCockpitSessionData, buildPanelProps }
 })()
-const { useCockpitSessionData, buildPanelProps } = __HSW_MODULE_12
+const { deriveStatusBarPauseState, useCockpitSessionData, buildPanelProps } = __HSW_MODULE_12
 
 // ── module 07a-overview-chrome.js ──────────────────────────────────────────────────────
 const __HSW_MODULE_13 = (() => {
@@ -30903,7 +30942,7 @@ function SwarmActionButton({ ctx }) {
     enabled: Boolean(viewer) && !known && !cachedState,
     refetchInterval: false,
     refetchOnWindowFocus: false,
-    staleTime: 30000,
+    staleTime: 3000,
     retry: 0
   })
   const effState = cachedState && cachedState.ok === true ? cachedState : query.data && query.data.ok === true ? query.data : null
@@ -35330,10 +35369,10 @@ function SwarmCompanionPill({ ctx, controller = null }) {
   const locale = localeState.locale || 'en'
   const t = makeCockpitTranslator(hostT, locale, localeState.override)
   const composerSess = (typeof useComposerSession === 'function' ? useComposerSession() : null) || {}
-  const viewer = composerSess.sessionId || ''
-  const storedSid = composerSess.storedSessionId || ''
   const focusedSid = useSafeAtomValue(host && host.state ? host.state.focusedSessionId : null)
   const focusedStored = useSafeAtomValue(host && host.state ? host.state.focusedStoredSessionId : null)
+  const viewer = composerSess.sessionId || composerSess.storedSessionId || focusedSid || focusedStored || ''
+  const storedSid = composerSess.storedSessionId || focusedStored || ''
   const isFocusedPane = Boolean(
     (storedSid && focusedStored && storedSid === focusedStored) ||
       (viewer && focusedSid && viewer === focusedSid) ||
@@ -35353,9 +35392,9 @@ function SwarmCompanionPill({ ctx, controller = null }) {
     queryFn: () => ctx.rest(`/state?viewer=${encodeURIComponent(viewer)}&scope_id=all${storedParam}&board_limit=100`),
     enabled: Boolean(viewer && ctx && typeof ctx.rest === 'function' && !knownSummary && !knownStatus),
     // Collapsed REST probe: wakes the pill (and the Sidecar) once a live run appears in this chat.
-    refetchInterval: () => (typeof document !== 'undefined' && document.hidden ? false : STATE_SLOW_MS),
+    refetchInterval: () => (typeof document !== 'undefined' && document.hidden ? false : 3000),
     refetchOnWindowFocus: false,
-    staleTime: 5000,
+    staleTime: 1500,
     retry: 0
   })
   refetchProbeRef.current = probe && typeof probe.refetch === 'function' ? probe.refetch : null
@@ -35462,6 +35501,54 @@ function SwarmCompanionPill({ ctx, controller = null }) {
   // INV-B4: auto-open the Sidecar only for a LIVE run in the focused chat (never for an empty chat,
   // a closed/cancelled room, or after the user closed it explicitly).
   const isLiveRoom = hasRoom && !isClosedRoom && !isCancelledRoom
+  useEffect(() => {
+    if (!pData || !hasRoom) return
+    const closed = Boolean((pData.status || {}).closed)
+    const open = !closed && !isCancelledRoom
+    const { paused, runStatus } =
+      typeof deriveStatusBarPauseState === 'function'
+        ? deriveStatusBarPauseState(pData, open)
+        : { paused: !open, runStatus: String(((pData.status || {}).run_status) || '').toLowerCase() }
+    const ov = pData.overview || {}
+    const rawCache = ov.cache_hit_pct !== undefined && ov.cache_hit_pct !== null ? Number(ov.cache_hit_pct) : 0
+    const cachePct = Number.isFinite(rawCache) ? Math.round(rawCache) : 0
+    const camp = pData.campaign && typeof pData.campaign === 'object' ? pData.campaign : null
+    const nextEntry = {
+      open,
+      hasRoom: true,
+      closed,
+      active: Number(pCounts.active) || 0,
+      total: Number(pCounts.members) || 0,
+      epoch: camp ? Number(camp.current_epoch) || 0 : 0,
+      cachePct,
+      paused,
+      runStatus
+    }
+    const cur = $statusBarSummary.get() || {}
+    const keys = [viewer, storedSid].filter(Boolean)
+    let changed = false
+    const next = { ...cur }
+    for (const k of keys) {
+      const prev = cur[k]
+      if (
+        !prev ||
+        prev.open !== nextEntry.open ||
+        prev.hasRoom !== nextEntry.hasRoom ||
+        prev.closed !== nextEntry.closed ||
+        prev.active !== nextEntry.active ||
+        prev.total !== nextEntry.total ||
+        prev.epoch !== nextEntry.epoch ||
+        prev.cachePct !== nextEntry.cachePct ||
+        prev.paused !== nextEntry.paused ||
+        prev.runStatus !== nextEntry.runStatus
+      ) {
+        next[k] = nextEntry
+        changed = true
+      }
+    }
+    if (changed) $statusBarSummary.set(next)
+  }, [pData, hasRoom, isCancelledRoom, pCounts.active, pCounts.members, viewer, storedSid])
+
   useEffect(() => {
     if (!isLiveRoom || !isFocusedPane || !controller) return
     if (typeof controller.notifyRoomAvailable === 'function') controller.notifyRoomAvailable()
@@ -35903,10 +35990,71 @@ function SwarmStatusBarControl({ ctx, controller = null }) {
   const focusedSid = useSafeAtomValue(host && host.state ? host.state.focusedSessionId : null)
   const focusedStored = useSafeAtomValue(host && host.state ? host.state.focusedStoredSessionId : null)
   const summaries = useSyncExternalStore($statusBarSummary.subscribe, $statusBarSummary.get, $statusBarSummary.get)
-  const entry =
+  const knownEntry =
     (focusedStored && summaries && summaries[focusedStored]) ||
     (focusedSid && summaries && summaries[focusedSid]) ||
     null
+  const probeViewer = focusedSid || focusedStored || ''
+  const probeStored = focusedStored || ''
+  const probeStoredParam = storedSessionQueryParam(probeViewer, probeStored)
+  const fallbackProbe = useQuery({
+    queryKey: stateQueryKey(probeViewer, 'all', probeStored),
+    queryFn: () => ctx.rest(`/state?viewer=${encodeURIComponent(probeViewer)}&scope_id=all${probeStoredParam}&board_limit=100`),
+    enabled: Boolean(probeViewer && ctx && typeof ctx.rest === 'function' && !knownEntry),
+    refetchInterval: () => (typeof document !== 'undefined' && document.hidden ? false : 4000),
+    refetchOnWindowFocus: false,
+    staleTime: 2000,
+    retry: 0
+  })
+  const probeData = fallbackProbe && fallbackProbe.data && fallbackProbe.data.ok === true && !isNoRoomState(fallbackProbe.data) ? fallbackProbe.data : null
+  const derivedEntry = useMemo(() => {
+    if (!probeData) return null
+    const counts = probeData.tree_counts || probeData.counts || {}
+    const camp = probeData.campaign && typeof probeData.campaign === 'object' ? probeData.campaign : null
+    const ov = probeData.overview || {}
+    const rawCache = ov.cache_hit_pct !== undefined && ov.cache_hit_pct !== null ? Number(ov.cache_hit_pct) : 0
+    const cachePct = Number.isFinite(rawCache) ? Math.round(rawCache) : 0
+    const closed = Boolean((probeData.status || {}).closed)
+    const open = !closed && !isSwarmCancelled(probeData)
+    const { paused, runStatus } =
+      typeof deriveStatusBarPauseState === 'function'
+        ? deriveStatusBarPauseState(probeData, open)
+        : { paused: !open, runStatus: String(((probeData.status || {}).run_status) || '').toLowerCase() }
+    return {
+      open,
+      hasRoom: true,
+      closed,
+      active: Number(counts.active) || 0,
+      total: Number(counts.members) || 0,
+      epoch: camp ? Number(camp.current_epoch) || 0 : 0,
+      cachePct,
+      paused,
+      runStatus
+    }
+  }, [probeData])
+  const entry = knownEntry || derivedEntry
+  useEffect(() => {
+    if (!derivedEntry || knownEntry) return
+    const cur = $statusBarSummary.get() || {}
+    const keys = [probeViewer, probeStored].filter(Boolean)
+    let changed = false
+    const next = { ...cur }
+    for (const k of keys) {
+      if (!cur[k]) {
+        next[k] = derivedEntry
+        changed = true
+      }
+    }
+    if (changed) $statusBarSummary.set(next)
+  }, [derivedEntry, knownEntry, probeViewer, probeStored])
+  useEffect(() => {
+    if (!entry || !entry.open || entry.closed) return
+    const rs = String(entry.runStatus || '').toLowerCase()
+    if (rs === 'cancelled' || rs === 'canceled' || rs === 'completed' || rs === 'stopped') return
+    if (controller && typeof controller.notifyRoomAvailable === 'function') {
+      controller.notifyRoomAvailable()
+    }
+  }, [entry, controller])
   if (!entry || (!entry.open && !entry.hasRoom)) return null
   const key = focusedStored || focusedSid
   const entryRunStatus = String(entry.runStatus || '').toLowerCase()
@@ -38053,6 +38201,8 @@ const HermesSwarmPlugin = {
         if (
           evtName === 'scope.opened' ||
           evtName === 'scope_opened' ||
+          evtName === 'run.planned' ||
+          evtName === 'run.dispatched' ||
           (typeof isScopeReopenEvent === 'function' && isScopeReopenEvent(evtName))
         ) {
           // RACE-09: only auto-open the Sidecar when the opened/reopened scope belongs to the
@@ -38066,7 +38216,10 @@ const HermesSwarmPlugin = {
             typeof host !== 'undefined' && host && host.state && host.state.focusedStoredSessionId
               ? String(host.state.focusedStoredSessionId.get() || '')
               : ''
-          const activeKeys = new Set([focusedSid, focusedStored].filter(Boolean))
+          const activeKeys = new Set([
+            ...(typeof sessionKeyVariants === 'function' ? sessionKeyVariants(focusedSid) : focusedSid ? [focusedSid] : []),
+            ...(typeof sessionKeyVariants === 'function' ? sessionKeyVariants(focusedStored) : focusedStored ? [focusedStored] : [])
+          ])
           const evKeys = [
             payload.session_id,
             payload.owner_session,
@@ -38076,7 +38229,7 @@ const HermesSwarmPlugin = {
             payload.viewer_session_id,
             payload.session
           ]
-            .map(v => String(v || '').trim())
+            .flatMap(v => (typeof sessionKeyVariants === 'function' ? sessionKeyVariants(v) : String(v || '').trim() ? [String(v || '').trim()] : []))
             .filter(Boolean)
           if (activeKeys.size > 0 && evKeys.some(k => activeKeys.has(k))) {
             placementController.notifyRoomAvailable()
@@ -38088,8 +38241,22 @@ const HermesSwarmPlugin = {
           evtName.startsWith('scope.') ||
           evtName.startsWith('scope_') ||
           evtName.startsWith('step.') ||
-          evtName.startsWith('telemetry.')
+          evtName.startsWith('telemetry.') ||
+          evtName.startsWith('run.') ||
+          evtName.startsWith('worker.') ||
+          evtName.startsWith('packet.') ||
+          evtName.startsWith('control.') ||
+          evtName.startsWith('circuit_breaker.') ||
+          evtName.startsWith('delegation.') ||
+          evtName.startsWith('budget.')
         ) {
+          if (SdkQueryClient && typeof SdkQueryClient.invalidateQueries === 'function') {
+            try {
+              SdkQueryClient.invalidateQueries({ queryKey: [ID, 'state'] })
+            } catch {
+              /* query client invalidation is best-effort */
+            }
+          }
           for (const fn of boardFallbackListeners) {
             try {
               fn(evtName, payload)

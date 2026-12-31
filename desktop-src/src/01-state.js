@@ -496,6 +496,27 @@ const collectBindingScopeAndMembers = data => {
   return { scopeIds, memberSessions }
 }
 
+const normalizeSessionKey = raw => String(raw || '').trim()
+
+const sessionKeyVariants = raw => {
+  const s = normalizeSessionKey(raw)
+  if (!s) return []
+  const out = [s]
+  const lower = s.toLowerCase()
+  const dmIdx = lower.lastIndexOf(':dm:')
+  if (dmIdx !== -1) {
+    const tail = s.slice(dmIdx + 4).trim()
+    if (tail && tail !== s) out.push(tail)
+    return out
+  }
+  const parts = s.split(':')
+  if (parts.length >= 3) {
+    const tail = parts[parts.length - 1].trim()
+    if (tail && tail !== s) out.push(tail)
+  }
+  return out
+}
+
 const isScopeReopenEvent = evtName => {
   const e = String(evtName || '').trim().toLowerCase()
   return (
@@ -504,13 +525,26 @@ const isScopeReopenEvent = evtName => {
     e === 'scope.reopen' ||
     e === 'scope_reopen' ||
     e === 'lifecycle.scope_reopened' ||
-    e === 'lifecycle.scope.reopened'
+    e === 'lifecycle.scope.reopened' ||
+    e === 'run.planned' ||
+    e === 'run.dispatched'
   )
 }
 
 const isScopeLifecycleEvent = evtName => {
   const e = String(evtName || '').trim().toLowerCase()
-  return e === 'scope.opened' || e === 'scope_opened' || isScopeReopenEvent(e)
+  return (
+    e === 'scope.opened' ||
+    e === 'scope_opened' ||
+    e.startsWith('run.') ||
+    e.startsWith('worker.') ||
+    e.startsWith('packet.') ||
+    e.startsWith('control.') ||
+    e.startsWith('circuit_breaker.') ||
+    e.startsWith('delegation.') ||
+    e.startsWith('budget.') ||
+    isScopeReopenEvent(e)
+  )
 }
 
 const payloadMatchesBinding = (binding, evtName, payload, { isStream = false } = {}) => {
@@ -520,10 +554,15 @@ const payloadMatchesBinding = (binding, evtName, payload, { isStream = false } =
   const evRoot = String(p.root_swarm_id || p.root_id || '').trim()
   const evScope = String(p.scope_id || '').trim()
   const evSess = String(p.session_id || p.tip_session_id || p.member_session || '').trim()
-  const myOwners = new Set([binding.viewer, binding.storedSessionId].filter(Boolean))
+  const myOwners = new Set([
+    ...sessionKeyVariants(binding.viewer),
+    ...sessionKeyVariants(binding.storedSessionId)
+  ])
+  const ownerVariants = sessionKeyVariants(evOwner)
+  const sessVariants = sessionKeyVariants(evSess)
 
   if (evOwner) {
-    if (!myOwners.has(evOwner)) return false
+    if (!ownerVariants.some(k => myOwners.has(k))) return false
     if (evRoot && binding.rootSwarmId && evRoot !== binding.rootSwarmId && !isScopeLifecycleEvent(evtName)) {
       return false
     }
@@ -531,15 +570,15 @@ const payloadMatchesBinding = (binding, evtName, payload, { isStream = false } =
   }
   if (evRoot) {
     if (binding.rootSwarmId) return evRoot === binding.rootSwarmId
-    return Boolean(evSess && myOwners.has(evSess))
+    return Boolean(sessVariants.some(k => myOwners.has(k)))
   }
   if (evScope && binding.scopeIds && binding.scopeIds.size > 0) {
     if (binding.scopeIds.has(evScope)) return true
     if (binding.rootSwarmId) return false
   }
   if (evSess) {
-    if (myOwners.has(evSess)) return true
-    if (binding.memberSessions && binding.memberSessions.has(evSess)) return true
+    if (sessVariants.some(k => myOwners.has(k))) return true
+    if (binding.memberSessions && sessVariants.some(k => binding.memberSessions.has(k))) return true
     return false
   }
   return Boolean(binding.rootSwarmId && !isStream)

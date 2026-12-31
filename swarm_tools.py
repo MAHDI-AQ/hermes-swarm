@@ -45,9 +45,25 @@ def _resolve_workspace_root(ctx: ToolCall, explicit_root: str | None) -> Path:
     return Path.cwd().resolve()
 
 
-def _emit_safe(ctx: ToolCall, event_name: str, payload: dict[str, Any]) -> None:
+def _emit_safe(
+    ctx: ToolCall,
+    event_name: str,
+    payload: dict[str, Any],
+    *,
+    session_id: str | None = None,
+) -> None:
     try:
-        ctx.services.events.emit(event_name, payload)
+        out = dict(payload)
+        if not out.get("session_id"):
+            sid = str(session_id or "").strip()
+            if not sid:
+                try:
+                    sid = str(getattr(ctx, "session_id", "") or "").strip()
+                except (RuntimeError, AttributeError):
+                    sid = ""
+            if sid:
+                out["session_id"] = sid
+        ctx.services.events.emit(event_name, out)
     except (RuntimeError, ValueError, AttributeError):
         pass
 
@@ -368,7 +384,12 @@ def swarm_plan(
     if sess_key and sess_key != ctx.session_id:
         store.clear_armed_session(sess_key)
     store.prune_old_runs(cfg.max_stored_runs)
-    _emit_safe(ctx, "run.planned", {"run_id": run_id, "packets": len(packet_ids)})
+    _emit_safe(
+        ctx,
+        "run.planned",
+        {"run_id": run_id, "packets": len(packet_ids)},
+        session_id=str(ctx.session_id or ""),
+    )
 
     backend_state = swarm_delegation.inspect_delegation_backend(ctx.services)
     return {
@@ -822,7 +843,12 @@ def swarm_dispatch(
     }
     store.update_run_status(run_id, "running", prefix_invariant=prefix_ok)
     store.save_refusal_resolution(run_id, None)
-    _emit_safe(ctx, "run.dispatched", {"run_id": run_id, "dispatched": len(batch)})
+    _emit_safe(
+        ctx,
+        "run.dispatched",
+        {"run_id": run_id, "dispatched": len(batch)},
+        session_id=str(run.get("session_id") or ""),
+    )
 
     return {
         "ok": True,
@@ -1077,6 +1103,7 @@ def swarm_submit(
             "status": compact_result.status,
             "tokens_saved": tokens_saved,
         },
+        session_id=str(run.get("session_id") or ""),
     )
 
     return {
@@ -1621,7 +1648,12 @@ def swarm_integrate(
         _atomic_write_text(capsule_abs, json.dumps(capsule_payload, indent=2))
         proof_capsule_path = capsule_rel
     store.write_handover_markdown(run_id, services=ctx.services)
-    _emit_safe(ctx, "run.integrated", {"run_id": run_id, "clean": all_clean, "applied": apply})
+    _emit_safe(
+        ctx,
+        "run.integrated",
+        {"run_id": run_id, "clean": all_clean, "applied": apply},
+        session_id=str(run.get("session_id") or ""),
+    )
 
     out_payload: dict[str, Any] = {
         "ok": True,
@@ -1663,7 +1695,12 @@ def swarm_control(
     if action == "pause":
         store.update_run_status(rid, "paused")
         store.write_handover_markdown(rid, services=ctx.services)
-        _emit_safe(ctx, "control.paused", {"run_id": rid, "reason": reason})
+        _emit_safe(
+            ctx,
+            "control.paused",
+            {"run_id": rid, "reason": reason},
+            session_id=str(run.get("session_id") or ""),
+        )
         return {"ok": True, "run_id": rid, "action": action, "status": "paused", "reason": reason}
 
     if action == "resume":
@@ -1679,7 +1716,12 @@ def swarm_control(
                 details={"code": "run_stopped"},
             )
         store.update_run_status(rid, "running")
-        _emit_safe(ctx, "control.resumed", {"run_id": rid})
+        _emit_safe(
+            ctx,
+            "control.resumed",
+            {"run_id": rid},
+            session_id=str(run.get("session_id") or ""),
+        )
         return {"ok": True, "run_id": rid, "action": action, "status": "running"}
 
     if action == "stop":
@@ -1690,7 +1732,12 @@ def swarm_control(
             for p in store.list_packets(rid, include_manifests=False)
             if p["status"] in {"completed", "integrated"}
         )
-        _emit_safe(ctx, "control.stopped", {"run_id": rid, "preserved_completed": completed_count})
+        _emit_safe(
+            ctx,
+            "control.stopped",
+            {"run_id": rid, "preserved_completed": completed_count},
+            session_id=str(run.get("session_id") or ""),
+        )
         return {
             "ok": True,
             "run_id": rid,
@@ -1707,7 +1754,12 @@ def swarm_control(
         )
         reset_state = breaker.reset()
         store.save_circuit_breaker(rid, reset_state, services=ctx.services)
-        _emit_safe(ctx, "circuit_breaker.reset", {"run_id": rid})
+        _emit_safe(
+            ctx,
+            "circuit_breaker.reset",
+            {"run_id": rid},
+            session_id=str(run.get("session_id") or ""),
+        )
         return {"ok": True, "run_id": rid, "action": action, "circuit_breaker": reset_state}
 
     if action == "cleanup":
@@ -1790,7 +1842,12 @@ def swarm_control(
         store.update_run_integration(rid, undo_status="undone")
         store.update_run_status(rid, "paused")
         store.write_handover_markdown(rid, services=ctx.services)
-        _emit_safe(ctx, "control.undone", {"run_id": rid, "message": msg})
+        _emit_safe(
+            ctx,
+            "control.undone",
+            {"run_id": rid, "message": msg},
+            session_id=str(run.get("session_id") or ""),
+        )
         return {
             "ok": True,
             "run_id": rid,

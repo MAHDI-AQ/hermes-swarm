@@ -2069,7 +2069,7 @@ function SwarmActionButton({ ctx }) {
     enabled: Boolean(viewer) && !known && !cachedState,
     refetchInterval: false,
     refetchOnWindowFocus: false,
-    staleTime: 30000,
+    staleTime: 3000,
     retry: 0
   })
   const effState = cachedState && cachedState.ok === true ? cachedState : query.data && query.data.ok === true ? query.data : null

@@ -782,6 +782,75 @@ try {
   // Disposers clean up without throwing.
   for (const fn of disposers) fn()
   check(true, 'Disposers ran cleanly')
+
+  // Fresh registration: v1.0.x `run.planned` / `run.dispatched` events (bare + gateway-prefixed session_id)
+  // auto-open the Sidecar for the focused chat and ignore foreign sessions.
+  const opensBefore2 = workspaceOpens.length
+  const eventsBefore2 = eventHandlers.length
+  const regBefore2 = registered.length
+  const dispBefore2 = disposers.length
+  const ctx2 = makeCtx()
+  mod.default.register(ctx2)
+  const fire2 = (type, payload) => {
+    for (const { fn } of eventHandlers.slice(eventsBefore2)) fn({ type: `plugin.hermes-swarm.${type}`, payload })
+  }
+  fire2('run.planned', { run_id: 'r-foreign', session_id: 'agent:main:local:dm:other-session' })
+  check(workspaceOpens.length === opensBefore2, 'Foreign prefixed run.planned must not open Sidecar')
+  fire2('run.planned', { run_id: 'r-prefixed', session_id: 'agent:main:local:dm:sess-1' })
+  check(
+    workspaceOpens.length === opensBefore2 + 1 && workspaceOpens[opensBefore2].id === 'hermes-swarm:cockpit',
+    'Prefixed run.planned for focused session must auto-open Sidecar'
+  )
+  fire2('run.dispatched', { run_id: 'r-prefixed', session_id: 'agent:main:local:dm:sess-1' })
+  check(workspaceOpens.length === opensBefore2 + 1, 'Repeated run.dispatched must not stack Sidecar tabs')
+  workspaceOpens[opensBefore2].opts.onClose()
+  for (const fn of disposers.slice(dispBefore2)) fn()
+
+  // StatusBar fallback probe renders pill from live v3 /state (30 members) even when $statusBarSummary is empty.
+  const regBefore3 = registered.length
+  const dispBefore3 = disposers.length
+  const ctx3 = makeCtx()
+  focusedSession = 'sess-fresh-30'
+  focusedStored = 'stored-fresh-30'
+  const baseState = makeState('all')
+  const thirtyMembers = Array.from({ length: 30 }, (_, idx) => ({
+    ...baseState.members[0],
+    id: `unit-${String(idx + 1).padStart(2, '0')}`,
+    member: `unit-${String(idx + 1).padStart(2, '0')}`,
+    name: `unit-${String(idx + 1).padStart(2, '0')}`,
+    worker_id: `unit-${String(idx + 1).padStart(2, '0')}`,
+    status: idx < 5 ? 'running' : 'completed',
+    state: idx < 5 ? 'running' : 'done'
+  }))
+  activeState = {
+    ...baseState,
+    v: 3,
+    members: thirtyMembers,
+    counts: { ...baseState.counts, members: 30, active: 5 },
+    tree_counts: { ...baseState.tree_counts, members: 30, active: 5 },
+    status: { ...baseState.status, members_total: 30, members_active: 5, run_status: 'running', closed: false }
+  }
+  mod.default.register(ctx3)
+  const sb3 = registered.slice(regBefore3).find(r => r.area === 'statusBar.right')
+  const sbHtml = renderToStaticMarkup(sb3.render())
+  check(
+    sbHtml.includes('data-hsw-statusbar="swarm"') && sbHtml.includes('5/30'),
+    `StatusBar fallback renders 5/30 pill (${sbHtml.slice(0, 140)})`
+  )
+  const sidecar3Html = renderToStaticMarkup(h(mod.SwarmSidecarSurface, { ctx: ctx3 }))
+  check(sidecar3Html.includes('hsw-sidecar-root') && sidecar3Html.length > 20000, 'Sidecar renders 30-worker running v3 payload')
+  activeState = {
+    ...activeState,
+    status: { ...activeState.status, members_active: 0, members_done: 30, run_status: 'completed', closed: true }
+  }
+  const compHtml = renderToStaticMarkup(h(mod.SwarmSidecarSurface, { ctx: ctx3 }))
+  check(compHtml.includes('hsw-sidecar-root') && compHtml.length > 20000, 'Sidecar renders 30-worker completed v3 payload')
+  const sbDoneHtml = renderToStaticMarkup(sb3.render())
+  check(
+    sbDoneHtml.includes('data-hsw-statusbar="swarm"') && sbDoneHtml.includes('data-hsw-state="paused"'),
+    'StatusBar shows closed pill without throwing'
+  )
+  for (const fn of disposers.slice(dispBefore3)) fn()
 } finally {
   rmSync(tempDir, { recursive: true, force: true })
 }

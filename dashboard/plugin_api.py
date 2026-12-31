@@ -338,6 +338,43 @@ def _open_db(db_path: Path, *, read_only: bool = True) -> sqlite3.Connection | N
     return conn
 
 
+def _session_id_candidates(*raw_values: str | None) -> list[str]:
+    """Expand session identifiers, stripping gateway composite prefixes (e.g. agent:main:local:dm:<sid>)."""
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _add(val: str) -> None:
+        cleaned = val.strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            out.append(cleaned)
+
+    for raw in raw_values:
+        if not isinstance(raw, str):
+            continue
+        s = raw.strip()
+        if not s:
+            continue
+        _add(s)
+        lower = s.lower()
+        dm_idx = lower.rfind(":dm:")
+        if dm_idx != -1:
+            _add(s[dm_idx + 4 :])
+            continue
+        if ":" in s:
+            parts = s.split(":")
+            tail = parts[-1].strip()
+            if len(parts) >= 3 and tail:
+                _add(tail)
+    return out
+
+
+_ACTIVE_RUN_ORDER_SQL = (
+    "ORDER BY CASE WHEN LOWER(COALESCE(status, '')) IN ('running', 'planned', 'paused', 'integrating') "
+    "THEN 0 ELSE 1 END ASC, updated_at DESC LIMIT 1"
+)
+
+
 def _resolve_run_row(
     conn: sqlite3.Connection,
     *,
@@ -351,9 +388,13 @@ def _resolve_run_row(
     if run_id:
         return conn.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
     if session_id:
-        return conn.execute(
-            "SELECT * FROM runs WHERE session_id=? ORDER BY updated_at DESC LIMIT 1", (session_id,)
-        ).fetchone()
+        sess_cands = _session_id_candidates(session_id)
+        if sess_cands:
+            ph = ",".join("?" for _ in sess_cands)
+            return conn.execute(
+                f"SELECT * FROM runs WHERE session_id IN ({ph}) {_ACTIVE_RUN_ORDER_SQL}",
+                tuple(sess_cands),
+            ).fetchone()
     scope = (scope_id or "").strip()
     if scope == "all":
         scope = ""
@@ -361,14 +402,14 @@ def _resolve_run_row(
         row = conn.execute("SELECT * FROM runs WHERE run_id=?", (scope,)).fetchone()
         if row is not None:
             return row
-    cands = [c for c in dict.fromkeys([(stored_session_id or "").strip(), (viewer or "").strip()]) if c]
-    for cand in cands:
-        row = conn.execute(
-            "SELECT * FROM runs WHERE session_id=? ORDER BY updated_at DESC LIMIT 1", (cand,)
+    cands = _session_id_candidates(stored_session_id, viewer)
+    if cands:
+        ph = ",".join("?" for _ in cands)
+        return conn.execute(
+            f"SELECT * FROM runs WHERE session_id IN ({ph}) {_ACTIVE_RUN_ORDER_SQL}",
+            tuple(cands),
         ).fetchone()
-        if row is not None:
-            return row
-    if cands or scope:
+    if scope:
         return None
     return conn.execute("SELECT * FROM runs ORDER BY updated_at DESC LIMIT 1").fetchone()
 
@@ -813,11 +854,15 @@ def _list_runs_from_db(
     cap = max(1, min(100, int(limit)))
     try:
         if session_id:
+            sess_cands = _session_id_candidates(session_id)
+            if not sess_cands:
+                return {"ok": True, "api_version": API_VERSION, "runs": [], "count": 0}
+            ph = ",".join("?" for _ in sess_cands)
             rows = conn.execute(
                 "SELECT run_id, session_id, goal, status, scaling_mode, workspace_mode, "
                 "max_concurrent_children, created_at, updated_at "
-                "FROM runs WHERE session_id=? ORDER BY updated_at DESC LIMIT ?",
-                (session_id, cap),
+                f"FROM runs WHERE session_id IN ({ph}) ORDER BY updated_at DESC LIMIT ?",
+                (*sess_cands, cap),
             ).fetchall()
         else:
             rows = conn.execute(
@@ -1064,10 +1109,15 @@ def _apply_control_action(
         if run_id:
             row = conn.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
         elif session_id:
-            row = conn.execute(
-                "SELECT * FROM runs WHERE session_id=? ORDER BY updated_at DESC LIMIT 1",
-                (session_id,),
-            ).fetchone()
+            sess_cands = _session_id_candidates(session_id)
+            if sess_cands:
+                ph = ",".join("?" for _ in sess_cands)
+                row = conn.execute(
+                    f"SELECT * FROM runs WHERE session_id IN ({ph}) {_ACTIVE_RUN_ORDER_SQL}",
+                    tuple(sess_cands),
+                ).fetchone()
+            else:
+                row = None
         else:
             row = conn.execute("SELECT * FROM runs ORDER BY updated_at DESC LIMIT 1").fetchone()
         if row is None:
@@ -2461,7 +2511,7 @@ _SWARM_SELECT = (
 def _list_swarms(
     db_path: Path, p: dict[str, Any], *, limit: int, q: str, mine: bool, pinned: bool, repo: str
 ) -> dict[str, Any]:
-    mine_ids = {c for c in (p.get("viewer"), p.get("stored_session_id")) if c}
+    mine_ids = set(_session_id_candidates(p.get("viewer"), p.get("stored_session_id")))
     cap = max(1, min(100, limit))
 
     def _q(conn: sqlite3.Connection) -> dict[str, Any]:

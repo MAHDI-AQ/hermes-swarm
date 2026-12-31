@@ -505,3 +505,90 @@ def test_existing_v1_routes_remain_intact(tmp_path: Path) -> None:
     assert client.post("/control", json={"action": "pause", "run_id": rid}).json()["run"]["status"] == "paused"
     assert client.get(f"/artifact?run_id={rid}&kind=report&worker_id=w1").json()["ok"] is True
     assert client.head(f"/state?run_id={rid}").status_code == 200
+
+
+def test_composite_gateway_session_key_resolution_and_active_run_priority(tmp_path: Path) -> None:
+    store, active_rid, proj = _seed(tmp_path, session_id="local-abc123", goal="Active 30-worker swarm")
+    now = time.time()
+    stopped_rid = store.create_run(
+        session_id="local-abc123",
+        goal="Newer guard test run",
+        workspace_mode="non_git_workspace",
+        effective_workspace_mode="shared_scoped",
+        configured_workspace_mode="auto",
+        project_root=str(proj),
+        is_git_repo=False,
+        max_concurrent_children=6,
+        concurrency_source="hermes_default",
+        scaling_mode="flat",
+        tier_count=1,
+        lead_count=0,
+        workers_per_lead=0,
+        depth=0,
+        max_swarm_depth=2,
+        max_total_packets=64,
+        packet_timeout_s=600,
+        prefix_sha256="def",
+        budget_directive="stay frugal",
+    )
+    conn = sqlite3.connect(str(store.db_path))
+    conn.execute("UPDATE runs SET status='running', updated_at=? WHERE run_id=?", (now - 10.0, active_rid))
+    conn.execute("UPDATE runs SET status='stopped', updated_at=? WHERE run_id=?", (now, stopped_rid))
+    conn.commit()
+    conn.close()
+
+    client = _client(_load_dash(), store.db_path)
+    prefixed = "agent:main:local:dm:local-abc123"
+
+    # Composite gateway session key resolves active run over newer stopped run.
+    st = client.get(f"/state?viewer={prefixed}&scope_id=all").json()
+    assert st["ok"] is True and st["v"] == 3
+    assert st["run"]["run_id"] == active_rid
+    assert st["status"]["closed"] is False
+
+    # Same composite key resolves /swarms (mine=true) and /runs.
+    sw = client.get(f"/swarms?viewer={prefixed}&mine=true&repo=all").json()
+    assert sw["count"] == 2 and all(r["mine"] is True for r in sw["swarms"])
+    runs = client.get(f"/runs?session_id={prefixed}").json()
+    assert runs["count"] == 2
+    assert client.post("/control", json={"action": "pause", "session_id": prefixed}).json()["run"]["run_id"] == active_rid
+
+
+def test_tool_and_hook_events_include_parent_session_id(tmp_path: Path) -> None:
+    from hermes_swarm import swarm_hooks, swarm_tools
+
+    store, rid, _ = _seed(tmp_path, session_id="parent-sess-99")
+    emitted: list[tuple[str, dict[str, Any]]] = []
+
+    class _Events:
+        def emit(self, name: str, payload: dict[str, Any]) -> None:
+            emitted.append((name, payload))
+
+    svc = SimpleNamespace(
+        data_dir=store.db_path.parent,
+        events=_Events(),
+        config=None,
+        redaction=None,
+        backends=None,
+    )
+    tool_ctx = SimpleNamespace(session_id="parent-sess-99", services=svc)
+    swarm_tools._emit_safe(tool_ctx, "run.planned", {"run_id": rid, "packets": 3})
+    swarm_tools._emit_safe(tool_ctx, "run.dispatched", {"run_id": rid, "dispatched": 3}, session_id="parent-sess-99")
+
+    hook_ctx = SimpleNamespace(session=SimpleNamespace(session_id="child-sess-1"), services=svc)
+    swarm_hooks._emit_safe(
+        hook_ctx,
+        "worker.started",
+        {"run_id": rid, "child_session_id": "child-sess-1"},
+        session_id="parent-sess-99",
+    )
+    swarm_hooks._emit_safe(
+        hook_ctx,
+        "worker.stopped",
+        {"child_session_id": "child-sess-1", "status": "completed"},
+        session_id="parent-sess-99",
+    )
+
+    assert len(emitted) == 4
+    for name, payload in emitted:
+        assert payload.get("session_id") == "parent-sess-99", f"{name} missing parent session_id: {payload}"
